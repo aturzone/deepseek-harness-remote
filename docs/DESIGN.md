@@ -43,7 +43,7 @@ Color is reserved for state, never decoration. The white primary button is the s
 
 - Blood screens use the explicit `core/fx.blood` transitions: frame-time driven with a frame-count cap, ease-out curve, a non-zero opacity floor from the first frame, and instant final state if frames/times are unavailable or reduce-motion is on. Screens can never stay hidden at zero alpha (the previous automatic Blood fade transitions did that on Android and were removed).
 - WebView reveals with an 8 dp rise and short fade implemented in Java (`WebLayer`), with an immediate settle path and timer fallback; while a page is in front the BloodView is hidden (`GONE`) because its SurfaceView otherwise sits above the page view layer. Back returns immediately to the Blood list without animation.
-- Only active interactions animate; idle screens request no frames. Server lists and artwork are retained; text and icons are vector/canvas drawn; WebViews for up to three servers stay warm.
+- Only active interactions animate. The **current** server tile breathes slowly: its 5×5 dot mark runs a diagonal wave and its live dot pulses, driven by `Motion.icon_frames` on every host frame; saved rows stay static and the breath stops as soon as Home is covered by a sheet or a DSH page. Idle screens without a current server request no frames. Server lists and artwork are retained; text and icons are vector/canvas drawn; WebViews for up to three servers stay warm.
 - Pressed states use subtle white-alpha fills. No decorative continuous animation.
 
 ## Login and connection flow

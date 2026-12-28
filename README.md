@@ -37,9 +37,13 @@ Removing a server also deletes its cookies from the phone, unless another saved 
 
 ## Device test and login notes
 
-Tested on a Xiaomi 2209116AG (Android 13, MIUI 14, arm64 Vulkan): native Blood UI launch, empty and saved server views, native text input (including keyboard above the fold), Help, QR scanner with camera permission, WebView layering, Back returning to the server list, and the access-gateway page followed by DSH's native **Connect to this Host** sign-in. Fixes after device testing: screen transitions use the explicit `core/fx.blood` engine (no zero-alpha hangs), WebView pages hide the BloodView surface while in front, and the gateway sign-in form is restyled to neutral DSH controls (white button, no green/blue).
+Tested on a Xiaomi 2209116AG (Android 13, MIUI 14, arm64 Vulkan): native Blood UI launch, empty and saved server views, native text input (including keyboard above the fold), Help, QR scanner with camera permission, WebView layering, Back returning to the server list, and the access-gateway page followed by DSH's native **Connect to this Host** sign-in. The current server dot mark animates with a slow diagonal wave (verified frame-to-frame on the phone); other fixes after device testing: screen transitions use the explicit `core/fx.blood` engine (no zero-alpha hangs), WebView pages hide the BloodView surface while in front, and the gateway sign-in form is restyled to neutral DSH controls (white button, no green/blue).
 
 The green-button page is the separate remote-access edge gate that runs in front of DSH and the terminal. DSH's own native pairing page is used for DSH itself; the edge gate stays because removing it is a production edge change. Its fields and actions are unchanged; the app only restyles it inside its WebView.
+
+## OpenCode remote review
+
+[`docs/OPENCODE-REMOTE-REVIEW.md`](docs/OPENCODE-REMOTE-REVIEW.md) compares DSH Remote with OpenCode's remote web/pairing model and records what was adopted (one-time QR/link pairing, persistent sessions, fast server switching, animated server marks) and what does not fit DSH.
 
 ## Architecture
 
