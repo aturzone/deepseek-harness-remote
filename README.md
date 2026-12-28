@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.1 is a preview. It is not an official DeepSeek product.
+Version 0.0.2 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -18,7 +18,7 @@ Version 0.0.1 is a preview. It is not an official DeepSeek product.
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.1.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.2.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -78,7 +78,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.1.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.2.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.
