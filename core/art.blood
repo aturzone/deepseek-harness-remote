@@ -1,0 +1,186 @@
+/// Drawing: stroke icons, and pictures rasterized for the screen density.
+namespace remote
+
+/// Draws in the 16 by 16 grid of the icons.
+pub struct Pen {
+    pub c: ui.canvas.Ctx
+    pub unit: f32
+    pub stroke: ui.canvas.StrokeStyle
+}
+
+priv fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: x * p.unit, y: y * p.unit } }
+
+pub fn Pen.line(mut p: Pen, x0: f32, y0: f32, x1: f32, y1: f32) {
+    // A point needs some length before its round caps are drawn.
+    let end = if x0 == x1 && y0 == y1 { p.at(x1 + 0.01, y1) } else { p.at(x1, y1) }
+    p.c.line(p.at(x0, y0), end, p.stroke)
+}
+
+pub fn Pen.curve(mut p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32) {
+    p.c.cubic_bezier(p.at(x0, y0), p.at(x1, y1), p.at(x2, y2), p.at(x3, y3), p.stroke)
+}
+
+pub fn Pen.ring(mut p: Pen, x: f32, y: f32, r: f32) {
+    p.c.arc(p.at(x, y), r * p.unit, 0.0, motion.TAU, p.stroke)
+}
+
+pub fn Pen.dot(mut p: Pen, x: f32, y: f32, r: f32) {
+    let round = ui.canvas.StrokeStyle { width: r * 2.0 * p.unit, ..p.stroke }
+    p.c.line(p.at(x, y), p.at(x + 0.01, y), round)
+}
+
+/// Declare an icon `size` points large in an opaque ink. Overlapping strokes would show in a
+/// translucent one.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let pen = Pen {
+            c
+            unit: size / 16.0
+            stroke: ui.canvas.StrokeStyle { width: size / 16.0 * 1.35, ink, caps: ui.CAP_ROUND }
+        }
+        icon.paint(mut pen)
+        c = pen.c
+    }
+    v.decorative()
+}
+
+/// Straight-alpha sRGB pixels.
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+priv fn Picture.of(w: u64, h: u64, rgb: u32, coverage: [f32]) -> Picture {
+    let ink = ui.rgb_bytes(rgb)
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for a in coverage {
+        rgba.push(ink[0])
+        rgba.push(ink[1])
+        rgba.push(ink[2])
+        rgba.push(std.f32.round(ui.clamp01(a) * 255.0).to_u8())
+    }
+    Picture { w, h, rgba: move rgba }
+}
+
+/// Fill the area inside closed edges, with exact pixel coverage. Each edge adds the signed area to
+/// its right; a running sum over the row then gives the winding coverage.
+priv fn fill(edges: [f32], scale: f32, w: u64, h: u64) -> Vec<f32> {
+    // Two spare columns take the area of an edge that touches the right side.
+    let stride = w + 2
+    let area: Vec<f32> = Vec.filled(stride * h, 0.0f32)
+    let count = edges.len() / 4
+    for n in 0..count {
+        let x0 = edges[n * 4] * scale
+        let y0 = edges[n * 4 + 1] * scale
+        let x1 = edges[n * 4 + 2] * scale
+        let y1 = edges[n * 4 + 3] * scale
+        if y0 == y1 { continue }
+        let sign: f32 = if y0 < y1 { 1.0 } else { -1.0 }
+        let (tx, ty, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
+        let slope = (bx - tx) / (by - ty)
+        let row = std.num.max<f32>(ty, 0.0).to_u64()
+        while row < h && row.to_f32() < by {
+            let top = std.num.max<f32>(row.to_f32(), ty)
+            let bottom = std.num.min<f32>((row + 1).to_f32(), by)
+            let height = bottom - top
+            let xa = tx + (top - ty) * slope
+            let xb = tx + (bottom - ty) * slope
+            let left = std.num.max<f32>(std.num.min<f32>(xa, xb), 0.0)
+            let right = std.num.min<f32>(std.num.max<f32>(xa, xb), w.to_f32())
+            let first = left.to_u64()
+            let last = right.to_u64()
+            if first == last {
+                let inside = (first + 1).to_f32() - (left + right) * 0.5
+                area[row * stride + first] += sign * height * inside
+                area[row * stride + first + 1] += sign * height * (1.0 - inside)
+            } else {
+                // The edge crosses several pixels: spread it by the width it spends in each.
+                let width = right - left
+                for col in first..last + 1 {
+                    let l = std.num.max<f32>(left, col.to_f32())
+                    let r = std.num.min<f32>(right, (col + 1).to_f32())
+                    if r <= l { continue }
+                    let part = height * (r - l) / width
+                    let inside = (col + 1).to_f32() - (l + r) * 0.5
+                    area[row * stride + col] += sign * part * inside
+                    area[row * stride + col + 1] += sign * part * (1.0 - inside)
+                }
+            }
+            row += 1
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity<f32>(w * h)
+    for y in 0..h {
+        let sum: f32 = 0.0
+        for x in 0..w {
+            sum += area[y * stride + x]
+            out.push(std.num.min<f32>(std.f32.abs(sum), 1.0))
+        }
+    }
+    out
+}
+
+/// The whale mark, `width` pixels wide.
+pub fn whale(width: u64, rgb: u32) -> Picture {
+    let scale = width.to_f32() / WHALE_W
+    let h = std.f32.ceil(WHALE_H * scale).to_u64()
+    Picture.of(width, h, rgb, fill(WHALE, scale, width, h))
+}
+
+/// The leaping whale made of dots, `cell` pixels from dot to dot.
+pub fn leap(cell: f32, rgb: u32) -> Picture {
+    let w = std.f32.ceil(LEAP_W.to_f32() * cell).to_u64()
+    let h = std.f32.ceil(LEAP_H.to_f32() * cell).to_u64()
+    let alpha: Vec<f32> = Vec.filled(w * h, 0.0f32)
+    for row in 0..LEAP_H {
+        let bytes: [u8] = LEAP[row]
+        for col in 0..LEAP_W {
+            if bytes[col] == '.' { continue }
+            let code = (bytes[col] - 48).to_u64()
+            let strength = ((code / 7).to_f32() + 1.0) / 8.0
+            let radius = (40.0 + (code % 7).to_f32() * 10.0) / 255.0 * cell
+            let cx = (col.to_f32() + 0.5) * cell
+            let cy = (row.to_f32() + 0.5) * cell
+            let x_end = std.num.min<u64>((cx + radius + 1.0).to_u64() + 1, w)
+            let y_end = std.num.min<u64>((cy + radius + 1.0).to_u64() + 1, h)
+            for y in (cy - radius).to_u64()..y_end {
+                for x in (cx - radius).to_u64()..x_end {
+                    let dx = x.to_f32() + 0.5 - cx
+                    let dy = y.to_f32() + 0.5 - cy
+                    let cover = ui.clamp01(radius + 0.5 - std.f32.sqrt(dx * dx + dy * dy)) * strength
+                    if cover > alpha[y * w + x] { alpha[y * w + x] = cover }
+                }
+            }
+        }
+    }
+    Picture.of(w, h, rgb, alpha)
+}
+
+test "a filled square covers partial pixels exactly" {
+    // Clockwise from (0.5, 1) to (2.5, 3) on a grid of 4 by 4.
+    let square = [0.5f32, 1.0, 2.5, 1.0, 2.5, 1.0, 2.5, 3.0, 2.5, 3.0, 0.5, 3.0, 0.5, 3.0, 0.5, 1.0]
+    let a = fill(square, 1.0, 4, 4)
+    let want = [0.0f32, 0.0, 0.0, 0.0, 0.5, 1.0, 0.5, 0.0, 0.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..16 { assert std.f32.abs(a[i] - want[i]) < 0.0001 }
+}
+
+test "a filled triangle has half the area of its box" {
+    let a = fill([0.0f32, 0.0, 10.0, 7.0, 10.0, 7.0, 0.0, 7.0, 0.0, 7.0, 0.0, 0.0], 1.0, 12, 8)
+    let sum: f32 = 0.0
+    for x in a { sum += x }
+    assert std.f32.abs(sum - 35.0) < 0.001
+}
+
+test "the whale fills its picture without leaking past its edges" {
+    let p = whale(48, 0xFFFFFFu32)
+    assert p.w == 48 && p.h == 36
+    assert p.rgba.len() == 48 * 36 * 4
+    let covered: u64 = 0
+    for y in 0..p.h {
+        for x in 0..p.w { if p.rgba[(y * p.w + x) * 4 + 3] > 127 { covered += 1 } }
+    }
+    // A leak would fill whole rows; a wrong winding would leave the outline empty.
+    assert covered > 500 && covered < 1100
+    assert p.rgba[3] == 0
+}

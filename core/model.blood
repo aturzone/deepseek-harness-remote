@@ -1,0 +1,472 @@
+/// App state and its transitions. Work for Android is queued as `Request` values, so every
+/// transition can be tested without a phone.
+namespace remote
+
+@derive(Copy, Eq, Show)
+pub enum Screen { Home, Form, Connecting, Failed, Help }
+
+/// A panel over the current screen.
+@derive(Copy, Eq)
+pub enum Sheet {
+    None
+    Server(u64)
+    Remove(u64)
+}
+
+/// Why a page could not be shown. The numbers are shared with `NativeBridge.java`.
+@derive(Copy, Eq, Show)
+pub enum Failure { Other, Offline, HostLookup, Connect, Timeout, Tls, RedirectLoop, Renderer, WebView }
+
+pub fn Failure.from_code(code: u64) -> Failure {
+    match code {
+        1 => .Offline
+        2 => .HostLookup
+        3 => .Connect
+        4 => .Timeout
+        5 => .Tls
+        6 => .RedirectLoop
+        7 => .Renderer
+        8 => .WebView
+        _ => .Other
+    }
+}
+
+/// Browsing data to delete from this phone together with a page.
+@derive(Copy, Eq, Show)
+pub enum Clear {
+    None
+    /// Cookies and storage of the server's host.
+    Host
+    /// Everything, including sign-in pages of other hosts. Used when the last server is removed.
+    All
+}
+
+/// Work that only Android can do.
+@derive(Eq)
+pub enum Request {
+    /// Show the server's page. `url` may carry a login credential and is loaded once; `base` is the
+    /// address that is reloaded later.
+    Open { id: u64, base: str, url: str }
+    /// Drop the page of a server and the browsing data that `clear` names.
+    Close { id: u64, base: str, clear: Clear }
+    Retry { id: u64 }
+    Reload { id: u64 }
+    /// Stop loading a page that has not been shown.
+    Cancel { id: u64 }
+    Scan
+    Paste
+    Browser { url: str }
+    Save { json: str }
+}
+
+/// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
+/// the server id, followed by a line with a failure code and one with a detail.
+pub const ON_SCANNED: i32 = 1
+pub const ON_SCAN_FAILED: i32 = 2
+pub const ON_PASTED: i32 = 3
+pub const ON_PAGE_LOADING: i32 = 4
+pub const ON_PAGE_SHOWN: i32 = 5
+pub const ON_PAGE_FAILED: i32 = 6
+pub const ON_PAGE_LEFT: i32 = 7
+pub const ON_PAGE_GONE: i32 = 8
+/// Android ended the process while a page was showing, and the user came back to it.
+pub const ON_REOPEN: i32 = 9
+
+pub enum Msg {
+    Open(u64)
+    Add
+    Edit(u64)
+    Submit
+    /// Paste the clipboard into the address field, or empty the field.
+    Paste
+    Clear
+    Scan
+    ShowServer(u64)
+    AskRemove(u64)
+    Remove(u64)
+    Reload(u64)
+    Browser(u64)
+    CloseSheet
+    Retry
+    EditFailed
+    Help
+    /// The system Back gesture and the back buttons.
+    Back
+    Slow(u64)
+    HideToast(u64)
+    Scanned(str)
+    Pasted(str)
+    Notice(str)
+    PageLoading(u64)
+    PageShown(u64)
+    PageFailed { id: u64, failure: Failure, detail: str }
+    PageLeft(u64)
+    PageGone(u64)
+}
+
+/// Uploaded pictures and their sizes in points.
+@derive(Copy)
+pub struct Art {
+    pub mark: ui.ImageId = ui.ImageId.none()
+    pub leap: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct Model {
+    pub book: Book = Book {}
+    pub screen: Screen = .Home
+    pub sheet: Sheet = .None
+    /// Server that the form changes; 0 while it adds one.
+    pub editing: u64 = 0
+    pub address: ui.android.Editor = address_editor()
+    pub name: ui.android.Editor = name_editor()
+    pub problem: Option<Problem> = .None
+    /// Server whose page is loading or has failed.
+    pub target: u64 = 0
+    pub failure: Failure = .Other
+    pub detail: str = ""
+    /// Counts connection attempts, so that a late timer of an earlier one is ignored.
+    pub attempt: u64 = 0
+    pub slow: bool = false
+    pub toast: str = ""
+    pub toast_no: u64 = 0
+    /// Servers whose page is loaded in the background.
+    pub live: Vec<u64> = []
+    pub insets: ui.android.Insets = ui.android.Insets.zero()
+    /// Font size table of the system, from `ui.android.EV_TEXT_SCALE`.
+    pub text_scale: Vec<u8> = []
+    pub art: Art = Art {}
+    pub version: str = ""
+    pub web_version: str = ""
+    pub requests: Vec<Request> = []
+}
+
+priv fn address_editor() -> ui.android.Editor {
+    ui.android.Editor {
+        placeholder: "https://dsh.example.com/"
+        keyboard: .Link
+        action: .Go
+        ..field_editor()
+    }
+}
+
+priv fn name_editor() -> ui.android.Editor {
+    ui.android.Editor { keyboard: .Text, action: .Done, ..field_editor() }
+}
+
+priv fn field_editor() -> ui.android.Editor {
+    ui.android.Editor { height: FIELD_H, rgb: LABEL_1, hint_rgb: LABEL_4, caret_rgb: .Some(ACCENT) }
+}
+
+/// Whether Back closes something inside the app. Otherwise Android leaves the app.
+pub fn Model.can_go_back(s: Model) -> bool { !(s.sheet is .None) || !(s.screen is .Home) }
+
+pub fn Model.is_live(s: Model, id: u64) -> bool {
+    for l in s.live { if l == id { return true } }
+    false
+}
+
+priv fn Model.forget_live(mut s: Model, id: u64) { s.live.retain { l => l != id } }
+
+pub fn Model.server(s: Model, id: u64) -> Option<Server> {
+    let .Some(i) = s.book.find(id) else { return .None }
+    .Some(s.book.servers[i].clone())
+}
+
+/// Apply the system font size to painted text and to the native editors.
+pub fn Model.set_text_scale(mut s: Model, table: [u8]) {
+    s.text_scale = table.to_vec()
+    let size = ui.android.scaled_size(table, 16.0)
+    let line = ui.android.scaled_size(table, 22.0)
+    s.address.size = size
+    s.address.line_height = line
+    s.name.size = size
+    s.name.line_height = line
+}
+
+/// Read the saved list at launch.
+pub fn Model.load(mut s: Model, json: str) {
+    s.book = Book.decode(json) catch {
+        Unreadable { .. } => {
+            s.toast = "The saved servers could not be read."
+            Book {}
+        }
+    }
+}
+
+priv fn Model.save(mut s: Model) { s.requests.push(.Save { json: s.book.encode() }) }
+
+priv fn Model.notify(mut s: Model, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.toast = text.clone()
+    s.toast_no += 1
+    cmds.after(std.time.millis(4000), .HideToast(s.toast_no))
+}
+
+priv fn Model.begin(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
+    s.screen = .Connecting
+    s.target = id
+    s.slow = false
+    s.attempt += 1
+    cmds.after(std.time.millis(8000), .Slow(s.attempt))
+}
+
+/// Open a server, with a login link when one was entered.
+priv fn Model.open(mut s: Model, id: u64, login: Option<str>, mut cmds: ui.Cmds<Msg>) {
+    let .Some(server) = s.server(id) else { return }
+    if s.book.active != id {
+        s.book.active = id
+        s.save()
+    }
+    let warm = login is .None && s.is_live(id)
+    if !warm { s.begin(id, mut cmds) }
+    let url = if login is .Some(full) { full.clone() } else { server.url.clone() }
+    s.requests.push(.Open { id, base: server.url.clone(), url: move url })
+}
+
+/// Save the address and connect to it. Returns the problem when it is not an address.
+priv fn Model.connect(mut s: Model, input: str, name: str, mut cmds: ui.Cmds<Msg>) -> Option<Problem> {
+    let a = parse(input) catch { Rejected { problem } => return .Some(problem) }
+    let id = s.book.add(a, name)
+    s.book.active = id
+    s.save()
+    s.sheet = .None
+    s.clear_form(mut cmds)
+    let login: Option<str> = if a.has_login() { .Some(a.entered.clone()) } else { .None }
+    s.open(id, login, mut cmds)
+    .None
+}
+
+priv fn Model.clear_form(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.address.set("", 0, 0)
+    s.name.set("", 0, 0)
+    s.problem = .None
+    s.editing = 0
+    cmds.focus(ui.Id.none())
+}
+
+priv fn Model.edit(mut s: Model, id: u64) {
+    let .Some(server) = s.server(id) else { return }
+    s.sheet = .None
+    s.screen = .Form
+    s.editing = id
+    s.problem = .None
+    let at = server.url.len()
+    s.address.set(server.url.clone(), at, at)
+    let end = server.name.len()
+    s.name.set(server.name.clone(), end, end)
+}
+
+/// Save changes to an existing server without opening it.
+priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem> {
+    let a = parse(s.address.value) catch { Rejected { problem } => return .Some(problem) }
+    let id = s.editing
+    let .Some(i) = s.book.find(id) else { return .None }
+    let old = s.book.servers[i].url.clone()
+    if s.book.find_url(a.base) is .Some(other) && other != id {
+        s.notify("That address is saved already.", mut cmds)
+        return .None
+    }
+    let typed = std.text.trim(s.name.value)
+    s.book.servers[i].name = if typed == "" { default_name(a) } else { typed }
+    if old != a.base {
+        s.book.servers[i].url = a.base.clone()
+        s.forget_live(id)
+        s.requests.push(.Close { id, base: move old, clear: .None })
+    }
+    s.save()
+    // A login link still signs in, so it is used rather than dropped.
+    let login: Option<str> = if a.has_login() { .Some(a.entered.clone()) } else { .None }
+    s.clear_form(mut cmds)
+    s.screen = .Home
+    if login is .Some(_) { s.open(id, login, mut cmds) } else { s.notify("Saved", mut cmds) }
+    .None
+}
+
+priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !(s.sheet is .None) {
+        s.sheet = .None
+        return
+    }
+    match s.screen {
+        .Home => ()
+        .Form => s.clear_form(mut cmds)
+        .Connecting => s.requests.push(.Cancel { id: s.target })
+        .Failed => s.requests.push(.Cancel { id: s.target })
+        .Help => ()
+    }
+    s.screen = .Home
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) { draw_app(s, mut v) }
+
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Open(id) => {
+                s.sheet = .None
+                s.open(id, .None, mut cmds)
+            }
+            .Add => {
+                s.clear_form(mut cmds)
+                s.screen = .Form
+            }
+            .Edit(id) => s.edit(id)
+            .Submit => {
+                let entered = s.address.value.clone()
+                let label = s.name.value.clone()
+                s.problem = if s.editing == 0 { s.connect(entered, label, mut cmds) } else { s.save_edit(mut cmds) }
+            }
+            .Paste => s.requests.push(.Paste)
+            .Clear => {
+                s.address.set("", 0, 0)
+                s.problem = .None
+            }
+            .Scan => {
+                s.sheet = .None
+                cmds.focus(ui.Id.none())
+                s.requests.push(.Scan)
+            }
+            .ShowServer(id) => s.sheet = .Server(id)
+            .AskRemove(id) => s.sheet = .Remove(id)
+            .Remove(id) => {
+                s.sheet = .None
+                let .Some(server) = s.server(id) else { return }
+                let shared = s.book.shares_host(id)
+                if !s.book.remove(id) { return }
+                s.forget_live(id)
+                let clear: Clear = if s.book.servers.is_empty() { .All } else if shared { .None } else { .Host }
+                s.requests.push(.Close { id, base: server.url.clone(), clear })
+                s.save()
+                s.notify("Removed ${server.name}", mut cmds)
+            }
+            .Reload(id) => {
+                s.sheet = .None
+                s.requests.push(.Reload { id })
+            }
+            .Browser(id) => {
+                s.sheet = .None
+                if s.server(id) is .Some(server) { s.requests.push(.Browser { url: server.url.clone() }) }
+            }
+            .CloseSheet => s.sheet = .None
+            .Retry => {
+                s.begin(s.target, mut cmds)
+                s.requests.push(.Retry { id: s.target })
+            }
+            .EditFailed => {
+                s.requests.push(.Cancel { id: s.target })
+                s.edit(s.target)
+            }
+            .Help => s.screen = .Help
+            .Back => s.go_back(mut cmds)
+            .Slow(attempt) => { if attempt == s.attempt && s.screen is .Connecting { s.slow = true } }
+            .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
+            .Scanned(text) => {
+                // The code may be single-use, so it is opened at once instead of being shown for review.
+                if s.connect(text, "", mut cmds) is .Some(_) {
+                    s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", mut cmds)
+                }
+            }
+            .Pasted(text) => {
+                let found = extract(text)
+                let checked = parse(found) catch {
+                    Rejected { problem } => {
+                        s.refuse_paste(problem, mut cmds)
+                        return
+                    }
+                }
+                let _ = checked
+                let end = found.len()
+                s.address.set(move found, end, end)
+                s.problem = .None
+            }
+            .Notice(text) => s.notify(text, mut cmds)
+            .PageLoading(id) => { if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) } }
+            .PageShown(id) => {
+                if !s.is_live(id) { s.live.push(id) }
+                // The page covers this app now; Back leads to the list.
+                s.screen = .Home
+                s.sheet = .None
+            }
+            .PageFailed { id, failure, detail } => {
+                if s.book.find(id) is .None { return }
+                s.forget_live(id)
+                s.target = id
+                s.failure = failure
+                s.detail = detail.clone()
+                s.sheet = .None
+                s.screen = .Failed
+            }
+            .PageLeft(_) => s.screen = .Home
+            .PageGone(id) => s.forget_live(id)
+        }
+    }
+}
+
+priv fn Model.refuse_paste(mut s: Model, problem: Problem, mut cmds: ui.Cmds<Msg>) {
+    let text = match problem {
+        .Empty => "The clipboard is empty."
+        .Credentials => Problem.Credentials.message()
+        _ => "The clipboard doesn’t contain a web address."
+    }
+    s.notify(text, mut cmds)
+}
+
+/// The message for an event posted by Android. Unknown and malformed events give none.
+pub fn event_msg(code: i32, text: str) -> Option<Msg> {
+    match code {
+        ON_SCANNED => return .Some(.Scanned(text.clone()))
+        ON_SCAN_FAILED => return .Some(.Notice(text.clone()))
+        ON_PASTED => return .Some(.Pasted(text.clone()))
+        _ => ()
+    }
+    let parts = std.text.splitn(text, "\n", 3)
+    let id = std.text.parse_u64(parts[0]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    match code {
+        ON_PAGE_LOADING => .Some(.PageLoading(id))
+        ON_PAGE_SHOWN => .Some(.PageShown(id))
+        ON_PAGE_FAILED => {
+            let kind = if parts.len() > 1 { std.text.parse_u64(parts[1]) ?? 0 } else { 0 }
+            let detail = if parts.len() > 2 { parts[2].clone() } else { "" }
+            .Some(.PageFailed { id, failure: Failure.from_code(kind), detail: move detail })
+        }
+        ON_PAGE_LEFT => .Some(.PageLeft(id))
+        ON_PAGE_GONE => .Some(.PageGone(id))
+        ON_REOPEN => .Some(.Open(id))
+        _ => .None
+    }
+}
+
+/// What survives when Android recreates the activity. A draft that may hold a login credential is
+/// left out.
+@derive(std.Json)
+struct Saved {
+    form: bool = false
+    help: bool = false
+    editing: u64 = 0
+    address: str = ""
+    name: str = ""
+}
+
+pub fn Model.snapshot(s: Model) -> str {
+    let form = s.screen is .Form
+    let clean = without_login(s.address.value) == s.address.value
+    std.json.encode(Saved {
+        form
+        help: s.screen is .Help
+        editing: s.editing
+        address: if form && clean { s.address.value.clone() } else { "" }
+        name: if form { s.name.value.clone() } else { "" }
+    })
+}
+
+pub fn Model.restore(mut s: Model, text: str) {
+    let saved = std.json.decode<Saved>(text) catch { std.json.Bad { .. } => return }
+    if saved.help { s.screen = .Help }
+    if !saved.form { return }
+    if saved.editing != 0 && s.book.find(saved.editing) is .None { return }
+    s.screen = .Form
+    s.editing = saved.editing
+    let end = saved.address.len()
+    s.address.set(saved.address.clone(), end, end)
+    let name_end = saved.name.len()
+    s.name.set(saved.name.clone(), name_end, name_end)
+}

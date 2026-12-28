@@ -1,0 +1,224 @@
+package ir.aturzone.dshremote;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.graphics.Insets;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import java.nio.charset.StandardCharsets;
+import org.bloodlang.ui.BloodView;
+
+/**
+ * Hosts the Blood user interface and the web pages of the DSH servers. Blood owns the server list, all
+ * native screens and their state; this class carries out its requests and reports what happened.
+ */
+public final class MainActivity extends Activity implements NativeBridge.Host, WebPages.Events {
+    private static final int REQUEST_SCAN = 103;
+    private static final String STATE_FRONT = "front";
+
+    static {
+        System.loadLibrary("dshremote");
+    }
+
+    private BloodView blood;
+    private WebLayer layer;
+    private WebPages pages;
+    private FilePicker filePicker;
+    private MicrophoneGate microphone;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        drawBehindBars(this);
+        NativeBridge.attach(this, this);
+
+        FrameLayout root = new FrameLayout(this);
+        layer = new WebLayer(this);
+        blood = new BloodView(this, BloodView.Blending.SRGB);
+        // A fixed id lets Android hand the saved Blood state to the recreated view.
+        blood.setId(R.id.blood);
+        blood.setDarkStatusBarIcons(false);
+        int match = ViewGroup.LayoutParams.MATCH_PARENT;
+        root.addView(layer, new FrameLayout.LayoutParams(match, match));
+        root.addView(blood, new FrameLayout.LayoutParams(match, match));
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            padForBars(layer, insets);
+            return insets;
+        });
+        setContentView(root);
+
+        filePicker = new FilePicker(this);
+        microphone = new MicrophoneGate(this);
+        pages = new WebPages(this, layer, filePicker, microphone, this);
+        long front = state == null ? 0 : state.getLong(STATE_FRONT);
+        if (front != 0) post(NativeBridge.ON_REOPEN, String.valueOf(front));
+    }
+
+    /** Let the window cover the area of the status and navigation bars. */
+    static void drawBehindBars(Activity activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.getWindow().setDecorFitsSystemWindows(false);
+        } else {
+            activity.getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        activity.getWindow().getAttributes().layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+    }
+
+    /** Keep the content of `view` clear of the system bars, the camera cutout and the keyboard. */
+    static void padForBars(View view, WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Insets covered = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                    | WindowInsets.Type.ime());
+            view.setPadding(covered.left, covered.top, covered.right, covered.bottom);
+        } else {
+            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        pages.onResume();
+    }
+
+    @Override
+    protected void onPause() {
+        pages.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        pages.onStop();
+        super.onStop();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putLong(STATE_FRONT, pages.frontId());
+    }
+
+    @Override
+    protected void onDestroy() {
+        NativeBridge.detach(this);
+        pages.destroy();
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
+        boolean released = event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled();
+        if (layer.isFront()) {
+            if (released) pages.back();
+        } else if (!blood.dispatchKeyEvent(event) && released) {
+            // Finishing would end the pages that are kept open.
+            moveTaskToBack(true);
+        }
+        return true;
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FilePicker.REQUEST_CODE) {
+            filePicker.onResult(resultCode, data);
+        } else if (requestCode == REQUEST_SCAN && resultCode == RESULT_OK && data != null) {
+            String text = data.getStringExtra(ScanActivity.EXTRA_TEXT);
+            if (text != null) post(NativeBridge.ON_SCANNED, text);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == MicrophoneGate.REQUEST_CODE) microphone.onResult();
+    }
+
+    // Requests from Blood
+
+    @Override
+    public void onRequest(int op, long id, String a, String b) {
+        switch (op) {
+            case NativeBridge.OPEN:
+                pages.open(id, b);
+                break;
+            case NativeBridge.CLOSE:
+                pages.close(id, false);
+                break;
+            case NativeBridge.CLOSE_CLEAR_HOST:
+                pages.close(id, true);
+                clearHost(a);
+                break;
+            case NativeBridge.CLOSE_CLEAR_ALL:
+                pages.close(id, true);
+                SiteData.clearAll(this);
+                break;
+            case NativeBridge.RETRY:
+                pages.retry(id);
+                break;
+            case NativeBridge.RELOAD:
+                pages.reload(id);
+                break;
+            case NativeBridge.CANCEL:
+                pages.cancel(id);
+                break;
+            case NativeBridge.SCAN:
+                startActivityForResult(new Intent(this, ScanActivity.class), REQUEST_SCAN);
+                break;
+            case NativeBridge.PASTE:
+                post(NativeBridge.ON_PASTED, clipboardText());
+                break;
+            case NativeBridge.BROWSER:
+                ExternalLinks.openBrowser(this, Uri.parse(a));
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown request " + op);
+        }
+    }
+
+    private static void clearHost(String base) {
+        try {
+            SiteData.clearHost(ServerAddress.parse(base));
+        } catch (ServerAddress.InvalidAddressException neverOpened) {
+            // Java refuses this address, so no page of it was opened and no data exists.
+        }
+    }
+
+    private String clipboardText() {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return "";
+        CharSequence text = clip.getItemAt(0).coerceToText(this);
+        return text == null ? "" : text.toString();
+    }
+
+    // Events to Blood
+
+    @Override
+    public void post(int code, String text) {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        // Before the view is attached, for example for a scan result after recreation, the event waits for it.
+        if (!blood.postEvent(code, data)) blood.post(() -> blood.postEvent(code, data));
+    }
+
+    @Override
+    public void onFrontChanged(boolean web) {
+        blood.setImportantForAccessibility(web
+                ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (!web) blood.requestFocus();
+    }
+}

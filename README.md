@@ -1,0 +1,104 @@
+# DSH Remote
+
+DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
+
+Version 0.0.1 is a preview. It is not an official DeepSeek product.
+
+## Features
+
+- Several DSH servers in one list, with the active one marked. Add, rename, edit and remove servers, and tap to switch.
+- QR code scanner for the code in DSH under **Settings → Remote connection**, with a torch button.
+- Add a server by address or login link, by hand or from the clipboard.
+- A login link is opened once and never saved. Only the clean address (`scheme://host[:port]/path`) is kept.
+- The complete DSH interface, including file uploads, downloads, voice input and sign-in pages of an access proxy.
+- The pages of the last three servers stay open, so switching back is immediate.
+- Layouts for small phones, tablets and landscape. Follows the system font size and works with TalkBack.
+
+## Install
+
+You need an arm64 phone with Android 9 or later and Vulkan 1.1.
+
+1. Get `dsh-remote-0.0.1.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+2. Compare its SHA-256 with the `.sha256` file next to it.
+3. Open the APK on the phone and allow the installation when Android asks.
+
+> **Preview signing key.** The APK is signed with a key that is published in this repository, password included. Anyone can sign an APK with it, and Android would accept that APK as an update of this app. Install only files whose source you trust. A public release needs a private key; Android then requires removing the preview first.
+
+## Use
+
+1. On the computer, open DSH and go to **Settings → Remote connection**.
+2. Create a QR code, or copy the access address or login link.
+3. In the app, tap **Scan QR code**, or tap **Add server** and paste the link.
+4. If your server shows a sign-in page first, complete it. On **Connect to this Host**, approve the phone on the computer.
+
+The system Back gesture goes back one page in DSH and then returns to the server list. The **⋯** button of a server reloads its page, opens it in the browser, or edits or removes the server.
+
+Removing a server also deletes its cookies from the phone, unless another saved server has the same host. To end the phone's access on the server, sign the device out in DSH under **Settings → Remote connection**.
+
+## Architecture
+
+The app's own screens and their logic are written in [Blood](https://blood-lang.org) and drawn with Vulkan. DSH itself is a web client that already adapts to phones, so it runs in Android System WebView and every DSH feature is available without a second implementation. Java connects the two.
+
+| Path | Contents |
+| --- | --- |
+| `core/` | Blood: address parsing, server list, app state, screens. No Android dependency, tested on the computer. |
+| `app/host.blood` | Blood: the functions that Android calls, and requests to Android. |
+| `app/native/bridge.c` | JNI calls from Blood to `NativeBridge`. |
+| `android/java/` | Java: activity, WebView pages, QR scanner, downloads, permission and sign-in prompts. |
+| `app/android/`, `app/mac/`, `app/ui_*.h` | Android host files of Blood, unchanged. Blood compiles C sources only from inside the app package. |
+| `vendor/` | Blood UI library and the ZXing decoder. |
+| `scripts/` | Build, checks, generators for the icons and artwork. |
+
+Blood sends numbered requests such as "open this server" to `NativeBridge`. Java reports results such as "the page is visible" with `BloodView.postEvent`. While a page loads, it stays under the Blood view, which shows the connecting screen; it fades in after its first paint.
+
+[docs/DESIGN.md](docs/DESIGN.md) describes the visual design and the screens.
+
+## Build
+
+You need Linux x86-64 with:
+
+- Blood 0.0.25
+- JDK 17 or later and Python 3
+- Android SDK with `platforms;android-35`, `build-tools;35.0.0` and `ndk;28.2.13676358` (r28c)
+
+```sh
+scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.1.apk
+```
+
+The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.
+
+The version is set in `version.properties`, and nowhere else.
+
+To update Blood, run `scripts/vendor-blood.sh /path/to/blood` and change the version in `scripts/toolchain.sh` and `.github/workflows/ci.yml`.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs both scripts for every pull request and every push to `main`, and keeps the APK as an artifact. A tag `v<version>` that matches `version.properties` also attaches the APK and its checksum to a GitHub pre-release. The workflow needs no secrets.
+
+## Privacy and security
+
+- The app has no analytics and contacts only the servers you add and the sites that DSH pages or sign-in pages load. WebView's metrics upload is turned off; its Safe Browsing check, which is part of Android System WebView, stays on.
+- Names and addresses are stored in the app's private preferences. Backups are disabled.
+- A page with an invalid certificate is refused, without a way to continue. Mixed content is blocked. WebView debugging and file access are off.
+- Unencrypted `http://` addresses are allowed for servers on a local network. The list shows the `http://` prefix for them. Use them only on networks you trust.
+- Only the DSH server can use the microphone, and only after Android has asked you. The camera is used only by the scanner.
+- Links to other sites open in the browser. Sign-in pages stay in the app while the server redirects through them.
+
+| Permission | Used for |
+| --- | --- |
+| `INTERNET`, `ACCESS_NETWORK_STATE` | Loading DSH; telling "offline" from "server not reachable" |
+| `CAMERA` | Scanner |
+| `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` | Voice input in DSH |
+
+## Known limitations
+
+- Removing one of several servers deletes its cookies, but its web storage may stay on the phone, because Android has no reliable call that deletes the storage of one site. Removing the last server, or clearing the app's data in the Android settings, deletes everything.
+- Cookies belong to a host, not a port. Two servers on different ports of one host share them.
+- Page history, but not the server list, is lost when Android ends the app in the background. The page that was open is loaded again.
+- Only arm64 is supported, which leaves out most emulators.
+- Blood 0.0.25 and its Android host are young. Report drawing or keyboard problems with the phone model and Android version.
+
+## License
+
+The licenses of Blood, ZXing and the DSH artwork are listed in [NOTICE.md](NOTICE.md) and included in the APK. No license has been chosen yet for the code of DSH Remote itself.

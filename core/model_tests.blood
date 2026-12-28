@@ -1,0 +1,263 @@
+/// Transitions of the app, driven through a scene as on a phone.
+namespace remote
+
+fn saved(active: u64) -> str {
+    "{\"servers\":[{\"id\":1,\"name\":\"Workstation\",\"url\":\"https://dsh.example.com/\"},{\"id\":2,\"name\":\"Home\",\"url\":\"http://192.168.1.20:3000/\"},{\"id\":3,\"name\":\"Home, port 4000\",\"url\":\"http://192.168.1.20:4000/\"}],\"active\":$active,\"next_id\":4}"
+}
+
+fn started() -> Model {
+    let m = Model {}
+    m.load(saved(1))
+    m
+}
+
+fn frame(mut w: ui.Scene<Msg>, mut m: Model, now_ns: u64) {
+    w.input(mut m, .Tick { now_ns })
+    let shell = ui.FakeShell {}
+    let _ = w.step(m, mut shell, ui.TestText {})
+}
+
+fn scene_of(mut m: Model) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 400.0, 860.0)
+    frame(mut w, mut m, 16_000_000)
+    w
+}
+
+fn send(mut w: ui.Scene<Msg>, mut m: Model, move msg: Msg) -> Vec<Request> {
+    ui.dispatch(mut w, mut m, msg)
+    let out: Vec<Request> = []
+    for r in m.requests { out.push(r.clone()) }
+    m.requests.clear()
+    out
+}
+
+fn is_save(r: Request) -> bool { r is .Save { .. } }
+
+test "a scanned login link is saved without its credential and opened once with it" {
+    let m = Model {}
+    let w = scene_of(mut m)
+    let link = "https://dsh.example.com/?login=qr#SECRET"
+    let out = send(mut w, mut m, .Scanned(link.clone()))
+    assert out.len() == 2 && is_save(out[0])
+    let .Save { json } = out[0] else { return }
+    assert !std.text.contains(json, "SECRET") && !std.text.contains(json, "login")
+    assert out[1] == Request.Open { id: 1, base: "https://dsh.example.com/", url: link }
+    assert m.screen == .Connecting && m.book.active == 1
+    // Opening the server again uses the clean address.
+    let _ = send(mut w, mut m, .PageShown(1))
+    let _ = send(mut w, mut m, .PageGone(1))
+    let again = send(mut w, mut m, .Open(1))
+    assert again.len() == 1
+    assert again[0] == Request.Open { id: 1, base: "https://dsh.example.com/", url: "https://dsh.example.com/" }
+}
+
+test "a code that is no address leaves the list alone and says why" {
+    let m = started()
+    let w = scene_of(mut m)
+    let out = send(mut w, mut m, .Scanned("WIFI:T:WPA;S:home;;"))
+    assert out.is_empty() && m.book.servers.len() == 3 && m.toast != ""
+}
+
+test "scanning a saved server again keeps one entry" {
+    let m = started()
+    let w = scene_of(mut m)
+    let out = send(mut w, mut m, .Scanned("https://DSH.example.com/?token=abc"))
+    assert m.book.servers.len() == 3 && m.book.servers[0].name == "Workstation"
+    assert out[out.len() - 1] == Request.Open {
+        id: 1, base: "https://dsh.example.com/", url: "https://dsh.example.com/?token=abc"
+    }
+}
+
+test "a loaded page opens without the connecting screen" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Open(2))
+    assert m.screen == .Connecting && m.target == 2 && m.book.active == 2
+    let _ = send(mut w, mut m, .PageShown(2))
+    assert m.screen == .Home && m.is_live(2)
+    let _ = send(mut w, mut m, .PageLeft(2))
+    let out = send(mut w, mut m, .Open(2))
+    assert out.len() == 1 && m.screen == .Home
+    // Android had to load it after all.
+    let _ = send(mut w, mut m, .PageLoading(2))
+    assert m.screen == .Connecting
+}
+
+test "a failure offers retry, editing and the list" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Open(1))
+    let _ = send(mut w, mut m, .PageFailed { id: 1, failure: .Timeout, detail: "" })
+    assert m.screen == .Failed && m.failure == .Timeout && !m.is_live(1)
+    assert send(mut w, mut m, .Retry) == [Request.Retry { id: 1 }]
+    assert m.screen == .Connecting
+    let _ = send(mut w, mut m, .PageFailed { id: 1, failure: .Tls, detail: "" })
+    assert send(mut w, mut m, .EditFailed) == [Request.Cancel { id: 1 }]
+    assert m.screen == .Form && m.editing == 1 && m.address.value == "https://dsh.example.com/"
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Home && m.editing == 0 && m.address.value == ""
+}
+
+test "cancelling a connection stops it" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Open(1))
+    assert send(mut w, mut m, .Back) == [Request.Cancel { id: 1 }]
+    assert m.screen == .Home && !m.can_go_back()
+}
+
+test "removing a server clears its host only when no other server uses it" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .AskRemove(2))
+    assert m.sheet == .Remove(2) && m.can_go_back()
+    let out = send(mut w, mut m, .Remove(2))
+    assert out[0] == Request.Close { id: 2, base: "http://192.168.1.20:3000/", clear: .None }
+    assert is_save(out[1]) && m.sheet == .None
+    let next = send(mut w, mut m, .Remove(3))
+    assert next[0] == Request.Close { id: 3, base: "http://192.168.1.20:4000/", clear: .Host }
+    let last = send(mut w, mut m, .Remove(1))
+    assert last[0] == Request.Close { id: 1, base: "https://dsh.example.com/", clear: .All }
+    assert m.book.servers.is_empty() && m.book.active == 0
+    assert send(mut w, mut m, .Remove(1)).is_empty()
+}
+
+test "the form explains a wrong address and connects to a right one" {
+    let m = Model {}
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Add)
+    assert send(mut w, mut m, .Submit).is_empty() && m.problem == .Some(.Empty)
+    m.address.set("ftp://h.example/", 0, 0)
+    assert send(mut w, mut m, .Submit).is_empty() && m.problem == .Some(.Scheme)
+    m.address.set("https://me:secret@h.example/", 0, 0)
+    assert send(mut w, mut m, .Submit).is_empty() && m.problem == .Some(.Credentials)
+    m.address.set("dsh.example.com", 0, 0)
+    m.name.set("  خانه  ", 0, 0)
+    let out = send(mut w, mut m, .Submit)
+    assert out.len() == 2 && m.problem == .None && m.screen == .Connecting
+    assert m.book.servers[0].name == "خانه" && m.book.servers[0].url == "https://dsh.example.com/"
+}
+
+test "editing changes the entry in place and refuses a duplicate address" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Edit(1))
+    m.address.set("http://192.168.1.20:3000", 0, 0)
+    let _ = send(mut w, mut m, .Submit)
+    assert m.screen == .Form && m.toast != "" && m.book.servers[0].url == "https://dsh.example.com/"
+    m.address.set("https://new.example.com/", 0, 0)
+    m.name.set("Office", 0, 0)
+    let out = send(mut w, mut m, .Submit)
+    assert out[0] == Request.Close { id: 1, base: "https://dsh.example.com/", clear: .None }
+    assert m.screen == .Home && m.book.servers[0].name == "Office" && m.book.servers.len() == 3
+}
+
+test "paste takes the address out of a message" {
+    let m = Model {}
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Add)
+    assert send(mut w, mut m, .Paste) == [Request.Paste]
+    let _ = send(mut w, mut m, .Pasted("Open https://h.example/?token=x to sign in"))
+    assert m.address.value == "https://h.example/?token=x"
+    let _ = send(mut w, mut m, .Pasted("nothing here"))
+    assert m.address.value == "https://h.example/?token=x" && m.toast != ""
+}
+
+test "back closes the panel, then the screen, then leaves the app to Android" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .ShowServer(1))
+    frame(mut w, mut m, 32_000_000)
+    w.input(mut m, .Key { key: .Escape, mods: ui.Mods {} })
+    assert m.sheet == .None && m.screen == .Home && !m.can_go_back()
+    let _ = send(mut w, mut m, .Help)
+    frame(mut w, mut m, 48_000_000)
+    w.input(mut m, .Key { key: .Escape, mods: ui.Mods {} })
+    assert m.screen == .Home
+    let _ = send(mut w, mut m, .Add)
+    frame(mut w, mut m, 64_000_000)
+    // A control takes input once the frame that shows it has been followed by another.
+    frame(mut w, mut m, 80_000_000)
+    w.input(mut m, .Focus { id: address_field() })
+    assert w.focused() == address_field()
+    w.input(mut m, .Key { key: .Escape, mods: ui.Mods {} })
+    assert m.screen == .Home
+}
+
+test "field ids match the drawn fields" {
+    let m = Model { screen: .Form }
+    let w = scene_of(mut m)
+    assert w.rect_of(address_field()) is .Some(_)
+    assert w.rect_of(name_field()) is .Some(_)
+}
+
+test "every screen draws its controls inside the window at small and large sizes" {
+    for size in [(320.0f32, 480.0f32), (400.0, 860.0), (860.0, 400.0), (1280.0, 800.0)] {
+        for screen in [Screen.Home, .Form, .Connecting, .Failed, .Help] {
+            let m = started()
+            m.screen = screen
+            m.target = 1
+            let w = ui.Scene.open<Msg>(256, size.0, size.1)
+            frame(mut w, mut m, 16_000_000)
+            let first = match screen {
+                .Home => ui.key("app").child("home").child("bar").child("help")
+                .Connecting => ui.key("app").child("connecting").child("buttons").child("cancel")
+                .Failed => ui.key("app").child("failed").child("buttons").child("back")
+                .Form => ui.key("app").child("form").child("bar").child("back")
+                .Help => ui.key("app").child("help").child("bar").child("back")
+            }
+            let r = w.rect_of(first) ?? ui.Rect.zero()
+            assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.0 && r.y + r.h <= size.1
+            assert r.h >= 48.0
+        }
+    }
+}
+
+test "the failure message is not covered by the buttons" {
+    for size in [(360.0f32, 740.0f32), (860.0, 400.0)] {
+        let m = started()
+        m.screen = .Failed
+        m.failure = .Connect
+        m.target = 2
+        let w = ui.Scene.open<Msg>(256, size.0, size.1)
+        frame(mut w, mut m, 16_000_000)
+        let failed = ui.key("app").child("failed")
+        let address = w.rect_of(failed.child("scroll").child("center").child("column").child("address")) ?? ui.Rect.zero()
+        let buttons = w.rect_of(failed.child("buttons")) ?? ui.Rect.zero()
+        assert address.h > 0.0 && address.y + address.h <= buttons.y
+    }
+}
+
+test "messages from Android are decoded and malformed ones ignored" {
+    assert event_msg(ON_PAGE_SHOWN, "2") is .Some(.PageShown(2))
+    assert event_msg(ON_PAGE_FAILED, "3\n5\nnet::ERR\nmore") is .Some(.PageFailed { id: 3, failure: .Tls, detail: _ })
+    assert event_msg(ON_PAGE_FAILED, "3") is .Some(.PageFailed { id: 3, failure: .Other, detail: _ })
+    assert event_msg(ON_PAGE_SHOWN, "") is .None
+    assert event_msg(ON_PAGE_SHOWN, "-1") is .None
+    assert event_msg(99, "1") is .None
+    assert event_msg(ON_REOPEN, "1") is .Some(.Open(1))
+}
+
+test "a draft survives recreation unless it holds a login credential" {
+    let m = started()
+    m.screen = .Form
+    m.address.set("https://draft.example/", 0, 0)
+    m.name.set("Draft", 0, 0)
+    let back = started()
+    back.restore(m.snapshot())
+    assert back.screen == .Form && back.address.value == "https://draft.example/" && back.name.value == "Draft"
+    m.address.set("https://draft.example/?token=SECRET", 0, 0)
+    assert !std.text.contains(m.snapshot(), "SECRET")
+    let broken = started()
+    broken.restore("{")
+    assert broken.screen == .Home
+}
+
+test "an unreadable list starts empty with a notice" {
+    let m = Model {}
+    m.load("{\"servers\":")
+    assert m.book.servers.is_empty() && m.toast != ""
+    let fresh = Model {}
+    fresh.load("")
+    assert fresh.book.servers.is_empty() && fresh.toast == ""
+}

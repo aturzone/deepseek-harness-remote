@@ -1,0 +1,238 @@
+/// Server addresses: finding one in pasted or scanned text, checking it, and separating the part
+/// that may be saved from a login credential.
+namespace remote
+
+/// Why an input is not a server address.
+@derive(Copy, Eq, Show)
+pub enum Problem { Empty, Scheme, Credentials, Invalid }
+
+@derive(Copy)
+pub struct Rejected { pub problem: Problem }
+
+/// A checked server address.
+pub struct Address {
+    /// `scheme://host[:port]/path`. The only part that may be saved.
+    pub base: str
+    /// `base` with the query and fragment that were entered. May hold a single-use credential.
+    pub entered: str
+    /// `host[:port]`, for display.
+    pub authority: str
+    /// Host without a port, lower case; an IPv6 host keeps its brackets.
+    pub host: str
+}
+
+/// Whether the entered link carries more than the address itself.
+pub fn Address.has_login(a: Address) -> bool { a.entered.len() > a.base.len() }
+
+/// What an error message says about a rejected input.
+pub fn Problem.message(p: Problem) -> str {
+    match p {
+        .Empty => "Enter an access address or login link."
+        .Scheme => "Only http:// and https:// addresses are supported."
+        .Credentials => "Remove the user name and password from the address. You will be asked for them if the server needs them."
+        .Invalid => "This isn’t a valid web address. Check it and try again."
+    }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Zero-width and direction marks that chat apps add around copied text.
+priv fn is_invisible(cp: u32) -> bool {
+    (cp >= 0x200Bu32 && cp <= 0x200Fu32) || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2060u32 && cp <= 0x2069u32) || cp == 0xFEFFu32
+}
+
+priv fn visible_text(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let next = at + d.len
+        if !is_invisible(d.c) { out.push(text[at..next]) }
+        at = next
+    }
+    // A no-break space separates words in chat text but is not trimmed as ASCII white space.
+    std.text.trim(std.text.replace(out, "\u{A0}", " "))
+}
+
+priv fn web_scheme_len(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    // Compare bytes: the end of the window may fall inside a longer character.
+    let rest = std.text.from_utf8_lossy(bytes[at..std.num.min<u64>(bytes.len(), at + 8)])
+    rest = std.text.ascii_lower_str(rest)
+    if std.text.starts_with(rest, "https://") { 8 } else if std.text.starts_with(rest, "http://") { 7 } else { 0 }
+}
+
+priv fn ends_url(c: u8) -> bool {
+    is_blank(c) || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`'
+}
+
+/// Punctuation that belongs to the sentence around a URL, not to the URL.
+priv fn is_closing(c: u8) -> bool {
+    c == ')' || c == '.' || c == ',' || c == ';' || c == '!' || c == ']'
+}
+
+/// Find the address in pasted text: the first web URL, or the trimmed text when it contains none.
+/// One URL that was wrapped over several lines is joined again.
+pub fn extract(text: str) -> str {
+    let value = visible_text(text)
+    let bytes: [u8] = value
+    let blanks = false
+    let schemes: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == ' ' || bytes[i] == '\t' { blanks = true }
+        if bytes[i] == ':' && i + 2 < bytes.len() && bytes[i + 1] == '/' && bytes[i + 2] == '/' { schemes += 1 }
+    }
+    if web_scheme_len(value, 0) > 0 && schemes == 1 && !blanks {
+        return std.text.replace(std.text.replace(value, "\n", ""), "\r", "")
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != 'h' && bytes[i] != 'H' { continue }
+        let scheme = web_scheme_len(value, i)
+        if scheme == 0 { continue }
+        let end = i + scheme
+        while end < bytes.len() && !ends_url(bytes[end]) { end += 1 }
+        if end == i + scheme { continue }
+        if end - i < bytes.len() {
+            while end > i + scheme && is_closing(bytes[end - 1]) { end -= 1 }
+        }
+        return value[i..end].clone()
+    }
+    value
+}
+
+priv fn index_of_any(bytes: [u8], from: u64, a: u8, b: u8, c: u8) -> u64 {
+    for i in from..bytes.len() {
+        if bytes[i] == a || bytes[i] == b || bytes[i] == c { return i }
+    }
+    bytes.len()
+}
+
+/// Labels of letters, digits, `-` and `_` that neither start nor end with `-`.
+priv fn is_host_name(host: str) -> bool {
+    let bytes: [u8] = host
+    let n = if bytes.len() > 0 && bytes[bytes.len() - 1] == '.' { bytes.len() - 1 } else { bytes.len() }
+    if n == 0 || n > 253 { return false }
+    let start: u64 = 0
+    for i in 0..n + 1 {
+        if i < n && bytes[i] != '.' {
+            let c = bytes[i]
+            let word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !word { return false }
+            continue
+        }
+        if i == start || bytes[start] == '-' || bytes[i - 1] == '-' { return false }
+        start = i + 1
+    }
+    true
+}
+
+/// Parse an access address, a login link, or a host with an optional port and path. A missing
+/// scheme means https.
+pub fn parse(input: str) -> Address fails { Rejected } {
+    let value = extract(input)
+    if value.len() == 0 { fail Rejected { problem: .Empty } }
+    let bare = web_scheme_len(value, 0) == 0
+    if bare {
+        if std.text.contains(value, "://") { fail Rejected { problem: .Scheme } }
+        value = "https://$value"
+    }
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        // Browsers read a backslash as a slash, which would change the host that is contacted.
+        if bytes[i] == '\\' || bytes[i] <= ' ' || bytes[i] == 127 { fail Rejected { problem: .Invalid } }
+    }
+    let start = web_scheme_len(value, 0)
+    let authority_end = index_of_any(bytes, start, '/', '?', '#')
+    if authority_end == start { fail Rejected { problem: .Invalid } }
+    for i in start..authority_end {
+        if bytes[i] == '@' { fail Rejected { problem: .Credentials } }
+        // An escaped host can spell a different name than the one that is shown.
+        if bytes[i] == '%' { fail Rejected { problem: .Invalid } }
+    }
+    let url = std.url.parse(value) catch { std.Malformed => fail Rejected { problem: .Invalid } }
+    let v6 = std.text.starts_with(url.host, "[")
+    if !v6 && !is_host_name(url.host) { fail Rejected { problem: .Invalid } }
+    if url.port is .Some(p) && p == 0 { fail Rejected { problem: .Invalid } }
+    let one_word = !v6 && !std.text.contains(url.host, ".") && url.host != "localhost"
+    if bare && one_word && url.port is .None && url.path == "/" {
+        // One plain word is more likely a typing error than a host on the local network.
+        fail Rejected { problem: .Invalid }
+    }
+    let authority = if url.port is .Some(p) { "${url.host}:$p" } else { url.host.clone() }
+    let base = "${url.scheme}://$authority${url.path}"
+    let suffix = index_of_any(bytes, authority_end, '?', '#', '#')
+    let entered = "$base${value[suffix..]}"
+    Address { base: move base, entered: move entered, authority: move authority, host: url.host.clone() }
+}
+
+/// `url` without the query and fragment, which can hold login credentials.
+pub fn without_login(url: str) -> str {
+    let bytes: [u8] = url
+    url[0..index_of_any(bytes, 0, '?', '#', '#')].clone()
+}
+
+priv fn rejects(input: str, problem: Problem) -> bool {
+    let a = parse(input) catch { Rejected { problem: got } => return got == problem }
+    let _ = a
+    false
+}
+
+test "an address keeps its base apart from the login link" {
+    let cases = [
+        ("https://dsh.example.com/", "https://dsh.example.com/", "https://dsh.example.com/"),
+        ("https://DSH.Example.com", "https://dsh.example.com/", "https://dsh.example.com/"),
+        ("https://h.example/app/?token=SECRET", "https://h.example/app/", "https://h.example/app/?token=SECRET"),
+        ("https://h.example/?login=qr#SECRET", "https://h.example/", "https://h.example/?login=qr#SECRET"),
+        ("https://h.example?token=SECRET", "https://h.example/", "https://h.example/?token=SECRET"),
+        ("https://h.example#SECRET", "https://h.example/", "https://h.example/#SECRET"),
+        ("h.example/app", "https://h.example/app", "https://h.example/app"),
+        ("192.168.1.5:3000", "https://192.168.1.5:3000/", "https://192.168.1.5:3000/"),
+        ("HTTP://mybox:3000/", "http://mybox:3000/", "http://mybox:3000/"),
+        ("mybox:3000", "https://mybox:3000/", "https://mybox:3000/"),
+        ("localhost", "https://localhost/", "https://localhost/"),
+        ("https://h.example:443/", "https://h.example/", "https://h.example/"),
+        ("http://h.example:443/", "http://h.example:443/", "http://h.example:443/"),
+        ("http://[::1]:3000/", "http://[::1]:3000/", "http://[::1]:3000/"),
+        ("https://b\u{FC}cher.example/", "https://xn--bcher-kva.example/", "https://xn--bcher-kva.example/"),
+        ("  https://h.example/\n", "https://h.example/", "https://h.example/"),
+    ]
+    for c in cases {
+        let a = parse(c.0)?
+        assert a.base == c.1
+        assert a.entered == c.2
+        // What was saved must be readable again.
+        assert parse(a.base)?.entered == a.base
+    }
+    assert parse("https://h.example/?login=qr#X")?.has_login()
+    assert !parse("https://h.example/")?.has_login()
+    assert parse("http://h.example:81/a")?.authority == "h.example:81"
+    assert parse("http://h.example:81/a")?.host == "h.example"
+}
+
+test "inputs that are not server addresses are refused with a reason" {
+    assert rejects("", .Empty)
+    assert rejects(" \n ", .Empty)
+    assert rejects("ftp://h.example/", .Scheme)
+    assert rejects("file:///sdcard/a.html", .Scheme)
+    assert rejects("https://user:pass@h.example/", .Credentials)
+    assert rejects("https://good.example@evil.example/", .Credentials)
+    let invalid = [
+        "javascript:alert(1)", "hello", "not an address", "https://", "https:///x", "https://h.example:0/",
+        "https://h.example:99999/", "https://a..b/", "https://-a.example/",
+        "https://good.example\\.evil.example/", "https://[::1/", "https://[zz::1]/", "https://[1.2.3.4]/",
+        "https://h%2e.example/",
+    ]
+    for input in invalid { assert rejects(input, .Invalid) }
+}
+
+test "an address is found inside pasted text" {
+    assert extract("Open https://h.example/?token=abc-_ now") == "https://h.example/?token=abc-_"
+    assert extract("Link (https://h.example/).") == "https://h.example/"
+    assert extract("https://h.example/?token=abc\ndef\n") == "https://h.example/?token=abcdef"
+    assert extract("https://a.example/\nhttps://b.example/") == "https://a.example/"
+    assert extract("\u{200F}https://h.example/\u{200E}") == "https://h.example/"
+    assert extract("سرور: https://h.example/a") == "https://h.example/a"
+    assert without_login("https://h.example/a?token=SECRET#x") == "https://h.example/a"
+    assert without_login("https://h.example/#SECRET") == "https://h.example/"
+}

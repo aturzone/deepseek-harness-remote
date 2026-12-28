@@ -1,0 +1,272 @@
+/// Android exports for one `BloodView`. All of them run on the view's own thread.
+namespace dshremote.host
+
+extern service Bridge {
+    fn register(vm: u64) -> i32 = "blood_android_register_view"
+    fn init(vm: u64) -> bool = "dsh_bridge_init"
+    fn request(op: u32, id: u64, a: [u8], b: [u8]) = "dsh_request"
+    fn read(key: u32, mut out: [u8]) -> u64 = "dsh_read"
+}
+
+// Numbers shared with NativeBridge.java.
+const OP_OPEN: u32 = 1
+const OP_CLOSE: u32 = 2
+const OP_CLOSE_CLEAR_HOST: u32 = 3
+const OP_CLOSE_CLEAR_ALL: u32 = 4
+const OP_RETRY: u32 = 5
+const OP_RELOAD: u32 = 6
+const OP_CANCEL: u32 = 7
+const OP_SCAN: u32 = 8
+const OP_PASTE: u32 = 9
+const OP_BROWSER: u32 = 10
+const OP_SAVE: u32 = 11
+const READ_SERVERS: u32 = 1
+const READ_VERSION: u32 = 2
+const READ_WEB_VERSION: u32 = 3
+
+struct State {
+    model: remote.Model
+    surface: ui.android.Surface<remote.Msg>
+    /// Window size in points.
+    width: f32 = 0.0
+    height: f32 = 0.0
+    /// Bottom inset of the system bars, below an open keyboard.
+    bars_bottom: f32 = 0.0
+    /// Pixel widths of the uploaded pictures.
+    mark_px: u64 = 0
+    leap_px: u64 = 0
+    /// A screen reader is on, and its latest view of the screen.
+    reading: bool = false
+    reader_waits: bool = false
+    reader: Vec<u8> = []
+    saved: str = ""
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    if !Bridge.init(vm) { return -1 }
+    Bridge.register(vm)
+}
+
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 needs { Bridge } {
+    let model = remote.Model {}
+    model.load(read(READ_SERVERS))
+    model.version = read(READ_VERSION)
+    model.web_version = read(READ_WEB_VERSION)
+    if snapshot.len() > 0 { model.restore(std.text.from_utf8_lossy(snapshot)) }
+    std.hot.box_new<State>(State {
+        model: move model
+        surface: ui.android.Surface.new<remote.Msg>(256u64, ui.tokens.Theme.Dark)
+    })
+}
+
+priv fn read(key: u32) -> str needs { Bridge } {
+    let none: Vec<u8> = []
+    let len = Bridge.read(key, mut none)
+    if len == 0 { return "" }
+    let data: Vec<u8> = Vec.filled(len, 0u8)
+    if Bridge.read(key, mut data) != len { return "" }
+    std.text.from_utf8_lossy(data)
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+@export("blood_android_event")
+pub fn event(
+    handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8],
+) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, Bridge } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    let editing = false
+    if kind == ui.engine.EV_TICK { editing = s.tick(handle) } else {
+        s.handle(ev, text)
+        editing = s.has_editor()
+    }
+    for r in s.model.requests { send(r) }
+    s.model.requests.clear()
+    // The snapshot only changes with input, not with the frames between.
+    let dirty = false
+    if kind != ui.engine.EV_TICK && kind != ui.engine.EV_MOVE {
+        let now = s.model.snapshot()
+        dirty = now != s.saved
+        if dirty { s.saved = move now }
+    }
+    let flags = s.surface.view_requests(handle, if editing { 1u32 } else { 0u32 }, dirty)
+    if s.model.can_go_back() { flags | ui.android.REQ_BACK } else { flags }
+}
+
+/// Draw one frame. Returns whether a native editor covers a field.
+priv fn State.tick(mut s: State, handle: u64) -> bool needs { ui.WindowHost } {
+    let old = s.upload(handle)
+    s.surface.step(s.model, handle)
+    let editing = s.surface.overlay(s.surface.inner.window.focused())
+    s.surface.show(handle)
+    for id in old { if !id.is_none() { let _ = ui.WindowHost.release_image(handle, id.raw.to_u64()) } }
+    if s.reading && !s.reader_waits { s.reader = s.surface.project_reader([]) }
+    editing
+}
+
+priv fn State.has_editor(s: State) -> bool {
+    let id = s.surface.inner.window.focused()
+    id == remote.address_field() || id == remote.name_field()
+}
+
+priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
+    match ev.kind {
+        ui.android.EV_EXTERNAL => {
+            let body = std.text.from_utf8_lossy(text)
+            if remote.event_msg(ev.a, body) is .Some(msg) {
+                ui.dispatch(mut s.surface.inner.window, mut s.model, msg)
+            }
+        }
+        ui.android.EV_EDGES => {
+            let .Some(edges) = ui.android.Edges.decode(text) else { return }
+            s.model.insets = edges.combined()
+            s.bars_bottom = std.num.max<f32>(edges.navigation.bottom, edges.cutout.bottom)
+            s.surface.inner.window.invalidate()
+        }
+        ui.android.EV_IME => {
+            // The keyboard height is measured above the navigation bar.
+            s.model.insets.bottom = s.bars_bottom + std.num.max<f32>(ev.a.to_f32() / 16.0, 0.0)
+            s.surface.inner.window.invalidate()
+        }
+        ui.android.EV_TEXT_SCALE => {
+            s.model.set_text_scale(text)
+            s.surface.inner.window.invalidate()
+        }
+        ui.android.EV_SUBMIT => {
+            if text.len() < 16 { return }
+            let id = std.bytes.load_u64_le(text, 0)
+            let revision = std.bytes.load_u64_le(text, 8)
+            let current = (id == remote.address_field().bits && revision == s.model.address.revision)
+                || (id == remote.name_field().bits && revision == s.model.name.revision)
+            if current && s.model.screen is .Form { ui.dispatch(mut s.surface.inner.window, mut s.model, .Submit) }
+        }
+        ui.android.EV_ACCESS => {
+            s.reading = s.surface.reader_enabled(ev)
+            s.reader_waits = ev.b != 0
+            if !s.reading { s.reader = [] }
+        }
+        ui.android.EV_ACCESS_ACTION => {
+            if s.surface.scroll_page(ev) || ev.mods != ui.android.SET_TEXT || !(s.model.screen is .Form) { return }
+            let id = ui.engine.a11y_event_id(ev)
+            let value = std.text.from_utf8_lossy(text)
+            let end = value.len()
+            if id == remote.address_field() { s.model.address.set(move value, end, end) }
+            else if id == remote.name_field() { s.model.name.set(move value, end, end) }
+            s.surface.inner.window.invalidate()
+        }
+        ui.android.EV_EDIT => {
+            if s.model.address.receive(remote.address_field(), ev, text) {
+                s.model.problem = .None
+                s.surface.inner.window.invalidate()
+            } else if s.model.name.receive(remote.name_field(), ev, text) {
+                s.surface.inner.window.invalidate()
+            }
+        }
+        _ => {
+            if ev.kind == ui.engine.EV_RESIZE {
+                s.width = ev.a.to_f32() / 16.0
+                s.height = ev.b.to_f32() / 16.0
+            }
+            ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        }
+    }
+}
+
+/// Upload the pictures in the pixel sizes that the screen needs. Returns the replaced ones, which may
+/// be released after the frame that stops using them.
+priv fn State.upload(mut s: State, handle: u64) -> [ui.ImageId; 2] needs { ui.WindowHost } {
+    let old = [ui.ImageId.none(), ui.ImageId.none()]
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if s.width <= 0.0 || ui.WindowHost.window_display(handle, mut slot) != 1 { return old }
+    let scale = slot[0].scale
+    let mark_px = std.f32.ceil(remote.MARK_LARGE * scale).to_u64()
+    if mark_px != s.mark_px {
+        let large = send_picture(handle, remote.whale(mark_px, 0xFFFFFF))
+        if !large.is_none() {
+            old[0] = s.model.art.mark
+            s.model.art.mark = large
+        }
+        s.mark_px = mark_px
+        s.surface.inner.window.invalidate()
+    }
+    let width = s.model.leap_width(s.width, s.height)
+    let leap_px = std.f32.round(width * scale).to_u64()
+    if leap_px > 0 && leap_px != s.leap_px {
+        let picture = send_picture(handle, remote.leap(width * scale / remote.LEAP_W.to_f32(), 0xFFFFFF))
+        if !picture.is_none() {
+            old[1] = s.model.art.leap
+            s.model.art.leap = picture
+        }
+        s.leap_px = leap_px
+        s.surface.inner.window.invalidate()
+    }
+    old
+}
+
+priv fn send_picture(handle: u64, picture: remote.Picture) -> ui.ImageId needs { ui.WindowHost } {
+    let id = ui.WindowHost.image(handle, 0, picture.rgba, picture.w, picture.h)
+    ui.ImageId { raw: id.to_u32() }
+}
+
+priv fn send(r: remote.Request) needs { Bridge } {
+    let none: Vec<u8> = []
+    match r {
+        .Open { id, base, url } => Bridge.request(OP_OPEN, id, std.bytes.of_str(base), std.bytes.of_str(url))
+        .Close { id, base, clear } => {
+            let op = match clear {
+                .None => OP_CLOSE
+                .Host => OP_CLOSE_CLEAR_HOST
+                .All => OP_CLOSE_CLEAR_ALL
+            }
+            Bridge.request(op, id, std.bytes.of_str(base), none)
+        }
+        .Retry { id } => Bridge.request(OP_RETRY, id, none, none)
+        .Reload { id } => Bridge.request(OP_RELOAD, id, none, none)
+        .Cancel { id } => Bridge.request(OP_CANCEL, id, none, none)
+        .Scan => Bridge.request(OP_SCAN, 0, none, none)
+        .Paste => Bridge.request(OP_PASTE, 0, none, none)
+        .Browser { url } => Bridge.request(OP_BROWSER, 0, std.bytes.of_str(url), none)
+        .Save { json } => Bridge.request(OP_SAVE, 0, std.bytes.of_str(json), none)
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    copy_out(std.bytes.of_str(s.model.snapshot()).view_of(), mut out)
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let id = s.surface.inner.window.focused()
+    let len = out.len()
+    if id == remote.address_field() { return s.model.address.write(s.surface, id, mut out[0..len]) }
+    if id == remote.name_field() { return s.model.name.write(s.surface, id, mut out[0..len]) }
+    0u64
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    // Android asks right after it stops deferring, before another frame.
+    if s.reading && !s.reader_waits && out.len() == 0 { s.reader = s.surface.project_reader([]) }
+    copy_out(s.reader.view_of(), mut out)
+}
+
+/// Copy `data` when it fits. Returns the size it needs.
+priv fn copy_out(data: [u8], mut out: [u8]) -> u64 {
+    let n = data.len()
+    if n <= out.len() { for i in 0..n { out[i] = data[i] } }
+    n
+}
