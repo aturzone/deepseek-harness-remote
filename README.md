@@ -35,6 +35,12 @@ The system Back gesture goes back one page in DSH and then returns to the server
 
 Removing a server also deletes its cookies from the phone, unless another saved server has the same host. To end the phone's access on the server, sign the device out in DSH under **Settings → Remote connection**.
 
+## Device test and login notes
+
+Tested on a Xiaomi 2209116AG (Android 13, MIUI 14, arm64 Vulkan): native Blood UI launch, empty and saved server views, native text input (including keyboard above the fold), Help, QR scanner with camera permission, WebView layering, Back returning to the server list, and the access-gateway page followed by DSH's native **Connect to this Host** sign-in. Fixes after device testing: screen transitions use the explicit `core/fx.blood` engine (no zero-alpha hangs), WebView pages hide the BloodView surface while in front, and the gateway sign-in form is restyled to neutral DSH controls (white button, no green/blue).
+
+The green-button page is the separate remote-access edge gate that runs in front of DSH and the terminal. DSH's own native pairing page is used for DSH itself; the edge gate stays because removing it is a production edge change. Its fields and actions are unchanged; the app only restyles it inside its WebView.
+
 ## Architecture
 
 The app's own screens and their logic are written in [Blood](https://blood-lang.org) and drawn with Vulkan. DSH itself is a web client that already adapts to phones, so it runs in Android System WebView and every DSH feature is available without a second implementation. Java connects the two.

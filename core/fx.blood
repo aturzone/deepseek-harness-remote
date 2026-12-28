@@ -1,0 +1,243 @@
+/// Explicit transitions. Their progress comes from the times of the host's frames, which the model
+/// keeps, and never from the scene's own motion engine. A transition at rest returns its end value
+/// without reading a clock, so nothing can stay hidden when frames or times go wrong: every screen is
+/// drawn at an opacity above zero from its first frame, and a transition ends after a fixed number of
+/// frames even if the frame times do not advance.
+namespace remote
+
+pub const SCREEN_MS: u64 = 160
+pub const SHEET_MS: u64 = 220
+pub const TOAST_MS: u64 = 180
+/// How long a server stays highlighted after it changed or was left.
+pub const MARK_MS: u64 = 640
+
+/// Opacity of an entering screen and of an entering toast on their first frame.
+pub const SCREEN_FLOOR: f32 = 0.4
+pub const TOAST_FLOOR: f32 = 0.5
+/// Share of the scrim that is there on the first frame of a sheet.
+pub const SCRIM_FLOOR: f32 = 0.3
+/// Distance in points that a sheet and a toast travel.
+pub const SHEET_RISE: f32 = 28.0
+pub const TOAST_RISE: f32 = 10.0
+
+@derive(Copy, Eq, Show)
+pub enum FxState {
+    Rest
+    /// Started by a message; the next frame gives it its start time.
+    Armed
+    Running
+}
+
+/// One transition from 0 to 1.
+@derive(Copy, Eq)
+pub struct Fx {
+    pub state: FxState = .Rest
+    /// Time of the first frame.
+    pub start_ns: u64 = 0
+    /// Frames drawn since the first one.
+    pub frames: u64 = 0
+    /// Linear progress as of the latest frame.
+    pub at: f32 = 0.0
+}
+
+pub fn Fx.start(mut f: Fx) {
+    f.state = .Armed
+    f.start_ns = 0
+    f.frames = 0
+    f.at = 0.0
+}
+
+pub fn Fx.stop(mut f: Fx) { f.state = .Rest }
+
+pub fn Fx.moving(f: Fx) -> bool { !(f.state is .Rest) }
+
+/// Frames after which a transition of `duration_ms` ends regardless of the frame times: four times
+/// as many as a 60 Hz screen needs.
+pub fn frame_limit(duration_ms: u64) -> u64 { std.num.max<u64>(duration_ms / 4, 8) }
+
+/// Move to the frame at `now_ns`.
+pub fn Fx.step(mut f: Fx, now_ns: u64, duration_ms: u64) {
+    match f.state {
+        .Rest => return
+        .Armed => {
+            f.state = .Running
+            f.start_ns = now_ns
+            f.frames = 0
+        }
+        .Running => f.frames += 1
+    }
+    let elapsed = if now_ns > f.start_ns { now_ns - f.start_ns } else { 0u64 }
+    let by_time = elapsed.to_f32() / (duration_ms * 1_000_000).to_f32()
+    let by_frames = f.frames.to_f32() / frame_limit(duration_ms).to_f32()
+    let at = std.num.max<f32>(by_time, by_frames)
+    if at >= 1.0 { f.state = .Rest } else { f.at = at }
+}
+
+/// Eased progress, 1 at rest. Fast at first and slow into place, like the curve of DSH.
+pub fn Fx.value(f: Fx) -> f32 {
+    if f.state is .Rest { return 1.0 }
+    let left = 1.0 - ui.clamp01(f.at)
+    1.0 - left * left * left
+}
+
+/// The transitions of the app and the time they run on.
+pub struct Motion {
+    /// The system asks for fewer animations. Transitions then do not start.
+    pub reduce: bool = false
+    pub screen: Fx = Fx {}
+    pub sheet: Fx = Fx {}
+    pub toast: Fx = Fx {}
+    pub mark: Fx = Fx {}
+    /// Server that `mark` highlights.
+    pub marked: u64 = 0
+}
+
+pub fn Motion.moving(m: Motion) -> bool {
+    m.screen.moving() || m.sheet.moving() || m.toast.moving() || m.mark.moving()
+}
+
+/// Move every transition to the frame at `now_ns`. Returns whether the screen has to be drawn again,
+/// which includes the frame that brings the last transition to rest.
+pub fn Motion.advance(mut m: Motion, now_ns: u64) -> bool {
+    let moving = m.moving()
+    m.screen.step(now_ns, SCREEN_MS)
+    m.sheet.step(now_ns, SHEET_MS)
+    m.toast.step(now_ns, TOAST_MS)
+    m.mark.step(now_ns, MARK_MS)
+    moving
+}
+
+priv fn Motion.begin(m: Motion, mut f: Fx) { if m.reduce { f.stop() } else { f.start() } }
+
+pub fn Motion.enter_screen(mut m: Motion) {
+    let f = m.screen
+    m.begin(mut f)
+    m.screen = f
+}
+
+pub fn Motion.enter_sheet(mut m: Motion) {
+    let f = m.sheet
+    m.begin(mut f)
+    m.sheet = f
+}
+
+pub fn Motion.enter_toast(mut m: Motion) {
+    let f = m.toast
+    m.begin(mut f)
+    m.toast = f
+}
+
+/// Highlight a server for a moment.
+pub fn Motion.mark_server(mut m: Motion, id: u64) {
+    m.marked = id
+    let f = m.mark
+    m.begin(mut f)
+    m.mark = f
+}
+
+/// Opacity of the current screen: 1 at rest, never below `SCREEN_FLOOR`.
+pub fn Motion.screen_opacity(m: Motion) -> f32 { SCREEN_FLOOR + (1.0 - SCREEN_FLOOR) * m.screen.value() }
+
+/// Points by which a sheet still sits below its place. `room` is the padding under its content,
+/// which is all it may give up: the content itself is never pushed off the screen.
+pub fn Motion.sheet_drop(m: Motion, room: f32) -> f32 {
+    std.num.min<f32>(SHEET_RISE, std.num.max<f32>(room, 0.0)) * (1.0 - m.sheet.value())
+}
+
+/// Opacity of the scrim behind a sheet.
+pub fn Motion.scrim(m: Motion) -> f32 { A_SCRIM * (SCRIM_FLOOR + (1.0 - SCRIM_FLOOR) * m.sheet.value()) }
+
+pub fn Motion.toast_opacity(m: Motion) -> f32 { TOAST_FLOOR + (1.0 - TOAST_FLOOR) * m.toast.value() }
+
+pub fn Motion.toast_drop(m: Motion) -> f32 { TOAST_RISE * (1.0 - m.toast.value()) }
+
+/// Strength of the highlight on a server, from 1 down to 0 at rest.
+pub fn Motion.glow(m: Motion, id: u64) -> f32 {
+    if id == 0 || id != m.marked || !m.mark.moving() { return 0.0 }
+    let left = 1.0 - ui.clamp01(m.mark.at)
+    left * left
+}
+
+priv fn frames(mut m: Motion, count: u64, step_ms: u64, from_ns: u64) {
+    for i in 0..count { let _ = m.advance(from_ns + (i + 1) * step_ms * 1_000_000) }
+}
+
+test "a transition at rest is at its end, and one that started is never invisible" {
+    let m = Motion {}
+    assert !m.moving()
+    assert m.screen_opacity() == 1.0 && m.sheet_drop(40.0) == 0.0 && m.scrim() == A_SCRIM
+    assert m.toast_opacity() == 1.0 && m.toast_drop() == 0.0 && m.glow(1) == 0.0
+    m.enter_screen()
+    m.enter_sheet()
+    m.enter_toast()
+    // Before any frame, and on the first one.
+    assert m.screen_opacity() == SCREEN_FLOOR && m.toast_opacity() == TOAST_FLOOR && m.scrim() > 0.1
+    assert m.sheet_drop(40.0) == SHEET_RISE && m.sheet_drop(12.0) == 12.0 && m.sheet_drop(-3.0) == 0.0
+    assert m.advance(1_000_000_000)
+    assert m.screen_opacity() == SCREEN_FLOOR && m.moving()
+}
+
+test "transitions follow the frame times and come to rest" {
+    let m = Motion {}
+    m.enter_screen()
+    m.enter_sheet()
+    let start = 5_000_000_000u64
+    let _ = m.advance(start)
+    let last = m.screen_opacity()
+    for i in 0..9 {
+        let _ = m.advance(start + (i + 1) * 16_000_000)
+        assert m.screen_opacity() >= last
+        last = m.screen_opacity()
+    }
+    assert m.screen.moving() && last > 0.9
+    // 160 ms have passed on the next frame; the sheet takes 220 ms.
+    let _ = m.advance(start + 160_000_000)
+    assert !m.screen.moving() && m.screen_opacity() == 1.0 && m.sheet.moving()
+    // The frame that ends the last transition still has to be drawn, the one after it does not.
+    assert m.advance(start + 230_000_000)
+    assert !m.moving() && m.sheet_drop(40.0) == 0.0
+    assert !m.advance(start + 246_000_000)
+}
+
+test "a transition ends when the frame times stand still or go back" {
+    let m = Motion {}
+    m.enter_screen()
+    m.enter_sheet()
+    m.enter_toast()
+    m.mark_server(3)
+    let stuck = 9_000_000_000u64
+    let count: u64 = 0
+    while m.moving() {
+        let _ = m.advance(if count % 2 == 0 { stuck } else { stuck - 1_000_000 })
+        count += 1
+        assert count <= frame_limit(MARK_MS) + 2
+    }
+    assert m.screen_opacity() == 1.0 && m.sheet_drop(40.0) == 0.0 && m.glow(3) == 0.0
+    assert count > frame_limit(SCREEN_MS)
+}
+
+test "with reduced motion nothing moves" {
+    let m = Motion { reduce: true }
+    m.enter_screen()
+    m.enter_sheet()
+    m.enter_toast()
+    m.mark_server(1)
+    assert !m.moving() && m.screen_opacity() == 1.0 && m.sheet_drop(40.0) == 0.0 && m.glow(1) == 0.0
+    // Turning it on stops what is under way.
+    let n = Motion {}
+    n.enter_sheet()
+    n.reduce = true
+    n.enter_sheet()
+    assert !n.moving()
+}
+
+test "the highlight of a server fades and belongs to one server" {
+    let m = Motion {}
+    m.mark_server(2)
+    let _ = m.advance(1_000_000_000)
+    assert m.glow(2) == 1.0 && m.glow(1) == 0.0 && m.glow(0) == 0.0
+    frames(mut m, 10, 16, 1_000_000_000)
+    assert m.glow(2) > 0.0 && m.glow(2) < 1.0
+    frames(mut m, 40, 16, 1_160_000_000)
+    assert m.glow(2) == 0.0 && !m.moving()
+}

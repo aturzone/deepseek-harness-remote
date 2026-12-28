@@ -128,7 +128,11 @@ pub struct Model {
     pub attempt: u64 = 0
     pub slow: bool = false
     pub toast: str = ""
+    /// The toast confirms something that was done, and shows a check mark.
+    pub toast_done: bool = false
     pub toast_no: u64 = 0
+    /// Explicit transitions; see fx.blood.
+    pub fx: Motion = Motion {}
     /// Servers whose page is loaded in the background.
     pub live: Vec<u64> = []
     pub insets: ui.android.Insets = ui.android.Insets.zero()
@@ -154,7 +158,7 @@ priv fn name_editor() -> ui.android.Editor {
 }
 
 priv fn field_editor() -> ui.android.Editor {
-    ui.android.Editor { height: FIELD_H, rgb: LABEL_1, hint_rgb: LABEL_4, caret_rgb: .Some(ACCENT) }
+    ui.android.Editor { height: FIELD_H, rgb: LABEL_1, hint_rgb: LABEL_4, caret_rgb: .Some(LABEL_1) }
 }
 
 /// Whether Back closes something inside the app. Otherwise Android leaves the app.
@@ -195,14 +199,30 @@ pub fn Model.load(mut s: Model, json: str) {
 
 priv fn Model.save(mut s: Model) { s.requests.push(.Save { json: s.book.encode() }) }
 
-priv fn Model.notify(mut s: Model, text: str, mut cmds: ui.Cmds<Msg>) {
+/// Show a short message. `done` marks it as the confirmation of an action.
+priv fn Model.notify(mut s: Model, text: str, done: bool, mut cmds: ui.Cmds<Msg>) {
     s.toast = text.clone()
+    s.toast_done = done
     s.toast_no += 1
+    s.fx.enter_toast()
     cmds.after(std.time.millis(4000), .HideToast(s.toast_no))
 }
 
+/// Change the screen that the user sees, with its entrance.
+priv fn Model.show(mut s: Model, screen: Screen) {
+    if s.screen == screen { return }
+    s.screen = screen
+    s.fx.enter_screen()
+}
+
+/// Move the transitions to the frame at `now_ns`. Returns whether the screen must be drawn again.
+pub fn Model.advance(mut s: Model, now_ns: u64) -> bool { s.fx.advance(now_ns) }
+
+/// The server that was opened last, shown first on the home screen.
+pub fn Model.current(s: Model) -> Option<Server> { s.server(s.book.active) }
+
 priv fn Model.begin(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
-    s.screen = .Connecting
+    s.show(.Connecting)
     s.target = id
     s.slow = false
     s.attempt += 1
@@ -246,7 +266,7 @@ priv fn Model.clear_form(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 priv fn Model.edit(mut s: Model, id: u64) {
     let .Some(server) = s.server(id) else { return }
     s.sheet = .None
-    s.screen = .Form
+    s.show(.Form)
     s.editing = id
     s.problem = .None
     let at = server.url.len()
@@ -262,7 +282,7 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
     let .Some(i) = s.book.find(id) else { return .None }
     let old = s.book.servers[i].url.clone()
     if s.book.find_url(a.base) is .Some(other) && other != id {
-        s.notify("That address is saved already.", mut cmds)
+        s.notify("That address is saved already.", false, mut cmds)
         return .None
     }
     let typed = std.text.trim(s.name.value)
@@ -276,8 +296,11 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
     // A login link still signs in, so it is used rather than dropped.
     let login: Option<str> = if a.has_login() { .Some(a.entered.clone()) } else { .None }
     s.clear_form(mut cmds)
-    s.screen = .Home
-    if login is .Some(_) { s.open(id, login, mut cmds) } else { s.notify("Saved", mut cmds) }
+    s.show(.Home)
+    if login is .Some(_) { s.open(id, login, mut cmds) } else {
+        s.fx.mark_server(id)
+        s.notify("Saved", true, mut cmds)
+    }
     .None
 }
 
@@ -293,7 +316,7 @@ priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
         .Failed => s.requests.push(.Cancel { id: s.target })
         .Help => ()
     }
-    s.screen = .Home
+    s.show(.Home)
 }
 
 impl ui.App<Msg> for Model {
@@ -307,7 +330,7 @@ impl ui.App<Msg> for Model {
             }
             .Add => {
                 s.clear_form(mut cmds)
-                s.screen = .Form
+                s.show(.Form)
             }
             .Edit(id) => s.edit(id)
             .Submit => {
@@ -325,8 +348,14 @@ impl ui.App<Msg> for Model {
                 cmds.focus(ui.Id.none())
                 s.requests.push(.Scan)
             }
-            .ShowServer(id) => s.sheet = .Server(id)
-            .AskRemove(id) => s.sheet = .Remove(id)
+            .ShowServer(id) => {
+                s.sheet = .Server(id)
+                s.fx.enter_sheet()
+            }
+            .AskRemove(id) => {
+                s.sheet = .Remove(id)
+                s.fx.enter_sheet()
+            }
             .Remove(id) => {
                 s.sheet = .None
                 let .Some(server) = s.server(id) else { return }
@@ -336,7 +365,7 @@ impl ui.App<Msg> for Model {
                 let clear: Clear = if s.book.servers.is_empty() { .All } else if shared { .None } else { .Host }
                 s.requests.push(.Close { id, base: server.url.clone(), clear })
                 s.save()
-                s.notify("Removed ${server.name}", mut cmds)
+                s.notify("Removed ${server.name}", true, mut cmds)
             }
             .Reload(id) => {
                 s.sheet = .None
@@ -355,14 +384,14 @@ impl ui.App<Msg> for Model {
                 s.requests.push(.Cancel { id: s.target })
                 s.edit(s.target)
             }
-            .Help => s.screen = .Help
+            .Help => s.show(.Help)
             .Back => s.go_back(mut cmds)
             .Slow(attempt) => { if attempt == s.attempt && s.screen is .Connecting { s.slow = true } }
             .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
             .Scanned(text) => {
                 // The code may be single-use, so it is opened at once instead of being shown for review.
                 if s.connect(text, "", mut cmds) is .Some(_) {
-                    s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", mut cmds)
+                    s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", false, mut cmds)
                 }
             }
             .Pasted(text) => {
@@ -378,11 +407,11 @@ impl ui.App<Msg> for Model {
                 s.address.set(move found, end, end)
                 s.problem = .None
             }
-            .Notice(text) => s.notify(text, mut cmds)
+            .Notice(text) => s.notify(text, false, mut cmds)
             .PageLoading(id) => { if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) } }
             .PageShown(id) => {
                 if !s.is_live(id) { s.live.push(id) }
-                // The page covers this app now; Back leads to the list.
+                // The page covers this app now, so the list needs no entrance; Back leads to it.
                 s.screen = .Home
                 s.sheet = .None
             }
@@ -393,9 +422,13 @@ impl ui.App<Msg> for Model {
                 s.failure = failure
                 s.detail = detail.clone()
                 s.sheet = .None
-                s.screen = .Failed
+                s.show(.Failed)
             }
-            .PageLeft(_) => s.screen = .Home
+            .PageLeft(id) => {
+                // The list was drawn under the page already. Only the server that was left lights up.
+                s.screen = .Home
+                s.fx.mark_server(id)
+            }
             .PageGone(id) => s.forget_live(id)
         }
     }
@@ -407,7 +440,7 @@ priv fn Model.refuse_paste(mut s: Model, problem: Problem, mut cmds: ui.Cmds<Msg
         .Credentials => Problem.Credentials.message()
         _ => "The clipboard doesn’t contain a web address."
     }
-    s.notify(text, mut cmds)
+    s.notify(text, false, mut cmds)
 }
 
 /// The message for an event posted by Android. Unknown and malformed events give none.

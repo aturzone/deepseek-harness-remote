@@ -44,6 +44,79 @@ pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.C
     v.decorative()
 }
 
+/// Dots along one side of a server mark.
+pub const MARK_SIDE: u64 = 5
+
+/// The 32-bit finalizer of MurmurHash3, which spreads a change of one input bit over all bits.
+priv fn scramble(value: u64) -> u64 {
+    let x = value & 0xFFFF_FFFFu64
+    x = x ^ (x >> 16)
+    x = (x * 0x85EB_CA6Bu64) & 0xFFFF_FFFFu64
+    x = x ^ (x >> 13)
+    x = (x * 0xC2B2_AE35u64) & 0xFFFF_FFFFu64
+    x ^ (x >> 16)
+}
+
+/// 32-bit FNV-1a of the bytes of `text`, scrambled.
+priv fn fingerprint(text: str) -> u64 {
+    let h: u64 = 0x811C_9DC5u64
+    for byte in std.bytes.of_str(text) { h = ((h ^ byte.to_u64()) * 16_777_619u64) & 0xFFFF_FFFFu64 }
+    scramble(h)
+}
+
+/// Brightness of the three left columns of a mark, two bits per dot: half of the dots stay unlit.
+priv fn level(bits: u64, cell: u64) -> u8 {
+    match (bits >> (cell * 2)) & 3u64 {
+        3 => 2u8
+        2 => 1u8
+        _ => 0u8
+    }
+}
+
+/// The mark of a server: 5 by 5 dots, row by row, each unlit (0), soft (1) or bright (2). The address
+/// decides the pattern, so a server keeps its mark when it is renamed. The right half mirrors the
+/// left one, which makes the pattern read as one sign, and 5 to 10 of the 15 free dots are lit, so
+/// no mark is nearly empty or nearly full.
+pub fn mark_dots(address: str) -> [u8; 25] {
+    let bits = fingerprint(address)
+    for _ in 0..16 {
+        let lit: u64 = 0
+        for cell in 0..15 { if level(bits, cell) > 0 { lit += 1 } }
+        if lit >= 5 && lit <= 10 { break }
+        bits = scramble(bits + 0x9E37_79B9u64)
+    }
+    let out: [u8; 25] = [0u8; 25]
+    for row in 0..MARK_SIDE {
+        for col in 0..MARK_SIDE {
+            let source = if col < 3 { col } else { MARK_SIDE - 1 - col }
+            out[row * MARK_SIDE + col] = level(bits, row * 3 + source)
+        }
+    }
+    out
+}
+
+/// Declare the mark of the server at `address`, `size` points large.
+pub fn server_mark<Msg>(mut v: ui.View<Msg>, key: str, address: str, size: f32) {
+    let dots = mark_dots(address)
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let cell = size / MARK_SIDE.to_f32()
+        for i in 0..25 {
+            let (radius, ink) = match dots[i] {
+                0 => (0.12f32, LABEL_DIM)
+                1 => (0.24f32, LABEL_3)
+                _ => (0.37f32, LABEL_1)
+            }
+            let x = ((i % MARK_SIDE).to_f32() + 0.5) * cell
+            let y = ((i / MARK_SIDE).to_f32() + 0.5) * cell
+            // A point needs some length before its round caps are drawn.
+            c.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: x + 0.01, y }, ui.canvas.StrokeStyle {
+                width: radius * 2.0 * cell, ink: rgb(ink), caps: ui.CAP_ROUND
+            })
+        }
+    }
+    v.decorative()
+}
+
 /// Straight-alpha sRGB pixels.
 pub struct Picture {
     pub w: u64
@@ -183,4 +256,25 @@ test "the whale fills its picture without leaking past its edges" {
     // A leak would fill whole rows; a wrong winding would leave the outline empty.
     assert covered > 500 && covered < 1100
     assert p.rgba[3] == 0
+}
+
+test "a server mark is mirrored, balanced and decided by the address" {
+    let addresses = [
+        "https://dsh.example.com", "http://192.168.1.20:3000", "http://192.168.1.20:4000", "https://a.example",
+        "https://b.example", "http://10.0.0.2:8080/dsh", "https://xn--mgbh0fb.example", "",
+    ]
+    for i in 0..addresses.len() {
+        let dots = mark_dots(addresses[i])
+        let lit: u64 = 0
+        for row in 0..MARK_SIDE {
+            for col in 0..MARK_SIDE {
+                let dot = dots[row * MARK_SIDE + col]
+                assert dot <= 2 && dot == dots[row * MARK_SIDE + MARK_SIDE - 1 - col]
+                if col < 3 && dot > 0 { lit += 1 }
+            }
+        }
+        assert lit >= 5 && lit <= 10
+        assert mark_dots(addresses[i]) == dots
+        for j in 0..i { assert mark_dots(addresses[j]) != dots }
+    }
 }

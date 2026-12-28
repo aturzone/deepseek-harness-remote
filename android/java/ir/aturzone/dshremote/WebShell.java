@@ -326,7 +326,34 @@ final class WebShell {
                 leftForSignIn = false;
                 view.clearHistory();
             }
+            restyleGateway(view);
             listener.onPageVisible();
+        }
+
+        /**
+         * The access gateway in front of some DSH servers has its own sign-in form. DSH's native
+         * pairing page follows it, so this only replaces that form's green button and blue focus
+         * with the neutral DSH controls; it never changes fields, actions or credentials.
+         */
+        private void restyleGateway(WebView view) {
+            String css = "html,body{background:#0B0C0F!important;color:#F3F5FA!important;"
+                    + "font-family:system-ui,-apple-system,sans-serif!important}"
+                    + "body{display:flex!important;align-items:center!important;justify-content:center!important}"
+                    + ".card{background:#15171B!important;border:1px solid rgba(255,255,255,.08)!important;"
+                    + "border-radius:20px!important;box-shadow:none!important}"
+                    + "input{background:#1B1D22!important;border:1px solid rgba(255,255,255,.12)!important;"
+                    + "color:#F9FAFB!important;border-radius:12px!important;outline:none!important}"
+                    + "input:focus{border-color:rgba(255,255,255,.45)!important;"
+                    + "box-shadow:0 0 0 3px rgba(255,255,255,.08)!important}"
+                    + "button{background:#F9FAFB!important;color:#0B0C0F!important;border-radius:12px!important;"
+                    + "font-weight:600!important;box-shadow:none!important}"
+                    + "button:active{background:#D5D8DB!important}a{color:#F9FAFB!important}";
+            String js = "(function(){try{var b=document.body;if(!b)return;"
+                    + "var t=b.innerText||'';if(t.indexOf('Remote access')<0||t.indexOf('Stays signed in')<0)return;"
+                    + "if(document.getElementById('dsh-remote-gateway-style'))return;"
+                    + "var s=document.createElement('style');s.id='dsh-remote-gateway-style';"
+                    + "s.textContent='" + css + "';document.head.appendChild(s);}catch(e){}})()";
+            view.evaluateJavascript(js, null);
         }
 
         @Override

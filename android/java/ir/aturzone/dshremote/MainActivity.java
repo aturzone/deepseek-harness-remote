@@ -48,6 +48,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         blood.setId(R.id.blood);
         blood.setDarkStatusBarIcons(false);
         int match = ViewGroup.LayoutParams.MATCH_PARENT;
+        // The pages come first and the BloodView second, always. See onFrontChanged().
         root.addView(layer, new FrameLayout.LayoutParams(match, match));
         root.addView(blood, new FrameLayout.LayoutParams(match, match));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -217,8 +218,16 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
 
     @Override
     public void onFrontChanged(boolean web) {
+        // BloodView draws through a SurfaceView, which shows through a hole in the window. Android works
+        // that hole out in a layout pass, so only the visibility of the BloodView decides whether a page is
+        // seen: GONE removes the hole at once. The order of the two children never changes; a page layer
+        // moved after the BloodView would cover it for good.
+        blood.setVisibility(web ? View.GONE : View.VISIBLE);
         blood.setImportantForAccessibility(web
                 ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-        if (!web) blood.requestFocus();
+        if (web) return;
+        blood.requestFocus();
+        // Its state was kept, but its surface is new: draw the list on it without waiting for input.
+        blood.requestFrame();
     }
 }

@@ -26,8 +26,10 @@ priv fn Model.safe(s: Model) -> ui.Insets {
     ui.Insets { left: s.insets.left, top: s.insets.top, right: s.insets.right, bottom: s.insets.bottom }
 }
 
-priv fn enter<Msg>(mut v: ui.View<Msg>, dy: f32) -> ui.StyleId {
-    v.style(ui.Style { fade_enter: true, enter_dy: dy })
+/// Style of a whole screen. Its opacity is set by fx.blood for each frame and is 1 at rest; the
+/// scene's own transitions stay off, so the engine never fades a screen.
+priv fn Model.enter(s: Model, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { opacity: s.fx.screen_opacity(), transition: .Snap })
 }
 
 /// A scrolling area whose content is one centered column.
@@ -39,6 +41,17 @@ priv fn scroll_column<Msg>(mut v: ui.View<Msg>, column: ui.Box, body: |mut ui.Vi
     }
 }
 
+priv fn card<Msg>(mut v: ui.View<Msg>, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(SURFACE))
+        border_w: 1.0
+        border: .Some(white(A_HAIRLINE))
+        radius: R_CARD
+        squircle: true
+        pad
+    })
+}
+
 // Home
 
 /// Whether the list goes next to the buttons instead of above them.
@@ -46,70 +59,97 @@ priv fn is_wide(w: f32, h: f32) -> bool { w > h && w >= 560.0 }
 
 priv fn side_width(w: f32) -> f32 { std.num.min<f32>(w * 0.42, 400.0) }
 
+/// Whether the two buttons under the list go below each other, because their labels would not fit
+/// side by side.
+priv fn Model.stacks_actions(s: Model, w: f32) -> bool { w < 352.0 * s.font_scale() }
+
+/// Height of the buttons under the list, with their padding.
+priv fn Model.dock_height(s: Model, w: f32) -> f32 {
+    if s.book.servers.is_empty() || s.stacks_actions(w) { 126.0 } else { 68.0 }
+}
+
+/// Height that the server list needs, in points. Names that wrap need more; the list then scrolls.
+priv fn Model.list_height(s: Model) -> f32 {
+    let count = s.book.servers.len()
+    let current: u64 = if s.current() is .Some(_) { 1 } else { 0 }
+    let others = count - current
+    let h: f32 = 8.0
+    if current > 0 { h += 28.0 + 132.0 }
+    if current > 0 && others > 0 { h += 20.0 }
+    if others > 0 { h += 28.0 + 2.0 + others.to_f32() * 65.0 }
+    h * std.num.max<f32>(s.font_scale(), 1.0)
+}
+
 /// Width of the dotted whale on the home screen of a `view_w` × `view_h` window; 0 when there is no
 /// room for it. The host renders the picture at exactly this size, which keeps its dots even.
 pub fn Model.leap_width(s: Model, view_w: f32, view_h: f32) -> f32 {
     let w = view_w - s.insets.left - s.insets.right
     let h = view_h - s.insets.top - s.insets.bottom
+    let ratio = LEAP_W.to_f32() / LEAP_H.to_f32()
     let limit = if is_wide(w, h) {
-        std.num.min<f32>(side_width(w) * 0.85, (h - 256.0) * 1.45)
+        std.num.min<f32>(side_width(w) * 0.85, (h - 256.0) * ratio)
     } else if s.book.servers.is_empty() {
-        std.num.min<f32>(w * 0.82, (h - 526.0) * 1.45)
+        std.num.min<f32>(w * 0.82, (h - 526.0) * ratio)
     } else {
-        std.num.min<f32>(w * 0.72, (h - 500.0) * 0.9)
+        // Under the list, in what the list leaves free above the buttons.
+        let free = h - 56.0 - s.dock_height(w) - s.list_height() - 28.0 - 24.0
+        std.num.min<f32>(std.num.min<f32>(w * 0.6, 240.0), free * ratio)
     }
     let width = std.f32.floor(std.num.min<f32>(limit, 340.0) / 4.0) * 4.0
-    if width >= 100.0 { width } else { 0.0 }
+    if width >= 112.0 { width } else { 0.0 }
 }
 
 fn home(s: Model, mut v: ui.View<Msg>) {
     let w = v.width() - s.insets.left - s.insets.right
     let h = v.height() - s.insets.top - s.insets.bottom
     let whale = s.leap_width(v.width(), v.height())
-    let st = enter(mut v, 0.0)
+    let st = s.enter(mut v)
     v.col("home", ui.Box { w: .Fill, h: .Fill, style: st, pad: s.safe() }) { mut v =>
         brand_bar(s, mut v, w)
-        if is_wide(w, h) { home_wide(s, mut v, w, h, whale) } else { home_tall(s, mut v, whale) }
+        if is_wide(w, h) { home_wide(s, mut v, w, h, whale) } else { home_tall(s, mut v, w, whale) }
     }
 }
 
 fn brand_bar(s: Model, mut v: ui.View<Msg>, w: f32) {
-    // The full name and the badge don't fit next to each other on the narrowest phones.
-    let narrow = w < 348.0 * s.font(1.0, 1.0, ui.FACE_REGULAR).size_pt
+    // The full name and the label don't fit next to each other on the narrowest phones.
+    let narrow = w < 348.0 * s.font_scale()
     let pad = ui.Insets { left: MARGIN, top: 0.0, right: 6.0, bottom: 0.0 }
     v.row("bar", ui.Box { h: .Fixed(56.0), gap: 10.0, align: .Center, pad }) { mut v =>
         s.mark(mut v, "mark", 28.0)
         let title = ink(mut v, LABEL_1, s.font(17.0, 24.0, ui.FACE_MEDIUM))
         v.text("title", if narrow { "DSH Remote" } else { "DeepSeek Harness" }, title)
+        v.describe_label("DeepSeek Harness Remote")
         v.describe_heading()
-        if !narrow {
-            let badge = v.style(ui.Style {
-                bg: .Some(rgb(ACCENT_TILE))
-                corners: .Capsule
-                pad: ui.Insets.xy(8.0, 2.0)
-            })
-            v.row("badge", ui.Box { w: .Hug, style: badge }) { mut v =>
-                let text = ink(mut v, ACCENT, s.font(11.0, 16.0, ui.FACE_MEDIUM))
-                v.text("label", "Remote", text)
-            }
-        }
+        if !narrow { s.chip(mut v, "badge", "Remote", false) }
         v.spacer("gap", .Fill, .Fixed(1.0))
         s.icon_button(mut v, "help", "Help and about", .Question, 20.0, LABEL_3, .Help)
     }
 }
 
-fn home_tall(s: Model, mut v: ui.View<Msg>, whale: f32) {
+fn home_tall(s: Model, mut v: ui.View<Msg>, w: f32, whale: f32) {
     let empty = s.book.servers.is_empty()
     let pad = ui.Insets.xy(MARGIN, 0.0)
     scroll_column(mut v, ui.Box { max_w: COLUMN, pad, align: .Center }) { mut v =>
-        if whale > 0.0 { s.leap(mut v, "leap", whale, if empty { 0.85 } else { 0.55 }) }
-        v.spacer("under", .Fill, .Fixed(if empty { 16.0 } else { 8.0 }))
-        if empty { welcome(s, mut v) } else { server_list(s, mut v) }
+        if empty {
+            if whale > 0.0 { s.leap(mut v, "leap", whale, 0.85) }
+            v.spacer("under", .Fill, .Fixed(16.0))
+            welcome(s, mut v)
+        } else {
+            v.spacer("top", .Fill, .Fixed(8.0))
+            server_list(s, mut v)
+            // The whale rests under the list and gives way to it.
+            if whale > 0.0 {
+                v.spacer("above-leap", .Fill, .Fixed(28.0))
+                s.leap(mut v, "leap", whale, 0.3)
+            }
+        }
         v.spacer("end", .Fill, .Fixed(16.0))
     }
     v.col("dock", ui.Box { align: .Center }) { mut v =>
         let pad = ui.Insets { left: MARGIN, top: 8.0, right: MARGIN, bottom: 12.0 }
-        v.col("actions", ui.Box { max_w: COLUMN, gap: 10.0, pad }) { mut v => home_actions(s, mut v) }
+        v.col("actions", ui.Box { max_w: COLUMN, gap: 10.0, pad }) { mut v =>
+            home_actions(s, mut v, empty || s.stacks_actions(w))
+        }
     }
 }
 
@@ -119,10 +159,10 @@ fn home_wide(s: Model, mut v: ui.View<Msg>, w: f32, h: f32, whale: f32) {
         let place: ui.Justify = if h > 640.0 { .Start } else { .Center }
         v.col("side", ui.Box { w: .Fixed(side), h: .Fill, gap: 10.0, justify: place, align: .Center }) { mut v =>
             if whale > 0.0 {
-                s.leap(mut v, "leap", whale, 0.7)
+                s.leap(mut v, "leap", whale, if s.book.servers.is_empty() { 0.85 } else { 0.5 })
                 v.spacer("under", .Fill, .Fixed(12.0))
             }
-            home_actions(s, mut v)
+            home_actions(s, mut v, true)
             v.spacer("end", .Fill, .Fixed(8.0))
         }
         scroll_column(mut v, ui.Box { max_w: 560.0, pad: ui.Insets.xy(0.0, 8.0), align: .Center }) { mut v =>
@@ -131,11 +171,18 @@ fn home_wide(s: Model, mut v: ui.View<Msg>, w: f32, h: f32, whale: f32) {
     }
 }
 
-fn home_actions(s: Model, mut v: ui.View<Msg>) {
-    s.button(mut v, "scan", "Scan QR code", .Some(.Qr), .Primary, .Scan)
-    s.button(mut v, "add", "Add server", .Some(.Plus), .Secondary, .Add)
-    if !s.book.servers.is_empty() {
-        s.paragraph(mut v, "hint", "Find the code in DSH under Settings → Remote connection.", 12.0, 18.0, LABEL_4, true)
+/// Scan and add. The white button of the screen is the one that continues with the current server;
+/// scanning is white only while there is no such server.
+fn home_actions(s: Model, mut v: ui.View<Msg>, stacked: bool) {
+    let scan: Kind = if s.current() is .Some(_) { .Secondary } else { .Primary }
+    if stacked {
+        s.button(mut v, "scan", "Scan QR code", .Some(.Qr), scan, .Scan)
+        s.button(mut v, "add", "Add server", .Some(.Plus), .Secondary, .Add)
+    } else {
+        v.row("pair", ui.Box { gap: 10.0 }) { mut v =>
+            s.button(mut v, "scan", "Scan QR code", .Some(.Qr), scan, .Scan)
+            s.button(mut v, "add", "Add server", .Some(.Plus), .Secondary, .Add)
+        }
     }
 }
 
@@ -155,15 +202,8 @@ fn welcome(s: Model, mut v: ui.View<Msg>) {
 
 /// How to get a code or link, in three steps.
 fn steps(s: Model, mut v: ui.View<Msg>) {
-    let card = v.style(ui.Style {
-        bg: .Some(rgb(CARD))
-        border_w: 1.0
-        border: .Some(white(0.06))
-        radius: R_CARD
-        squircle: true
-        pad: ui.Insets.all(16.0)
-    })
-    v.col("steps", ui.Box { gap: 14.0, style: card }) { mut v =>
+    let st = card(mut v, ui.Insets.all(16.0))
+    v.col("steps", ui.Box { gap: 14.0, style: st }) { mut v =>
         let texts = [
             "On your computer, open DSH and go to Settings → Remote connection.",
             "Create a QR code, or copy the access address or login link.",
@@ -171,9 +211,9 @@ fn steps(s: Model, mut v: ui.View<Msg>) {
         ]
         for i in 0..3 {
             v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
-                let circle = v.style(ui.Style { bg: .Some(rgb(RAISED_PRESSED)), corners: .Circle })
+                let circle = v.style(ui.Style { bg: .Some(white(A_CHIP)), corners: .Circle })
                 v.row("circle", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: circle }) { mut v =>
-                    let digit = ink(mut v, LABEL_2, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+                    let digit = ink(mut v, LABEL_1, ui.Font.sized(12.0, ui.FACE_MEDIUM))
                     v.text("digit", "${i + 1}", digit)
                 }
                 s.paragraph(mut v, "text", texts[i], 14.0, 22.0, LABEL_2, false)
@@ -182,53 +222,106 @@ fn steps(s: Model, mut v: ui.View<Msg>) {
     }
 }
 
+/// The current server on a card of its own, and the others in one group.
 fn server_list(s: Model, mut v: ui.View<Msg>) {
-    let heading = v.style(ui.Style { color: .Some(rgb(LABEL_3)), font: s.font(13.0, 20.0, ui.FACE_MEDIUM) })
-    v.text_box("servers", "Servers", .Fill, .Hug, heading)
-    v.describe_heading()
-    v.spacer("servers-gap", .Fill, .Fixed(10.0))
-    v.col("list", ui.Box { gap: 10.0 }) { mut v =>
-        for server in s.book.servers { server_card(s, mut v, server) }
+    let current = s.current()
+    let others = s.book.servers.len() - (if current is .Some(_) { 1u64 } else { 0u64 })
+    if current is .Some(server) {
+        s.group_label(mut v, "current-label", "Current", 0)
+        hero(s, mut v, server)
+        if others > 0 { v.spacer("groups-gap", .Fill, .Fixed(20.0)) }
+    }
+    if others == 0 { return }
+    s.group_label(mut v, "saved-label", if current is .Some(_) { "Saved" } else { "Servers" }, others)
+    // The rows stay inside the hairline around the group.
+    let group = card(mut v, ui.Insets.all(1.0))
+    v.col("saved", ui.Box { style: group }) { mut v =>
+        let n: u64 = 0
+        for server in s.book.servers {
+            if server.id == s.book.active { continue }
+            if n > 0 { hairline(mut v, "line-${server.id}", 65.0) }
+            server_row(s, mut v, server, n == 0, n + 1 == others)
+            n += 1
+        }
     }
 }
 
-fn server_card(s: Model, mut v: ui.View<Msg>, server: Server) {
-    let active = s.book.active == server.id
+priv fn server_texts(s: Model, mut v: ui.View<Msg>, server: Server, size: f32, line: f32, address: u32) {
+    v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+        let name = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(size, line, ui.FACE_MEDIUM) })
+        v.text_box("name", shorten(server.name, 48), .Fill, .Hug, name)
+        let host = v.style(ui.Style { color: .Some(rgb(address)), font: s.font(13.0, 18.0, ui.FACE_REGULAR) })
+        v.text_box("address", address_label(server), .Fill, .Hug, host)
+    }
+}
+
+/// The server that was opened last: its mark, its state and the way back into it.
+fn hero(s: Model, mut v: ui.View<Msg>, server: Server) {
     let live = s.is_live(server.id)
+    let glow = s.fx.glow(server.id)
     let st = v.style(ui.Style {
-        bg: .Some(rgb(CARD))
-        pressed_bg: .Some(rgb(CARD_PRESSED))
+        bg: .Some(rgb(SURFACE))
+        pressed_bg: .Some(rgb(SURFACE_PRESSED))
         border_w: 1.0
-        border: .Some(if active { rgb(ACCENT).with_alpha(0.45) } else { white(0.06) })
+        border: .Some(white(A_EDGE + 0.3 * glow))
         radius: R_CARD
         squircle: true
-        animate: true
-        fade_enter: true
-        fade_exit: true
-        pad: ui.Insets { left: 14.0, top: 12.0, right: 4.0, bottom: 12.0 }
+        transition: .Snap
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 6.0, bottom: 16.0 }
     })
-    let status = if live { "Open" } else if active { "Last used" } else { "" }
-    let authority = address_label(server)
-    v.row_ix(server.id, ui.Box { min_h: 72.0, gap: 12.0, align: .Center, style: st }) { mut v =>
+    let status = if live { "Open" } else { "Last used" }
+    let action = if live { "Continue" } else { "Connect" }
+    v.col("hero", ui.Box { gap: 12.0, style: st }) { mut v =>
         v.on_click(.Open(server.id))
-        v.describe_label(if status == "" { "${server.name}, $authority" } else { "${server.name}, $authority, $status" })
-        v.describe_click_label("Open")
-        tile(mut v, "tile", .Terminal, 40.0, if active { ACCENT_TILE } else { RAISED }, if active { ACCENT } else { LABEL_2 })
-        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
-            let name = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(16.0, 24.0, ui.FACE_MEDIUM) })
-            v.text_box("name", shorten(server.name, 48), .Fill, .Hug, name)
-            let line = v.style(ui.Style { color: .Some(rgb(LABEL_4)), font: s.font(13.0, 18.0, ui.FACE_REGULAR) })
-            v.text_box("address", authority, .Fill, .Hug, line)
-            if status != "" {
-                v.spacer("status-gap", .Fill, .Fixed(2.0))
-                v.row("status", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    let dot = v.style(ui.Style { bg: .Some(rgb(if live { SUCCESS } else { ACCENT })), corners: .Circle })
-                    v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
-                    let text = ink(mut v, LABEL_3, s.font(12.0, 16.0, ui.FACE_REGULAR))
-                    v.text("label", status, text)
-                }
-            }
+        v.describe_label("${server.name}, ${address_label(server)}, $status")
+        v.describe_click_label(action)
+        v.row("identity", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            server_tile(mut v, "tile", server.url, 48.0, TileState { current: true, live, glow }, SURFACE)
+            server_texts(s, mut v, server, 17.0, 24.0, LABEL_3)
+            s.icon_button(mut v, "more", "Options for ${server.name}", .More, 18.0, LABEL_3, .ShowServer(server.id))
         }
+        v.row("foot", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            s.chip(mut v, "status", status, live)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            // The whole card opens the server; this shows where a tap leads.
+            let pill = v.style(ui.Style {
+                bg: .Some(rgb(PRIMARY))
+                pressed_bg: .Some(rgb(PRIMARY_PRESSED))
+                inherit_hover: true
+                radius: R_CONTROL
+                squircle: true
+                pad: ui.Insets { left: 14.0, top: 0.0, right: 10.0, bottom: 0.0 }
+            })
+            v.row("go", ui.Box { w: .Hug, h: .Fixed(36.0), gap: 4.0, align: .Center, style: pill }) { mut v =>
+                let label = ink(mut v, ON_PRIMARY, s.font(14.0, 20.0, ui.FACE_MEDIUM))
+                v.text("label", action, label)
+                icon(mut v, "icon", .Forward, 14.0, rgb(ON_PRIMARY))
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// One of the other servers, as a row of the group.
+priv fn server_row(s: Model, mut v: ui.View<Msg>, server: Server, first: bool, last: bool) {
+    let live = s.is_live(server.id)
+    let glow = s.fx.glow(server.id)
+    let top: f32 = if first { R_CARD - 1.0 } else { 0.0 }
+    let bottom: f32 = if last { R_CARD - 1.0 } else { 0.0 }
+    let st = v.style(ui.Style {
+        bg: .Some(white(0.07 * glow))
+        pressed_bg: .Some(white(A_PRESSED))
+        radii: .Some(ui.CornerRadii.new(top, top, bottom, bottom))
+        transition: .Snap
+        pad: ui.Insets { left: 13.0, top: 10.0, right: 3.0, bottom: 10.0 }
+    })
+    let authority = address_label(server)
+    v.row_ix(server.id, ui.Box { min_h: 64.0, gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Open(server.id))
+        v.describe_label(if live { "${server.name}, $authority, Open" } else { "${server.name}, $authority" })
+        v.describe_click_label("Open")
+        server_tile(mut v, "tile", server.url, 40.0, TileState { live, glow }, SURFACE)
+        server_texts(s, mut v, server, 15.0, 22.0, LABEL_3)
         s.icon_button(mut v, "more", "Options for ${server.name}", .More, 18.0, LABEL_3, .ShowServer(server.id))
     }
 }
@@ -249,7 +342,7 @@ priv fn form_id() -> ui.Id { ui.key("app").child("form").child("scroll").child("
 
 fn form(s: Model, mut v: ui.View<Msg>) {
     let adding = s.editing == 0
-    let st = enter(mut v, 12.0)
+    let st = s.enter(mut v)
     v.col("form", ui.Box { w: .Fill, h: .Fill, style: st, pad: s.safe() }) { mut v =>
         s.title_bar(mut v, if adding { "Add server" } else { "Edit server" })
         scroll_column(mut v, ui.Box { max_w: COLUMN, pad: ui.Insets.xy(MARGIN, 8.0) }) { mut v =>
@@ -290,7 +383,7 @@ priv fn field_box<Msg>(mut v: ui.View<Msg>, wrong: bool) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(rgb(FIELD))
         border_w: 1.0
-        border: .Some(if wrong { rgb(DANGER) } else { white(0.16) })
+        border: .Some(if wrong { rgb(DANGER) } else { white(A_FIELD) })
         radius: R_CONTROL
         squircle: true
     })
@@ -305,11 +398,23 @@ fn address_row(s: Model, mut v: ui.View<Msg>) {
     v.row("address-box", ui.Box { h: .Fixed(FIELD_H), align: .Center, style: box, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
         s.address.declare(mut v, "address", "Address or login link", field_style())
         if s.address.value == "" {
-            let st = v.style(ui.Style { pressed_bg: .Some(white(0.10)), radius: 10.0, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
-            v.row("paste", ui.Box { w: .Hug, h: .Fixed(42.0), align: .Center, style: st }) { mut v =>
+            // The row is the touch target; the chip inside it is what shows.
+            v.row("paste", ui.Box { w: .Hug, h: .Fixed(42.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                 v.on_click(.Paste)
-                let label = ink(mut v, ACCENT, s.font(14.0, 20.0, ui.FACE_MEDIUM))
-                v.text("label", "Paste", label)
+                v.describe_label("Paste")
+                let chip = v.style(ui.Style {
+                    bg: .Some(white(A_PRESSED))
+                    pressed_bg: .Some(white(A_CHIP + 0.06))
+                    inherit_hover: true
+                    radius: R_SMALL
+                    squircle: true
+                    pad: ui.Insets.xy(12.0, 0.0)
+                })
+                v.row("chip", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: chip }) { mut v =>
+                    let label = ink(mut v, LABEL_1, s.font(13.0, 18.0, ui.FACE_MEDIUM))
+                    v.text("label", "Paste", label)
+                }
+                v.decorative()
             }
         } else {
             s.icon_button(mut v, "clear", "Clear address", .Close, 16.0, LABEL_3, .Clear)
@@ -331,7 +436,7 @@ priv fn Model.is_short(s: Model, view_h: f32) -> bool { view_h - s.insets.top - 
 
 /// A centered message with buttons below it.
 fn status(s: Model, mut v: ui.View<Msg>, key: str, message: |mut ui.View<Msg>| -> (), buttons: |mut ui.View<Msg>| -> ()) {
-    let st = enter(mut v, 0.0)
+    let st = s.enter(mut v)
     v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
         let low = if s.is_short(v.height()) { 8.0 } else { (v.height() - s.insets.top - s.insets.bottom) * 0.26 - 40.0 }
         scroll_column(mut v, ui.Box { max_w: COLUMN, align: .Center, pad: ui.Insets.xy(MARGIN + 8.0, 0.0) }) { mut v =>
@@ -360,9 +465,9 @@ fn connecting(s: Model, mut v: ui.View<Msg>) {
         v.stack("whale", ui.Box { w: .Fixed(112.0), h: .Fixed(112.0) }) { mut v =>
             v.canvas("ring", ui.Size { w: 112.0, h: 112.0 }) { mut c, _ =>
                 let center = ui.canvas.Pt { x: 56.0, y: 56.0 }
-                c.arc(center, 54.0, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: white(0.08) })
+                c.arc(center, 54.0, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: white(A_PRESSED) })
                 c.arc(center, 54.0, 0.0, motion.TAU * 0.22, ui.canvas.StrokeStyle {
-                    width: 2.0, ink: rgb(ACCENT), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.0 }
+                    width: 2.0, ink: rgb(LABEL_1), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.0 }
                 })
             }
             v.decorative()
@@ -431,15 +536,21 @@ fn failed_actions(s: Model, mut v: ui.View<Msg>) {
 // Help
 
 fn help(s: Model, mut v: ui.View<Msg>) {
-    let st = enter(mut v, 12.0)
+    let st = s.enter(mut v)
     v.col("help", ui.Box { w: .Fill, h: .Fill, style: st, pad: s.safe() }) { mut v =>
         s.title_bar(mut v, "Help and about")
         scroll_column(mut v, ui.Box { max_w: COLUMN, gap: 12.0, pad: ui.Insets.xy(MARGIN, 8.0) }) { mut v =>
             steps(s, mut v)
-            topic(s, mut v, "pairing", .Check, "Sign in or pair", "The server may show a sign-in page first. Complete it as usual. On “Connect to this Host”, approve this phone on your computer under Settings → Remote connection.")
-            topic(s, mut v, "servers", .Terminal, "More than one server", "Tap a server to switch. Pages of the last three servers stay open. In DSH, the system Back gesture goes back a page and then returns to this list.")
-            topic(s, mut v, "privacy", .Shield, "What is stored", "Only names and addresses are saved. A login link or code is used once and then forgotten. Cookies of signed-in servers stay in Android System WebView on this phone. Removing a server clears its cookies, unless another saved server has the same host.")
-            topic(s, mut v, "revoke", .User, "End this phone’s access", "To end access on the server too, sign this device out in DSH under Settings → Remote connection.")
+            let group = card(mut v, ui.Insets.xy(16.0, 4.0))
+            v.col("topics", ui.Box { style: group }) { mut v =>
+                topic(s, mut v, "pairing", .Check, "Sign in or pair", "The server may show a sign-in page first. Complete it as usual. On “Connect to this Host”, approve this phone on your computer under Settings → Remote connection.")
+                hairline(mut v, "line-servers", 32.0)
+                topic(s, mut v, "servers", .Terminal, "More than one server", "Tap a server to switch. Pages of the last three servers stay open; a green dot marks them. In DSH, the system Back gesture goes back a page and then returns to this list.")
+                hairline(mut v, "line-privacy", 32.0)
+                topic(s, mut v, "privacy", .Shield, "What is stored", "Only names and addresses are saved. A login link or code is used once and then forgotten. Cookies of signed-in servers stay in Android System WebView on this phone. Removing a server clears its cookies, unless another saved server has the same host.")
+                hairline(mut v, "line-revoke", 32.0)
+                topic(s, mut v, "revoke", .User, "End this phone’s access", "To end access on the server too, sign this device out in DSH under Settings → Remote connection.")
+            }
             about(s, mut v)
             v.spacer("end", .Fill, .Fixed(12.0))
         }
@@ -447,15 +558,7 @@ fn help(s: Model, mut v: ui.View<Msg>) {
 }
 
 fn topic(s: Model, mut v: ui.View<Msg>, key: str, glyph: Icon, title: str, text: str) {
-    let card = v.style(ui.Style {
-        bg: .Some(rgb(CARD))
-        border_w: 1.0
-        border: .Some(white(0.06))
-        radius: R_CARD
-        squircle: true
-        pad: ui.Insets.all(16.0)
-    })
-    v.row(key, ui.Box { gap: 12.0, style: card }) { mut v =>
+    v.row(key, ui.Box { gap: 12.0, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
         icon(mut v, "icon", glyph, 20.0, rgb(LABEL_3))
         v.col("text", ui.Box { gap: 4.0 }) { mut v =>
             let heading = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(15.0, 20.0, ui.FACE_MEDIUM) })
@@ -484,10 +587,15 @@ fn about(s: Model, mut v: ui.View<Msg>) {
 
 // Panels
 
-/// A sheet at the bottom of the screen, over a dimmed background that closes it.
-fn sheet(s: Model, mut v: ui.View<Msg>, key: str, title: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+/// A sheet at the bottom of the screen, over a dimmed background that closes it. The sheet is opaque
+/// from its first frame. While it enters, it gives up part of the padding under its content, which
+/// moves it up into place without ever pushing content off the screen; fx.blood owns that distance.
+fn sheet(s: Model, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
     let scrim = v.style(ui.Style {
-        overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.5)), fade_enter: true, fade_exit: true
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000u32, s.fx.scrim()))
+        transition: .Snap
     })
     v.stack(key, ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CloseSheet)
@@ -496,40 +604,45 @@ fn sheet(s: Model, mut v: ui.View<Msg>, key: str, title: str, text: str, body: |
         v.on_click(.CloseSheet)
         v.decorative()
         v.col("place", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+            let room = 16.0 + s.insets.bottom
             let panel = v.style(ui.Style {
                 overlay: true
                 blocks_input: true
-                bg: .Some(rgb(CARD))
+                bg: .Some(rgb(SURFACE))
                 border_w: 1.0
-                border: .Some(white(0.06))
+                border: .Some(white(A_EDGE))
                 radii: .Some(ui.CornerRadii.new(R_SHEET, R_SHEET, 0.0, 0.0))
-                enter_dy: 40.0
+                transition: .Snap
                 pad: ui.Insets {
-                    left: 8.0 + s.insets.left, top: 22.0, right: 8.0 + s.insets.right, bottom: 16.0 + s.insets.bottom
+                    left: 8.0 + s.insets.left, top: 8.0, right: 8.0 + s.insets.right
+                    bottom: room - s.fx.sheet_drop(room)
                 }
             })
-            v.col("panel", ui.Box { max_w: 560.0, gap: 4.0, style: panel }) { mut v =>
+            v.col("panel", ui.Box { max_w: 560.0, style: panel }) { mut v =>
                 v.describe_dialog()
-                let inset = ui.Insets.xy(12.0, 0.0)
-                v.col("heading", ui.Box { gap: 4.0, pad: inset }) { mut v =>
-                    let st = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(17.0, 24.0, ui.FACE_MEDIUM) })
-                    v.text_box("title", title, .Fill, .Hug, st)
-                    v.describe_heading()
-                    s.paragraph(mut v, "text", text, 14.0, 22.0, LABEL_3, false)
+                v.row("grip", ui.Box { h: .Fixed(18.0), justify: .Center }) { mut v =>
+                    let bar = v.style(ui.Style { bg: .Some(white(0.18)), corners: .Capsule })
+                    v.rect("bar", ui.Box { w: .Fixed(36.0), h: .Fixed(4.0), style: bar })
                 }
-                v.spacer("heading-gap", .Fill, .Fixed(10.0))
+                v.decorative()
                 body(mut v)
             }
         }
     }
 }
 
+priv fn sheet_title(s: Model, mut v: ui.View<Msg>, text: str) {
+    let st = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(17.0, 24.0, ui.FACE_MEDIUM) })
+    v.text_box("title", text, .Fill, .Hug, st)
+    v.describe_heading()
+}
+
 priv fn sheet_row(s: Model, mut v: ui.View<Msg>, key: str, glyph: Icon, label: str, color: u32, move msg: Msg) {
-    let st = v.style(ui.Style { pressed_bg: .Some(white(0.08)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
-    v.row(key, ui.Box { h: .Fixed(50.0), gap: 14.0, align: .Center, style: st }) { mut v =>
+    let st = v.style(ui.Style { pressed_bg: .Some(white(A_PRESSED)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(52.0), gap: 16.0, align: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        icon(mut v, "icon", glyph, 20.0, rgb(color))
+        icon(mut v, "icon", glyph, 20.0, rgb(if color == DANGER { DANGER } else { LABEL_2 }))
         let text = ink(mut v, color, s.font(15.0, 22.0, ui.FACE_REGULAR))
         v.text("label", label, text)
     }
@@ -537,10 +650,20 @@ priv fn sheet_row(s: Model, mut v: ui.View<Msg>, key: str, glyph: Icon, label: s
 
 fn server_sheet(s: Model, mut v: ui.View<Msg>, id: u64) {
     let .Some(server) = s.server(id) else { return }
-    sheet(s, mut v, "server-sheet", shorten(server.name, 60), address_label(server)) { mut v =>
-        if s.is_live(id) { sheet_row(s, mut v, "reload", .Refresh, "Reload page", LABEL_1, .Reload(id)) }
+    let live = s.is_live(id)
+    sheet(s, mut v, "server-sheet") { mut v =>
+        let head = ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 14.0 }
+        v.row("heading", ui.Box { gap: 12.0, align: .Center, pad: head }) { mut v =>
+            server_tile(mut v, "tile", server.url, 40.0, TileState { current: s.book.active == id, live }, SURFACE)
+            v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                sheet_title(s, mut v, shorten(server.name, 60))
+                s.paragraph(mut v, "address", address_label(server), 13.0, 18.0, LABEL_3, false)
+            }
+        }
+        if live { sheet_row(s, mut v, "reload", .Refresh, "Reload page", LABEL_1, .Reload(id)) }
         sheet_row(s, mut v, "edit", .Edit, "Edit name or address", LABEL_1, .Edit(id))
         sheet_row(s, mut v, "browser", .Globe, "Open in browser", LABEL_1, .Browser(id))
+        v.row("line-box", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => hairline(mut v, "line", 12.0) }
         sheet_row(s, mut v, "remove", .Trash, "Remove", DANGER, .AskRemove(id))
     }
 }
@@ -552,8 +675,13 @@ fn remove_sheet(s: Model, mut v: ui.View<Msg>, id: u64) {
     } else {
         "This also signs this phone out by clearing the server’s cookies. Your work on the computer is not affected."
     }
-    sheet(s, mut v, "remove-sheet", "Remove ${shorten(server.name, 40)}?", text) { mut v =>
-        v.col("buttons", ui.Box { gap: 10.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+    sheet(s, mut v, "remove-sheet") { mut v =>
+        let head = ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 0.0 }
+        v.col("heading", ui.Box { gap: 6.0, pad: head }) { mut v =>
+            sheet_title(s, mut v, "Remove ${shorten(server.name, 40)}?")
+            s.paragraph(mut v, "text", text, 14.0, 22.0, LABEL_3, false)
+        }
+        v.col("buttons", ui.Box { gap: 10.0, pad: ui.Insets { left: 12.0, top: 20.0, right: 12.0, bottom: 0.0 } }) { mut v =>
             s.button(mut v, "remove", "Remove", .Some(.Trash), .Danger, .Remove(id))
             s.button(mut v, "cancel", "Cancel", .None, .Secondary, .CloseSheet)
         }
@@ -562,8 +690,12 @@ fn remove_sheet(s: Model, mut v: ui.View<Msg>, id: u64) {
 
 fn toast(s: Model, mut v: ui.View<Msg>) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
-    // On the list, the toast stays clear of the two buttons and the hint below them.
-    let bottom = s.insets.bottom + (if s.screen is .Home { 184.0 } else { 24.0 })
+    // On the list, the toast stays clear of the buttons under it.
+    let size = v.vp()
+    let w = size.w - s.insets.left - s.insets.right
+    let h = size.h - s.insets.top - s.insets.bottom
+    let above = if s.screen is .Home && !is_wide(w, h) { s.dock_height(w) + 8.0 } else { 24.0 }
+    let bottom = s.insets.bottom + std.num.max<f32>(above - s.fx.toast_drop(), 0.0)
     let pad = ui.Insets { left: MARGIN + s.insets.left, top: 0.0, right: MARGIN + s.insets.right, bottom }
     v.col("toast", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: layer, pad }) { mut v =>
         let st = v.style(ui.Style {
@@ -572,11 +704,12 @@ fn toast(s: Model, mut v: ui.View<Msg>) {
             bg: .Some(rgb(TOAST))
             radius: R_CONTROL
             squircle: true
+            opacity: s.fx.toast_opacity()
+            transition: .Snap
             pad: ui.Insets.xy(16.0, 11.0)
-            fade_enter: true
-            enter_dy: 12.0
         })
-        v.row("panel", ui.Box { max_w: COLUMN - 40.0, w: .Hug, style: st }) { mut v =>
+        v.row("panel", ui.Box { max_w: COLUMN - 40.0, w: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+            if s.toast_done { icon(mut v, "icon", .Check, 16.0, rgb(SUCCESS)) }
             let text = ink(mut v, LABEL_1, s.font(14.0, 20.0, ui.FACE_REGULAR))
             v.text("text", s.toast, text)
             v.describe_live_polite()

@@ -39,7 +39,7 @@ final class WebPages {
     interface Events {
         void post(int code, String text);
 
-        /** The front page now covers the BloodView, or no longer does. */
+        /** A page is now in view in place of the BloodView, or the BloodView is back. */
         void onFrontChanged(boolean web);
     }
 
@@ -279,16 +279,15 @@ final class WebPages {
         page.shell.setVisible(false);
     }
 
+    /** Put the page of `current` in view. Blood learns of it at once, not at the end of an animation. */
     private void present() {
         Page page = current;
         page.shell.onResume();
         page.shell.setVisible(true);
+        layer.show();
         events.onFrontChanged(true);
-        layer.show(() -> {
-            if (current != page) return;
-            if (page.shell != null) page.shell.focus();
-            events.post(NativeBridge.ON_PAGE_SHOWN, String.valueOf(page.id));
-        });
+        page.shell.focus();
+        events.post(NativeBridge.ON_PAGE_SHOWN, String.valueOf(page.id));
     }
 
     private void leave() {
@@ -298,15 +297,13 @@ final class WebPages {
         events.post(NativeBridge.ON_PAGE_LEFT, String.valueOf(page.id));
         current = null;
         WebShell.flushCookies();
-        events.onFrontChanged(false);
-        layer.hide(() -> {
-            if (current != page) rest(page);
-        });
+        hideLayer();
+        rest(page);
     }
 
     private void hideLayer() {
+        layer.hide();
         events.onFrontChanged(false);
-        layer.hide(() -> {});
     }
 
     private void fail(Page page, int failure, String detail) {

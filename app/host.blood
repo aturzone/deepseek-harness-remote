@@ -58,7 +58,7 @@ pub fn open(snapshot: [u8]) -> u64 needs { Bridge } {
     if snapshot.len() > 0 { model.restore(std.text.from_utf8_lossy(snapshot)) }
     std.hot.box_new<State>(State {
         model: move model
-        surface: ui.android.Surface.new<remote.Msg>(256u64, ui.tokens.Theme.Dark)
+        surface: ui.android.Surface.new<remote.Msg>(512u64, ui.tokens.Theme.Dark)
     })
 }
 
@@ -81,9 +81,16 @@ pub fn event(
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     defer { std.hot.box_put<State>(handle, move s) }
     s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+    s.model.fx.reduce = reduce_motion
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
     let editing = false
-    if kind == ui.engine.EV_TICK { editing = s.tick(handle) } else {
+    if kind == ui.engine.EV_TICK {
+        // The scene's clock moves only with routed events. Routing the frame times lets its timers
+        // fire when they are due, and moves flings and spinning strokes between touches.
+        ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        if s.model.advance(now_ns) { s.surface.inner.window.invalidate() }
+        editing = s.tick(handle)
+    } else {
         s.handle(ev, text)
         editing = s.has_editor()
     }
@@ -96,7 +103,11 @@ pub fn event(
         dirty = now != s.saved
         if dirty { s.saved = move now }
     }
+    // The view sleeps until the next timer of the scene when nothing else is pending.
     let flags = s.surface.view_requests(handle, if editing { 1u32 } else { 0u32 }, dirty)
+    // Draw after every input, so that a change is on screen even when the scene reported nothing
+    // pending, and keep drawing while a transition of the model runs.
+    if kind != ui.engine.EV_TICK || s.model.fx.moving() { flags = flags | ui.android.REQ_WANTS_FRAME }
     if s.model.can_go_back() { flags | ui.android.REQ_BACK } else { flags }
 }
 
