@@ -45,6 +45,11 @@ The green-button page is the separate remote-access edge gate that runs in front
 
 [`docs/OPENCODE-REMOTE-REVIEW.md`](docs/OPENCODE-REMOTE-REVIEW.md) compares DSH Remote with OpenCode's remote web/pairing model and records what was adopted (one-time QR/link pairing, persistent sessions, fast server switching, animated server marks) and what does not fit DSH.
 
+
+## Low-speed loading test and known limit
+
+Tested on the QA phone with a real throttling proxy (USB `adb reverse` TCP proxy, 20 KB/s each way, and the phone's global HTTP proxy) against the production remote DSH. Before the fix, the first HTML commit showed a blank white WebView. After the fix, the native dark **Loading DSH…** screen stays until real content exists, followed by the dark DSH boot page and then the full UI; the sidebar sessions loaded and panels opened without animation lag. The first load is bound by DSH's own initial payload: **4.32 MB gzip** (two plugin-combination scripts are 1.96 MB and 1.65 MB gzip), which is ~14 minutes at 5 KB/s; this cannot be fixed inside the Blood client without changing DSH's web bundle (server-side lazy loading/splitting). Removing a server keeps the shared WebView HTTP cache, and warm pages stay loaded.
+
 ## Architecture
 
 The app's own screens and their logic are written in [Blood](https://blood-lang.org) and drawn with Vulkan. DSH itself is a web client that already adapts to phones, so it runs in Android System WebView and every DSH feature is available without a second implementation. Java connects the two.

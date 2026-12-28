@@ -8,6 +8,7 @@ import android.net.http.SslError;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
@@ -79,6 +80,17 @@ final class WebShell {
     private boolean leftForSignIn;
     private boolean paused;
     private boolean destroyed;
+    /** The committed page has real content, so showing it cannot reveal a blank white canvas. */
+    private boolean contentReady;
+    /** onPageFinished ran for this page; a truly blank page is shown after a short grace period. */
+    private boolean pageFinished;
+    private long pageFinishedAtMs;
+
+    private static final String CONTENT_READY_JS =
+            "(function(){try{var b=document.body;if(!b)return false;"
+                    + "var t=(b.innerText||'').trim();if(t.length>0)return true;"
+                    + "return !!(b.querySelector('input,button,textarea,select,canvas,video,iframe,img,svg'));"
+                    + "}catch(e){return false}})()";
 
     /** Throws a RuntimeException when no usable WebView provider is installed. */
     WebShell(Activity activity, FrameLayout container, Downloads downloads, HttpAuthPrompt httpAuth,
@@ -137,6 +149,10 @@ final class WebShell {
 
     /** A page must be visible to report its first paint. Hidden pages draw nothing. */
     void setVisible(boolean visible) {
+        // Give the front WebView's renderer the main-thread priority it needs for smooth panels;
+        // hidden warm pages stay bound so they do not compete with the visible one.
+        web.setRendererPriorityPolicy(
+                visible ? WebView.RENDERER_PRIORITY_IMPORTANT : WebView.RENDERER_PRIORITY_BOUND, false);
         web.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
     }
 
@@ -176,8 +192,10 @@ final class WebShell {
     }
 
     void destroyAndClearCache() {
+        // Keep the HTTP cache. DSH's client scripts are immutable and several megabytes; clearing
+        // the shared WebView cache when one server is removed would make slow networks download
+        // every other server's UI again. Cookies are cleared by the caller when required.
         web.clearHistory();
-        web.clearCache(true);
         destroy();
     }
 
@@ -306,13 +324,18 @@ final class WebShell {
             if (failedUrl != null && !failedUrl.equals(url)) failedUrl = null;
             navigating = false;
             pageUrl = url;
+            contentReady = false;
+            pageFinished = false;
+            pageFinishedAtMs = 0L;
             if (onSignInHost()) leftForSignIn = true;
             prepareDownloads();
         }
 
         @Override
         public void onPageCommitVisible(WebView view, String url) {
-            if (failedUrl == null) listener.onPageVisible();
+            if (failedUrl != null) return;
+            applyBootStyle(view);
+            checkContent(view, url);
         }
 
         @Override
@@ -327,7 +350,62 @@ final class WebShell {
                 view.clearHistory();
             }
             restyleGateway(view);
-            listener.onPageVisible();
+            applyPerformanceStyle(view, url);
+            pageFinished = true;
+            pageFinishedAtMs = SystemClock.elapsedRealtime();
+            checkContent(view, url);
+        }
+
+        /**
+         * WebView reports a first paint for the blank HTML shell long before a JavaScript app such as
+         * DSH has anything on screen. Waiting for actual content keeps the native connecting screen
+         * over the WebView, so the user never sees a white page that looks like a crash. A finished
+         * but genuinely empty page is still shown after a short grace period.
+         */
+        private void checkContent(WebView view, String url) {
+            if (destroyed || failedUrl != null || contentReady || url == null || !url.equals(pageUrl)) return;
+            view.evaluateJavascript(CONTENT_READY_JS, value -> {
+                if (destroyed || failedUrl != null || contentReady || url == null || !url.equals(pageUrl)) return;
+                boolean ready = "true".equals(value);
+                if (!ready && pageFinished && pageFinishedAtMs > 0L
+                        && SystemClock.elapsedRealtime() - pageFinishedAtMs >= 1200L) {
+                    ready = true;
+                }
+                if (ready) {
+                    contentReady = true;
+                    listener.onPageVisible();
+                } else {
+                    view.postDelayed(() -> checkContent(view, url), 300L);
+                }
+            });
+        }
+
+        /** Set the dark base before layout so no page transition can flash the browser's white canvas. */
+        private void applyBootStyle(WebView view) {
+            String js = "(function(){try{var h=document.documentElement;if(!h)return;"
+                    + "h.style.colorScheme='dark';"
+                    + "if(document.getElementById('dsh-remote-boot-style'))return;"
+                    + "var s=document.createElement('style');s.id='dsh-remote-boot-style';"
+                    + "s.textContent='html,body{background-color:#151517!important}';"
+                    + "(document.head||h).appendChild(s);}catch(e){}})()";
+            view.evaluateJavascript(js, null);
+        }
+
+        /**
+         * DSH's desktop sidebar and panel motion is expensive on a phone WebView. The app keeps the
+         * design but removes long CSS transitions and backdrop blur on the DSH origin; functional
+         * spinners and the page's own JavaScript are untouched.
+         */
+        private void applyPerformanceStyle(WebView view, String url) {
+            Uri uri = Uri.parse(url);
+            if (!LinkPolicy.isWeb(uri.getScheme()) || !server.isServerHost(uri.getHost())) return;
+            String css = "*{transition-duration:0.01s!important;transition-delay:0s!important;"
+                    + "scroll-behavior:auto!important;backdrop-filter:none!important;"
+                    + "-webkit-backdrop-filter:none!important}";
+            String js = "(function(){try{if(document.getElementById('dsh-remote-perf-style'))return;"
+                    + "var s=document.createElement('style');s.id='dsh-remote-perf-style';"
+                    + "s.textContent='" + css + "';document.head.appendChild(s);}catch(e){}})()";
+            view.evaluateJavascript(js, null);
         }
 
         /**
