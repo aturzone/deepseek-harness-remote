@@ -8,19 +8,19 @@ import java.util.Map;
 
 /**
  * Moves session cookies between Android WebView (0.0.3 fallback/sign-in pages) and the native
- * DshHttp jar. Only the server's own base URL is touched; cookies never leave the app process.
+ * {@link HarnessAccess}. Only the server's own base URL is touched; cookies never leave the app process.
  */
 final class CookieBridge {
     private CookieBridge() {}
 
     /** Copy WebView cookies for the server base into the native jar before the first native request. */
-    static boolean importFromWebView(Context context, String baseUrl, DshHttp http) {
-        if (context == null || baseUrl == null || http == null) return false;
+    static boolean importFromWebView(Context context, HarnessAccess access) {
+        if (context == null || access == null) return false;
         try {
             CookieManager manager = CookieManager.getInstance();
-            String header = manager.getCookie(baseUrl);
+            String header = manager.getCookie(access.base());
             if (header == null || header.isEmpty()) return false;
-            http.importCookieHeader(header);
+            access.importCookieHeader(header);
             return true;
         } catch (RuntimeException unavailable) {
             return false;
@@ -31,8 +31,9 @@ final class CookieBridge {
      * Copy native cookies into WebView, so that a page of the server is signed in. The caller must know that the
      * server accepts them, because they replace WebView cookies with the same name.
      */
-    static boolean exportToWebView(Context context, String baseUrl, DshHttp http) {
-        if (context == null || baseUrl == null || http == null) return false;
+    static boolean exportToWebView(Context context, HarnessAccess access) {
+        if (context == null || access == null) return false;
+        String baseUrl = access.base();
         try {
             CookieManager manager = CookieManager.getInstance();
             manager.setAcceptCookie(true);
@@ -40,7 +41,7 @@ final class CookieBridge {
             Uri uri = Uri.parse(baseUrl);
             boolean secure = "https".equals(uri.getScheme());
             boolean changed = false;
-            for (Map.Entry<String, String> cookie : pairs(http.cookieHeader()).entrySet()) {
+            for (Map.Entry<String, String> cookie : pairs(access.cookieHeader()).entrySet()) {
                 String name = cookie.getKey();
                 if (cookie.getValue().equals(known.get(name))) continue;
                 if (known.containsKey(name)) {

@@ -19,7 +19,7 @@ final class WidgetFetchTest {
         t.finish();
     }
 
-    private static WidgetFetch read(String base, File cookies) { return WidgetFetch.run(3, base, cookies, () -> NOW); }
+    private static WidgetFetch read(String base, File cookies) { return WidgetFetch.run(HarnessProfile.of(""), 3, base, cookies, () -> NOW); }
 
     private static void sessions() throws Exception {
         try (FakeDshServer server = FakeDshServer.builder().token("T").start()) {

@@ -29,7 +29,7 @@ for expected in \
 done
 grep -qE "^(minSdkVersion|sdkVersion):'28'" <<< "$badging" || die "wrong minSdkVersion"
 permissions="$(sed -n "s/^uses-permission: name='android.permission.\([A-Z_]*\)'.*/\1/p" <<< "$badging" | sort | xargs)"
-[[ "$permissions" == "ACCESS_NETWORK_STATE CAMERA INTERNET MODIFY_AUDIO_SETTINGS RECORD_AUDIO" ]] \
+[[ "$permissions" == "ACCESS_NETWORK_STATE CAMERA INTERNET MODIFY_AUDIO_SETTINGS POST_NOTIFICATIONS RECORD_AUDIO" ]] \
   || die "unexpected permissions: $permissions"
 
 files="$(unzip -Z1 "$APK")"

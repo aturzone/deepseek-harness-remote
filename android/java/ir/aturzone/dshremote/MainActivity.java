@@ -1,9 +1,12 @@
 package ir.aturzone.dshremote;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
@@ -26,6 +29,7 @@ import org.bloodlang.ui.BloodView;
  */
 public final class MainActivity extends Activity implements NativeBridge.Host, WebPages.Events {
     private static final int REQUEST_SCAN = 103;
+    private static final int REQUEST_NOTIFY = 104;
     private static final String STATE_FRONT = "front";
 
     static {
@@ -94,7 +98,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     /** Go where a home-screen widget points. Any other intent only opens the app. */
     private void openLink(Intent intent) {
         Set<Long> saved = new HashSet<>();
-        for (Store.BookServer server : Store.parseBook(NativeBridge.book()).servers) saved.add(server.id);
+        for (Store.BookServer server : Store.parseBook(Store.savedBook(this)).servers) saved.add(server.id);
         Links.LinkTarget target = Links.fromIntent(this, intent, Links.among(saved));
         if (target != null) post(Contract.ON_LINK, Links.eventText(target));
     }
@@ -127,6 +131,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     protected void onStart() {
         super.onStart();
         started = true;
+        harness.appShown(true);
         showHarness();
         if (voice != null) voice.setVisible(true);
     }
@@ -147,6 +152,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onStop() {
         started = false;
+        // Before the connection forgets which requests wait.
+        if (!isChangingConfigurations()) harness.appShown(false);
         showHarness();
         if (voice != null) voice.setVisible(false);
         pages.onStop();
@@ -205,6 +212,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode == MicrophoneGate.REQUEST_CODE || requestCode == MicrophoneGate.VOICE_REQUEST_CODE) {
             microphone.onResult();
+        } else if (requestCode == REQUEST_NOTIFY) {
+            tellNotify();
         }
     }
 
@@ -214,6 +223,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     public void onRequest(int op, long id, String a, String b) {
         switch (op) {
             case NativeBridge.OPEN:
+                harness.prewarm(0, "");
                 pages.open(id, b);
                 break;
             // Blood closes a server when it was removed or got another address.
@@ -265,6 +275,19 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             }
             case Contract.OP_CONNECT:
                 harness.connect(id, b, a);
+                break;
+            case Contract.OP_PREWARM:
+                harness.prewarm(id, a);
+                break;
+            case Contract.OP_NOTIFY:
+                HarnessNotifier.createChannels(this);
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    // Android asks the user, or answers at once when the user has decided for good.
+                    requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFY);
+                } else {
+                    tellNotify();
+                }
                 break;
             case Contract.OP_LOGIN:
                 harness.signIn(id, a, b);
@@ -371,6 +394,11 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             int flag = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             blood.setSystemUiVisibility(light ? flags | flag : flags & ~flag);
         }
+    }
+
+    private void tellNotify() {
+        boolean allowed = getSystemService(NotificationManager.class).areNotificationsEnabled();
+        post(Contract.ON_NOTIFY, allowed ? "on" : "off");
     }
 
     private void showHarness() { harness.foreground(started && !layer.isFront()); }

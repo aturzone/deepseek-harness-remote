@@ -179,7 +179,9 @@ public final class AskRoomTest {
         t.equal(room.answer("s1", "e1", "Y"), null, "not offered");
         t.equal(room.answer("s2", "e1", "y"), null, "another session");
         page(room);
+        t.equal(room.waiting().get(0).id, "e1", "waits for the user");
         t.check(room.answer("s1", "e1", "y") != null, "taken");
+        t.check(room.waiting().isEmpty(), "waits no more");
         t.check(page(room).contains("\te1\ta\ts\t"), "sending");
         t.equal(room.answer("s1", "e1", "y"), null, "not twice");
         t.equal(room.answer("s1", "e1", "n"), null, "and not another one");

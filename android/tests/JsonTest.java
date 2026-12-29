@@ -285,6 +285,21 @@ final class JsonTest {
             equal(0, Store.themeOf(damagedLook, 1));
         }
 
+        // The choices of the settings, and the kind of a server.
+        yes(!Store.parseBook(look).notify);
+        yes(Store.parseBook(look).hideTitles == null);
+        equal("dsh", Store.parseBook(look).servers.get(0).harness);
+        Store.ParsedBook chosen = Store.parseBook(look.replace("\"appearance\":1",
+                "\"appearance\":1,\"notify\":true,\"hide_titles\":false,\"motion\":2,\"prewarm\":false"));
+        yes(chosen.valid && chosen.notify && Boolean.FALSE.equals(chosen.hideTitles));
+        yes(Boolean.TRUE.equals(Store.parseBook(look.replace("}],", "}],\"hide_titles\":true,")).hideTitles));
+        yes(Store.parseBook(look.replace("}],", "}],\"hide_titles\":\"x\",\"notify\":3,")).hideTitles == null);
+        Store.BookServer later = Store.parseBook(look.replace("}],", ",\"harness\":\"later\"}],")).servers.get(0);
+        equal("later", later.harness);
+        equal(Store.OPEN_AUTO, later.openMode());
+        yes(Store.parseBook(look).harness(1).connects());
+        yes(!Store.parseBook(look).harness(99).connects());
+
         yes(Store.parseBook("").valid);
         equal(0, Store.parseBook("").servers.size());
         yes(Store.parseBook("{not json").valid == false);

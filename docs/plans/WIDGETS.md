@@ -92,7 +92,7 @@ All four receivers have `exported="false"`. Android itself can still send to the
 - Data is not live while the app is closed. Android can delay the 30-minute update in Doze, and some phone makers stop it for apps in the background.
 - Only native servers can be read from a widget. The counts of a server that uses the web view are the last ones the `Store` has.
 - A read uses the saved sign-in of the native client. Taking over a sign-in from the web view happens only in the app.
-- Session titles are on the home screen. The `Store` side of a setting that hides them exists (`Settings.KEY_WIDGET_HIDE_TITLES`), but no screen changes it yet.
+- Session titles are on the home screen unless **Hide session titles** is on in the settings. The saved list holds the choice (`hide_titles`), and `NativeBridge` copies it to `Settings.KEY_WIDGET_HIDE_TITLES`, which redraws the widgets.
 - A refresh that takes longer than 8.5 s stops showing "Updating…" and shows the old state until the next update.
 - Uploaded server images are not used; the mark is always the dot pattern. Corners are approximate before Android 12.
 - Nothing here was tested on a phone or with a real launcher. The tests cover the logic, not `RemoteViews` on a device.

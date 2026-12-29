@@ -20,14 +20,12 @@ final class WidgetFetch {
         this.secureBase = secureBase;
     }
 
-    /** Blocks until the server answered or a time limit of {@link DshHttp} passed. */
-    static WidgetFetch run(long serverId, String address, File cookies, LongSupplier clock) {
+    /** Blocks until the server answered or a time limit of its adapter passed. */
+    static WidgetFetch run(HarnessProfile profile, long serverId, String address, File cookies, LongSupplier clock) {
         try {
-            DshHttp http = new DshHttp(address, cookies);
-            SessionMerge.Batch batch = new DshAdapter(serverId, http, clock).sessions();
-            return new WidgetFetch(batch, SessionSync.LIVE, HarnessFailure.NONE, http.secureBase());
-        } catch (DshHttp.DshException invalid) {
-            return failed(DshAdapter.failure(invalid.code));
+            HarnessAccess access = profile.open(serverId, address, cookies, clock);
+            SessionMerge.Batch batch = access.adapter().sessions();
+            return new WidgetFetch(batch, SessionSync.LIVE, HarnessFailure.NONE, access.secureBase());
         } catch (HarnessFailure.HarnessException failed) {
             return failed(failed.failure);
         }

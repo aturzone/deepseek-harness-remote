@@ -33,6 +33,24 @@ WebView adds load time (DSH 4.32 MB gzip boot), WebView DOM/render lag in drawer
 - N3: widgets fed from Store, TinyASR voice dictation into native composer (done, see [VOICE.md](VOICE.md)), durable asset cache optional (WebView fallback), harness adapter abstraction + OpenCode adapter, multi-harness Connect UI.
 - N4: parity polish, background sync, notifications, tests/QA/low-speed matrix, release.
 
+## Start and notifications
+
+**Early connection.** The first screen comes from the saved list. After the first frame Blood sends `OP_PREWARM` (40) with the current server when the server list is shown, the server is native and `prewarm` is on; id 0 cancels. With a native server open at launch, Blood connects as before and no early connection is made. `HarnessHost` then reads the saved rows and the last transcript and makes a quiet `Connection`, which `HarnessWarm` keeps from posting to Blood. `connect` for the same server and address takes that connection over and replays its last state, so there is never a second socket. Without saved cookies nothing is requested. A quiet connection never takes the sign-in of the web view, is over at the first sign-in question or connection failure, and is closed when the app is hidden or a page opens. After a failure to reach the server it is made again only when the app comes back; after a sign-in question, not until the user opens the server.
+
+**No false loading state.** Home draws nothing until the saved rows are read, and a session shows placeholders only after the Store has answered that there is no transcript. `adb shell setprop log.tag.DshStart DEBUG` turns on one log line for the first saved rows and one for the first connection, with the time since the start and no names.
+
+**Notifications.** `HarnessNotices` reads the batches of the open connection and decides; `HarnessNotifier` shows the result. It asks the server for nothing and `$events` is not opened for it.
+
+- Told are: requests that waited when the user left, a new pending input, and a run that stops or fails. Lists and baselines are the state of before and are never told.
+- Changes are collected for 1.5 s. A session gets one notification of each kind per absence, at most 8 sessions get any, and the id of an approval or question is told once while the process lives, so a repeated `$events` item is silent.
+- What was answered, read or started again in the meantime is left out, as are child sessions.
+- Two channels, **A session needs you** and **A session has finished**, grouped by server. The link has only ids and goes through `Links`. Returning to the native screens of the server removes its notifications.
+- `OP_NOTIFY` (41) asks Android for the permission after the user turned the switch on; `ON_NOTIFY` (29) answers `on` or `off`, and `off` turns the switch back.
+
+**Limits.** The connection closes 30 s after the app is hidden, and nothing is told after that. Android can freeze or end the process earlier. A background service or periodic work is not used: Android runs the latter at most every 15 minutes, so an approval would come too late. Real push needs a relay on the computer. Opening the QR scanner of the app also counts as leaving it.
+
+**Other harnesses.** See [HARNESS-PROFILES.md](HARNESS-PROFILES.md).
+
 ## Constraints/tests
 - Keep Blood for every native pixel; Java only transport/persistence/platform (WebSocket/audio/widgets).
 - Security: server-origin checks, no secrets in logs/widgets, TLS fatal errors, untrusted page-free API input validation.

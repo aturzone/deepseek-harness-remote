@@ -131,6 +131,8 @@ final class ChatRoom {
     /** Changes with every subscription, so that a late event of an earlier one is ignored. */
     private int ticket;
     private boolean live;
+    /** The Store is asked for the saved transcript. */
+    private boolean looking;
     private boolean stopping;
     private int failure = HarnessFailure.NONE;
     private String from = "";
@@ -156,6 +158,7 @@ final class ChatRoom {
         sentHead = "";
         if (same && live) return false;
         session = id;
+        looking = false;
         if (!same) {
             view = kept.getOrDefault(id, ChatDecode.View.EMPTY);
             from = "";
@@ -176,7 +179,10 @@ final class ChatRoom {
 
     /** Show a transcript of an earlier start, unless the session has something newer. */
     synchronized boolean saved(String id, ChatDecode.View last) {
-        if (last == null || !id.equals(session) || live || !view.entries.isEmpty()) return false;
+        if (!id.equals(session)) return false;
+        boolean looked = looking;
+        looking = false;
+        if (last == null || live || !view.entries.isEmpty()) return looked;
         view = last;
         old = true;
         return true;
@@ -356,9 +362,12 @@ final class ChatRoom {
         return true;
     }
 
+    /** {@link #saved} follows for this session. Until then {@link #take} has no page that says that there are no rows. */
+    synchronized void look(String id) { looking = id.equals(session); }
+
     /** What changed since the last call, or null. */
     synchronized String take() {
-        if (session == null) return null;
+        if (session == null || (looking && !live && view.entries.isEmpty())) return null;
         List<Row> rows = rows();
         boolean cut = view.more || !from.isEmpty();
         String head = live ? "live" : failure == HarnessFailure.NONE ? "wait" : "failed";

@@ -24,6 +24,7 @@ public final class ChatRoomTest {
         t.run("messages without a connection", ChatRoomTest::offline);
         t.run("edit and remove", ChatRoomTest::edit);
         t.run("a saved transcript", ChatRoomTest::saved);
+        t.run("before the saved transcript is read", ChatRoomTest::looking);
         t.run("transcripts to save", ChatRoomTest::unsaved);
         t.finish();
     }
@@ -250,6 +251,30 @@ public final class ChatRoomTest {
         t.check(!room.saved("s1", last), "older than what is shown");
         room.open("s2");
         t.equal(room.take(), "C1\t3\ts2\twait\t99\t\t0\n", "nothing of it in the next session");
+    }
+
+    private static void looking() {
+        ChatRoom room = new ChatRoom(3, new Kept());
+        room.open("s1");
+        room.look("s1");
+        t.equal(room.take(), null, "not known yet whether there are rows");
+        t.check(!room.saved("s2", null), "another session");
+        t.equal(room.take(), null, "still not known");
+        t.check(room.saved("s1", null), "there are none");
+        t.equal(room.take(), "C1\t3\ts1\twait\t99\t\t0\n", "loading");
+
+        room.open("s2");
+        room.look("s2");
+        room.update(room.subscribe(), view(false, row("9", ChatDecode.USER, "New")));
+        t.check(room.take().contains("live"), "the server was faster");
+        t.check(room.saved("s2", view(false, row("1", ChatDecode.USER, "Old"))), "the answer is late");
+        t.equal(room.take(), null, "and changes nothing");
+
+        room.open("s3");
+        room.look("s3");
+        room.close("s3");
+        room.open("s3");
+        t.check(room.take() != null, "closing ends the wait");
     }
 
     private static void unsaved() {

@@ -180,6 +180,9 @@ final class HarnessSession {
         post(this::deliver);
     }
 
+    /** Send the messages that were given to the {@link ChatRoom} after the connection was made. */
+    void deliverWaiting() { post(this::deliver); }
+
     /** Send a message again that the server refused. */
     void promptAgain(String requestId) {
         if (!chat.again(requestId)) return;

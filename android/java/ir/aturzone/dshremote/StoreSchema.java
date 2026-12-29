@@ -133,6 +133,9 @@ final class StoreSchema {
     /** server, address, session. */
     static final String LOAD_TRANSCRIPT = "SELECT body FROM transcripts"
             + " WHERE server_id=(SELECT id FROM servers WHERE id=? AND base=?) AND session_id=?";
+    /** server, address. */
+    static final String LAST_TRANSCRIPT = "SELECT session_id FROM transcripts"
+            + " WHERE server_id=(SELECT id FROM servers WHERE id=? AND base=?) ORDER BY saved_at DESC, session_id LIMIT 1";
     /** server, address, session. */
     static final String LOAD_DRAFT = "SELECT text FROM drafts"
             + " WHERE server_id=(SELECT id FROM servers WHERE id=? AND base=?) AND session_id=?";

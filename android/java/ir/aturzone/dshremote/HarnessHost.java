@@ -6,9 +6,13 @@ import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
@@ -36,6 +40,8 @@ final class HarnessHost {
     /** How long a change of a transcript or of the composer can wait for its place in the Store. */
     private static final long SAVE_CHAT_MS = 3_000;
     private static final long SAVE_DRAFT_MS = 400;
+    /** {@code adb shell setprop log.tag.DshStart DEBUG} shows how long the start took. */
+    private static final String START_LOG = "DshStart";
 
     private final Context app;
     private final Events events;
@@ -44,6 +50,14 @@ final class HarnessHost {
     private final ConnectivityManager network;
     private final Handler main = new Handler(Looper.getMainLooper());
 
+    private final HarnessNotifier notifier;
+    private final HarnessWarm.Plan plan = new HarnessWarm.Plan();
+    /** The approvals and questions that the user was told of. */
+    private final Set<String> asked = Collections.synchronizedSet(new HashSet<>());
+    private final long startedAt = SystemClock.uptimeMillis();
+    private final Set<String> timed = Collections.synchronizedSet(new HashSet<>());
+
+    /** The open server, or one that is connected ahead. */
     private Connection current;
     private boolean foreground;
     private long rowsId;
@@ -72,6 +86,7 @@ final class HarnessHost {
         this.events = events;
         this.store = Store.get(app);
         this.cookies = CookieFiles.of(app);
+        this.notifier = new HarnessNotifier(app);
         this.network = app.getSystemService(ConnectivityManager.class);
         store.addListener(changes);
         network.registerDefaultNetworkCallback(networks);
@@ -79,14 +94,50 @@ final class HarnessHost {
 
     /** Replace the connection. {@code link} is a login link to {@code base}, or empty. */
     void connect(long id, String base, String link) {
-        if (current != null) current.close(false);
-        Connection next = new Connection(id, base);
+        plan.drop();
+        if (foreground) notifier.clear(id);
+        if (current != null) {
+            if (link.isEmpty() && current.adopt(id, base)) return;
+            current.close(false);
+        }
+        Connection next = new Connection(id, base, false);
         current = next;
+        store.warmTranscript(id, base);
         // The answer comes after the Book that was saved before this request.
         store.requestAddress(id, base, address -> store.requestPrompts(id, base, prompts -> {
             next.chat.restore(prompts, System.currentTimeMillis());
             next.start(address, link);
         }));
+    }
+
+    /**
+     * Read what is saved of a server and connect to it, before the user opens it. Nothing about the connection is
+     * posted until {@link #connect} takes it over. It ends when the app is left and is made again when the app is
+     * back; a server that wants a sign-in is not asked twice. Id 0 ends it for good.
+     */
+    void prewarm(long id, String base) {
+        if (current != null && current.quiet() && !(current.id == id && current.base.equals(base))) endQuiet();
+        if (id == 0) {
+            plan.drop();
+            return;
+        }
+        plan.want(id, base);
+        if (rowsId != id) rows(id, "");
+        startQuiet();
+    }
+
+    private void startQuiet() {
+        if (!plan.starts(foreground, current != null)) return;
+        Connection next = new Connection(plan.id(), plan.base(), true);
+        current = next;
+        store.warmTranscript(next.id, next.base);
+        store.requestAddress(next.id, next.base, address -> next.start(address, ""));
+    }
+
+    private void endQuiet() {
+        if (current == null || !current.quiet()) return;
+        current.close(false);
+        current = null;
     }
 
     void signIn(long id, String user, String password) { call(id, session -> session.signIn(user, password)); }
@@ -150,6 +201,8 @@ final class HarnessHost {
 
     /** End the connection of a server. {@code forget} also deletes the native sign-in. */
     void disconnect(long id, boolean forget) {
+        if (plan.id() == id) plan.drop();
+        if (forget) notifier.clear(id);
         if (current == null || current.id != id) return;
         current.close(forget);
         current = null;
@@ -173,8 +226,25 @@ final class HarnessHost {
         if (foreground == shown) return;
         foreground = shown;
         WidgetSync.appShown(shown);
-        if (current != null) current.show(shown);
+        if (!shown) endQuiet();
+        if (current != null) {
+            current.show(shown);
+            if (shown) notifier.clear(current.id);
+        }
+        if (shown) startQuiet();
         if (shown && rowsId != 0) updateRows();
+    }
+
+    /** Whether the app can be seen at all, with a native screen or a web page. */
+    void appShown(boolean shown) {
+        if (current != null && !current.quiet()) current.appShown(shown);
+    }
+
+    /** Write one line for each first time. It has no name and no address. */
+    private void time(String what) {
+        if (Log.isLoggable(START_LOG, Log.DEBUG) && timed.add(what)) {
+            Log.d(START_LOG, what + " after " + (SystemClock.uptimeMillis() - startedAt) + " ms");
+        }
     }
 
     void destroy() {
@@ -197,6 +267,7 @@ final class HarnessHost {
             if (id != rowsId || view != rowsView || page.equals(rowsSent)) return;
             rowsSent = page;
             events.post(Contract.ON_ROWS, page);
+            time("saved rows");
         });
     }
 
@@ -206,7 +277,9 @@ final class HarnessHost {
         private final String base;
         private final ScheduledThreadPoolExecutor worker;
         private volatile boolean closed;
-        private volatile DshHttp http;
+        private volatile HarnessAccess access;
+        private final HarnessWarm warm;
+        private final HarnessNotices notices = new HarnessNotices(asked);
         private volatile HarnessSession session;
         /** The last state in the Store, the last state of the connection, and the last https address there. Only on the worker. */
         private String stored = "";
@@ -224,9 +297,10 @@ final class HarnessHost {
         private boolean draftsPlanned;
         private volatile boolean shown = foreground;
 
-        Connection(long id, String base) {
+        Connection(long id, String base, boolean quiet) {
             this.id = id;
             this.base = base;
+            warm = new HarnessWarm(quiet);
             chat = new ChatRoom(id, new ChatRoom.Outbox() {
                 @Override public void save(ChatRoom.Saved prompt) {
                     // The next connection has read the messages already, and tries again with the same id.
@@ -249,20 +323,63 @@ final class HarnessHost {
             run(() -> {
                 if (closed) return;
                 try {
-                    http = new DshHttp(address, cookies.file(id, base));
-                } catch (DshHttp.DshException invalid) {
-                    int failure = DshAdapter.failure(invalid.code);
-                    step(HarnessAdapter.Step.FAILED, failure, "");
-                    sync(SessionSync.ERROR, failure, 0);
+                    access = Store.parseBook(Store.savedBook(app)).harness(id).open(id, address, cookies.file(id, base), System::currentTimeMillis);
+                } catch (HarnessFailure.HarnessException invalid) {
+                    step(HarnessAdapter.Step.FAILED, invalid.failure, invalid.detail);
+                    sync(SessionSync.ERROR, invalid.failure, 0);
                     return;
                 }
-                if (http.cookieHeader().isEmpty()) borrow();
-                HarnessSession next = new HarnessSession(new DshAdapter(id, http, System::currentTimeMillis), chat, asks,
-                        this, this, System::currentTimeMillis);
+                if (access.cookieHeader().isEmpty()) borrow();
+                // Nobody signed in here yet, so there is nothing to connect with ahead.
+                if (warm.over()) return;
+                HarnessSession next = new HarnessSession(access.adapter(), chat, asks, this, this, System::currentTimeMillis);
                 session = next;
                 if (closed) return;
                 next.foreground(shown);
                 next.start(link);
+            });
+        }
+
+        boolean quiet() { return warm.quiet(); }
+
+        /** Show the user what this connection has done so far. Returns false when a new one has to be made. */
+        boolean adopt(long serverId, String address) {
+            if (serverId != id || !address.equals(base)) return false;
+            String[] last = warm.adopt();
+            if (last == null) return false;
+            if (last[0] != null) events.post(Contract.ON_AUTH, last[0]);
+            if (last[1] != null) events.post(Contract.ON_SYNC, last[1]);
+            // A quiet connection sends no messages, so they are read only now.
+            store.requestPrompts(id, base, prompts -> {
+                chat.restore(prompts, System.currentTimeMillis());
+                call(HarnessSession::deliverWaiting);
+            });
+            return true;
+        }
+
+        /** The user left the app or is back. */
+        void appShown(boolean visible) {
+            if (visible || !notifier.wanted()) {
+                notices.show();
+            } else if (notices.hide(asks.waiting())) {
+                planNotices();
+            }
+        }
+
+        private void planNotices() {
+            main.postDelayed(() -> {
+                if (closed) return;
+                List<HarnessNotices.Notice> found = notices.take();
+                if (!found.isEmpty()) notifier.post(id, found);
+            }, HarnessNotices.SETTLE_MS);
+        }
+
+        /** The quiet connection has nothing to do any more. {@code again}: try when the user is back in the app. */
+        private void giveUp(boolean again) {
+            main.post(() -> {
+                if (current != this || !warm.over()) return;
+                if (!again) plan.drop();
+                endQuiet();
             });
         }
 
@@ -292,6 +409,7 @@ final class HarnessHost {
                 room.open(sessionId);
                 asks.open(sessionId);
             }, active -> active.openChat(sessionId));
+            chat.look(sessionId);
             store.requestTranscript(id, base, sessionId, view -> {
                 if (chat.saved(sessionId, view)) chatChanged();
             });
@@ -351,9 +469,9 @@ final class HarnessHost {
             closed = true;
             HarnessSession old = session;
             if (old != null) old.close();
-            // TODO(DshHttp): abort a running request. Until then the thread ends when the request does.
+            // TODO(HarnessAccess): abort a running request. Until then the thread ends when the request does.
             run(() -> {
-                if (forget && http != null) http.clearCookies();
+                if (forget && access != null) access.clearCookies();
                 worker.shutdownNow();
             });
         }
@@ -362,7 +480,7 @@ final class HarnessHost {
             // Cookies that the server did not accept must not replace working ones in the web view.
             boolean accepted = step == HarnessAdapter.Step.READY || step == HarnessAdapter.Step.PAIRING
                     || step == HarnessAdapter.Step.LINK;
-            if (accepted) CookieBridge.exportToWebView(app, http.baseUri().toString(), http);
+            if (accepted) CookieBridge.exportToWebView(app, access);
         }
 
         void post(int code, String text) {
@@ -403,12 +521,19 @@ final class HarnessHost {
 
         @Override public void step(HarnessAdapter.Step next, int failure, String detail) {
             step = next;
-            post(Contract.ON_AUTH, id + "\n" + next.wire() + "\n" + failure + "\n" + detail);
+            String line = id + "\n" + next.wire() + "\n" + failure + "\n" + detail;
+            if (warm.auth(next, line)) post(Contract.ON_AUTH, line);
+            else if (warm.over()) giveUp(false);
         }
 
         @Override public void sync(String state, int failure, long okAt) {
             String time = okAt == 0 ? "" : HomePage.clock(okAt, System.currentTimeMillis(), TimeZone.getDefault());
-            post(Contract.ON_SYNC, id + "\n" + state + "\n" + failure + "\n" + time);
+            String line = id + "\n" + state + "\n" + failure + "\n" + time;
+            if (warm.sync(state, line)) post(Contract.ON_SYNC, line);
+            else if (warm.over()) giveUp(true);
+            // The widgets learn of a problem when the user opens the server, or from their own read.
+            if (warm.quiet() && !state.equals(SessionSync.LIVE)) return;
+            if (state.equals(SessionSync.LIVE)) time("connection");
             String next = state + failure;
             last = state;
             if (closed || state.equals(SessionSync.CONNECTING) || next.equals(stored)) return;
@@ -417,7 +542,9 @@ final class HarnessHost {
         }
 
         @Override public void batches(List<SessionMerge.Batch> batches) {
-            if (!closed) store.apply(id, base, batches);
+            if (closed) return;
+            store.apply(id, base, batches);
+            if (notices.batches(batches)) planNotices();
         }
 
         @Override public void created(String sessionId, int failure) {
@@ -430,13 +557,15 @@ final class HarnessHost {
         }
 
         @Override public boolean borrow() {
-            return CookieBridge.importFromWebView(app, http.baseUri().toString(), http);
+            if (warm.borrow()) return CookieBridge.importFromWebView(app, access);
+            giveUp(false);
+            return false;
         }
 
         @Override public boolean online() { return network.getActiveNetwork() != null; }
 
         @Override public void address(String answered) {
-            String secure = http.secureBase();
+            String secure = access.secureBase();
             if (closed || secure.equals(secured)) return;
             secured = secure;
             store.setSecureBase(id, base, secure);

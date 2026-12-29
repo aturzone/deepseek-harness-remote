@@ -62,6 +62,10 @@ final class Contract {
     static final int OP_PROMPT_EDIT = 37;
     static final int OP_PROMPT_REMOVE = 38;
     static final int OP_DRAFT = 39;
+    /** Connect to a server ahead: id and address. Id 0 ends that. */
+    static final int OP_PREWARM = 40;
+    /** Ask for the permission to notify. {@link #ON_NOTIFY} answers. */
+    static final int OP_NOTIFY = 41;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;
@@ -82,6 +86,8 @@ final class Contract {
     static final int ON_CHAT = 26;
     static final int ON_ASKS = 27;
     static final int ON_DRAFT = 28;
+    /** {@code on} or {@code off}. */
+    static final int ON_NOTIFY = 29;
 
     // Reads 1 to 3 belong to NativeBridge: book, version and web version.
     static final int Q_ROWS_CACHED = 4;

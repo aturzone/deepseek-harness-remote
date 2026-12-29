@@ -16,7 +16,7 @@ public final class StoreSchemaSql {
         for (int version = 0; version <= StoreSchema.VERSION; version++) steps.put("from" + version, StoreSchema.migrate(version));
         out.put("migrate", steps);
         for (Field field : StoreSchema.class.getDeclaredFields()) {
-            if (field.getName().matches("(SAVE|TRIM|LOAD)_[A-Z]+")) out.put(field.getName(), field.get(null));
+            if (field.getName().matches("(SAVE|TRIM|LOAD|LAST)_[A-Z]+")) out.put(field.getName(), field.get(null));
         }
         System.out.println(Json.write(out));
     }

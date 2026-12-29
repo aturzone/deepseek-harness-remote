@@ -1,0 +1,118 @@
+/// Tests of the settings and of what they change.
+namespace remote
+
+priv fn pushed(out: [Request], wanted: Request) -> bool {
+    for r in out { if r == wanted { return true } }
+    false
+}
+
+test "the motion setting applies at once and survives a restart" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .ShowSettings)
+    assert m.sheet == .Settings && m.fx.sheet.moving()
+    let out = send(mut w, mut m, .SetMotion(MOTION_REDUCED))
+    assert saves(out) == 1 && m.fx.reduce && !m.fx.sheet.moving() && !m.fx.ring.moving()
+    assert send(mut w, mut m, .SetMotion(MOTION_REDUCED)).is_empty()
+    // Android changes its own setting. The one of the user stays.
+    assert m.use_motion(false) && m.fx.reduce
+    let _ = send(mut w, mut m, .SetMotion(MOTION_ON))
+    assert !m.use_motion(true) && !m.fx.reduce
+    let _ = send(mut w, mut m, .SetMotion(MOTION_SYSTEM))
+    assert m.fx.reduce
+
+    let next = Model {}
+    next.load(m.book.encode())
+    assert next.book.motion == MOTION_SYSTEM && next.use_motion(true) && !next.use_motion(false)
+}
+
+test "a switch is saved, and only notifications ask Android for something" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let titles = send(mut w, mut m, .Flip(.Titles))
+    assert m.book.hide_titles && titles.len() == 1 && saves(titles) == 1
+    let on = send(mut w, mut m, .Flip(.Notify))
+    assert m.book.notify && saves(on) == 1 && pushed(on, .AllowNotices)
+    let _ = post(mut w, mut m, ON_NOTIFY, "on")
+    assert m.book.notify && m.toast == ""
+    // The user said no to Android, so the switch does not claim otherwise.
+    let _ = post(mut w, mut m, ON_NOTIFY, "off")
+    assert !m.book.notify && std.text.contains(m.toast, "blocks notifications")
+    let _ = send(mut w, mut m, .Flip(.Notify))
+    let off = send(mut w, mut m, .Flip(.Notify))
+    assert !m.book.notify && !pushed(off, .AllowNotices)
+    // Turned off, what was read ahead ends. The open server is not read ahead.
+    assert pushed(send(mut w, mut m, .Flip(.Prewarm)), .Prewarm { id: 0, base: "" })
+    let again = send(mut w, mut m, .Flip(.Prewarm))
+    assert m.book.prewarm && again.len() == 1
+}
+
+test "the pages of the projects open in the browser" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .ShowAbout)
+    assert m.sheet == .About
+    for i in 0..PROJECT_PAGES.len() {
+        assert std.text.starts_with(PROJECT_PAGES[i].1, "https://")
+        assert pushed(send(mut w, mut m, .OpenProject(i)), .Browser { url: PROJECT_PAGES[i].1 })
+    }
+    assert send(mut w, mut m, .OpenProject(99)).is_empty()
+    // Back leads to the settings, and from there to the screen.
+    let _ = send(mut w, mut m, .Back)
+    assert m.sheet == .Settings
+    let _ = send(mut w, mut m, .Back)
+    assert m.sheet is .None
+}
+
+test "the settings are in reach in every window" {
+    for look in 0..LOOKS {
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] {
+                let m = listed_model(LISTED)
+                in_look(mut m, look)
+                m.set_text_scale(font_table(scale))
+                m.sheet = .Settings
+                let w = draw_at(mut m, size.0, size.1)
+                let panel = ui.key("app").child("settings-sheet").child("place").child("panel")
+                let list = panel.child("list")
+                assert inside(w, panel, size, 200.0) && inside(w, list, size, 104.0)
+                for key in ["titles", "prewarm", "notify", "about", "style"] {
+                    let r = w.rect_of(list.child(key)) ?? ui.Rect.zero()
+                    assert r.h >= 48.0 && r.w >= 200.0
+                }
+                for i in 0..3 { assert (w.rect_of(list.child("motion").child("motion-$i")) ?? ui.Rect.zero()).h >= 48.0 }
+            }
+        }
+    }
+    let m = listed_model(LISTED)
+    m.sheet = .Settings
+    let w = draw_at(mut m, 400.0, 1200.0)
+    let list = ui.key("app").child("settings-sheet").child("place").child("panel").child("list")
+    tap(mut w, mut m, w.rect_of(list.child("titles")) ?? ui.Rect.zero())
+    assert m.book.hide_titles
+}
+
+test "the current server is read ahead behind the list of servers" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    let ahead: Request = .Prewarm { id: 1, base: m.book.servers[0].url.clone() }
+    m.screen = .Home
+    assert pushed(send(mut w, mut m, .Resume), ahead) && m.remote.id == 1 && !m.remote.on
+    // The rows wait behind the list. What is about another server is not taken.
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    assert m.remote.loaded && m.remote.page.listed() && !m.remote.on
+    let out = send(mut w, mut m, .Native(1))
+    assert m.remote.on && m.remote.loaded && !m.remote.waits() && m.remote.page.listed()
+    // An open server is not read ahead a second time, and nothing is when the setting is off.
+    assert !pushed(send(mut w, mut m, .Resume), ahead) && !pushed(out, ahead)
+    let off = flagged()
+    let o = scene_of(mut off)
+    off.screen = .Home
+    off.book.prewarm = false
+    assert send(mut o, mut off, .Resume).is_empty()
+    off.book.prewarm = true
+    off.book.servers[0].native = false
+    assert send(mut o, mut off, .Resume).is_empty()
+}

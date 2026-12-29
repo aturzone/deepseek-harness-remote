@@ -1,0 +1,90 @@
+/// The kinds of server this app knows. A profile has what the shared screens need to know about one:
+/// its names, its words for the sign-in, and whether it has a native client. `HarnessProfile.java` has the
+/// same ids and makes the connection. docs/plans/HARNESS-PROFILES.md tells how to add one.
+namespace remote
+
+pub const HARNESS_DSH: str = "dsh"
+/// Longest id of a profile, as in `HarnessProfile.java`.
+priv const MAX_HARNESS_ID: u64 = 32
+
+@derive(Eq)
+pub struct Profile {
+    pub id: str
+    /// The name in the middle of a sentence.
+    pub name: str
+    /// The full name.
+    pub title: str
+    /// Identity that a new server of this kind gets.
+    pub theme: u8 = THEME_DSH
+    /// This version has a native client for it. Otherwise only the web view opens it.
+    pub native: bool = false
+    /// Where the computer has its login links and codes, as the end of a sentence: with "under" and with "from".
+    pub place: str = ""
+    pub from: str = ""
+    /// How to get a login link or code.
+    pub link: str = ""
+    /// How the computer approves this phone.
+    pub pairing: str = ""
+}
+
+/// The profile with this id. An unknown one is of a later version: it has a name and the web view, and
+/// never gets the sign-in of another kind.
+pub fn profile(id: str) -> Profile {
+    if id == HARNESS_DSH {
+        return Profile {
+            id: HARNESS_DSH, name: "DSH", title: "DeepSeek Harness", theme: THEME_DSH, native: true
+            place: " under Settings → Remote connection", from: " from Settings → Remote connection"
+            link: "On your computer, open DSH and go to Settings → Remote connection. Create a login code there, or copy the login link."
+            pairing: "Open the web view and choose “Connect to this Host”. Then approve this phone on your computer under Settings → Remote connection, and come back here."
+        }
+    }
+    Profile {
+        id: id.clone(), name: "the server", title: "Another harness"
+        link: "Create a login link on your computer and copy it."
+        pairing: "Open the web view and follow the steps there. Then come back here."
+    }
+}
+
+/// The id to save for `id`: DSH when there is none, and the id itself when this version does not know it.
+pub fn harness_id(id: str) -> str {
+    let clean = std.text.trim(id)
+    if clean == "" { return HARNESS_DSH.clone() }
+    if clean.len() > MAX_HARNESS_ID { "unknown" } else { clean }
+}
+
+/// The profile of a saved server, or the one of DSH when there is no such server.
+pub fn Model.profile(s: Model, id: u64) -> Profile {
+    if s.server(id) is .Some(server) { profile(server.harness) } else { profile(HARNESS_DSH) }
+}
+
+test "the only profile with a native client is the one of DSH" {
+    let dsh = profile(HARNESS_DSH)
+    assert dsh.native && dsh.name == "DSH" && dsh.title == identity_name(dsh.theme)
+    for id in ["opencode", "", "DSH", "later"] {
+        let other = profile(id)
+        assert !other.native && other.id == id
+        // Nothing of DSH is said about a server of another kind.
+        for text in [other.name.clone(), other.title.clone(), other.place.clone(), other.link.clone(), other.pairing.clone()] {
+            assert !std.text.contains(text, "DSH") && !std.text.contains(text, "DeepSeek")
+        }
+    }
+}
+
+test "a saved id is kept as it is, and none means DSH" {
+    assert harness_id("") == HARNESS_DSH && harness_id("  ") == HARNESS_DSH && harness_id(" dsh ") == HARNESS_DSH
+    assert harness_id("opencode") == "opencode"
+    assert harness_id("a-very-long-id-that-nobody-would-ever-choose") == "unknown"
+}
+
+test "failures name the harness of their server" {
+    let dsh = profile(HARNESS_DSH)
+    let other = profile("later")
+    for code in 0..21 {
+        let failure = Failure.from_code(code)
+        assert failure.title() == failure.title_for(dsh) && failure.message("x") == failure.message_for("x", dsh)
+        let text = "${failure.title_for(other)} ${failure.message_for("x", other)}"
+        assert !std.text.contains(std.text.replace(text, "DSH Remote", ""), "DSH")
+    }
+    assert Failure.NotServer.title() == "This is not a DSH server"
+    assert Failure.Connect.message("") == "The server refused the connection or can’t be reached. Check that DSH is running and that remote connection is on."
+}

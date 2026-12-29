@@ -61,7 +61,8 @@ final class NativeBridge {
         app = context.getApplicationContext();
         host = receiver;
         CookieFiles.of(app);
-        Store.get(app).mirrorBook(book());
+        Store.get(app).mirrorBook(Store.savedBook(app));
+        useHiddenTitles(Store.savedBook(app));
         WidgetUpdater.get(app).start();
     }
 
@@ -76,6 +77,7 @@ final class NativeBridge {
         if (op == SAVE) {
             preferences().edit().putString(KEY_BOOK, first).apply();
             Store.get(app).mirrorBook(first);
+            useHiddenTitles(first);
             return;
         }
         MAIN.post(() -> {
@@ -103,8 +105,11 @@ final class NativeBridge {
         return value == null ? null : value.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** The saved Book, or an empty text. */
-    static String book() { return preferences().getString(KEY_BOOK, ""); }
+    /** Give the widgets the choice of the user. A Book from before the choice existed changes nothing. */
+    private static void useHiddenTitles(String book) {
+        Boolean hide = Store.parseBook(book).hideTitles;
+        if (hide != null && hide != Settings.get(app).widgetHideTitles()) Settings.get(app).setWidgetHideTitles(hide);
+    }
 
     private static SharedPreferences preferences() {
         return app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);

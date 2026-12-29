@@ -334,8 +334,11 @@ final class Store {
         /** The user opens this server in the native client. */
         final boolean opensNative;
         final int theme;
+        /** The id of its {@link HarnessProfile}. */
+        final String harness;
 
-        BookServer(long id, String name, String base, long image, int position, boolean opensNative, int theme) {
+        BookServer(long id, String name, String base, long image, int position, boolean opensNative, int theme,
+                String harness) {
             this.id = id;
             this.name = name;
             this.base = base;
@@ -343,9 +346,15 @@ final class Store {
             this.position = position;
             this.opensNative = opensNative;
             this.theme = theme;
+            this.harness = harness;
         }
 
         String openMode() { return opensNative ? OPEN_NATIVE : OPEN_AUTO; }
+    }
+
+    /** The list of servers as Blood saved it, or an empty text. A widget can ask while the app is closed. */
+    static String savedBook(Context context) {
+        return context.getSharedPreferences(BOOK_PREFERENCES, Context.MODE_PRIVATE).getString(KEY_BOOK, "");
     }
 
     static final class ParsedBook {
@@ -354,13 +363,26 @@ final class Store {
         final long active;
         final long nextId;
         final int appearance;
+        /** The user wants notifications. */
+        final boolean notify;
+        /** Whether session titles are hidden outside the app, or null when the user never chose. */
+        final Boolean hideTitles;
 
-        ParsedBook(boolean valid, List<BookServer> servers, long active, long nextId, int appearance) {
+        ParsedBook(boolean valid, List<BookServer> servers, long active, long nextId, int appearance, boolean notify,
+                Boolean hideTitles) {
             this.valid = valid;
             this.appearance = appearance;
+            this.notify = notify;
+            this.hideTitles = hideTitles;
             this.servers = Collections.unmodifiableList(servers);
             this.active = active;
             this.nextId = nextId;
+        }
+
+        /** The kind of a server. One that is not in the list has none that the app can connect to. */
+        HarnessProfile harness(long serverId) {
+            for (BookServer server : servers) if (server.id == serverId) return HarnessProfile.of(server.harness);
+            return HarnessProfile.of(HarnessProfile.UNKNOWN);
         }
 
         /** The value of {@link #KEY_APPEARANCE}. */
@@ -381,15 +403,15 @@ final class Store {
     static ParsedBook parseBook(String bookJson) {
         List<BookServer> servers = new ArrayList<>();
         if (bookJson == null || bookJson.trim().isEmpty()) {
-            return new ParsedBook(true, servers, 0, 1, 0);
+            return new ParsedBook(true, servers, 0, 1, 0, false, null);
         }
         Object root;
         try {
             root = Json.parse(bookJson);
         } catch (Json.ParseException invalid) {
-            return new ParsedBook(false, servers, 0, 1, 0);
+            return new ParsedBook(false, servers, 0, 1, 0, false, null);
         }
-        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1, 0);
+        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1, 0, false, null);
         Map<?, ?> map = (Map<?, ?>) root;
         Set<Long> ids = new HashSet<>();
         Set<String> bases = new HashSet<>();
@@ -417,9 +439,10 @@ final class Store {
                 if (name.length() > MAX_BOOK_NAME) name = SessionMerge.bound(name, MAX_BOOK_NAME);
                 if (name.isEmpty()) name = address.host;
                 long image = Math.max(0, Json.longValue(entry.get("image"), 0));
-                boolean opensNative = Json.booleanValue(entry.get("native"), false);
+                String harness = HarnessProfile.cleanId(Json.string(entry.get("harness")));
+                boolean opensNative = Json.booleanValue(entry.get("native"), false) && HarnessProfile.of(harness).connects();
                 int theme = WidgetSnapshot.choice(Json.longValue(entry.get("theme"), 0));
-                servers.add(new BookServer(id, name, base, image, position++, opensNative, theme));
+                servers.add(new BookServer(id, name, base, image, position++, opensNative, theme, harness));
                 if (id > maxId) maxId = id;
             }
         }
@@ -428,7 +451,9 @@ final class Store {
         long nextId = Json.longValue(map.get("next_id"), maxId + 1);
         if (nextId <= maxId) nextId = maxId + 1;
         return new ParsedBook(true, servers, active, nextId,
-                WidgetSnapshot.choice(Json.longValue(map.get("appearance"), 0)));
+                WidgetSnapshot.choice(Json.longValue(map.get("appearance"), 0)),
+                Json.booleanValue(map.get("notify"), false),
+                map.get("hide_titles") instanceof Boolean ? (Boolean) map.get("hide_titles") : null);
     }
 
     /** Mirror an encoded Book into the servers table on the writer thread. */
@@ -439,6 +464,7 @@ final class Store {
     private void mirrorBookOnWriter(String bookJson) {
         ParsedBook book = parseBook(bookJson);
         if (!book.valid) return;
+        warm = null;
         SQLiteDatabase db = helper.getWritableDatabase();
         List<Long> removed = new ArrayList<>();
         Map<Long, String> removedBases = new HashMap<>();
@@ -1066,15 +1092,61 @@ final class Store {
     // Transcripts, unsent messages and drafts. Nothing here is logged, and callbacks run on the main thread.
 
     void saveTranscript(long serverId, String base, String sessionId, ChatDecode.View view) {
-        submit(() -> save(serverId, StoreSchema.SAVE_TRANSCRIPT, StoreSchema.TRIM_TRANSCRIPTS, StoreSchema.MAX_TRANSCRIPTS,
-                sessionId, System.currentTimeMillis(), ChatCache.encode(view), serverId, base));
+        submit(() -> {
+            if (warm != null && warm.is(serverId, base, sessionId)) warm = null;
+            save(serverId, StoreSchema.SAVE_TRANSCRIPT, StoreSchema.TRIM_TRANSCRIPTS, StoreSchema.MAX_TRANSCRIPTS,
+                    sessionId, System.currentTimeMillis(), ChatCache.encode(view), serverId, base);
+        });
     }
 
     /** Deliver the saved transcript of a session, or null when there is none. */
     void requestTranscript(long serverId, String base, String sessionId, Consumer<ChatDecode.View> callback) {
         submit(() -> {
-            ChatDecode.View view = ChatCache.decode(savedText(StoreSchema.LOAD_TRANSCRIPT, serverId, base, sessionId));
-            main.post(() -> callback.accept(view));
+            ChatDecode.View found = null;
+            try {
+                found = warm != null && warm.is(serverId, base, sessionId) ? warm.view
+                        : ChatCache.decode(savedText(StoreSchema.LOAD_TRANSCRIPT, serverId, base, sessionId));
+            } finally {
+                // The screen shows nothing before it knows whether there are saved rows.
+                ChatDecode.View view = found;
+                main.post(() -> callback.accept(view));
+            }
+        });
+    }
+
+    /** One transcript that was read ahead. */
+    private static final class Warm {
+        private final long serverId;
+        private final String base;
+        private final String sessionId;
+        private final ChatDecode.View view;
+
+        Warm(long serverId, String base, String sessionId, ChatDecode.View view) {
+            this.serverId = serverId;
+            this.base = base;
+            this.sessionId = sessionId;
+            this.view = view;
+        }
+
+        boolean is(long id, String address, String session) {
+            return id == serverId && address.equals(base) && session.equals(sessionId);
+        }
+    }
+
+    /** Only on the writer thread. */
+    private Warm warm;
+
+    /** Read the transcript that was saved last, which is the one that the user most likely opens. */
+    void warmTranscript(long serverId, String base) {
+        submit(() -> {
+            String session = "";
+            try (Cursor row = helper.getWritableDatabase().rawQuery(StoreSchema.LAST_TRANSCRIPT,
+                    new String[] {Long.toString(serverId), base})) {
+                if (row.moveToFirst()) session = row.getString(0);
+            }
+            if (session.isEmpty() || (warm != null && warm.is(serverId, base, session))) return;
+            ChatDecode.View view = ChatCache.decode(savedText(StoreSchema.LOAD_TRANSCRIPT, serverId, base, session));
+            warm = view == null ? null : new Warm(serverId, base, session, view);
         });
     }
 

@@ -10,7 +10,14 @@ pub struct Server {
     pub native: bool = false
     /// Native identity profile shown for this server: 0 DSH, 1 Claude Code, 2 OpenCode.
     pub theme: u8 = 0
+    /// The kind of server, which `profile` looks up. Older lists have none and mean DSH.
+    pub harness: str = "dsh"
 }
+
+/// `Book.motion`: as Android says, always, and never.
+pub const MOTION_SYSTEM: u8 = 0
+pub const MOTION_ON: u8 = 1
+pub const MOTION_REDUCED: u8 = 2
 
 /// Saved servers in the order they were added, and the one that was opened last.
 @derive(std.Json)
@@ -22,6 +29,14 @@ pub struct Book {
     pub next_id: u64 = 1
     /// Appearance of the native screens: `LOOK_OBSIDIAN` and the others of tokens.blood.
     pub appearance: u8 = 0
+    /// Whether the native screens move: `MOTION_SYSTEM` and the others.
+    pub motion: u8 = 0
+    /// Widgets and notifications show no session titles.
+    pub hide_titles: bool = false
+    /// Tell the user about the sessions of the open server after the app was left.
+    pub notify: bool = false
+    /// Connect to the current native server while the list of servers is on the screen.
+    pub prewarm: bool = true
 }
 
 pub fn Book.find(b: Book, id: u64) -> Option<u64> {
@@ -85,6 +100,31 @@ pub fn Book.set_appearance(mut b: Book, look: u8) -> bool {
     true
 }
 
+/// Choose whether the native screens move. Returns whether that changed anything.
+pub fn Book.set_motion(mut b: Book, motion: u8) -> bool {
+    if motion > MOTION_REDUCED || b.motion == motion { return false }
+    b.motion = motion
+    true
+}
+
+/// Whether the native screens move less, when Android asks for that with `system`.
+pub fn Book.reduces(b: Book, system: bool) -> bool {
+    match b.motion { MOTION_ON => false, MOTION_REDUCED => true, _ => system }
+}
+
+/// A setting that is on or off.
+@derive(Copy, Eq, Show)
+pub enum Switch { Titles, Notify, Prewarm }
+
+/// Whether the switch is on. `Titles` is on while titles are hidden.
+pub fn Book.is_on(b: Book, which: Switch) -> bool {
+    match which { .Titles => b.hide_titles, .Notify => b.notify, .Prewarm => b.prewarm }
+}
+
+pub fn Book.set_switch(mut b: Book, which: Switch, on: bool) {
+    match which { .Titles => b.hide_titles = on, .Notify => b.notify = on, .Prewarm => b.prewarm = on }
+}
+
 pub fn Book.remove(mut b: Book, id: u64) -> bool {
     let .Some(i) = b.find(id) else { return false }
     let _ = b.servers.remove(i) catch { NotFound => return false }
@@ -112,14 +152,21 @@ pub fn Book.encode(b: Book) -> str { std.json.encode(b) }
 pub fn Book.decode(text: str) -> Book fails { Unreadable } {
     if std.text.trim(text) == "" { return Book {} }
     let raw = std.json.decode<Book>(text) catch { _ => fail Unreadable {} }
-    let out = Book { appearance: if raw.appearance < LOOKS { raw.appearance } else { 0 } }
+    let out = Book {
+        appearance: if raw.appearance < LOOKS { raw.appearance } else { 0 }
+        motion: if raw.motion <= MOTION_REDUCED { raw.motion } else { MOTION_SYSTEM }
+        hide_titles: raw.hide_titles, notify: raw.notify, prewarm: raw.prewarm
+    }
     for s in raw.servers {
         let a = parse(s.url) catch { Rejected { .. } => continue }
         if s.id == 0 || out.find(s.id) is .Some(_) || out.find_url(a.base) is .Some(_) { continue }
         let name = std.text.trim(s.name)
         let label = if name == "" { default_name(a) } else { name }
         let theme: u8 = if s.theme <= THEME_OPENCODE { s.theme } else { THEME_DSH }
-        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone(), native: s.native, theme })
+        // A kind that this version does not know keeps its name, and opens in the web view.
+        let harness = harness_id(s.harness)
+        let native = s.native && profile(harness).native
+        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone(), native, theme, harness })
         if s.id >= out.next_id { out.next_id = s.id + 1 }
     }
     if raw.next_id > out.next_id { out.next_id = raw.next_id }
@@ -201,6 +248,36 @@ test "the appearance and each identity are saved, and an older list keeps its lo
     // Values of a later version fall back to the first ones.
     let later = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"theme\":9}],\"appearance\":9}")?
     assert later.appearance == LOOK_OBSIDIAN && later.servers[0].theme == THEME_DSH && later.servers.len() == 1
+}
+
+test "the settings are saved, and an older or damaged list gets the first values" {
+    let old = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"native\":true}],\"active\":1,\"next_id\":2,\"appearance\":1}")?
+    assert old.motion == MOTION_SYSTEM && !old.hide_titles && !old.notify && old.prewarm && old.appearance == LOOK_DAMDAST
+    assert old.servers[0].harness == HARNESS_DSH && old.servers[0].native
+    assert old.set_motion(MOTION_REDUCED) && !old.set_motion(MOTION_REDUCED) && !old.set_motion(3)
+    for which in [Switch.Titles, .Notify, .Prewarm] { old.set_switch(which, !old.is_on(which)) }
+    let back = Book.decode(old.encode())?
+    assert back.motion == MOTION_REDUCED && back.hide_titles && back.notify && !back.prewarm
+    assert back.servers == old.servers && back.appearance == LOOK_DAMDAST
+    assert Book.decode("{\"servers\":[],\"motion\":7}")?.motion == MOTION_SYSTEM
+    let fresh = Book.decode("")?
+    assert fresh.prewarm && !fresh.notify
+}
+
+test "a server of an unknown kind is kept, and is not opened as a DSH server" {
+    let b = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"native\":true,\"harness\":\"later\"},{\"id\":2,\"name\":\"B\",\"url\":\"https://b.example/\",\"native\":true,\"harness\":\"\"}]}")?
+    assert b.servers[0].harness == "later" && !b.servers[0].native
+    assert b.servers[1].harness == HARNESS_DSH && b.servers[1].native
+    assert Book.decode(b.encode())?.servers == b.servers
+}
+
+test "the motion setting goes before the one of the system" {
+    let b = Book {}
+    assert b.reduces(true) && !b.reduces(false)
+    let _ = b.set_motion(MOTION_ON)
+    assert !b.reduces(true) && !b.reduces(false)
+    let _ = b.set_motion(MOTION_REDUCED)
+    assert b.reduces(true) && b.reduces(false)
 }
 
 test "ports of one host share their cookies" {

@@ -130,17 +130,17 @@ test "a server that failed once can be tried again" {
 test "the last list is there before the connection, and a short loss is not mentioned" {
     let m = flagged()
     m.start()
-    assert m.screen == .Remote && m.requests.len() == 2 && m.remote.waits()
+    assert m.screen == .Remote && m.requests.len() == 2 && !m.remote.loaded && !m.remote.waits()
     m.requests.clear()
     let w = scene_of(mut m)
     let _ = send(mut w, mut m, .Resume)
     let _ = post(mut w, mut m, ON_ROWS, LISTED)
     let _ = post(mut w, mut m, ON_SYNC, "1\noffline\n1\n")
-    assert !m.remote.waits() && m.remote.notice() is .None
+    assert !m.remote.waits() && m.remote.notice(profile(HARNESS_DSH)) is .None
     let _ = send(mut w, mut m, .Quiet(m.remote.attempt - 1))
-    assert m.remote.notice() is .None
+    assert m.remote.notice(profile(HARNESS_DSH)) is .None
     let _ = send(mut w, mut m, .Quiet(m.remote.attempt))
-    let .Some(n) = m.remote.notice() else {
+    let .Some(n) = m.remote.notice(profile(HARNESS_DSH)) else {
         assert false
         return
     }
@@ -148,9 +148,9 @@ test "the last list is there before the connection, and a short loss is not ment
     // The list stays through the failure, and the notice goes with the next answer.
     assert m.remote.page.rows.len() == 13 && m.screen == .Remote
     let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:40")
-    assert m.remote.notice() is .None && m.remote.clock == "14:40"
+    assert m.remote.notice(profile(HARNESS_DSH)) is .None && m.remote.clock == "14:40"
     let _ = post(mut w, mut m, ON_SYNC, "1\nconnecting\n99\n")
-    assert m.remote.notice() is .None
+    assert m.remote.notice(profile(HARNESS_DSH)) is .None
 }
 
 test "the quiet time ends by the clock of the scene" {
@@ -161,7 +161,7 @@ test "the quiet time ends by the clock of the scene" {
     frame(mut w, mut m, 4_000_000_000)
     assert m.remote.quiet
     frame(mut w, mut m, 5_100_000_000)
-    assert !m.remote.quiet && m.remote.notice() is .Some(_)
+    assert !m.remote.quiet && m.remote.notice(profile(HARNESS_DSH)) is .Some(_)
 }
 
 test "an expired sign-in keeps the list and offers to sign in again" {
@@ -170,7 +170,7 @@ test "an expired sign-in keeps the list and offers to sign in again" {
     online(mut w, mut m)
     let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
     let _ = post(mut w, mut m, ON_SYNC, "1\nunauthorized\n11\n")
-    let .Some(n) = m.remote.notice() else {
+    let .Some(n) = m.remote.notice(profile(HARNESS_DSH)) else {
         assert false
         return
     }
@@ -192,10 +192,10 @@ test "refresh asks once and says when it fails" {
     assert send(mut w, mut m, .Refresh) == [Request.Sync { id: 1 }] && m.remote.refreshing
     assert send(mut w, mut m, .Refresh).is_empty()
     let _ = post(mut w, mut m, ON_SYNC, "1\nerror\n19\n")
-    assert !m.remote.refreshing && m.remote.notice() is .Some(_)
+    assert !m.remote.refreshing && m.remote.notice(profile(HARNESS_DSH)) is .Some(_)
     let _ = send(mut w, mut m, .Refresh)
     let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:33")
-    assert !m.remote.refreshing && m.remote.notice() is .None
+    assert !m.remote.refreshing && m.remote.notice(profile(HARNESS_DSH)) is .None
 }
 
 test "workspaces fold and show all of their sessions" {
@@ -312,7 +312,9 @@ test "leaving the native client ends its connection and keeps the choice" {
     let m = flagged()
     let w = scene_of(mut m)
     online(mut w, mut m)
-    assert send(mut w, mut m, .Back) == [Request.Disconnect { id: 1 }]
+    let gone = send(mut w, mut m, .Back)
+    // The list of servers is on the screen, so the server is read ahead for the way back.
+    assert gone == [Request.Disconnect { id: 1 }, .Prewarm { id: 1, base: m.book.servers[0].url.clone() }]
     assert m.screen == .Home && !m.remote.on && m.book.servers[0].native
     // Late events of the closed connection change nothing.
     let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
@@ -541,11 +543,14 @@ test "rows open sessions and fold workspaces when they are tapped" {
 test "the list says that it loads, that it is empty, and what is wrong" {
     for size in SIZES {
         let loading = listed_model(UNLISTED)
-        loading.remote.loaded = false
         loading.remote.step = .Checking
         assert loading.remote.waits()
         let w = draw_at(mut loading, size.0, size.1)
         assert w.rect_of(list_id().child("loading")) is .Some(_)
+        // Before Android has read its list there is nothing to stand in for.
+        loading.remote.loaded = false
+        let u = draw_at(mut loading, size.0, size.1)
+        assert u.rect_of(list_id().child("loading")) is .None && u.rect_of(list_id().child("empty")) is .None
         let empty = listed_model("V1\t1\t1\tlive\t14:32\t0\t0\t0\t0\t0\n")
         let v = draw_at(mut empty, size.0, size.1)
         assert v.rect_of(list_id().child("empty")) is .Some(_)

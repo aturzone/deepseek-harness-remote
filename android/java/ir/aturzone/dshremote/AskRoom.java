@@ -96,6 +96,13 @@ final class AskRoom {
         more = false;
     }
 
+    /** The requests that wait for the user now. */
+    synchronized List<Ask> waiting() {
+        List<Ask> waiting = new ArrayList<>();
+        for (Item item : items) if (item.state == OPEN) waiting.add(item.ask);
+        return waiting;
+    }
+
     /** Updates stopped. No request can be answered until the server names it again. */
     synchronized boolean pause() {
         boolean changed = !link.equals("off");

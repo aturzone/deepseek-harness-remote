@@ -88,7 +88,7 @@ Three new tables. Version 2 is not changed, and all of its rows stay.
 - A time limit is named but not counted down or extended. The names of the arguments of `attachWait` and `holdTimeout` were not verified, so the app does not call them.
 - A transcript is saved up to 3 seconds after a change, and a draft up to 0.4 seconds.
 - A text over 200,000 characters is not saved.
-- Requests of a session that is not open show only as "Needs input" in the list. There are no notifications.
+- Requests of a session that is not open show only as "Needs input" in the list. A notification can tell of them for about 30 seconds after the user leaves the app; see [NATIVE-CLIENT.md](NATIVE-CLIENT.md#start-and-notifications).
 
 ## Check on a phone
 

@@ -39,7 +39,11 @@ The center of the ring shows the sessions that need the user, in the color of th
 
 ## Motion
 
-The ring sweeps in for 520 ms (`RING_MS`) when the screen opens and when a count changes; a refresh with the same counts does not move it. The running part follows the breath of the marks, which ends by itself. With reduced motion the ring is complete on the first frame. No widget asks for frames at rest.
+The ring sweeps in for 520 ms (`RING_MS`) when the screen opens and when a count changes; a refresh with the same counts does not move it. The running part follows the breath of the marks, which ends by itself. With reduced motion the ring is complete on the first frame. `Book.motion` is the choice of the user: follow the system, always on, or reduced. `Model.calm` and `Motion.set_reduce` apply it to every native screen. No widget asks for frames at rest.
+
+## Settings
+
+`core/settings.blood` has the settings sheet and the About sheet. `ShowSettings` opens the first from the server menu and from the appearance sheet; Back in About returns to it. The switches are `Switch` values in `core/servers.blood`, saved in the list as `hide_titles`, `notify` and `prewarm`. A list without them keeps titles visible, notifications off and the early connection on. A switch is one target with its name, its explanation and its state for a screen reader.
 
 ## Checks
 

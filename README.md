@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.10 is a preview. It is not an official DeepSeek product.
+Version 0.0.11 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -18,7 +18,7 @@ Version 0.0.10 is a preview. It is not an official DeepSeek product.
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.10.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.11.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -49,13 +49,32 @@ Server options now include **Open native client (preview)**: a native Blood sign
 
 The native Home, sign-in and session screens come in three appearances: **Obsidian** (neutral dark, the default), **DamDast** (warm paper with mint) and **Night mint**. Open the picture button in the header of Home, or **Appearance and harness** in the menu of a server or session. The choice applies at once and is kept. Home also shows a summary ring of the sessions, the harness of the server and tiles for switching servers. Colors, widgets and limits are in [`docs/plans/DESIGN-SYSTEM.md`](docs/plans/DESIGN-SYSTEM.md).
 
+## Settings, start and notifications
+
+**Settings** is in the menu of a server on the native screens and in the appearance sheet of Home. Each choice applies at once and is kept.
+
+| Setting | Effect |
+| --- | --- |
+| Appearance | Opens the appearance sheet. |
+| Motion | Follow the system (default), always on, or reduced. |
+| Hide session titles | Widgets and notifications show the state instead of the title. Off by default. |
+| Prepare at start | On by default. While the server list is open, the app reads the saved rows of the current native server and connects to it, so Home opens with its rows and usually live. |
+| Notifications | Off by default. Android 13 and later ask for permission when you turn it on. |
+| About and licenses | Version, licenses and links to the projects. |
+
+The early connection starts after the first frame and only with a saved native sign-in. It ends when you leave the app, open a web page or choose another server. A server that wants a new sign-in or cannot be reached is left alone until you open it, or, if it could not be reached, until you come back to the app.
+
+A notification says that a session waits for you, has finished or has failed. A tap opens the session. It names the server and, unless you hide it, the session title; the lock screen version has no session title. **They work only for about 30 seconds after you leave the app**, because the native connection closes then and the app runs no background service. Android can stop the app earlier. A server that is open in the web view sends none.
+
+A new kind of server is added with a profile and an adapter; see [`docs/plans/HARNESS-PROFILES.md`](docs/plans/HARNESS-PROFILES.md).
+
 ## Voice typing
 
 The microphone button in the message field of a native session turns Persian or English speech into text. Recognition runs on the phone, and the text is added to the message; you read it and send it yourself. The first tap opens **Voice typing**, where you turn it on and download a language model (about 36 MB, from GitHub or Hugging Face) or import the file. The microphone is on only from your tap until you stop, cancel or leave the app. How it works, sizes, limits and the test list for a phone are in [`docs/plans/VOICE.md`](docs/plans/VOICE.md).
 
 ## Home-screen widgets
 
-**DSH server**, **DSH recent sessions** and **DSH quick actions** are in the widget picker of the launcher. They show the current server in the appearance of the app: its state, how many sessions need you, run, failed or are idle, and the newest sessions. A tap opens the server or the session; servers that use the web view open their page. **Refresh** reads a native server without opening the app. While the app is closed, Android updates the widgets about every 30 minutes. Session titles are visible on the home screen. How it works, limits and the test list for a phone are in [`docs/plans/WIDGETS.md`](docs/plans/WIDGETS.md).
+**DSH server**, **DSH recent sessions** and **DSH quick actions** are in the widget picker of the launcher. They show the current server in the appearance of the app: its state, how many sessions need you, run, failed or are idle, and the newest sessions. A tap opens the server or the session; servers that use the web view open their page. **Refresh** reads a native server without opening the app. While the app is closed, Android updates the widgets about every 30 minutes. Session titles are visible on the home screen unless you turn on **Hide session titles** in the settings. How it works, limits and the test list for a phone are in [`docs/plans/WIDGETS.md`](docs/plans/WIDGETS.md).
 
 ## Device test and login notes
 
@@ -100,7 +119,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.10.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.11.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.
@@ -127,15 +146,17 @@ To update Blood, run `scripts/vendor-blood.sh /path/to/blood` and change the ver
 | `INTERNET`, `ACCESS_NETWORK_STATE` | Loading DSH; telling "offline" from "server not reachable" |
 | `CAMERA` | Scanner |
 | `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` | Voice typing in the native chat; voice input in DSH |
+| `POST_NOTIFICATIONS` | Notifications, asked only when you turn them on |
 
 ## Known limitations
 
 - Removing one of several servers deletes its cookies, but its web storage may stay on the phone, because Android has no reliable call that deletes the storage of one site. Removing the last server, or clearing the app's data in the Android settings, deletes everything.
 - Cookies belong to a host, not a port. Two servers on different ports of one host share them.
 - Page history, but not the server list, is lost when Android ends the app in the background. The page that was open is loaded again.
+- Notifications stop about 30 seconds after you leave the app. There is no push and no background service.
 - Only arm64 is supported, which leaves out most emulators.
 - Blood 0.0.25 and its Android host are young. Report drawing or keyboard problems with the phone model and Android version.
 
 ## License
 
-The licenses of Blood, ZXing and the DSH artwork are listed in [NOTICE.md](NOTICE.md) and included in the APK. No license has been chosen yet for the code of DSH Remote itself.
+The licenses of Blood, ZXing and the DSH artwork are listed in [NOTICE.md](NOTICE.md) and included in the APK. DSH Remote itself is licensed GPL-3.0-or-later; see [LICENSE](LICENSE).

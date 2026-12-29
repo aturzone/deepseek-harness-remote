@@ -115,8 +115,7 @@ final class WidgetUpdater {
 
     /** Run on the main thread once the Store has the saved Book. */
     private void ready(Runnable task) {
-        store.mirrorBook(app.getSharedPreferences(Store.BOOK_PREFERENCES, Context.MODE_PRIVATE)
-                .getString(Store.KEY_BOOK, ""));
+        store.mirrorBook(Store.savedBook(app));
         store.settled(task);
     }
 
@@ -152,8 +151,8 @@ final class WidgetUpdater {
         store.requestAddress(serverId, saved, address -> {
             Thread reader = new Thread(contained(() -> {
                 try {
-                    WidgetFetch answer = WidgetFetch.run(serverId, address, cookies.file(serverId, saved),
-                            System::currentTimeMillis);
+                    WidgetFetch answer = WidgetFetch.run(Store.parseBook(Store.savedBook(app)).harness(serverId), serverId, address,
+                            cookies.file(serverId, saved), System::currentTimeMillis);
                     if (answer.batch != null) store.apply(serverId, saved, Collections.singletonList(answer.batch));
                     if (!answer.secureBase.isEmpty()) store.setSecureBase(serverId, saved, answer.secureBase);
                     boolean lost = answer.batch == null && offline();

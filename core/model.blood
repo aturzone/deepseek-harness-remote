@@ -29,6 +29,8 @@ pub enum Sheet {
     Style
     /// Voice typing and its language models.
     Voice
+    Settings
+    About
 }
 
 /// Why a page could not be shown, or a request of the native client failed. The numbers are shared
@@ -146,6 +148,11 @@ pub enum Request {
     StopRun { id: u64, session: str }
     /// Draw the icons of the system bars for a light page, or for a dark one.
     Bars { light: bool }
+    /// Read the rows of a server ahead and connect to it quietly. Id 0 ends that.
+    Prewarm { id: u64, base: str }
+    /// Ask Android whether notifications may be shown, with its question to the user where there is one.
+    /// `ON_NOTIFY` has the answer.
+    AllowNotices
     /// Voice typing, with a command of `VoiceMsg`.
     Voice { command: str }
 }
@@ -186,6 +193,8 @@ pub const ON_CHAT: i32 = 26
 pub const ON_ASKS: i32 = 27
 /// Server id, session id, `r` for a saved draft or `e` for a message to change, and the text.
 pub const ON_DRAFT: i32 = 28
+/// `on` or `off`: whether Android lets the app show notifications.
+pub const ON_NOTIFY: i32 = 29
 
 pub enum Msg {
     Open(u64)
@@ -252,6 +261,15 @@ pub enum Msg {
     /// Cycle the native identity profile of the active server and save it.
     CycleTheme
     ShowStyle
+    ShowSettings
+    ShowAbout
+    SetMotion(u8)
+    /// Turn a setting on or off.
+    Flip(Switch)
+    /// The answer to `Request.AllowNotices`.
+    NoticesAllowed(bool)
+    /// Open a page of `PROJECT_PAGES` in the browser.
+    OpenProject(u64)
     ShowVoice
     /// Start a dictation for the message field, or finish it.
     MicTap
@@ -328,6 +346,8 @@ pub struct Model {
     pub toast_no: u64 = 0
     /// Explicit transitions; see fx.blood.
     pub fx: Motion = Motion {}
+    /// Android asks for fewer animations.
+    pub calm: bool = false
     /// Servers whose page is loaded in the background.
     pub live: Vec<u64> = []
     pub insets: ui.android.Insets = ui.android.Insets.zero()
@@ -398,6 +418,14 @@ pub fn Model.set_text_scale(mut s: Model, table: [u8]) {
     s.reply.line_height = line
     s.reply.height = std.num.max<f32>(s.reply.height, s.reply_rest())
     s.fit_composer()
+}
+
+/// Keep the wish of Android for fewer animations. Returns whether motion is reduced after the setting.
+pub fn Model.use_motion(mut s: Model, system: bool) -> bool {
+    s.calm = system
+    let reduce = s.book.reduces(system)
+    s.fx.set_reduce(reduce)
+    reduce
 }
 
 /// Read the saved list at launch.
@@ -572,7 +600,7 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
 
 priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if !(s.sheet is .None) {
-        s.sheet = .None
+        s.sheet = if s.sheet is .About { .Settings } else { .None }
         return
     }
     match s.screen {
@@ -609,6 +637,9 @@ priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
         .Remote => {
             s.fx.mark_server(s.remote.id)
             s.leave_native(mut cmds)
+            s.show(.Home)
+            s.prewarm()
+            return
         }
     }
     s.show(.Home)
@@ -749,7 +780,8 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // The code may be single-use, so it is opened at once instead of being shown for review.
             let problem = if s.remote.on && !s.remote.web { s.connect_native(text, "", mut cmds) } else { s.connect(text, "", mut cmds) }
             if problem is .Some(_) {
-                s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", false, mut cmds)
+                let p = if s.remote.on { s.profile(s.remote.id) } else { profile(HARNESS_DSH) }
+                s.notify("That code isn’t a ${p.name} address. Scan the code${p.from}.", false, mut cmds)
             }
         }
         .Pasted(text) => {
@@ -842,7 +874,7 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Rows(page) => s.on_rows(page, mut cmds)
         .Created { id, failure, session } => s.on_created(id, failure, session, mut cmds)
         .Quiet(attempt) => { if attempt == s.remote.attempt { s.remote.quiet = false } }
-        .Resume => { if s.remote.on { s.hush(mut cmds) } }
+        .Resume => { if s.remote.on { s.hush(mut cmds) } else { s.prewarm() } }
         .NextField => cmds.focus(password_field())
         .SignInNow => s.sign_in(mut cmds)
         .CheckAgain => { if s.remote.on { s.check_again(mut cmds) } }
@@ -900,11 +932,23 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .CycleTheme => { if s.server(s.themed()) is .Some(server) { s.set_identity(identity_next(server.theme)) } }
         .SetTheme(theme) => { if theme <= THEME_OPENCODE { s.set_identity(theme) } }
-        .ShowStyle => {
-            cmds.focus(ui.Id.none())
-            s.sheet = .Style
-            s.fx.enter_sheet()
+        .ShowStyle => s.open_sheet(.Style, mut cmds)
+        .ShowSettings => s.open_sheet(.Settings, mut cmds)
+        .ShowAbout => s.open_sheet(.About, mut cmds)
+        .SetMotion(motion) => {
+            if s.book.set_motion(motion) {
+                s.save()
+                let _ = s.use_motion(s.calm)
+            }
         }
+        .Flip(which) => s.flip(which)
+        .NoticesAllowed(allowed) => {
+            if allowed || !s.book.notify { return }
+            s.book.set_switch(.Notify, false)
+            s.save()
+            s.notify("Android blocks notifications of this app. Allow them in the Android settings.", false, mut cmds)
+        }
+        .OpenProject(i) => { if i < PROJECT_PAGES.len() { s.requests.push(.Browser { url: PROJECT_PAGES[i].1 }) } }
         .ShowVoice => {
             s.show_voice(mut cmds)
             s.voice_do(.Open)
@@ -919,6 +963,24 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.paint_fields()
             }
         }
+    }
+}
+
+priv fn Model.open_sheet(mut s: Model, which: Sheet, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(ui.Id.none())
+    s.sheet = which
+    s.fx.enter_sheet()
+}
+
+/// Change a setting and save it. Android reads the saved ones, so nothing else has to be told.
+priv fn Model.flip(mut s: Model, which: Switch) {
+    let on = !s.book.is_on(which)
+    s.book.set_switch(which, on)
+    s.save()
+    match which {
+        .Notify => { if on { s.requests.push(.AllowNotices) } }
+        .Prewarm => { if on { s.prewarm() } else { s.requests.push(.Prewarm { id: 0, base: "" }) } }
+        .Titles => ()
     }
 }
 
@@ -971,6 +1033,7 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
             let id = std.text.parse_u64(f[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
             return .Some(.Link { action: f[0].clone(), id, session: f[2].clone() })
         }
+        ON_NOTIFY => return .Some(.NoticesAllowed(text == "on"))
         ON_VOICE => return .Some(.VoiceState(text.clone()))
         ON_VOICE_TEXT => {
             let .Some((last, said)) = voice_text(text) else { return .None }

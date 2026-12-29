@@ -148,6 +148,10 @@ def texts():
     save_prompt(db, "r1", text="سلام\n\t")
     equal(db.execute(SQL["LOAD_TRANSCRIPT"], (*a, "s1")).fetchall(), [("new",)], "the last transcript")
     equal(db.execute(SQL["LOAD_TRANSCRIPT"], (*a, "s2")).fetchall(), [], "of this session only")
+    db.execute(SQL["SAVE_TRANSCRIPT"], ("s0", 1, "earlier", *a))
+    equal(db.execute(SQL["LAST_TRANSCRIPT"], a).fetchall(), [("s1",)], "the session that was saved last")
+    equal(db.execute(SQL["LAST_TRANSCRIPT"], (1, "http://moved/")).fetchall(), [], "none for another address")
+    db.execute("DELETE FROM transcripts WHERE session_id='s0'")
     equal(db.execute(SQL["LOAD_DRAFT"], (*a, "s1")).fetchall(), [("half a \"sentence'; --",)], "draft")
     equal(db.execute(SQL["LOAD_OUTBOX"], a).fetchall(), [("r1", "s1", "سلام\n\t", 0, 99, 0, 1)], "message")
 
