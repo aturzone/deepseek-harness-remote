@@ -152,7 +152,7 @@ final class DshSocket {
             else state = b == '\r' ? 1 : 0;
             if (state == 4) break;
         }
-        return bytes.toString(StandardCharsets.ISO_8859_1);
+        return new String(bytes.toByteArray(), StandardCharsets.ISO_8859_1);
     }
 
     private void readLoop() {
