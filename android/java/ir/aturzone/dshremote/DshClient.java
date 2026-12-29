@@ -19,6 +19,7 @@ final class DshClient {
     static final String STREAM_WORKSPACES = "workspace/follow";
     static final String STREAM_STATUS = "sessionStatus/follow";
     static final String STREAM_CONTROL = "session/control";
+    static final String STREAM_SESSION = "session/follow";
     private static final String[] BASELINES = {STREAM_WORKSPACES, STREAM_STATUS, STREAM_CONTROL};
 
     /**
@@ -229,6 +230,29 @@ final class DshClient {
      */
     String openStream(String endpoint, Map<String, Object> args) {
         return send(generation(), endpoint, args, false);
+    }
+
+    /** Open the live transcript stream for one session; frames arrive as {@link #STREAM_SESSION}. */
+    String openSession(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return null;
+        Map<String, Object> address = new LinkedHashMap<>();
+        address.put("kind", "session");
+        address.put("sessionId", sessionId);
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("address", address);
+        args.put("maxMessages", 60);
+        Map<String, Object> window = new LinkedHashMap<>();
+        window.put("minMessages", 20);
+        window.put("minTurns", 2);
+        args.put("turnWindow", window);
+        args.put("activate", true);
+        args.put("assistantStream", true);
+        return openStream(STREAM_SESSION, args);
+    }
+
+    /** Close the live transcript stream for a session, if one is open. */
+    void closeSession(String streamId) {
+        if (streamId != null) cancelStream(streamId);
     }
 
     private String send(int number, String endpoint, Map<String, Object> args, boolean baseline) {
