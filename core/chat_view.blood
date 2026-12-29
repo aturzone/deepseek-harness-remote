@@ -1,0 +1,487 @@
+/// The screen of one session: its transcript, and the field for the next message.
+namespace remote
+
+/// Widest transcript, for tablets and landscape.
+priv const CHAT_W: f32 = 720.0
+/// Share of the width that a message of the user takes at most.
+priv const BUBBLE: f32 = 0.86
+priv const R_BUBBLE: f32 = 18.0
+/// Characters of a tool result that an unfolded row shows.
+priv const RESULT_MOST: u64 = 6000
+
+/// Height of the message field, with its padding.
+fn Model.chat_dock_height(s: Model) -> f32 { s.composer.height + 10.0 + 20.0 }
+
+fn session_page(s: Model, mut v: ui.View<Msg>) {
+    let w = v.width() - s.insets.left - s.insets.right
+    let st = s.enter(mut v)
+    v.col("session", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
+        chat_bar(s, mut v, w)
+        if s.remote.notice() is .Some(n) { notice_line(s, mut v, n, w) }
+        v.stack("area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let inner = std.num.min<f32>(w, CHAT_W) - 2.0 * MARGIN
+            scroll_column(mut v, ui.Box { max_w: CHAT_W, pad: ui.Insets.xy(MARGIN, 0.0) }) { mut v => transcript(s, mut v, inner) }
+            if !s.chat.follow && !s.chat.rows.is_empty() { latest_button(s, mut v) }
+        }
+        composer(s, mut v)
+    }
+}
+
+// The header
+
+@derive(Copy, Eq)
+priv enum Light { Off, Ready, Busy, Input, Warning }
+
+/// The state of the session in a few words.
+priv fn chat_status(s: Model) -> (str, Light) {
+    if s.remote.signed_out() || s.remote.sync is .Unauthorized { return ("Signed out", .Warning) }
+    if s.remote.step is .Failed || s.remote.sync is .Offline | .Error {
+        return if s.remote.quiet { ("Connecting…", .Off) } else { ("Offline", .Warning) }
+    }
+    if s.remote.step is .Checking || s.remote.sync is .Connecting { return ("Connecting…", .Off) }
+    if s.chat.phase is .Failed { return ("Not available", .Warning) }
+    if s.chat.phase is .Wait { return ("Loading…", .Off) }
+    if s.chat.stopping && s.chat.running { return ("Stopping…", .Busy) }
+    if waits_for_user(s) { return ("Needs input", .Input) }
+    if s.chat.running { return ("Working…", .Busy) }
+    let place = if s.remote.session is .Some(row) { s.remote.page.workspace_name(row.workspace) } else { "" }
+    (if place == "" { "Ready" } else { "Ready · ${clip(place, 24)}" }, .Ready)
+}
+
+/// The agent asked something that this screen can’t answer yet.
+priv fn waits_for_user(s: Model) -> bool {
+    if s.remote.session is .Some(row) { row.state is .Input } else { false }
+}
+
+priv fn session_title(s: Model) -> str {
+    let title = if s.remote.session is .Some(row) { row.title.clone() } else { "" }
+    if title == "" { "Session" } else { title }
+}
+
+priv fn chat_theme(s: Model) -> u8 { if s.server(s.remote.id) is .Some(server) { server.theme } else { 0u8 } }
+
+priv fn chat_bar(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let roomy = w >= 360.0 * s.font_scale()
+    let room = w - 12.0 - 2.0 * TOUCH - if roomy { 44.0 } else { 8.0 }
+    let chars = std.num.clamp<f32>(room / (8.6 * s.font_scale()), 8.0, 90.0).to_u64()
+    v.row("bar", ui.Box { min_h: 56.0, gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        s.icon_button(mut v, "back", "Back to sessions", .Back, 22.0, LABEL_1, .Back)
+        if roomy {
+            identity_mark(s, mut v, "tile", chat_theme(s), 32.0)
+            v.spacer("tile-gap", .Fixed(4.0), .Fixed(1.0))
+        }
+        v.col("text", ui.Box { gap: 0.0 }) { mut v =>
+            let title = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(16.0, 22.0, ui.FACE_MEDIUM) })
+            v.text_box("title", clip(session_title(s), chars), .Fill, .Hug, title)
+            v.describe_label(session_title(s))
+            v.describe_heading()
+            let (words, light) = chat_status(s)
+            v.row("status", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let color = match light {
+                    .Off => STATE_IDLE
+                    .Ready => SUCCESS
+                    .Busy => STATE_RUNNING
+                    .Input => STATE_INPUT
+                    .Warning => WARN
+                }
+                let dot = v.style(ui.Style { bg: .Some(rgb(color)), corners: .Circle })
+                v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+                v.decorative()
+                let second = v.style(ui.Style { color: .Some(rgb(LABEL_3)), font: s.font(12.0, 16.0, ui.FACE_REGULAR) })
+                v.text_box("words", words, .Fill, .Hug, second)
+                v.describe_live_polite()
+            }
+        }
+        s.icon_button(mut v, "more", "Options for this session", .More, 18.0, LABEL_3, .ShowChat)
+    }
+}
+
+// The transcript
+
+priv fn transcript(s: Model, mut v: ui.View<Msg>, w: f32) {
+    v.spacer("top", .Fill, .Fixed(8.0))
+    if s.chat_waits() {
+        chat_skeleton(mut v, w, s.fx.sweep)
+        return
+    }
+    if s.chat.rows.is_empty() {
+        no_rows(s, mut v)
+        return
+    }
+    if s.chat.more { s.paragraph(mut v, "older", "Older messages are in the web view.", 12.0, 18.0, LABEL_3, true) }
+    for i in 0..s.chat.rows.len() {
+        let before: Option<EntryKind> = if i > 0 { .Some(s.chat.rows[i - 1].kind) } else { .None }
+        entry_row(s, mut v, s.chat.rows[i], space_above(before, s.chat.rows[i].kind), w)
+    }
+    if s.chat.phase is .Failed { chat_failed(s, mut v, true) }
+    else if waits_for_user(s) { asks_card(s, mut v) }
+    else if s.chat.running && s.remote.sync is .Live { working(s, mut v) }
+    v.spacer("end", .Fill, .Fixed(20.0))
+}
+
+/// Steps of the agent stand close together, and each message of the user starts a new part.
+priv fn space_above(before: Option<EntryKind>, kind: EntryKind) -> f32 {
+    let .Some(last) = before else { return 4.0 }
+    if kind is .User { return 28.0 }
+    if last is .User { return 18.0 }
+    let step = kind is .Tool | .Thinking
+    if step && last is .Tool | .Thinking { 6.0 } else { 14.0 }
+}
+
+/// One row. It is built again only when something in it changes, because an answer grows many times a second.
+priv fn entry_row(s: Model, mut v: ui.View<Msg>, e: Entry, above: f32, w: f32) {
+    let open = s.chat.is_open(e.id)
+    let look = (s.font_scale() * 64.0).to_u64() * 4096 + w.to_u64()
+    let rev = ((e.rev * 2 + if open { 1 } else { 0 }) * 64 + above.to_u64()) * 4194304 + look
+    v.col_rev("row-${e.id}", rev, ui.Box { pad: ui.Insets { left: 0.0, top: above, right: 0.0, bottom: 0.0 } }) { mut v =>
+        match e.kind {
+            .User => user_entry(s, mut v, e, w)
+            .Answer => answer_entry(s, mut v, e)
+            .Thinking => thinking_entry(s, mut v, e, open, w)
+            .Tool => tool_entry(s, mut v, e, open, w)
+            .Error => error_entry(s, mut v, e)
+            .Note => s.paragraph(mut v, "note", e.text, 12.0, 18.0, LABEL_3, true)
+        }
+    }
+}
+
+/// Text that wraps and starts on the side of its language.
+priv fn body_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32, line: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(color)), font: s.font(size, line, face)
+        text_align: .Some(if from_right(text) { ui.TextAlign.Right } else { ui.TextAlign.Left })
+    })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn user_entry(s: Model, mut v: ui.View<Msg>, e: Entry, w: f32) {
+    let refused = e.state is .Failed
+    let bubble = v.style(ui.Style {
+        bg: .Some(rgb(RAISED)), radius: R_BUBBLE, squircle: true, pad: ui.Insets.xy(14.0, 10.0)
+        border_w: 1.0, border: .Some(if refused { tint(DANGER, 0.6) } else { white(A_HAIRLINE) })
+    })
+    v.row("line", ui.Box { justify: .End }) { mut v =>
+        v.col("bubble", ui.Box { w: .Hug, max_w: std.f32.floor(w * BUBBLE), style: bubble }) { mut v =>
+            let text = v.style(ui.Style {
+                color: .Some(rgb(LABEL_1)), font: s.font(16.0, 24.0, ui.FACE_REGULAR)
+                text_align: .Some(if from_right(e.text) { ui.TextAlign.Right } else { ui.TextAlign.Left })
+            })
+            v.text("text", e.text, text)
+            v.describe_label("You: ${e.text}")
+        }
+    }
+    if refused {
+        let failure = Failure.from_code(std.text.parse_u64(e.name) ?? 0)
+        v.col("refused", ui.Box { align: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { color: .Some(rgb(LABEL_2)), font: s.font(12.0, 18.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
+            v.text_box("why", "Not sent. ${failure.message("")}", .Fill, .Hug, st)
+            v.describe_live_polite()
+            small_action(s, mut v, "again", "Send again", .Refresh, .SendAgain(e.id.clone()))
+        }
+        return
+    }
+    let note = match e.state {
+        .Waiting => "Sending…"
+        .Held => "Queued. It starts after the current work."
+        .Cut => "Shortened here"
+        _ => ""
+    }
+    if note == "" { return }
+    let st = v.style(ui.Style { color: .Some(rgb(LABEL_3)), font: s.font(12.0, 18.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
+    v.spacer("note-gap", .Fill, .Fixed(4.0))
+    v.text_box("note", note, .Fill, .Hug, st)
+}
+
+/// A quiet button with an icon, as wide as its label.
+priv fn small_action(s: Model, mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, move msg: Msg) {
+    let press = v.style(ui.Style { pressed_bg: .Some(white(A_PRESSED)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(TOUCH), gap: 8.0, align: .Center, style: press }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        icon(mut v, "icon", glyph, 15.0, rgb(LABEL_1))
+        let text = ink(mut v, LABEL_1, s.font(14.0, 20.0, ui.FACE_MEDIUM))
+        v.text("label", label, text)
+    }
+}
+
+priv fn answer_entry(s: Model, mut v: ui.View<Msg>, e: Entry) {
+    v.col("answer", ui.Box { gap: 10.0 }) { mut v =>
+        let parts = blocks(e.text)
+        for i in 0..parts.len() {
+            let b = parts[i]
+            match b.kind {
+                .Text => body_text(s, mut v, "p$i", b.text, 16.0, 25.0, ui.FACE_REGULAR, LABEL_1)
+                .Head => body_text(s, mut v, "h$i", b.text, 17.0, 25.0, ui.FACE_SEMIBOLD, LABEL_1)
+                .Item => {
+                    let left = 2.0 + 16.0 * b.depth.to_f32()
+                    v.row("i$i", ui.Box { gap: 10.0, align: .Start, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let mark = ink(mut v, LABEL_3, s.font(16.0, 25.0, ui.FACE_REGULAR))
+                        v.text("mark", b.mark, mark)
+                        v.decorative()
+                        body_text(s, mut v, "text", b.text, 16.0, 25.0, ui.FACE_REGULAR, LABEL_1)
+                    }
+                }
+                .Quote => side_text(s, mut v, "q$i", b.text, 15.0, 23.0)
+                .Code => code_box(s, mut v, "c$i", b.text)
+            }
+        }
+        if e.state is .Cut { body_text(s, mut v, "cut", "The rest of this answer is in the web view.", 12.0, 18.0, ui.FACE_REGULAR, LABEL_3) }
+    }
+}
+
+/// Quieter text beside a line.
+priv fn side_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32, line: f32) {
+    v.row(key, ui.Box { gap: 12.0 }) { mut v =>
+        let bar = v.style(ui.Style { bg: .Some(white(A_CHIP)), corners: .Capsule })
+        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: bar })
+        body_text(s, mut v, "text", text, size, line, ui.FACE_REGULAR, LABEL_3)
+    }
+}
+
+priv fn code_box(s: Model, mut v: ui.View<Msg>, key: str, text: str) {
+    let box = v.style(ui.Style {
+        bg: .Some(rgb(FIELD)), border_w: 1.0, border: .Some(white(A_HAIRLINE)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.col(key, ui.Box { style: box }) { mut v =>
+        let st = v.style(ui.Style { color: .Some(rgb(LABEL_2)), font: s.font(12.5, 19.0, ui.FACE_MONO) })
+        v.text_box("text", text, .Fill, .Hug, st)
+    }
+}
+
+/// Characters of `size` that fit in `w` points.
+priv fn Model.fits(s: Model, w: f32, size: f32) -> u64 { std.num.clamp<f32>(w / (size * 0.62 * s.font_scale()), 8.0, 160.0).to_u64() }
+
+priv fn thinking_entry(s: Model, mut v: ui.View<Msg>, e: Entry, open: bool, w: f32) {
+    let name = if e.state is .Live { "Thinking…" } else { "Thought" }
+    let press = v.style(ui.Style { pressed_bg: .Some(white(A_PRESSED)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(4.0, 4.0) })
+    v.row("head", ui.Box { min_h: TOUCH, gap: 10.0, align: .Center, style: press }) { mut v =>
+        v.on_click(.ToggleEntry(e.id.clone()))
+        v.describe_label("$name, ${if open { "expanded" } else { "collapsed" }}")
+        v.describe_click_label(if open { "Collapse" } else { "Expand" })
+        icon(mut v, "chevron", if open { .ChevronDown } else { .Forward }, 14.0, rgb(LABEL_3))
+        v.col("text", ui.Box { gap: 0.0 }) { mut v =>
+            body_text(s, mut v, "name", name, 13.0, 19.0, ui.FACE_MEDIUM, LABEL_3)
+            if !open { body_text(s, mut v, "preview", one_line(e.text, s.fits(w - 32.0, 13.0)), 13.0, 19.0, ui.FACE_REGULAR, LABEL_4) }
+        }
+    }
+    if open {
+        v.row("full", ui.Box { pad: ui.Insets { left: 10.0, top: 4.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            side_text(s, mut v, "side", e.text, 14.0, 21.0)
+        }
+    }
+}
+
+priv fn tool_entry(s: Model, mut v: ui.View<Msg>, e: Entry, open: bool, w: f32) {
+    let failed = e.state is .Failed
+    let state = match e.state { .Live => "running", .Failed => "failed", _ => "done" }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(SURFACE)), border_w: 1.0, border: .Some(white(A_HAIRLINE)), radius: R_CONTROL, squircle: true
+    })
+    let more = e.result != "" || std.text.char_count(e.text) > s.fits(w - 88.0, 12.0)
+    v.col("tool", ui.Box { style: st }) { mut v =>
+        let press = v.style(ui.Style {
+            pressed_bg: .Some(if more { white(A_PRESSED) } else { ui.Color.clear() }), radius: R_CONTROL, squircle: true
+            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0 }
+        })
+        v.row("head", ui.Box { min_h: TOUCH, gap: 12.0, align: .Center, style: press }) { mut v =>
+            if more {
+                v.on_click(.ToggleEntry(e.id.clone()))
+                v.describe_click_label(if open { "Collapse" } else { "Expand" })
+            }
+            v.describe_label("${e.name}, $state${if e.text == "" { "" } else { ", ${one_line(e.text, 120)}" }}")
+            icon(mut v, "icon", .Terminal, 16.0, rgb(LABEL_3))
+            v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                body_text(s, mut v, "name", clip(e.name, 48), 13.0, 19.0, ui.FACE_MEDIUM, LABEL_1)
+                if e.text != "" && !open {
+                    body_text(s, mut v, "about", one_line(e.text, s.fits(w - 88.0, 12.0)), 12.0, 17.0, ui.FACE_MONO, LABEL_3)
+                }
+            }
+            if e.state is .Live { state_mark(mut v, "state", .Running) }
+            else if failed { state_mark(mut v, "state", .Failed) }
+            else if more { icon(mut v, "chevron", if open { .ChevronDown } else { .Forward }, 14.0, rgb(LABEL_4)) }
+        }
+        if open {
+            v.col("detail", ui.Box { gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+                if e.text != "" { code_box(s, mut v, "input", e.text) }
+                if e.result != "" { code_box(s, mut v, "output", clip(e.result, RESULT_MOST)) }
+                if e.state is .Cut || std.text.char_count(e.result) > RESULT_MOST {
+                    body_text(s, mut v, "cut", "The rest is in the web view.", 12.0, 18.0, ui.FACE_REGULAR, LABEL_3)
+                }
+            }
+        }
+    }
+}
+
+priv fn error_entry(s: Model, mut v: ui.View<Msg>, e: Entry) {
+    let st = v.style(ui.Style { bg: .Some(tint(DANGER, 0.1)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(14.0, 11.0) })
+    v.row("error", ui.Box { gap: 12.0, align: .Start, style: st }) { mut v =>
+        v.row("mark", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, "icon", .Warning, 16.0, rgb(DANGER)) }
+        body_text(s, mut v, "text", if e.text == "" { "The run failed." } else { e.text.clone() }, 14.0, 20.0, ui.FACE_REGULAR, LABEL_1)
+    }
+}
+
+/// The agent works. The dots rise with the breath of the mark in the header, and stand still under
+/// reduced motion.
+priv fn working(s: Model, mut v: ui.View<Msg>) {
+    v.row("working", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 4.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("dots", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..3 {
+                let t = (s.fx.icon_phase * 3.0 - i.to_f32() * 0.22 + 1.0) % 1.0
+                let wave = 1.0 - std.f32.abs(2.0 * t - 1.0)
+                let dot = v.style(ui.Style { bg: .Some(rgb(LABEL_3)), corners: .Circle, opacity: 1.0 - 0.65 * wave * s.fx.icon_level, transition: .Snap })
+                v.rect("dot$i", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+            }
+        }
+        v.decorative()
+        body_text(s, mut v, "text", if s.chat.stopping { "Stopping…" } else { "Working…" }, 13.0, 19.0, ui.FACE_REGULAR, LABEL_3)
+    }
+}
+
+/// The agent asked for an approval or an answer, which the web view can give.
+priv fn asks_card(s: Model, mut v: ui.View<Msg>) {
+    v.col("asks-box", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = card(mut v, ui.Insets.all(16.0))
+        v.col("asks", ui.Box { gap: 6.0, style: st }) { mut v =>
+            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                state_mark(mut v, "state", .Input)
+                body_text(s, mut v, "title", "This session waits for you", 15.0, 21.0, ui.FACE_MEDIUM, LABEL_1)
+            }
+            s.paragraph(mut v, "text", "It needs an approval or an answer. You can give it in the web view.", 14.0, 21.0, LABEL_2, false)
+            v.spacer("gap", .Fill, .Fixed(6.0))
+            s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
+        }
+    }
+}
+
+priv fn chat_failed(s: Model, mut v: ui.View<Msg>, under: bool) {
+    let title = "The session can’t be shown"
+    let text = s.chat.failure.message("")
+    v.col("failed", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: if under { 20.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+        s.paragraph(mut v, "title", title, 15.0, 21.0, LABEL_1, true)
+        if text != "" { s.paragraph(mut v, "text", text, 14.0, 21.0, LABEL_2, true) }
+        s.button(mut v, "retry", "Try again", .Some(.Refresh), .Primary, .ReloadChat)
+        s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
+    }
+}
+
+/// What a session without messages says: that it is new, that it can’t be shown, or that there is no connection.
+priv fn no_rows(s: Model, mut v: ui.View<Msg>) {
+    let short = s.is_short(v.height())
+    v.col("empty", ui.Box { align: .Center, pad: ui.Insets.xy(8.0, if short { 12.0 } else { 72.0 }) }) { mut v =>
+        identity_mark(s, mut v, "mark", chat_theme(s), if short { 40.0 } else { 64.0 })
+        v.spacer("mark-gap", .Fill, .Fixed(18.0))
+        if s.chat.phase is .Failed {
+            chat_failed(s, mut v, false)
+            return
+        }
+        if s.chat.running {
+            working(s, mut v)
+            return
+        }
+        let live = s.chat.phase is .Live
+        status_title(s, mut v, if live { "What should we work on?" } else { "No messages yet" })
+        v.spacer("title-gap", .Fill, .Fixed(6.0))
+        let text = if live { "Write the first message below. The work keeps running on your computer when you leave this screen." }
+            else { "Messages appear here when the server can be reached." }
+        s.paragraph(mut v, "text", text, 14.0, 22.0, LABEL_3, true)
+    }
+}
+
+/// The places of a message, an answer and a tool while the first rows load.
+priv fn chat_skeleton(mut v: ui.View<Msg>, w: f32, sweep: Sweep) {
+    let lane = Lane { x: 0.0, span: w }
+    v.col("loading", ui.Box { gap: 24.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for part in 0..2 {
+            v.col_ix(part, ui.Box { gap: 20.0 }) { mut v =>
+                let prompt = std.f32.round(w * if part == 0 { 0.58 } else { 0.4 })
+                v.row("prompt", ui.Box { justify: .End }) { mut v =>
+                    skeleton_bar(mut v, "bubble", ui.Size { w: prompt, h: 44.0 }, R_BUBBLE, Lane { x: w - prompt, span: w }, sweep)
+                }
+                v.col("answer", ui.Box { gap: 11.0 }) { mut v =>
+                    let shares = [0.94f32, 0.86, 0.62]
+                    for i in 0..3 {
+                        v.row_ix(i, ui.Box { w: .Fill }) { mut v =>
+                            skeleton_bar(mut v, "line", ui.Size { w: std.f32.round(w * shares[i]), h: 13.0 }, R_CHIP, lane, sweep)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// Leads back to the end after the user scrolled away from it.
+priv fn latest_button(s: Model, mut v: ui.View<Msg>) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("latest-place", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center, style: layer, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        let touch = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.row("latest", ui.Box { w: .Hug, h: .Fixed(TOUCH), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: touch }) { mut v =>
+            v.on_click(.Latest)
+            v.describe_label("Go to the latest message")
+            let pill = v.style(ui.Style {
+                bg: .Some(rgb(RAISED)), pressed_bg: .Some(rgb(RAISED_PRESSED)), inherit_hover: true, border_w: 1.0, border: .Some(white(A_EDGE))
+                corners: .Capsule, pad: ui.Insets.xy(14.0, 7.0)
+            })
+            v.row("pill", ui.Box { w: .Hug, gap: 7.0, align: .Center, style: pill }) { mut v =>
+                icon(mut v, "icon", .ChevronDown, 13.0, rgb(LABEL_2))
+                let text = ink(mut v, LABEL_1, s.font(13.0, 18.0, ui.FACE_MEDIUM))
+                v.text("label", if s.chat.running { "Latest · working" } else { "Latest" }, text)
+            }
+        }
+    }
+}
+
+// The next message
+
+priv fn composer(s: Model, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 12.0 }
+    v.row("dock", ui.Box { max_w: CHAT_W, pad }) { mut v =>
+        let box = v.style(ui.Style {
+            bg: .Some(rgb(FIELD)), border_w: 1.0, border: .Some(white(A_FIELD)), radius: R_CARD + 6.0, squircle: true
+        })
+        v.row("box", ui.Box { align: .End, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 }, style: box }) { mut v =>
+            let field = ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(12.0, 4.0) }
+            s.composer.declare(mut v, "composer", "Message", field)
+            let typed = std.text.trim(s.composer.value) != ""
+            let live = s.chat.running && s.remote.sync is .Live
+            if live { round_button(mut v, "stop", if s.chat.stopping { "Stopping" } else { "Stop" }, .Stop, 13.0, !typed, !s.chat.stopping, .StopNow) }
+            if !live || typed { round_button(mut v, "send", if s.can_send() { "Send message" } else { "Send message, not available" }, .Send, 17.0, true, s.can_send(), .SendNow) }
+        }
+    }
+}
+
+/// The main action of the message field. One that does nothing now is dim.
+priv fn round_button(mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, size: f32, strong: bool, on: bool, move msg: Msg) {
+    let touch = v.style(ui.Style { corners: .Circle })
+    v.row(key, ui.Box { w: .Fixed(TOUCH), h: .Fixed(TOUCH), align: .Center, justify: .Center, style: touch }) { mut v =>
+        if on { v.on_click(move msg) }
+        v.describe_label(label)
+        let face = v.style(ui.Style {
+            bg: .Some(if on && strong { rgb(PRIMARY) } else { white(A_PRESSED) })
+            pressed_bg: .Some(if on && strong { rgb(PRIMARY_PRESSED) } else { white(A_CHIP) })
+            inherit_hover: true, corners: .Circle, transition: .Snap
+        })
+        v.row("face", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: face }) { mut v =>
+            icon(mut v, "icon", glyph, size, rgb(if !on { LABEL_4 } else if strong { ON_PRIMARY } else { LABEL_1 }))
+        }
+        v.decorative()
+    }
+}
+
+// What is done with the session
+
+fn chat_sheet(s: Model, mut v: ui.View<Msg>) {
+    sheet(s, mut v, "chat-sheet") { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+            sheet_title(s, mut v, clip(session_title(s), (60.0 / s.font_scale()).to_u64()))
+        }
+        sheet_scroll(s, mut v) { mut v =>
+            sheet_row(s, mut v, "web", .Globe, "Open web view", LABEL_1, .OpenWeb)
+            if s.chat.last_answer() != "" { sheet_row(s, mut v, "copy", .Copy, s.fit_label("Copy the last answer", "Copy answer"), LABEL_1, .CopyAnswer) }
+            sheet_row(s, mut v, "reload", .Refresh, s.fit_label("Reload messages", "Reload"), LABEL_1, .ReloadChat)
+            let name = identity_name(chat_theme(s))
+            sheet_row(s, mut v, "theme", .Image, s.fit_label("Change theme ($name)", "Change theme"), LABEL_1, .CycleTheme)
+        }
+    }
+}

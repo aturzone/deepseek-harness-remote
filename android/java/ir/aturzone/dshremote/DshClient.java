@@ -32,6 +32,8 @@ final class DshClient {
         default void onSocketClosed(String reason) {}
         default void onSessions(List<?> items) {}
         default void onStreamItem(String endpoint, Object value) {}
+        /** The same item with the id that openStream returned, for an endpoint that can be open more than once. */
+        default void onStreamItem(String streamId, String endpoint, Object value) { onStreamItem(endpoint, value); }
         /**
          * The server ended one stream with an error. If a baseline stream had delivered items, onSocketClosed
          * follows, because its state can no longer be trusted. A baseline stream that fails before its first item
@@ -39,6 +41,11 @@ final class DshClient {
          */
         default void onStreamError(String endpoint, String code, String message) {}
         default void onStreamEnd(String endpoint) {}
+        /** One stream ended. {@code code} is null when the server ended it without an error. */
+        default void onStreamClosed(String streamId, String endpoint, String code, String message) {
+            if (code == null) onStreamEnd(endpoint);
+            else onStreamError(endpoint, code, message);
+        }
         default void onError(String code) {}
     }
 
@@ -210,16 +217,16 @@ final class DshClient {
             if (item) stream.delivered = true;
         }
         if (item) {
-            listener.onStreamItem(stream.endpoint, frame.get("value"));
+            listener.onStreamItem(streamId, stream.endpoint, frame.get("value"));
             return;
         }
         if (error) {
             Map<?, ?> details = Json.map(frame.get("error"));
             String code = details == null ? null : Json.string(details.get("code"));
             String text = details == null ? null : Json.string(details.get("message"));
-            listener.onStreamError(stream.endpoint, code == null ? "stream/error" : code, text == null ? "" : text);
+            listener.onStreamClosed(streamId, stream.endpoint, code == null ? "stream/error" : code, text == null ? "" : text);
         } else {
-            listener.onStreamEnd(stream.endpoint);
+            listener.onStreamClosed(streamId, stream.endpoint, null, "");
         }
         if (stream.baseline && hadItems) lost(number, "stream-lost");
     }

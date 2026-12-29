@@ -1,0 +1,183 @@
+/// Answers are written in Markdown. The transcript shows their blocks: paragraphs, headings, lists,
+/// quotes, code and tables. Marks inside of a line are taken out where they carry nothing in plain text.
+namespace remote
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Text
+    Head
+    Item
+    Quote
+    /// Code and tables, in letters of one width.
+    Code
+}
+
+@derive(Eq)
+pub struct Block {
+    pub kind: BlockKind
+    pub text: str
+    /// The bullet or the number of an item.
+    pub mark: str = ""
+    /// Steps that an item is moved in.
+    pub depth: u64 = 0
+}
+
+priv const FENCE: str = "```"
+
+pub fn blocks(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let code = false
+    // Whether the next line goes on with the last block.
+    let joined = false
+    for line in std.text.split(text, "\n") {
+        let bare = std.text.trim(line)
+        if std.text.starts_with(bare, FENCE) {
+            code = !code
+            joined = false
+            continue
+        }
+        if code {
+            add_line(mut out, .Code, line, joined)
+            joined = true
+            continue
+        }
+        if bare == "" || bare == "---" || bare == "***" {
+            joined = false
+            continue
+        }
+        if std.text.starts_with(bare, "|") {
+            if is_rule(bare) { continue }
+            add_line(mut out, .Code, bare, joined && out[out.len() - 1].kind is .Code)
+            joined = true
+            continue
+        }
+        let level = heading(bare)
+        if level > 0 {
+            out.push(Block { kind: .Head, text: plain(bare[level + 1..bare.len()]) })
+            joined = false
+            continue
+        }
+        if std.text.starts_with(bare, "> ") {
+            add_line(mut out, .Quote, plain(bare[2..bare.len()]), joined && out[out.len() - 1].kind is .Quote)
+            joined = true
+            continue
+        }
+        let mark = item_mark(bare)
+        if mark > 0 {
+            let head = bare[0..mark]
+            out.push(Block {
+                kind: .Item, text: plain(bare[mark + 1..bare.len()])
+                mark: if mark == 1 { "•" } else { head.clone() }
+                depth: std.num.min<u64>(indent(line) / 2, 3)
+            })
+            joined = true
+            continue
+        }
+        add_line(mut out, .Text, plain(bare), joined && !(out[out.len() - 1].kind is .Code))
+        joined = true
+    }
+    out
+}
+
+priv fn add_line(mut out: Vec<Block>, kind: BlockKind, line: str, joined: bool) {
+    if joined && !out.is_empty() {
+        out[out.len() - 1].text.push("\n")
+        out[out.len() - 1].text.push(line)
+    } else { out.push(Block { kind, text: line.clone() }) }
+}
+
+/// Number of the `#` in front of a heading; 0 for another line.
+priv fn heading(line: str) -> u64 {
+    for level in 1..7 { if std.text.starts_with(line, "${std.text.repeat("#", level)} ") { return level } }
+    0
+}
+
+/// Length of the mark in front of a list item: `-`, `*`, `+` or a number with a dot. 0 for another line.
+priv fn item_mark(line: str) -> u64 {
+    if std.text.starts_with(line, "- ") || std.text.starts_with(line, "* ") || std.text.starts_with(line, "+ ") { return 1 }
+    let digits: u64 = 0
+    for b in std.bytes.of_str(line) {
+        if b < 0x30u8 || b > 0x39u8 || digits > 3 { break }
+        digits += 1
+    }
+    if digits > 0 && std.text.starts_with(line[digits..line.len()], ". ") { digits + 1 } else { 0 }
+}
+
+priv fn indent(line: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(line) {
+        if b == 0x20u8 { n += 1 } else if b == 0x09u8 { n += 4 } else { break }
+    }
+    n
+}
+
+/// The line between the head and the body of a table.
+priv fn is_rule(line: str) -> bool {
+    for b in std.bytes.of_str(line) { if b != 0x7Cu8 && b != 0x2Du8 && b != 0x3Au8 && b != 0x20u8 { return false } }
+    true
+}
+
+/// A line without the marks of bold text.
+priv fn plain(line: str) -> str {
+    let parts = std.text.split(line, "**")
+    // An odd mark is no pair, as in a glob pattern.
+    if parts.len() % 2 == 0 { return "$line" }
+    let out = ""
+    for p in parts { out.push(p) }
+    out
+}
+
+/// Whether text starts from the right: the first letter is Arabic, Persian or Hebrew.
+pub fn from_right(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8) { return false }
+        // The first byte of the letters U+0590 to U+07BF in UTF-8; Latin and Greek letters are below it.
+        if b >= 0xD6u8 && b <= 0xDEu8 { return true }
+        if b >= 0xC3u8 && b <= 0xD5u8 { return false }
+        if b == 0xE4u8 || b == 0xE5u8 || b == 0xE6u8 { return false }
+    }
+    false
+}
+
+/// The first words of a text on one line, at most `limit` characters.
+pub fn one_line(text: str, limit: u64) -> str {
+    let out = ""
+    for line in std.text.split(text, "\n") {
+        let bare = std.text.trim(line)
+        if bare == "" { continue }
+        if out != "" { out.push(" ") }
+        out.push(bare)
+        if std.text.char_count(out) > limit { break }
+    }
+    clip(out, limit)
+}
+
+test "an answer is split into its blocks" {
+    let text = "Done. **Two** things:\nstill here\n\n## Next steps\n- run `make`\n  - then *wait*\n12. last\n\n> a quote\n> goes on\n```sh\nls -la\n\n# no heading\n```\n| a | b |\n|---|:-:|\n| 1 | 2 |\nend"
+    let b = blocks(text)
+    assert b.len() == 9
+    assert b[0] == Block { kind: .Text, text: "Done. Two things:\nstill here" }
+    assert b[1] == Block { kind: .Head, text: "Next steps" }
+    assert b[2] == Block { kind: .Item, text: "run `make`", mark: "•" }
+    assert b[3] == Block { kind: .Item, text: "then *wait*", mark: "•", depth: 1 }
+    assert b[4] == Block { kind: .Item, text: "last", mark: "12." }
+    assert b[5] == Block { kind: .Quote, text: "a quote\ngoes on" }
+    assert b[6] == Block { kind: .Code, text: "ls -la\n\n# no heading" }
+    assert b[7] == Block { kind: .Code, text: "| a | b |\n| 1 | 2 |" }
+    assert b[8] == Block { kind: .Text, text: "end" }
+}
+
+test "text that is still being written is no problem" {
+    for text in ["", "\n", "```", "```rust\nfn", "|", "#", "# ", "-", "- ", "1.", "**bo", "> ", "\\"] { let _ = blocks(text) }
+    assert blocks("a ** b")[0].text == "a ** b"
+    assert blocks("```rust\nfn main")[0] == Block { kind: .Code, text: "fn main" }
+}
+
+test "the first letter tells the side" {
+    assert from_right("سلام world") && from_right("1. خانه") && !from_right("Hello سلام") && !from_right("é سلام") && !from_right("123")
+}
+
+test "a preview is one line" {
+    assert one_line("  First\n\n second ", 40) == "First second"
+    assert one_line("a long line of text", 8) == "a long…"
+}

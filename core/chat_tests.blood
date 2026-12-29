@@ -1,0 +1,399 @@
+/// The session screen, driven by the pages that Android posts and drawn at the sizes of real windows.
+namespace remote
+
+/// A page of session s1 of server 1. `rows` are its lines.
+priv fn page_of(state: str, keep: u64, rows: str) -> str { "C1\t1\ts1\t$state\t$keep\n$rows" }
+
+priv const LIVE: str = "live\t99\t"
+priv const RUNNING: str = "live\t99\tr"
+
+priv const FIRST: str = "R\t1\tu\t\t\tHi\t\nR\ts0\ta\tl\t\tHe\t\n"
+
+/// Every kind of row in every state, with text that is hard to lay out.
+priv const FULL: str = "R\t1\tu\t\t\tFix the build, please. It fails on /a/very/long/path/without/any/space/in/it/that/does/not/fit/in/a/line.txt\t\nR\t2\tt\t\t\tI look at the log first.\\nThen at the file.\t\nR\t3\tc\tx\tbash\tpnpm run build --filter @scope/a-long-package-name\terror: 1 test failed\\n  at line 3\t\nR\t4\tc\tl\tread_a_file_with_a_long_tool_name_in_it\tsrc/main.ts\t\t\nR\t5\tc\tc\tgrep\t\tone\\ntwo\t\nR\t6\ta\tc\t\t## Result\\nThe **build** passes.\\n\\n- one\\n  - two\\n\\n> quote\\n\\n```sh\\nmake all\\n```\\n| a | b |\\n|---|---|\\n| 1 | 2 |\t\nR\t7\tu\t\t\tسلام، ممنون\t\nR\t8\ta\t\t\tخواهش می‌کنم\t\nR\t9\tn\t\t\tEarlier messages were summarized\t\nR\t10\tn\t\t\tStopped\t\nR\t11\te\t\t\tThe model did not answer in time.\t\nR\tr1\tu\tp\t\tNext\t\nR\tr2\tu\tq\t\tAfter it\t\nR\tr3\tu\tx\t20\tRefused text\t\n"
+
+priv fn page_id() -> ui.Id { ui.key("app").child("session") }
+priv fn rows_id() -> ui.Id { chat_scroll().child("center").child("column") }
+priv fn box_id() -> ui.Id { page_id().child("dock").child("box") }
+
+/// Session s1 of the online server 1, before its first page.
+priv fn opened(mut w: ui.Scene<Msg>, mut m: Model) {
+    online(mut w, mut m)
+    assert send(mut w, mut m, .OpenSession("s1")) == [Request.OpenChat { id: 1, session: "s1" }]
+}
+
+/// One frame as the host draws it.
+priv fn draw(mut w: ui.Scene<Msg>, mut m: Model, now_ns: u64) {
+    m.before_frame(mut w)
+    frame(mut w, mut m, now_ns)
+    m.after_frame(mut w)
+}
+
+priv fn type_text(mut m: Model, text: str) {
+    let end = text.len()
+    m.composer.set(text.clone(), end, end)
+}
+
+/// The session screen with these rows, without the way that leads to it.
+priv fn shown(state: str, rows: str) -> Model {
+    let m = listed_model(LISTED)
+    m.screen = .Session
+    m.remote.session = m.remote.page.session("s2")
+    m.chat = Chat { on: true, id: "s1" }
+    if ChatPage.parse(page_of(state, 0, rows)) is .Some(page) { assert m.chat.apply(page) } else { assert false }
+    m
+}
+
+test "a page is read, and a damaged one is not" {
+    let .Some(p) = ChatPage.parse("C1\t3\ta\\tb\tfailed\t20\trsm\t2\nR\t1\tu\tx\t7\ta\\\\nb\\nc\\td\\\\\tres\nA\ts0\t\\n\n") else {
+        assert false
+        return
+    }
+    assert p.server == 3 && p.session == "a\tb" && p.phase == .Failed && p.failure == .Rejected && p.keep == 2
+    assert p.running && p.stopping && p.more && p.lines.len() == 2
+    assert p.lines[0] is .Put(_)
+    if p.lines[0] is .Put(row) {
+        assert row.id == "1" && row.kind == .User && row.state == .Failed && row.name == "7"
+        assert row.text == "a\\nb\nc\td\\" && row.result == "res"
+    }
+    if p.lines[1] is .Add { id, text } { assert id == "s0" && text == "\n" } else { assert false }
+    for text in ["", "C2\t1\ts1\tlive\t99\t\t0\n", "C1\t1\ts1\tlive\t99\t\n", "C1\t0\ts1\tlive\t99\t\t0\n", "C1\t1\t\tlive\t99\t\t0\n",
+        "C1\t1\ts1\tlive\t99\t\t0\nR\t1\tu\n", "C1\t1\ts1\tlive\t99\t\t0\nR\t1\tz\t\t\tHi\t\n", "C1\t1\ts1\tlive\t99\t\t0\nX\n"] {
+        assert ChatPage.parse(text) is .None
+    }
+}
+
+test "an answer grows in its row, and only that row is built again" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    assert m.chat_waits() && !m.chat_ready()
+    assert post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST)).is_empty()
+    assert m.chat.rows.len() == 2 && m.chat.running && !m.chat_waits() && m.chat_ready()
+    let user = m.chat.rows[0].rev
+    let answer = m.chat.rows[1].rev
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 1, "A\ts0\tllo\n"))
+    assert m.chat.rows[1].text == "Hello" && m.chat.rows[1].state == .Live
+    assert m.chat.rows[0].rev == user && m.chat.rows[1].rev > answer
+    // The stored message takes the place of the streamed one, and rows at the end go away.
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, "R\t1\tu\t\t\tHi\t\nR\t5\ta\t\t\tHello.\t\nR\t6\tn\t\t\tStopped\t\n"))
+    assert m.chat.rows.len() == 3 && m.chat.rows[0].rev == user && m.chat.rows[1].id == "5" && m.chat.last_answer() == "Hello."
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 2, ""))
+    assert m.chat.rows.len() == 2 && !m.chat.running
+}
+
+test "a page for other rows asks for the whole transcript once" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST))
+    let ask = [Request.OpenChat { id: 1, session: "s1" }]
+    assert post(mut w, mut m, ON_CHAT, page_of(RUNNING, 1, "A\tother\tx\n")) == ask
+    assert post(mut w, mut m, ON_CHAT, page_of(RUNNING, 5, "")).is_empty()
+    assert m.chat.rows[1].text == "He" && m.chat.asked
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST))
+    assert !m.chat.asked && post(mut w, mut m, ON_CHAT, page_of(RUNNING, 9, "")) == ask
+    // Pages of another session or server are late.
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST))
+    let _ = post(mut w, mut m, ON_CHAT, "C1\t1\ts2\tlive\t99\t\t0\n")
+    let _ = post(mut w, mut m, ON_CHAT, "C1\t2\ts1\tlive\t99\t\t0\n")
+    assert m.chat.rows.len() == 2
+}
+
+test "a message is sent once, and only when the server can take it" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    type_text(mut m, "  Do it\n")
+    assert !m.can_send() && send(mut w, mut m, .SendNow).is_empty() && m.composer.value == "  Do it\n"
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, FIRST))
+    assert m.can_send()
+    let _ = post(mut w, mut m, ON_SYNC, "1\noffline\n4\n14:32")
+    assert !m.can_send() && send(mut w, mut m, .SendNow).is_empty()
+    let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:33")
+    assert send(mut w, mut m, .SendNow) == [Request.Prompt { id: 1, session: "s1", text: "Do it" }]
+    assert m.composer.value == "" && !m.can_send() && send(mut w, mut m, .SendNow).is_empty()
+    type_text(mut m, " \n ")
+    assert !m.can_send()
+    // Another message while the agent works is queued by the server.
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 2, ""))
+    type_text(mut m, "And this")
+    assert m.can_send()
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 2, "R\tr1\tu\tx\t20\tDo it\t\n"))
+    assert send(mut w, mut m, .SendAgain("r1")) == [Request.PromptAgain { id: 1, session: "s1", request: "r1" }]
+}
+
+test "the work is stopped once" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, FIRST))
+    assert send(mut w, mut m, .StopNow).is_empty()
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 2, ""))
+    assert send(mut w, mut m, .StopNow) == [Request.StopRun { id: 1, session: "s1" }]
+    assert m.chat.stopping && send(mut w, mut m, .StopNow).is_empty()
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 2, ""))
+    assert !m.chat.stopping
+}
+
+test "leaving a session ends its stream and keeps the unsent text" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, FIRST))
+    type_text(mut m, "Half a")
+    assert m.can_go_back()
+    assert send(mut w, mut m, .Back) == [Request.CloseChat { id: 1, session: "s1" }]
+    assert m.screen == .Remote && !m.chat.on && m.composer.value == ""
+    // A page that was on its way changes nothing.
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, ""))
+    assert m.chat.rows.len() == 2
+    // The rows of before are there at once, and the first page replaces them.
+    assert send(mut w, mut m, .OpenSession("s1")) == [Request.OpenChat { id: 1, session: "s1" }]
+    assert m.composer.value == "Half a" && m.chat.rows.len() == 2 && m.chat.phase == .Wait && !m.chat_waits() && !m.can_send()
+    let _ = send(mut w, mut m, .Back)
+    let _ = send(mut w, mut m, .OpenSession("s4"))
+    assert m.composer.value == "" && m.chat.rows.is_empty() && m.chat_waits()
+}
+
+test "another server forgets the session" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, FIRST))
+    type_text(mut m, "Half a")
+    let _ = send(mut w, mut m, .Back)
+    let _ = send(mut w, mut m, .Native(2))
+    assert m.chat.rows.is_empty() && m.chat.id == "" && m.drafts.is_empty() && m.composer.value == ""
+}
+
+test "a lost connection keeps the transcript" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST))
+    let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
+    let _ = post(mut w, mut m, ON_SYNC, "1\nunauthorized\n11\n14:32")
+    let _ = post(mut w, mut m, ON_CHAT, page_of("wait\t99\tr", 2, ""))
+    assert m.screen == .Session && m.chat.rows.len() == 2
+    draw(mut w, mut m, 32_000_000)
+    assert w.rect_of(page_id().child("notice").child("panel").child("action")) is .Some(_)
+    assert w.rect_of(rows_id().child("row-1")) is .Some(_)
+    // Signing in again leads back to the session.
+    let _ = send(mut w, mut m, .ShowSignIn)
+    assert m.screen == .SignIn && m.chat.on
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    assert m.screen == .Session && m.chat.rows.len() == 2
+}
+
+test "the saved state holds no message" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, "R\t1\tu\t\t\tprivate words\t\n"))
+    type_text(mut m, "secret draft")
+    let saved = m.snapshot()
+    assert !std.text.contains(saved, "private") && !std.text.contains(saved, "draft")
+    let _ = send(mut w, mut m, .Back)
+    assert !std.text.contains(m.snapshot(), "draft")
+}
+
+priv fn at_end(w: ui.Scene<Msg>) -> bool {
+    let .Some(range) = w.scroll_range_of(chat_scroll()) else { return false }
+    range.most > 100.0 && range.most - w.scroll_of(chat_scroll()) <= 1.0
+}
+
+test "the transcript stays at its end until the user moves up" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let rows = ""
+    for i in 0..30 { rows.push("R\t$i\ta\t\t\tParagraph $i of an answer that is long enough for two lines on a phone.\t\n") }
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, rows))
+    let now: u64 = 1_000_000_000
+    for _ in 0..4 {
+        now += 16_000_000
+        draw(mut w, mut m, now)
+    }
+    assert m.chat.follow && at_end(w)
+    // Streamed text keeps it there.
+    for _ in 0..5 {
+        let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 29, "A\t29\t and some more words that make another line of text\n"))
+        for _ in 0..3 {
+            now += 16_000_000
+            draw(mut w, mut m, now)
+        }
+        assert m.chat.follow && at_end(w)
+    }
+    // The user reads something above: new text does not move it.
+    let _ = w.eph.scroll_by(chat_scroll(), 0.0, -400.0, w.now_ns)
+    now += 16_000_000
+    draw(mut w, mut m, now)
+    assert !m.chat.follow
+    let y = w.scroll_of(chat_scroll())
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 29, "A\t29\t and some more words that make another line of text\n"))
+    for _ in 0..3 {
+        now += 16_000_000
+        draw(mut w, mut m, now)
+    }
+    assert std.f32.abs(w.scroll_of(chat_scroll()) - y) <= 1.0 && !m.chat.follow
+    let pill = w.rect_of(page_id().child("area").child("latest-place").child("latest")) ?? ui.Rect.zero()
+    assert pill.h >= 48.0
+    tap(mut w, mut m, pill)
+    for _ in 0..3 {
+        now += 16_000_000
+        draw(mut w, mut m, now)
+    }
+    assert m.chat.follow && at_end(w)
+}
+
+test "steps unfold where they are tapped" {
+    let m = shown(LIVE, FULL)
+    let w = draw_at(mut m, 400.0, 4000.0)
+    let tool = rows_id().child("row-3").child("tool")
+    assert w.rect_of(tool.child("detail")) is .None
+    tap(mut w, mut m, w.rect_of(tool.child("head")) ?? ui.Rect.zero())
+    frame(mut w, mut m, 32_000_000)
+    assert m.chat.is_open("3") && w.rect_of(tool.child("detail").child("output")) is .Some(_)
+    let thought = rows_id().child("row-2")
+    tap(mut w, mut m, w.rect_of(thought.child("head")) ?? ui.Rect.zero())
+    frame(mut w, mut m, 48_000_000)
+    let full = w.rect_of(thought.child("full")) ?? ui.Rect.zero()
+    assert full.h >= 40.0
+    tap(mut w, mut m, w.rect_of(thought.child("head")) ?? ui.Rect.zero())
+    frame(mut w, mut m, 64_000_000)
+    assert !m.chat.is_open("2") && w.rect_of(thought.child("full")) is .None
+}
+
+test "rows are in order, and a message hugs its text on the right" {
+    let m = shown(LIVE, FULL)
+    let w = draw_at(mut m, 400.0, 4000.0)
+    let y: f32 = 0.0
+    for id in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "r1", "r2", "r3"] {
+        let r = w.rect_of(rows_id().child("row-$id")) ?? ui.Rect.zero()
+        assert r.h > 0.0 && r.y >= y && r.x >= 0.0 && r.x + r.w <= 400.0
+        y = r.y + r.h
+    }
+    let long = w.rect_of(rows_id().child("row-1").child("line").child("bubble")) ?? ui.Rect.zero()
+    let brief = w.rect_of(rows_id().child("row-r1").child("line").child("bubble")) ?? ui.Rect.zero()
+    assert long.w <= (400.0 - 2.0 * MARGIN) * 0.86 && long.h > 60.0 && brief.w < 90.0
+    assert std.f32.abs(long.x + long.w - 400.0 + MARGIN) <= 1.0 && std.f32.abs(brief.x + brief.w - 400.0 + MARGIN) <= 1.0
+}
+
+test "the header, the field and its buttons stay in every window" {
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] {
+            for state in [LIVE, RUNNING] {
+                let m = shown(state, FULL)
+                m.window_h = size.1
+                m.set_text_scale(font_table(scale))
+                type_text(mut m, "Text")
+                m.fit_composer()
+                let w = draw_at(mut m, size.0, size.1)
+                for name in ["back", "more"] { assert inside(w, page_id().child("bar").child(name), size, 48.0) }
+                assert inside(w, box_id().child("send"), size, 48.0)
+                assert inside(w, composer_field(), size, 40.0)
+                assert (w.rect_of(box_id().child("stop")) is .Some(_)) == (state == RUNNING)
+                let area = w.rect_of(chat_scroll()) ?? ui.Rect.zero()
+                assert area.h >= 120.0
+            }
+        }
+    }
+}
+
+priv fn button(w: ui.Scene<Msg>, name: str) -> ui.Rect { w.rect_of(box_id().child(name)) ?? ui.Rect.zero() }
+
+test "Send and Stop follow the state" {
+    let m = shown(LIVE, FIRST)
+    let w = draw_at(mut m, 400.0, 860.0)
+    // Without text it does nothing.
+    tap(mut w, mut m, button(w, "send"))
+    assert m.requests.is_empty()
+    type_text(mut m, "Go")
+    w.invalidate()
+    frame(mut w, mut m, 32_000_000)
+    tap(mut w, mut m, button(w, "send"))
+    assert m.requests == [Request.Prompt { id: 1, session: "s1", text: "Go" }]
+    m.requests.clear()
+    m.chat.running = true
+    w.invalidate()
+    frame(mut w, mut m, 48_000_000)
+    assert button(w, "send").w == 0.0
+    tap(mut w, mut m, button(w, "stop"))
+    assert m.requests == [Request.StopRun { id: 1, session: "s1" }]
+}
+
+test "the header has the mark of the server" {
+    for theme in [0u8, 1u8, 2u8] {
+        let m = shown(LIVE, FIRST)
+        m.book.servers[0].theme = theme
+        let w = draw_at(mut m, 400.0, 860.0)
+        let r = w.rect_of(page_id().child("bar").child("tile-rest")) ?? ui.Rect.zero()
+        assert r.w == 32.0 && r.h == 32.0
+    }
+}
+
+test "a session without rows says why" {
+    for size in SIZES {
+        let fresh = shown(LIVE, "")
+        let w = draw_at(mut fresh, size.0, size.1)
+        assert w.rect_of(rows_id().child("empty")) is .Some(_) && w.rect_of(rows_id().child("loading")) is .None
+        let loading = shown("wait\t99\t", "")
+        let v = draw_at(mut loading, size.0, size.1)
+        assert v.rect_of(rows_id().child("loading")) is .Some(_) && v.rect_of(rows_id().child("empty")) is .None
+        let failed = shown("failed\t20\t", "")
+        let u = draw_at(mut failed, size.0, size.1)
+        assert u.rect_of(rows_id().child("empty").child("failed").child("web")) is .Some(_)
+    }
+}
+
+test "a quiet session asks for no frames" {
+    let m = shown(LIVE, FULL)
+    for i in 0..200 { let _ = m.advance(1_000_000_000 + i * 16_000_000) }
+    assert !m.fx.moving()
+    let busy = shown(RUNNING, FULL)
+    for i in 0..200 { let _ = busy.advance(1_000_000_000 + i * 16_000_000) }
+    assert busy.fx.moving()
+    let still = shown(RUNNING, FULL)
+    still.fx.reduce = true
+    for i in 0..200 { let _ = still.advance(1_000_000_000 + i * 16_000_000) }
+    assert !still.fx.moving()
+}
+
+priv fn check_chat(size: (f32, f32), scale: f32) -> str {
+    let out = ""
+    for state in [LIVE, RUNNING, "live\t99\trsm", "wait\t99\t", "failed\t20\t"] {
+        for rows in [FULL, FIRST, ""] {
+            let m = shown(state, rows)
+            m.window_h = size.1
+            if rows == FULL { m.chat.open = ["2", "3", "5"] }
+            out.push(findings("session $state", mut m, size, scale))
+        }
+    }
+    for sync in [Sync.Offline, .Unauthorized, .Error, .Connecting] {
+        let m = shown(LIVE, FULL)
+        m.window_h = size.1
+        m.remote.sync = sync
+        m.remote.sync_failure = .HostLookup
+        m.remote.quiet = false
+        type_text(mut m, "Text")
+        out.push(findings("session notice", mut m, size, scale))
+    }
+    let asks = shown(RUNNING, FIRST)
+    asks.remote.session = asks.remote.page.session("s1")
+    asks.chat.follow = false
+    type_text(mut asks, "Text")
+    out.push(findings("session asks", mut asks, size, scale))
+    let sheet = shown(LIVE, FULL)
+    sheet.sheet = .Chat
+    out.push(findings("session sheet", mut sheet, size, scale))
+    out
+}
+
+test "the session has no cut text, lost target or weak color" {
+    let out = ""
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] { out.push(check_chat(size, scale)) }
+    }
+    assert out == ""
+}

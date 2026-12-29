@@ -50,6 +50,15 @@ interface HarnessAdapter {
         void onDropped(int failure);
     }
 
+    /** Events of one {@link #openChat}. */
+    interface ChatEvents {
+        /** The whole transcript as it is now. The first one answers {@link #openChat}. */
+        void onChat(ChatDecode.View view);
+
+        /** Updates of this chat stopped, while the connection goes on. This is the last event. */
+        void onChatLost(int failure);
+    }
+
     /** Find out what sign-in needs. A login link is single-use: it is redeemed here at most once. */
     SignIn open(String link) throws HarnessFailure.HarnessException;
 
@@ -67,6 +76,23 @@ interface HarnessAdapter {
 
     /** Stop live updates. No event arrives after this returns. */
     void unfollow();
+
+    /**
+     * Follow one session on the connection of {@link #follow}, in place of the session that was open before. No event
+     * of the earlier one arrives after this returns.
+     */
+    void openChat(String sessionId, ChatEvents events) throws HarnessFailure.HarnessException;
+
+    /** Stop following the open session. Its work goes on. */
+    void closeChat();
+
+    /**
+     * Send a message. The server accepts each {@code requestId} once, so a call whose answer was lost can be repeated.
+     */
+    void prompt(String sessionId, String text, String requestId) throws HarnessFailure.HarnessException;
+
+    /** Stop the turn that runs in a session. */
+    void cancel(String sessionId) throws HarnessFailure.HarnessException;
 
     /** The address that answers, which can be https for a saved http address. */
     String address();

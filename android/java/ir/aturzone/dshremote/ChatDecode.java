@@ -1,6 +1,7 @@
 package ir.aturzone.dshremote;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -8,8 +9,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Turns DSH {@code session/follow} frames into a small harness-neutral transcript. Pure Java,
- * bounded, and tolerant of unknown event kinds. It never logs message text.
+ * Turns DSH {@code session/follow} frames into a small harness-neutral transcript. Pure Java, bounded, and tolerant
+ * of unknown event kinds. It never logs message text. A {@link State} belongs to one thread or one lock; the
+ * {@link View} of it can go anywhere.
  */
 final class ChatDecode {
     static final int USER = 1;
@@ -17,290 +19,488 @@ final class ChatDecode {
     static final int THINKING = 3;
     static final int TOOL = 4;
     static final int ERROR = 5;
+    /** A remark about the turn, such as "Stopped". */
+    static final int NOTE = 6;
 
     static final int MAX_ENTRIES = 300;
     static final int MAX_TEXT = 64 * 1024;
     static final int TOOL_PREVIEW = 400;
 
+    /** The argument of a tool that says most about the call, in this order. */
+    private static final String[] TOOL_KEYS = {"command", "cmd", "file_path", "filePath", "path", "pattern", "query",
+            "url", "description", "prompt", "name"};
+
+    /** One row. It never changes: an update puts another entry with the same id in its place. */
     static final class Entry {
+        /** Stays the same from the first streamed word to the saved message. Never empty. */
+        final String id;
         final int kind;
         final long seq;
-        String text;
-        String name = "";
-        boolean streaming;
+        final String text;
+        /** The name of a tool, otherwise empty. */
+        final String name;
+        /** The result of a tool, otherwise empty. */
+        final String result;
+        /** More of this row is on its way: an answer that is written, or a tool that runs. */
+        final boolean streaming;
+        final boolean failed;
+        /** The id that the client gave to this prompt, or empty. */
+        final String request;
 
-        Entry(int kind, long seq, String text) {
+        private Entry(String id, int kind, long seq, String text, String name, String result, boolean streaming,
+                boolean failed, String request) {
+            this.id = id;
             this.kind = kind;
             this.seq = seq;
             this.text = bound(text);
+            this.name = name;
+            this.result = result;
+            this.streaming = streaming;
+            this.failed = failed;
+            this.request = request;
+        }
+
+        static Entry of(String id, int kind, long seq, String text) {
+            return new Entry(id, kind, seq, text, "", "", false, false, "");
+        }
+
+        private Entry with(String next, boolean live) {
+            return new Entry(id, kind, seq, next, name, result, live, failed, request);
+        }
+
+        private Entry answered(String output, boolean bad) {
+            return new Entry(id, kind, seq, text, name, output, false, bad, request);
+        }
+    }
+
+    /** A transcript at one moment. */
+    static final class View {
+        static final View EMPTY = new View(Collections.emptyList(), false, false, Collections.emptySet());
+
+        final List<Entry> entries;
+        final boolean running;
+        /** The session has older messages that this window leaves out. */
+        final boolean more;
+        /** Prompts that the server holds and has not shown to the model yet. */
+        final Set<String> queued;
+
+        View(List<Entry> entries, boolean running, boolean more, Set<String> queued) {
+            this.entries = entries;
+            this.running = running;
+            this.more = more;
+            this.queued = queued;
         }
     }
 
     static final class State {
-        final List<Entry> entries = new ArrayList<>();
-        final Set<Long> seenSeqs = new HashSet<>();
-        final Map<String, Entry> streaming = new HashMap<>();
-        final Map<String, Entry> tools = new HashMap<>();
+        private final List<Entry> entries = new ArrayList<>();
+        private final Set<Long> seenSeqs = new HashSet<>();
+        /** The entry id of each tool call. */
+        private final Map<String, String> tools = new HashMap<>();
+        private Set<String> queued = Collections.emptySet();
+        private boolean more;
+        /** The answer that is being written, or null. */
+        private String attempt;
+        private long nextIndex;
+        private String thinkingId;
+        private String answerId;
+        private int minted;
         boolean running;
-        int cursor = -1;
+        long cursor = -1;
 
         List<Entry> entries() { return entries; }
+
+        View view() { return new View(new ArrayList<>(entries), running, more, queued); }
+
+        private int find(String id) {
+            if (id == null) return -1;
+            for (int i = entries.size() - 1; i >= 0; i--) if (entries.get(i).id.equals(id)) return i;
+            return -1;
+        }
+
+        private void add(Entry entry) {
+            if (entries.size() >= MAX_ENTRIES) {
+                entries.remove(0);
+                more = true;
+            }
+            entries.add(entry);
+        }
+
+        private boolean remove(String id) {
+            int at = find(id);
+            if (at >= 0) entries.remove(at);
+            return at >= 0;
+        }
+
+        private void clear() {
+            entries.clear();
+            seenSeqs.clear();
+            tools.clear();
+            queued = Collections.emptySet();
+            more = false;
+            attempt = null;
+            thinkingId = null;
+            answerId = null;
+            running = false;
+            cursor = -1;
+        }
     }
 
     private ChatDecode() {}
 
-    static String bound(String text) {
+    static String bound(String text) { return cut(text, MAX_TEXT); }
+
+    /** At most {@code limit} characters, and never half of a surrogate pair. */
+    static String cut(String text, int limit) {
         if (text == null) return "";
-        return text.length() <= MAX_TEXT ? text : text.substring(0, MAX_TEXT) + "…";
+        if (text.length() <= limit) return text;
+        int end = Character.isHighSurrogate(text.charAt(limit - 1)) ? limit - 1 : limit;
+        return text.substring(0, end) + "…";
     }
 
     /** Apply one item value from the {@code session/follow} stream. Returns whether the view changed. */
     static boolean apply(State state, Object value) {
-        if (state == null || value == null) return false;
-        Map<?, ?> frame = Json.map(value);
-        if (frame == null) return false;
-        String type = Json.string(frame.get("type"));
-        if ("snapshot".equals(type)) {
-            boolean changed = false;
-            state.entries.clear();
-            state.seenSeqs.clear();
-            state.streaming.clear();
-            state.tools.clear();
-            state.running = false;
-            long cursor = Json.longValue(frame.get("cursor"), -1);
-            state.cursor = (int) Math.min(cursor, Integer.MAX_VALUE);
-            List<?> records = Json.list(frame.get("records"));
-            if (records != null) {
-                for (Object record : records) {
-                    Map<?, ?> r = Json.map(record);
-                    if (r == null) continue;
-                    Object event = r.get("event") != null ? r.get("event") : record;
-                    changed |= applyEvent(state, event, true);
-                }
-            }
-            Map<?, ?> projection = Json.map(frame.get("projections"));
-            Map<?, ?> values = projection == null ? null : Json.map(projection.get("values"));
-            if (values != null) {
-                Object status = values.get("status");
-                Map<?, ?> statusMap = Json.map(status);
-                if (statusMap != null) {
-                    String kind = Json.string(statusMap.get("kind"));
-                    if ("running".equals(kind) || "working".equals(kind)) state.running = true;
-                }
-            }
-            return changed || !state.entries.isEmpty();
+        Map<?, ?> frame = value == null ? null : Json.map(value);
+        String type = frame == null ? null : Json.string(frame.get("type"));
+        if (type == null) return false;
+        switch (type) {
+            case "snapshot": return snapshot(state, frame);
+            case "event": return event(state, frame.get("event"), false);
+            case "assistant-stream": return stream(state, Json.map(frame.get("frame")));
+            default: return false;
         }
-        if ("event".equals(type)) return applyEvent(state, frame.get("event") != null ? frame.get("event") : frame, false);
-        if ("assistant-stream".equals(type)) {
-            Map<?, ?> inner = Json.map(frame.get("frame"));
-            return inner != null && applyAssistant(state, inner);
-        }
-        return false;
     }
 
-    private static boolean applyEvent(State state, Object rawEvent, boolean snapshot) {
-        Map<?, ?> event = Json.map(rawEvent);
-        if (event == null) return false;
+    private static boolean snapshot(State state, Map<?, ?> frame) {
+        state.clear();
+        state.cursor = Json.longValue(frame.get("cursor"), -1);
+        List<?> records = Json.list(frame.get("records"));
+        boolean turns = false;
+        boolean work = false;
+        if (records != null) {
+            for (Object record : records) {
+                Map<?, ?> entry = Json.map(record);
+                Map<?, ?> event = entry == null ? null : Json.map(entry.get("event"));
+                if (event == null) continue;
+                String type = String.valueOf(event.get("type"));
+                turns |= type.startsWith("turn/");
+                work |= type.startsWith("step/") || type.startsWith("tool/") || type.startsWith("assistant/");
+                event(state, event, true);
+            }
+        }
+        // The window of a long turn can start after the event that started the turn. DSH closes every turn that
+        // stopped, so work without the end of a turn is still going on.
+        if (!turns && work) state.running = true;
+        state.more |= Boolean.TRUE.equals(frame.get("hasMore"));
+        Map<?, ?> projections = Json.map(frame.get("projections"));
+        Map<?, ?> values = projections == null ? null : Json.map(projections.get("values"));
+        if (values != null) {
+            Set<String> ids = new HashSet<>();
+            Map<?, ?> admitting = Json.map(values.get("admitting"));
+            requests(values.get("inbox"), ids, 0);
+            if (admitting != null) requests(admitting.get("admitting"), ids, 0);
+            state.queued = ids;
+        }
+        Map<?, ?> assistant = Json.map(frame.get("assistantStream"));
+        Map<?, ?> active = assistant == null ? null : Json.map(assistant.get("activeAttempt"));
+        if (active != null) resumeStream(state, active);
+        if (!state.running) settle(state);
+        return true;
+    }
+
+    /** The compact form of an answer that was being written when the snapshot was made. */
+    private static void resumeStream(State state, Map<?, ?> active) {
+        begin(state, Json.string(active.get("attemptId")));
+        List<?> parts = Json.list(active.get("stream"));
+        if (parts != null) {
+            for (Object part : parts) {
+                Map<?, ?> run = Json.map(part);
+                String type = run == null ? "" : String.valueOf(run.get("type"));
+                if (type.equals("chunk")) {
+                    chunk(state, Json.map(run.get("chunk")));
+                } else if (type.equals("text-chunks") || type.equals("reasoning-chunks")) {
+                    List<?> texts = Json.list(run.get("texts"));
+                    StringBuilder all = new StringBuilder();
+                    if (texts != null) for (Object text : texts) if (text instanceof String) all.append((String) text);
+                    append(state, type.startsWith("reasoning"), all.toString());
+                }
+            }
+        }
+        state.nextIndex = Json.longValue(active.get("nextIndex"), 0);
+    }
+
+    /** Collect the client's ids of the prompts anywhere in a projection. */
+    private static void requests(Object value, Set<String> out, int depth) {
+        if (depth > 6) return;
+        if (Json.list(value) != null) {
+            for (Object item : Json.list(value)) requests(item, out, depth + 1);
+            return;
+        }
+        Map<?, ?> map = Json.map(value);
+        if (map == null) return;
+        if (map.get("rpcId") instanceof String) out.add((String) map.get("rpcId"));
+        for (Object item : map.values()) requests(item, out, depth + 1);
+    }
+
+    private static boolean event(State state, Object raw, boolean snapshot) {
+        Map<?, ?> event = Json.map(raw);
+        String type = event == null ? null : Json.string(event.get("type"));
+        if (type == null) return false;
         long seq = Json.longValue(event.get("seq"), -1);
         if (seq >= 0 && !state.seenSeqs.add(seq)) return false;
-        String type = Json.string(event.get("type"));
-        if (type == null) return false;
+        state.cursor = Math.max(state.cursor, seq);
         Map<?, ?> data = Json.map(event.get("data"));
-        if (data == null) data = Json.map(event);
-
-        if ("user/message".equals(type)) {
-            Map<?, ?> source = Json.map(data.get("source"));
-            String kind = source == null ? null : Json.string(source.get("kind"));
-            if (source != null && kind != null && !"user".equals(kind) && !"retry".equals(kind)) return false;
-            String text = contentText(data.get("content"), false);
-            if (text.isEmpty()) return false;
-            add(state, USER, seq, text);
-            return true;
-        }
-        if ("assistant/message".equals(type)) {
-            Map<?, ?> message = Json.map(data.get("message"));
-            Object content = message == null ? data.get("content") : message.get("content");
-            String text = contentText(content, false);
-            String reason = contentText(content, true);
-            boolean changed = false;
-            // Replace the ephemeral stream with the durable assistant entry.
-            if (!state.streaming.isEmpty()) {
-                for (Entry streamed : state.streaming.values()) state.entries.remove(streamed);
-                state.streaming.clear();
-                changed = true;
+        if (data == null) return false;
+        // A replacement changes what the model reads, not what was said, so the rows stay.
+        Map<?, ?> placed = Json.map(event.get("surfaceOp"));
+        if (placed != null && "replace".equals(placed.get("op"))) return false;
+        String id = seq >= 0 ? Long.toString(seq) : "x" + state.minted++;
+        switch (type) {
+            case "user/message": return user(state, id, seq, data);
+            case "assistant/message": return assistant(state, id, seq, data);
+            case "assistant/attempt": return discard(state);
+            case "tool/call": {
+                Object arguments = data.get("arguments");
+                return tool(state, id, seq, Json.string(data.get("callId")), Json.string(data.get("name")), arguments);
             }
-            if (!reason.isEmpty()) { add(state, THINKING, seq, reason); changed = true; }
-            if (!text.isEmpty()) {
-                add(state, ASSISTANT, seq, text);
-                changed = true;
-            }
-            List<?> blocks = Json.list(content);
-            if (blocks != null) {
-                for (Object block : blocks) {
-                    Map<?, ?> b = Json.map(block);
-                    if (b == null || !"tool-call".equals(Json.string(b.get("type")))) continue;
-                    String name = Json.string(b.get("name"));
-                    if (name == null) name = "tool";
-                    String args = Json.string(b.get("arguments"));
-                    addTool(state, seq, String.valueOf(b.get("id")), name, preview(args));
-                    changed = true;
-                }
-            }
-            return changed;
-        }
-        if ("tool/call".equals(type)) {
-            String name = Json.string(data.get("name"));
-            if (name == null) name = "tool";
-            String args = data.get("arguments") instanceof String ? (String) data.get("arguments") : safeWrite(data.get("arguments"));
-            addTool(state, seq, String.valueOf(data.get("callId")), name, preview(args));
-            return true;
-        }
-        if ("tool/result".equals(type)) {
-            Map<?, ?> message = Json.map(data.get("message"));
-            String callId = message == null ? null : Json.string(message.get("toolCallId"));
-            Entry entry = callId == null ? null : state.tools.get(callId);
-            String result = message == null ? "" : contentText(message.get("content"), false);
-            if (entry == null) {
-                addTool(state, seq, callId, "result", preview(result));
-            } else if (!result.isEmpty()) {
-                entry.text = bound(entry.text + (entry.text.isEmpty() ? "" : "\n") + preview(result));
-            }
-            return true;
-        }
-        if ("turn/start".equals(type)) {
-            if (!state.running) { state.running = true; return true; }
-            return false;
-        }
-        if ("turn/end".equals(type)) {
-            if (state.running) { state.running = false; return true; }
-            return false;
-        }
-        if (type.contains("error") && !snapshot) {
-            String text = textFromError(data);
-            if (!text.isEmpty()) { add(state, ERROR, seq, text); return true; }
-        }
-        return false;
-    }
-
-    private static boolean applyAssistant(State state, Map<?, ?> frame) {
-        String type = Json.string(frame.get("type"));
-        String attempt = Json.string(frame.get("attemptId"));
-        if (attempt == null) attempt = "";
-        if ("start".equals(type)) {
-            Entry entry = new Entry(ASSISTANT, -1, "");
-            entry.streaming = true;
-            entry.name = attempt;
-            synchronized (state) {
-                state.streaming.put(attempt, entry);
+            case "tool/result": return result(state, id, seq, data);
+            case "turn/start": {
+                boolean changed = !state.running;
                 state.running = true;
-                add(state, entry);
+                return changed;
             }
-            return true;
-        }
-        Entry entry = null;
-        synchronized (state) { entry = state.streaming.get(attempt); }
-        if ("chunk".equals(type)) {
-            Map<?, ?> chunk = Json.map(frame.get("chunk"));
-            if (chunk == null) return false;
-            String chunkType = Json.string(chunk.get("type"));
-            String text = Json.string(chunk.get("text"));
-            boolean thinking = "reasoning-delta".equals(chunkType);
-            if (!"text-delta".equals(chunkType) && !thinking) return false;
-            if (text == null || text.isEmpty()) return false;
-            synchronized (state) {
-                if (entry == null) {
-                    entry = new Entry(thinking ? THINKING : ASSISTANT, -1, "");
-                    entry.streaming = true;
-                    entry.name = attempt;
-                    state.streaming.put(attempt, entry);
-                    add(state, entry);
-                }
-                entry.text = bound(entry.text + text);
-            }
-            return true;
-        }
-        if ("end".equals(type)) {
-            synchronized (state) {
-                if (entry != null) {
-                    boolean empty = entry.text.isEmpty();
-                    entry.streaming = false;
-                    if (empty) state.entries.remove(entry);
-                    state.streaming.remove(attempt);
-                    if (state.streaming.isEmpty()) state.running = false;
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static void add(State state, int kind, long seq, String text) {
-        synchronized (state) {
-            if (state.entries.size() >= MAX_ENTRIES) state.entries.remove(0);
-            state.entries.add(new Entry(kind, seq, text));
+            case "turn/end": return end(state, id, seq, data);
+            case "compaction/end":
+                if (data.get("error") != null) return false;
+                state.add(Entry.of(id, NOTE, seq, "Earlier messages were summarized for the model"));
+                return true;
+            default:
+                if (snapshot || !type.contains("error")) return false;
+                String text = errorText(data);
+                if (text.isEmpty()) return false;
+                state.add(Entry.of(id, ERROR, seq, text));
+                return true;
         }
     }
 
-    private static void add(State state, Entry entry) {
-        if (state.entries.size() >= MAX_ENTRIES) state.entries.remove(0);
-        state.entries.add(entry);
+    private static boolean user(State state, String id, long seq, Map<?, ?> data) {
+        Map<?, ?> source = Json.map(data.get("source"));
+        String kind = source == null ? null : Json.string(source.get("kind"));
+        if (kind != null && !kind.equals("user") && !kind.equals("retry")) return false;
+        String text = contentText(data.get("content"), "text");
+        if (text.trim().isEmpty()) return false;
+        String request = source == null ? null : Json.string(source.get("rpcId"));
+        state.add(new Entry(id, USER, seq, text, "", "", false, false, request == null ? "" : request));
+        return true;
     }
 
-    private static void addTool(State state, long seq, String callId, String name, String args) {
-        Entry entry = new Entry(TOOL, seq, args == null ? "" : args);
-        entry.name = name == null ? "tool" : name;
-        synchronized (state) {
-            state.entries.add(entry);
-            while (state.entries.size() > MAX_ENTRIES) state.entries.remove(0);
-            if (callId != null && !"null".equals(callId)) state.tools.put(callId, entry);
+    /** The saved message takes the place of the streamed one and keeps its row ids. */
+    private static boolean assistant(State state, String id, long seq, Map<?, ?> data) {
+        Map<?, ?> message = Json.map(data.get("message"));
+        Object content = message == null ? data.get("content") : message.get("content");
+        String thinkingId = state.thinkingId;
+        String answerId = state.answerId;
+        boolean changed = discard(state);
+        String thinking = contentText(content, "reasoning");
+        if (!thinking.trim().isEmpty()) {
+            state.add(Entry.of(thinkingId == null ? id + "t" : thinkingId, THINKING, seq, thinking));
+            changed = true;
         }
-    }
-
-    private static String contentText(Object content, boolean reasoning) {
-        StringBuilder out = new StringBuilder();
+        String text = contentText(content, "text");
+        if (!text.trim().isEmpty()) {
+            state.add(Entry.of(answerId == null ? id : answerId, ASSISTANT, seq, text));
+            changed = true;
+        }
         List<?> blocks = Json.list(content);
-        if (blocks == null) {
-            if (content instanceof String) return (String) content;
-            return "";
+        if (blocks == null) return changed;
+        int number = 0;
+        for (Object raw : blocks) {
+            Map<?, ?> block = Json.map(raw);
+            if (block == null || !"tool-call".equals(block.get("type"))) continue;
+            changed |= tool(state, id + "c" + number++, seq, Json.string(block.get("id")), Json.string(block.get("name")),
+                    block.get("arguments"));
         }
+        return changed;
+    }
+
+    /** A call is in the message and in an event of its own. Both are one row. */
+    private static boolean tool(State state, String id, long seq, String callId, String name, Object arguments) {
+        if (callId != null && state.tools.containsKey(callId)) return false;
+        state.add(new Entry(id, TOOL, seq, summary(arguments), name == null || name.isEmpty() ? "tool" : name, "", true,
+                false, ""));
+        if (callId != null) state.tools.put(callId, id);
+        return true;
+    }
+
+    private static boolean result(State state, String id, long seq, Map<?, ?> data) {
+        Map<?, ?> message = Json.map(data.get("message"));
+        if (message == null) return false;
+        String callId = Json.string(message.get("toolCallId"));
+        String output = cut(contentText(message.get("content"), "text").trim(), TOOL_PREVIEW);
+        boolean failed = data.get("error") != null || Boolean.TRUE.equals(message.get("isError"));
+        int at = state.find(callId == null ? null : state.tools.get(callId));
+        if (at < 0) {
+            state.add(new Entry(id, TOOL, seq, "", "tool", output, false, failed, ""));
+            if (callId != null) state.tools.put(callId, id);
+        } else {
+            state.entries.set(at, state.entries.get(at).answered(output, failed));
+        }
+        return true;
+    }
+
+    private static boolean end(State state, String id, long seq, Map<?, ?> data) {
+        boolean changed = state.running;
+        state.running = false;
+        changed |= discard(state);
+        changed |= settle(state);
+        Map<?, ?> reason = Json.map(data.get("reason"));
+        String kind = reason == null ? "" : String.valueOf(reason.get("kind"));
+        String note = "";
+        switch (kind) {
+            case "error": {
+                String text = errorText(reason);
+                state.add(Entry.of(id, ERROR, seq, text.isEmpty() ? "The turn failed" : text));
+                return true;
+            }
+            case "aborted": note = "Stopped"; break;
+            case "blocked": note = "The turn was blocked"; break;
+            case "max-tokens": note = "The answer reached the length limit"; break;
+            case "interrupted": note = "The harness stopped before this turn ended"; break;
+            default: break;
+        }
+        if (note.isEmpty()) return changed;
+        state.add(Entry.of(id, NOTE, seq, note));
+        return true;
+    }
+
+    /** No tool runs after its turn. */
+    private static boolean settle(State state) {
+        boolean changed = false;
+        for (int i = 0; i < state.entries.size(); i++) {
+            Entry entry = state.entries.get(i);
+            if (!entry.streaming) continue;
+            state.entries.set(i, entry.with(entry.text, false));
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static boolean stream(State state, Map<?, ?> frame) {
+        String type = frame == null ? null : Json.string(frame.get("type"));
+        String attempt = type == null ? null : Json.string(frame.get("attemptId"));
+        if (attempt == null) return false;
+        if (type.equals("start")) {
+            discard(state);
+            begin(state, attempt);
+            return true;
+        }
+        // The saved message can arrive before the last frames of its stream.
+        if (!attempt.equals(state.attempt)) return false;
+        if (type.equals("chunk")) {
+            long index = Json.longValue(frame.get("index"), -1);
+            if (index >= 0 && index < state.nextIndex) return false;
+            if (index >= 0) state.nextIndex = index + 1;
+            return chunk(state, Json.map(frame.get("chunk")));
+        }
+        if (!type.equals("end")) return false;
+        Map<?, ?> outcome = Json.map(frame.get("outcome"));
+        // Keep the text until the saved message replaces it. Any other outcome has no message.
+        if (outcome != null && "assistant/message".equals(outcome.get("eventType"))) return false;
+        return discard(state);
+    }
+
+    private static void begin(State state, String attempt) {
+        state.attempt = attempt == null ? "" : attempt;
+        state.nextIndex = 0;
+        state.running = true;
+    }
+
+    private static boolean chunk(State state, Map<?, ?> chunk) {
+        String type = chunk == null ? "" : String.valueOf(chunk.get("type"));
+        boolean thinking = type.equals("reasoning-delta");
+        return (thinking || type.equals("text-delta")) && append(state, thinking, Json.string(chunk.get("text")));
+    }
+
+    private static boolean append(State state, boolean thinking, String text) {
+        if (text == null || text.isEmpty()) return false;
+        int at = state.find(thinking ? state.thinkingId : state.answerId);
+        if (at >= 0) {
+            Entry entry = state.entries.get(at);
+            if (entry.text.length() >= MAX_TEXT) return false;
+            state.entries.set(at, entry.with(entry.text + text, true));
+            return true;
+        }
+        String id = "s" + state.minted++;
+        if (thinking) state.thinkingId = id;
+        else {
+            // The answer has begun, so the thinking is complete.
+            int thought = state.find(state.thinkingId);
+            if (thought >= 0) state.entries.set(thought, state.entries.get(thought).with(state.entries.get(thought).text, false));
+            state.answerId = id;
+        }
+        state.add(new Entry(id, thinking ? THINKING : ASSISTANT, -1, text, "", "", true, false, ""));
+        return true;
+    }
+
+    /** Remove the rows of the answer that is being written. */
+    private static boolean discard(State state) {
+        boolean changed = state.remove(state.thinkingId) | state.remove(state.answerId);
+        state.attempt = null;
+        state.thinkingId = null;
+        state.answerId = null;
+        return changed;
+    }
+
+    private static String contentText(Object content, String wanted) {
+        List<?> blocks = Json.list(content);
+        if (blocks == null) return content instanceof String && wanted.equals("text") ? (String) content : "";
+        StringBuilder out = new StringBuilder();
         for (Object raw : blocks) {
             Map<?, ?> block = Json.map(raw);
             if (block == null) continue;
-            String type = Json.string(block.get("type"));
-            if (reasoning) {
-                if (!"reasoning".equals(type)) continue;
-            } else if (!"text".equals(type)) {
-                continue;
-            }
-            String text = Json.string(block.get("text"));
+            String type = String.valueOf(block.get("type"));
+            String text = type.equals(wanted) ? Json.string(block.get("text")) : null;
+            if (wanted.equals("text") && type.equals("image")) text = "[Image]";
+            if (wanted.equals("text") && type.equals("file")) text = "[File]";
             if (text == null || text.isEmpty()) continue;
             if (out.length() > 0) out.append('\n');
             out.append(text);
         }
-        return bound(out.toString());
+        return out.toString();
     }
 
-    private static String safeWrite(Object value) {
+    /** One line that says what a tool call does. */
+    private static String summary(Object arguments) {
+        Object value = arguments;
+        if (arguments instanceof String) {
+            try {
+                value = Json.parse((String) arguments);
+            } catch (Json.ParseException text) {
+                value = arguments;
+            }
+        }
+        Map<?, ?> map = Json.map(value);
+        if (map != null) {
+            if (map.isEmpty()) return "";
+            for (String key : TOOL_KEYS) {
+                Object said = map.get(key);
+                if (said instanceof String && !((String) said).trim().isEmpty()) return cut(((String) said).trim(), TOOL_PREVIEW);
+            }
+        }
         if (value == null) return "";
-        try { return Json.write(value); } catch (RuntimeException bad) { return ""; }
+        return cut(value instanceof String ? ((String) value).trim() : Json.write(value), TOOL_PREVIEW);
     }
 
-    private static String preview(String args) {
-        if (args == null) return "";
-        return args.length() <= TOOL_PREVIEW ? args : args.substring(0, TOOL_PREVIEW) + "…";
-    }
-
-    private static String textFromError(Map<?, ?> data) {
+    private static String errorText(Map<?, ?> data) {
         for (String key : new String[] {"message", "error", "reason"}) {
             Object value = data.get(key);
             if (value instanceof String) return bound((String) value);
             Map<?, ?> map = Json.map(value);
-            if (map != null) {
-                String message = Json.string(map.get("message"));
-                if (message != null) return bound(message);
-                String code = Json.string(map.get("code"));
-                if (code != null) return bound(code);
-            }
+            if (map == null) continue;
+            String message = Json.string(map.get("message"));
+            if (message != null && !message.isEmpty()) return bound(message);
+            String code = Json.string(map.get("code"));
+            if (code != null) return bound(code);
         }
         return "";
     }

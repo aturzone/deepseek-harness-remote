@@ -11,9 +11,13 @@ package ir.aturzone.dshremote;
  * {@link #OP_NEW_SESSION} (a = workspace id or empty), {@link #OP_ROWS} (a = {@link HomePage.View} text) and
  * {@link #OP_SYNC} (refresh, or connect again now).
  *
+ * <p>Session requests have a = session id: {@link #OP_OPEN_SESSION} (follow it, or send its whole page again),
+ * {@link #OP_CLOSE_SESSION}, {@link #OP_PROMPT} (b = text), {@link #OP_PROMPT_AGAIN} (b = id of a refused message) and
+ * {@link #OP_STOP}.
+ *
  * <p>Events: {@link #ON_AUTH} is {@code id\nstep\nfailure\ndetail}, {@link #ON_SYNC} is
  * {@code id\nstate\nfailure\ntime of the last update}, {@link #ON_ROWS} is a {@link HomePage} page and {@link #ON_NAV_RESULT} is
- * {@code id\nfailure\nsession id}. Failures are {@link HarnessFailure} numbers.
+ * {@code id\nfailure\nsession id}. {@link #ON_CHAT} is a page of {@link ChatRoom}. Failures are {@link HarnessFailure} numbers.
  */
 final class Contract {
     private Contract() {}
@@ -38,6 +42,10 @@ final class Contract {
     static final int OP_PAIR = 28;
     static final int OP_DISCONNECT = 29;
     static final int OP_OPEN_WEB = 30;
+    static final int OP_CLOSE_SESSION = 31;
+    static final int OP_PROMPT = 32;
+    static final int OP_PROMPT_AGAIN = 33;
+    static final int OP_STOP = 34;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;
@@ -55,6 +63,7 @@ final class Contract {
     static final int ON_SEARCH = 23;
     static final int ON_TRIM = 24;
     static final int ON_AUTH = 25;
+    static final int ON_CHAT = 26;
 
     // Reads 1 to 3 belong to NativeBridge: book, version and web version.
     static final int Q_ROWS_CACHED = 4;

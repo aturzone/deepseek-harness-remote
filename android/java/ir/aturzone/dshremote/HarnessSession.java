@@ -38,6 +38,9 @@ final class HarnessSession {
 
         /** The address that answered. */
         void address(String base);
+
+        /** {@link ChatRoom#take} has something new. Called from any thread, and must return at once. */
+        void chatChanged();
     }
 
     /** Collects updates for one drawing of the list. */
@@ -49,11 +52,16 @@ final class HarnessSession {
     static final long LIST_SOON_MS = 2_000;
     static final long LIST_GAP_MS = 15_000;
     static final long LIST_AGE_MS = 120_000;
+    /** How often a message or an open session is tried again before the user has to act. */
+    static final int CHAT_TRIES = 5;
+    /** After this time without an effect, the user can stop a turn again. */
+    static final long STOP_MS = 10_000;
 
     private final HarnessAdapter adapter;
     private final Timer timer;
     private final Sink sink;
     private final LongSupplier clock;
+    private final ChatRoom chat;
     private volatile boolean closed;
 
     // Used only on the worker.
@@ -70,6 +78,7 @@ final class HarnessSession {
     private int round;
     private int visit;
     private int attempt;
+    private int chatAttempt;
     private long liveAt;
     private long listedAt;
     private long okAt;
@@ -77,7 +86,8 @@ final class HarnessSession {
     private final Object lock = new Object();
     private List<SessionMerge.Batch> pending = new ArrayList<>();
 
-    HarnessSession(HarnessAdapter adapter, Timer timer, Sink sink, LongSupplier clock) {
+    HarnessSession(HarnessAdapter adapter, ChatRoom chat, Timer timer, Sink sink, LongSupplier clock) {
+        this.chat = chat;
         this.adapter = adapter;
         this.timer = timer;
         this.sink = sink;
@@ -124,6 +134,64 @@ final class HarnessSession {
             }
             if (live) list();
         });
+    }
+
+    /** Open a session and follow it until it is closed, also over a lost connection. */
+    void openChat(String sessionId) {
+        boolean follow = chat.open(sessionId);
+        sink.chatChanged();
+        if (!follow) return;
+        post(() -> {
+            chatAttempt = 0;
+            if (live && sessionId.equals(chat.session())) followChat();
+        });
+    }
+
+    /** Leave a session. Its work goes on, and a message that was not sent yet still goes out. */
+    void closeChat(String sessionId) {
+        if (!chat.close(sessionId)) return;
+        post(() -> { if (chat.session() == null) adapter.closeChat(); });
+    }
+
+    /**
+     * Send a message. It is on the screen at once and stays there until the server confirms it. {@code requestId} is
+     * new for each message and the same for each try.
+     */
+    void prompt(String sessionId, String text, String requestId) {
+        if (!chat.add(sessionId, text, requestId)) return;
+        sink.chatChanged();
+        post(this::deliver);
+    }
+
+    /** Send a message again that the server refused. */
+    void promptAgain(String requestId) {
+        if (!chat.again(requestId)) return;
+        sink.chatChanged();
+        post(this::deliver);
+    }
+
+    /** Stop the running turn. */
+    void stop(String sessionId) {
+        if (chat.stopping(sessionId, true)) sink.chatChanged();
+        post(() -> {
+            if (!live) {
+                stopEnded(sessionId);
+                return;
+            }
+            try {
+                adapter.cancel(sessionId);
+                timer.later(STOP_MS, guarded(() -> stopEnded(sessionId)));
+            } catch (HarnessFailure.HarnessException failed) {
+                stopEnded(sessionId);
+                int failure = classify(failed.failure);
+                if (HarnessFailure.needsSignIn(failure)) connect("");
+                else if (HarnessFailure.unreachable(failure)) dropped(round, failure);
+            }
+        });
+    }
+
+    private void stopEnded(String sessionId) {
+        if (chat.stopping(sessionId, false)) sink.chatChanged();
     }
 
     void foreground(boolean shown) {
@@ -178,6 +246,7 @@ final class HarnessSession {
         live = false;
         listPlanned = false;
         adapter.unfollow();
+        if (chat.pause()) sink.chatChanged();
         synchronized (lock) { pending = new ArrayList<>(); }
         return round;
     }
@@ -284,6 +353,72 @@ final class HarnessSession {
         liveAt = clock.getAsLong();
         sync(SessionSync.LIVE, HarnessFailure.NONE);
         timer.later(LIST_AGE_MS, guarded(() -> renew(mine)));
+        chatAttempt = 0;
+        if (chat.session() != null) followChat();
+        deliver();
+    }
+
+    /** Subscribe to the open session. The answer starts with the whole transcript, so nothing is missed. */
+    private void followChat() {
+        int mine = chat.subscribe();
+        String sessionId = chat.session();
+        if (sessionId == null) return;
+        try {
+            adapter.openChat(sessionId, new HarnessAdapter.ChatEvents() {
+                @Override public void onChat(ChatDecode.View view) {
+                    if (!closed && chat.update(mine, view)) sink.chatChanged();
+                }
+
+                @Override public void onChatLost(int failure) { post(() -> chatLost(mine, failure)); }
+            });
+        } catch (HarnessFailure.HarnessException failed) {
+            chatLost(mine, failed.failure);
+        }
+    }
+
+    private void chatLost(int mine, int failure) {
+        if (!live || !chat.current(mine)) return;
+        if (HarnessFailure.passes(failure) && chatAttempt < CHAT_TRIES) {
+            if (chat.pause()) sink.chatChanged();
+            int connection = round;
+            String sessionId = chat.session();
+            timer.later(SessionSync.reconnectDelayMs(chatAttempt++), guarded(() -> {
+                if (connection == round && live && sessionId != null && sessionId.equals(chat.session())
+                        && chat.waiting()) followChat();
+            }));
+        } else if (chat.fail(mine, failure)) {
+            sink.chatChanged();
+        }
+    }
+
+    /** Send every waiting message, the oldest first. A lost answer is no problem: the id makes a second try safe. */
+    private void deliver() {
+        while (live && !closed) {
+            ChatRoom.Prompt next = chat.next();
+            if (next == null) return;
+            try {
+                adapter.prompt(next.session, next.text, next.request);
+                chat.held(next);
+            } catch (HarnessFailure.HarnessException failed) {
+                int failure = classify(failed.failure);
+                boolean signIn = HarnessFailure.needsSignIn(failure);
+                if ((signIn || HarnessFailure.passes(failure)) && ++next.tries < CHAT_TRIES) {
+                    if (signIn) {
+                        connect("");
+                        return;
+                    }
+                    if (HarnessFailure.unreachable(failure)) {
+                        dropped(round, failure);
+                        return;
+                    }
+                    int mine = round;
+                    timer.later(SessionSync.reconnectDelayMs(next.tries), guarded(() -> { if (mine == round) deliver(); }));
+                    return;
+                }
+                chat.refused(next, failure);
+            }
+            sink.chatChanged();
+        }
     }
 
     /** Running sessions are only in the list, so read it again from time to time. */

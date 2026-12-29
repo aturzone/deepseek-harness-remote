@@ -96,16 +96,101 @@ final class DshAdapter implements HarnessAdapter {
         old.client.close();
     }
 
+    @Override public void openChat(String sessionId, ChatEvents events) throws HarnessFailure.HarnessException {
+        Follower open = follower;
+        if (open == null || !open.openChat(sessionId, events)) {
+            throw new HarnessFailure.HarnessException(HarnessFailure.CONNECT, "");
+        }
+    }
+
+    @Override public void closeChat() {
+        Follower open = follower;
+        if (open != null) open.closeChat();
+    }
+
+    @Override public void prompt(String sessionId, String text, String requestId)
+            throws HarnessFailure.HarnessException {
+        try {
+            if (calls.prompt(sessionId, text, requestId, "queue")) return;
+        } catch (DshHttp.DshException failed) {
+            throw failure(failed);
+        }
+        throw new HarnessFailure.HarnessException(HarnessFailure.VERSION, "");
+    }
+
+    @Override public void cancel(String sessionId) throws HarnessFailure.HarnessException {
+        try {
+            calls.cancel(sessionId);
+        } catch (DshHttp.DshException failed) {
+            throw failure(failed);
+        }
+    }
+
     @Override public String address() { return http.baseUri().toString(); }
+
+    /** One open session. Used only with the lock of its {@link Follower}. */
+    private static final class Chat {
+        final ChatEvents events;
+        final ChatDecode.State state = new ChatDecode.State();
+        String stream;
+
+        Chat(ChatEvents events) { this.events = events; }
+    }
 
     private final class Follower implements DshClient.Listener {
         final DshClient client = new DshClient(http, this);
         private final Events events;
         private boolean stopped;
+        private Chat chat;
 
         Follower(Events events) { this.events = events; }
 
-        synchronized void stop() { stopped = true; }
+        synchronized void stop() {
+            stopped = true;
+            chat = null;
+        }
+
+        /** The lock is held while the request goes out, so that a fast answer finds the id of its stream. */
+        synchronized boolean openChat(String sessionId, ChatEvents listener) {
+            closeChat();
+            if (stopped) return false;
+            Chat next = new Chat(listener);
+            chat = next;
+            next.stream = client.openSession(sessionId);
+            if (next.stream == null) chat = null;
+            return next.stream != null;
+        }
+
+        synchronized void closeChat() {
+            Chat old = chat;
+            chat = null;
+            if (old != null) client.closeSession(old.stream);
+        }
+
+        @Override public void onStreamItem(String streamId, String endpoint, Object value) {
+            if (!endpoint.equals(DshClient.STREAM_SESSION)) {
+                onStreamItem(endpoint, value);
+                return;
+            }
+            synchronized (this) {
+                if (stopped || chat == null || !streamId.equals(chat.stream)) return;
+                if (ChatDecode.apply(chat.state, value)) chat.events.onChat(chat.state.view());
+            }
+        }
+
+        @Override public void onStreamClosed(String streamId, String endpoint, String code, String message) {
+            if (endpoint.equals(DshClient.STREAM_WORKSPACES)) {
+                // Without the workspaces the list is wrong. The other two streams only refine it.
+                drop(code == null ? HarnessFailure.SERVER : DshAdapter.failure(code));
+            } else if (endpoint.equals(DshClient.STREAM_SESSION)) {
+                synchronized (this) {
+                    if (stopped || chat == null || !streamId.equals(chat.stream)) return;
+                    ChatEvents ended = chat.events;
+                    chat = null;
+                    ended.onChatLost(code == null ? HarnessFailure.SERVER : DshAdapter.failure(code));
+                }
+            }
+        }
 
         private synchronized void drop(int failure) {
             if (stopped) return;
@@ -128,15 +213,6 @@ final class DshAdapter implements HarnessAdapter {
             Map<?, ?> frame = Json.map(value);
             Object id = frame == null ? null : frame.get("sessionId");
             return id instanceof String && !running.contains(id);
-        }
-
-        // Without the workspaces the list is wrong. The other two streams only refine it.
-        @Override public void onStreamError(String endpoint, String code, String message) {
-            if (endpoint.equals(DshClient.STREAM_WORKSPACES)) drop(DshAdapter.failure(code));
-        }
-
-        @Override public void onStreamEnd(String endpoint) {
-            if (endpoint.equals(DshClient.STREAM_WORKSPACES)) drop(HarnessFailure.SERVER);
         }
 
         @Override public void onSocketClosed(String reason) {

@@ -5,11 +5,14 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.util.List;
 import java.util.TimeZone;
+import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -26,6 +29,8 @@ final class HarnessHost {
 
     /** Collects the changes of one moment into one drawing. */
     private static final long ROWS_DELAY_MS = 50;
+    /** The shortest time between two pages of a transcript, so that a fast answer does not draw for every word. */
+    private static final long CHAT_GAP_MS = 60;
 
     private final Context app;
     private final Events events;
@@ -81,6 +86,22 @@ final class HarnessHost {
     void refresh(long id) { call(id, HarnessSession::refresh); }
 
     void create(long id, String workspaceId) { call(id, session -> session.create(workspaceId)); }
+
+    void openChat(long id, String session) {
+        if (SessionMerge.validId(session)) call(id, active -> active.openChat(session));
+    }
+
+    void closeChat(long id, String session) { call(id, active -> active.closeChat(session)); }
+
+    /** Send a message. Its id is made here, before the first try. */
+    void prompt(long id, String session, String text) {
+        String request = UUID.randomUUID().toString();
+        if (SessionMerge.validId(session)) call(id, active -> active.prompt(session, text, request));
+    }
+
+    void promptAgain(long id, String request) { call(id, active -> active.promptAgain(request)); }
+
+    void stop(long id, String session) { call(id, active -> active.stop(session)); }
 
     /** End the connection of a server. {@code forget} also deletes the native sign-in. */
     void disconnect(long id, boolean forget) {
@@ -145,10 +166,15 @@ final class HarnessHost {
         private String stored = "";
         private String secured = "";
         private volatile HarnessAdapter.Step step = HarnessAdapter.Step.CHECKING;
+        private final ChatRoom chat;
+        private final AtomicBoolean chatPlanned = new AtomicBoolean();
+        /** Only on the main thread. */
+        private long chatAt;
 
         Connection(long id, String base) {
             this.id = id;
             this.base = base;
+            chat = new ChatRoom(id);
             worker = new ScheduledThreadPoolExecutor(1, task -> {
                 Thread thread = new Thread(task, "DshHarness");
                 thread.setDaemon(true);
@@ -169,8 +195,8 @@ final class HarnessHost {
                     return;
                 }
                 if (http.cookieHeader().isEmpty()) borrow();
-                HarnessSession next = new HarnessSession(new DshAdapter(id, http, System::currentTimeMillis), this, this,
-                        System::currentTimeMillis);
+                HarnessSession next = new HarnessSession(new DshAdapter(id, http, System::currentTimeMillis), chat, this,
+                        this, System::currentTimeMillis);
                 session = next;
                 if (closed) return;
                 next.foreground(shown);
@@ -208,6 +234,16 @@ final class HarnessHost {
             });
         }
 
+        // Runs on the main thread, so that a call on the worker that hangs does not hold back an answer.
+        private void sendChat() {
+            chatPlanned.set(false);
+            if (closed) return;
+            String page = chat.take();
+            if (page == null) return;
+            chatAt = SystemClock.uptimeMillis();
+            events.post(Contract.ON_CHAT, page);
+        }
+
         // Timer
 
         @Override public void run(Runnable task) { later(0, task); }
@@ -242,6 +278,11 @@ final class HarnessHost {
 
         @Override public void created(String sessionId, int failure) {
             post(Contract.ON_NAV_RESULT, id + "\n" + failure + "\n" + sessionId);
+        }
+
+        @Override public void chatChanged() {
+            if (closed || !chatPlanned.compareAndSet(false, true)) return;
+            main.post(() -> main.postAtTime(this::sendChat, chatAt + CHAT_GAP_MS));
         }
 
         @Override public boolean borrow() {

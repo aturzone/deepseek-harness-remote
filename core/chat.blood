@@ -1,0 +1,421 @@
+/// The chat of one session as Android posts it. `ChatRoom.java` writes the text; it holds the rows that
+/// changed since the page before, and nothing in it depends on the kind of server.
+namespace remote
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    User
+    Answer
+    Thinking
+    Tool
+    Error
+    /// A line about the session itself, for example that older messages were summed up.
+    Note
+}
+
+pub fn EntryKind.from_code(code: str) -> Option<EntryKind> {
+    match code {
+        "u" => .Some(.User)
+        "a" => .Some(.Answer)
+        "t" => .Some(.Thinking)
+        "c" => .Some(.Tool)
+        "e" => .Some(.Error)
+        "n" => .Some(.Note)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryState {
+    Done
+    /// Text still arrives, or the tool still runs.
+    Live
+    Failed
+    /// A message of the user that the server has not confirmed.
+    Waiting
+    /// A message that the server holds until the work of now is done.
+    Held
+    /// The row leaves out a part of its text.
+    Cut
+}
+
+pub fn EntryState.from_code(code: str) -> EntryState {
+    match code {
+        "l" => .Live
+        "x" => .Failed
+        "p" => .Waiting
+        "q" => .Held
+        "c" => .Cut
+        _ => .Done
+    }
+}
+
+/// One row of the transcript.
+@derive(Eq)
+pub struct Entry {
+    pub id: str
+    pub kind: EntryKind
+    pub state: EntryState = .Done
+    /// The name of a tool, or the failure number of a refused message.
+    pub name: str = ""
+    /// The text, or one line about the arguments of a tool.
+    pub text: str = ""
+    /// The output of a tool.
+    pub result: str = ""
+    /// Another number after each change, for the memo of the drawn row.
+    pub rev: u64 = 0
+}
+
+/// A line of a page: a whole row, or text for the end of the row in its place.
+@derive(Eq)
+pub enum ChatLine {
+    Put(Entry)
+    Add { id: str, text: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// The first answer of the server is on its way.
+    Wait
+    Live
+    /// The server refused to show the session.
+    Failed
+}
+
+/// What changed in the open session.
+pub struct ChatPage {
+    pub server: u64 = 0
+    pub session: str = ""
+    pub phase: Phase = .Wait
+    pub failure: Failure = .None
+    pub running: bool = false
+    pub stopping: bool = false
+    /// Older messages are left out.
+    pub more: bool = false
+    /// Rows from the page before that stay. The lines stand for all rows after them.
+    pub keep: u64 = 0
+    pub lines: Vec<ChatLine> = []
+}
+
+priv const CHAT_VERSION: str = "C1"
+
+/// Read `\\`, `\n` and `\t`, which keep text inside of one line and one column.
+priv fn unescape(text: str) -> str {
+    if !std.text.contains(text, "\\") { return text.clone() }
+    let parts = std.text.split(text, "\\")
+    let out = parts[0].clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        let part = parts[i]
+        if part == "" {
+            // Two backslashes stand for one, and the text after them is as it is.
+            out.push("\\")
+            if i + 1 < parts.len() { out.push(parts[i + 1]) }
+            i += 2
+            continue
+        }
+        let mark = if std.text.starts_with(part, "n") { "\n" } else if std.text.starts_with(part, "t") { "\t" } else { "" }
+        out.push(mark)
+        out.push(if mark == "" { part.clone() } else { part[1..part.len()].clone() })
+        i += 1
+    }
+    out
+}
+
+/// Read a page. A text with another first line gives none, and so does a damaged row: the place of the
+/// rows after it would be wrong.
+pub fn ChatPage.parse(text: str) -> Option<ChatPage> {
+    let lines = std.text.split(text, "\n")
+    let head = std.text.split(lines[0], "\t")
+    if head.len() < 7 || head[0] != CHAT_VERSION || head[2] == "" { return .None }
+    let page = ChatPage {
+        server: std.text.parse_u64(head[1]) ?? 0
+        session: unescape(head[2])
+        phase: match head[3] { "live" => .Live, "failed" => .Failed, _ => .Wait }
+        failure: Failure.from_code(std.text.parse_u64(head[4]) ?? 0)
+        running: std.text.contains(head[5], "r")
+        stopping: std.text.contains(head[5], "s")
+        more: std.text.contains(head[5], "m")
+        keep: std.text.parse_u64(head[6]) ?? 0
+    }
+    if page.server == 0 { return .None }
+    for i in 1..lines.len() {
+        if lines[i] == "" { continue }
+        let f = std.text.split(lines[i], "\t")
+        match f[0] {
+            "R" => {
+                if f.len() < 7 { return .None }
+                let .Some(kind) = EntryKind.from_code(f[2]) else { return .None }
+                page.lines.push(.Put(Entry {
+                    id: unescape(f[1]), kind, state: EntryState.from_code(f[3])
+                    name: unescape(f[4]), text: unescape(f[5]), result: unescape(f[6])
+                }))
+            }
+            "A" => {
+                if f.len() < 3 { return .None }
+                page.lines.push(.Add { id: unescape(f[1]), text: unescape(f[2]) })
+            }
+            _ => return .None
+        }
+    }
+    .Some(page)
+}
+
+/// The session on the screen. Its text is in memory only.
+pub struct Chat {
+    /// The session is open and followed. The rows of a closed one stay for the next time.
+    pub on: bool = false
+    pub id: str = ""
+    pub phase: Phase = .Wait
+    pub failure: Failure = .None
+    pub running: bool = false
+    pub stopping: bool = false
+    pub more: bool = false
+    pub rows: Vec<Entry> = []
+    /// Rows that the user unfolded.
+    pub open: Vec<str> = []
+    /// The last number that a row got. It goes on over sessions, so that no memo is taken for another row.
+    pub rev: u64 = 0
+    /// The page did not fit the rows, and a whole one was asked for.
+    pub asked: bool = false
+    /// The end of the transcript stays on the screen while it grows.
+    pub follow: bool = true
+    /// Rows changed or the user asked for the end: the next frame goes there.
+    pub pin: bool = false
+    /// The scroll position and range of the frame before.
+    pub seen_y: f32 = 0.0
+    pub seen_most: f32 = 0.0
+}
+
+/// Change the rows as `page` says. Returns false, with the rows as they were, when it was made for
+/// other rows than these.
+pub fn Chat.apply(mut c: Chat, page: ChatPage) -> bool {
+    if page.keep > c.rows.len() { return false }
+    for i in 0..page.lines.len() {
+        if page.lines[i] is .Add { id, .. } {
+            let at = page.keep + i
+            if at >= c.rows.len() || c.rows[at].id != id { return false }
+        }
+    }
+    for i in 0..page.lines.len() {
+        let at = page.keep + i
+        match page.lines[i] {
+            .Put(row) => {
+                let fresh = row.clone()
+                if at < c.rows.len() {
+                    fresh.rev = c.rows[at].rev
+                    if fresh == c.rows[at] { continue }
+                }
+                c.rev += 1
+                fresh.rev = c.rev
+                if at < c.rows.len() { c.rows[at] = fresh } else { c.rows.push(fresh) }
+            }
+            .Add { text, .. } => {
+                c.rev += 1
+                c.rows[at].text.push(text)
+                c.rows[at].rev = c.rev
+            }
+        }
+    }
+    if c.rows.len() > page.keep + page.lines.len() { c.rows.truncate(page.keep + page.lines.len()) }
+    c.phase = page.phase
+    c.failure = page.failure
+    c.running = page.running
+    c.stopping = page.stopping
+    c.more = page.more
+    true
+}
+
+pub fn Chat.is_open(c: Chat, id: str) -> bool {
+    for x in c.open { if x == id { return true } }
+    false
+}
+
+/// The newest answer, for the clipboard.
+pub fn Chat.last_answer(c: Chat) -> str {
+    let i = c.rows.len()
+    while i > 0 {
+        i -= 1
+        if c.rows[i].kind is .Answer && c.rows[i].text != "" { return c.rows[i].text.clone() }
+    }
+    ""
+}
+
+/// Text that was typed in a session and not sent. It is never saved.
+pub struct Draft {
+    pub session: str
+    pub text: str
+}
+
+priv const MAX_DRAFTS: u64 = 20
+
+/// The message field grows to this height, and less in a low window.
+priv const COMPOSER_MOST: f32 = 160.0
+priv const COMPOSER_LEAST: f32 = 44.0
+
+pub fn message_editor() -> ui.android.Editor {
+    ui.android.Editor {
+        keyboard: .Message, action: .Newline, follow_caret: true, height: COMPOSER_LEAST, max_height: COMPOSER_MOST
+        ..field_editor()
+    }
+}
+
+/// Fit the message field to the window. The host calls this after a change of its size or insets.
+pub fn Model.fit_composer(mut s: Model) {
+    let room = (s.window_h - s.insets.top - s.insets.bottom) * 0.35
+    let least = s.composer_rest()
+    let most = std.num.clamp<f32>(room, least, std.num.max<f32>(COMPOSER_MOST, least))
+    s.composer.max_height = most
+    s.composer.height = std.num.clamp<f32>(s.composer.height, least, most)
+}
+
+/// Height of the message field with one line.
+priv fn Model.composer_rest(s: Model) -> f32 { std.num.max<f32>(COMPOSER_LEAST, s.composer.line_height + 16.0) }
+
+priv fn Model.write_message(mut s: Model, text: str) {
+    let end = text.len()
+    s.composer.set(text.clone(), end, end)
+    s.composer.height = s.composer_rest()
+}
+
+/// Follow a session and show what is known of it.
+fn Model.open_chat(mut s: Model, id: str) {
+    if s.chat.on && s.chat.id != id { s.close_chat() }
+    if s.chat.id != id { s.chat = Chat { id: id.clone(), rev: s.chat.rev } }
+    if !s.chat.on {
+        s.chat.on = true
+        s.chat.phase = .Wait
+        s.chat.failure = .None
+        s.chat.stopping = false
+        let text = ""
+        for d in s.drafts { if d.session == id { text = d.text.clone() } }
+        s.write_message(text)
+    }
+    s.chat.follow = true
+    s.chat.pin = true
+    s.ask_chat()
+}
+
+/// Ask for the whole transcript, and for the session to be followed if it is not.
+fn Model.ask_chat(mut s: Model) {
+    if s.chat.on { s.requests.push(.OpenChat { id: s.remote.id, session: s.chat.id.clone() }) }
+}
+
+/// Leave the session. The rows stay for the next time, and so does an unsent text.
+fn Model.close_chat(mut s: Model) {
+    if !s.chat.on { return }
+    s.requests.push(.CloseChat { id: s.remote.id, session: s.chat.id.clone() })
+    let id = s.chat.id.clone()
+    s.drafts.retain { d => d.session != id }
+    if std.text.trim(s.composer.value) != "" {
+        if s.drafts.len() >= MAX_DRAFTS { let _ = s.drafts.remove(0) ?? Draft { session: "", text: "" } }
+        s.drafts.push(Draft { session: id, text: s.composer.value.clone() })
+    }
+    s.write_message("")
+    s.chat.on = false
+}
+
+/// Forget everything about the sessions of a server whose connection has ended.
+fn Model.drop_chat(mut s: Model) {
+    s.chat = Chat { rev: s.chat.rev }
+    s.drafts = []
+    s.write_message("")
+}
+
+fn Model.on_chat(mut s: Model, page: ChatPage) {
+    if !s.chat.on || !s.remote.on || page.server != s.remote.id || page.session != s.chat.id { return }
+    let rev = s.chat.rev
+    let was = s.chat.running
+    if !s.chat.apply(page) {
+        // One answer is enough: it holds every row.
+        if !s.chat.asked { s.ask_chat() }
+        s.chat.asked = true
+        return
+    }
+    s.chat.asked = false
+    if s.chat.follow { s.chat.pin = true }
+    if s.chat.running && (s.chat.rev != rev || !was) { s.fx.wake() }
+}
+
+/// The server can take a message now.
+pub fn Model.chat_ready(s: Model) -> bool {
+    s.chat.on && s.chat.phase is .Live && s.remote.step is .Ready && s.remote.sync is .Live
+}
+
+pub fn Model.can_send(s: Model) -> bool { s.chat_ready() && std.text.trim(s.composer.value) != "" }
+
+fn Model.send_message(mut s: Model) {
+    if !s.can_send() { return }
+    s.requests.push(.Prompt { id: s.remote.id, session: s.chat.id.clone(), text: std.text.trim(s.composer.value) })
+    s.write_message("")
+    s.follow_chat()
+}
+
+fn Model.follow_chat(mut s: Model) {
+    s.chat.follow = true
+    s.chat.pin = true
+}
+
+fn Model.stop_run(mut s: Model) {
+    if !s.chat.on || !s.chat.running || s.chat.stopping || !(s.remote.sync is .Live) { return }
+    s.chat.stopping = true
+    s.requests.push(.StopRun { id: s.remote.id, session: s.chat.id.clone() })
+}
+
+fn Model.toggle_entry(mut s: Model, id: str) {
+    if s.chat.is_open(id) { s.chat.open.retain { x => x != id } } else { s.chat.open.push(id.clone()) }
+}
+
+/// The first rows of a session are on their way, and there is reason to expect them.
+pub fn Model.chat_waits(s: Model) -> bool {
+    s.chat.phase is .Wait && s.chat.rows.is_empty() && s.remote.step is .Checking | .Ready
+        && (s.remote.quiet || s.remote.sync is .Live | .Connecting)
+}
+
+// Staying at the end
+
+/// Distance from the end, in points, that still counts as the end.
+priv const NEAR_END: f32 = 48.0
+
+pub fn chat_scroll() -> ui.Id { ui.key("app").child("session").child("area").child("scroll") }
+
+pub fn composer_field() -> ui.Id { ui.key("app").child("session").child("dock").child("box").child("composer") }
+
+/// Go to the end before a frame that shows new rows. Call before `Scene.step`; the layout of the frame
+/// takes the position back to the last row.
+pub fn Model.before_frame(mut s: Model, mut w: ui.Scene<Msg>) {
+    if !s.chat.pin { return }
+    s.chat.pin = false
+    if s.screen is .Session && s.chat.follow { to_end(mut w) }
+}
+
+priv fn to_end(mut w: ui.Scene<Msg>) {
+    let _ = w.eph.scroll_by(chat_scroll(), FAR, FAR, w.now_ns)
+    w.scroll_moved = true
+    w.invalidate()
+}
+
+priv const FAR: f32 = 10_000_000.0
+
+/// See after a frame whether the user left the end or came back to it. A window or keyboard that changed
+/// its size keeps the end in view.
+pub fn Model.after_frame(mut s: Model, mut w: ui.Scene<Msg>) {
+    if !(s.screen is .Session) { return }
+    // A sheet covers the transcript: nothing is known about its position.
+    let .Some(range) = w.scroll_range_of(chat_scroll()) else { return }
+    let y = w.scroll_of(chat_scroll())
+    let old_y = s.chat.seen_y
+    let grown = range.most - s.chat.seen_most
+    s.chat.seen_y = y
+    s.chat.seen_most = range.most
+    let was = s.chat.follow
+    if y < old_y - 0.5 && grown > -0.5 {
+        s.chat.follow = false
+    } else if range.most - y <= 1.0 || (y > old_y + 0.5 && range.most - y <= NEAR_END) {
+        s.chat.follow = true
+    } else if s.chat.follow && grown > 0.5 {
+        s.chat.pin = true
+        w.invalidate()
+    }
+    if s.chat.follow != was { w.invalidate() }
+}

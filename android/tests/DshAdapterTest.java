@@ -31,6 +31,8 @@ public final class DshAdapterTest {
         t.run("live updates", DshAdapterTest::live);
         t.run("lost updates", DshAdapterTest::lost);
         t.run("refused updates", DshAdapterTest::refused);
+        t.run("an open session", DshAdapterTest::chat);
+        t.run("messages and stop", DshAdapterTest::prompt);
         t.finish();
     }
 
@@ -256,6 +258,96 @@ public final class DshAdapterTest {
             adapter.unfollow();
             server.awaitOpenPeers(0);
             t.equal(recorder.events.count("dropped"), 0, "stopping is not a loss");
+        }
+    }
+
+    private static final class ChatLog implements HarnessAdapter.ChatEvents {
+        final TestCases.Events events = new TestCases.Events();
+
+        @Override public void onChat(ChatDecode.View view) {
+            StringBuilder line = new StringBuilder(view.running ? "running" : "idle");
+            for (ChatDecode.Entry entry : view.entries) line.append('|').append(entry.text);
+            events.add(line.toString());
+        }
+
+        @Override public void onChatLost(int failure) { events.add("lost " + failure); }
+    }
+
+    private static Map<String, Object> event(String type, long seq, Object data) {
+        return object("type", "event", "event", object("type", type, "seq", seq, "time", NOW, "data", data));
+    }
+
+    private static Map<String, Object> message(long seq, String text) {
+        return event("user/message", seq, object("content", Arrays.asList(object("type", "text", "text", text)),
+                "source", object("kind", "user", "rpcId", "r" + seq)));
+    }
+
+    private static Map<String, Object> snapshot(Object... records) {
+        return object("type", "snapshot", "cursor", 9L, "records", Arrays.asList(records), "hasMore", false,
+                "projections", object("values", object()));
+    }
+
+    private static Map<String, Object> stream(Object... frame) {
+        return object("type", "assistant-stream", "frame", object(frame));
+    }
+
+    private static void chat() throws Exception {
+        try (FakeDshServer server = FakeDshServer.builder().start()) {
+            server.baseline(DshClient.STREAM_SESSION, snapshot(message(1, "Hi")));
+            DshAdapter adapter = adapter(server);
+            t.equal(failureOf(() -> adapter.openChat("s1", new ChatLog())), HarnessFailure.CONNECT, "needs a connection");
+            Recorder rows = new Recorder();
+            adapter.follow(rows);
+            ChatLog chat = new ChatLog();
+            adapter.openChat("s1", chat);
+            chat.events.await("idle|Hi");
+            server.awaitPeer(0).awaitText("\"sessionId\":\"s1\"");
+            server.emit(DshClient.STREAM_SESSION, event("turn/start", 10, object("turn", 1L)));
+            server.emit(DshClient.STREAM_SESSION, stream("type", "start", "attemptId", "a"));
+            for (String word : new String[] {"One", " two"}) {
+                server.emit(DshClient.STREAM_SESSION, stream("type", "chunk", "attemptId", "a", "chunk",
+                        object("type", "text-delta", "text", word)));
+            }
+            chat.events.await("running|Hi|One two");
+            t.equal(server.openPeers(), 1, "one connection for the list and the session");
+
+            // Another session takes the place of the first one, and the server hears of it.
+            ChatLog next = new ChatLog();
+            server.baseline(DshClient.STREAM_SESSION, snapshot(message(1, "Other")));
+            adapter.openChat("s2", next);
+            next.events.await("idle|Other");
+            server.awaitPeer(0).awaitText("\"type\":\"cancel\"");
+            t.equal(chat.events.count("idle|Other"), 0, "nothing of it arrives at the first one");
+            server.failStream(DshClient.STREAM_SESSION, "session_not_found");
+            next.events.await("lost " + HarnessFailure.REJECTED);
+            t.equal(rows.events.count("dropped"), 0, "the list goes on");
+
+            ChatLog last = new ChatLog();
+            adapter.openChat("s1", last);
+            last.events.await("idle|Other");
+            server.awaitPeer(0).drop();
+            rows.events.await("dropped " + HarnessFailure.CONNECT);
+            t.equal(last.events.count("lost"), 0, "one report for a lost connection");
+            t.equal(failureOf(() -> adapter.openChat("s1", last)), HarnessFailure.CONNECT, "until it is back");
+        }
+    }
+
+    private static void prompt() throws Exception {
+        try (FakeDshServer server = FakeDshServer.builder().start()) {
+            DshAdapter adapter = adapter(server);
+            server.fault("POST /api/session/prompt", Fault.status(503));
+            t.equal(failureOf(() -> adapter.prompt("s1", "Do\n\"it\"", "r1")), HarnessFailure.SERVER, "503");
+            adapter.prompt("s1", "Do\n\"it\"", "r1");
+            adapter.prompt("s1", "Do\n\"it\"", "r1");
+            t.equal(server.prompts(), 1, "one message for one id");
+            String sent = server.await("POST /api/session/prompt").text();
+            t.check(sent.contains("\"mode\":\"queue\"") && sent.contains("\"text\":\"Do\\n\\\"it\\\"\""), "body");
+            adapter.cancel("s1");
+            t.check(server.await("POST /api/session/cancel").text().contains("\"sessionId\":\"s1\""), "stop");
+            server.onRpc("session/prompt", args -> { throw new FakeDshServer.RpcFailure("session_archived", "no"); });
+            t.equal(failureOf(() -> adapter.prompt("s1", "x", "r2")), HarnessFailure.REJECTED, "refused by DSH");
+            server.fault("POST /api/session/cancel", Fault.status(401));
+            t.equal(failureOf(() -> adapter.cancel("s1")), HarnessFailure.SIGN_IN, "signed out");
         }
     }
 

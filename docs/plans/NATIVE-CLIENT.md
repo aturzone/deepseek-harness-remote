@@ -29,7 +29,7 @@ WebView adds load time (DSH 4.32 MB gzip boot), WebView DOM/render lag in drawer
 
 ## Delivery phases
 - N1 (next): Java native transport + DSH auth/login (gateway form + token link) + native Blood Connect screen; fetch `session/list` + `workspace/follow` + status/control; native workspace/session list and open session; existing 0.0.3 drawer gains workspace/session sections. WebView remains optional fallback button.
-- N2: native session chat: `session/follow` snapshot/stream, prompt/cancel/new/rename, native transcript rendering, native approvals/questions (`$events` + result), model picker, search, unread handling.
+- N2 (N2a is implemented, see `NATIVE-CHAT.md`): native session chat: `session/follow` snapshot/stream, prompt/cancel/new/rename, native transcript rendering, native approvals/questions (`$events` + result), model picker, search, unread handling.
 - N3: widgets fed from Store, TinyASR voice dictation into native composer, durable asset cache optional (WebView fallback), harness adapter abstraction + OpenCode adapter, multi-harness Connect UI.
 - N4: parity polish, background sync, notifications, tests/QA/low-speed matrix, release.
 

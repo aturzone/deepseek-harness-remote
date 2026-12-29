@@ -245,6 +245,21 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             case Contract.OP_NEW_SESSION:
                 harness.create(id, a);
                 break;
+            case Contract.OP_OPEN_SESSION:
+                harness.openChat(id, a);
+                break;
+            case Contract.OP_CLOSE_SESSION:
+                harness.closeChat(id, a);
+                break;
+            case Contract.OP_PROMPT:
+                harness.prompt(id, a, b);
+                break;
+            case Contract.OP_PROMPT_AGAIN:
+                harness.promptAgain(id, b);
+                break;
+            case Contract.OP_STOP:
+                harness.stop(id, a);
+                break;
             case Contract.OP_DISCONNECT:
                 pages.hide();
                 harness.disconnect(id, false);

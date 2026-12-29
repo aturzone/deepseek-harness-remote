@@ -23,6 +23,8 @@ pub enum Sheet {
     Remove(u64)
     /// The workspace of a new session.
     Workspaces
+    /// What is done with the open session.
+    Chat
 }
 
 /// Why a page could not be shown, or a request of the native client failed. The numbers are shared
@@ -123,6 +125,14 @@ pub enum Request {
     Disconnect { id: u64 }
     /// Show the page of the native server with the sign-in of the native client.
     OpenWeb { id: u64, base: str }
+    /// Follow a session. Android answers with its whole transcript, now and each time it is asked.
+    OpenChat { id: u64, session: str }
+    CloseChat { id: u64, session: str }
+    /// Send a message. Android gives it an id and keeps it until the server has it.
+    Prompt { id: u64, session: str, text: str }
+    /// Send a refused message again under its id.
+    PromptAgain { id: u64, session: str, request: str }
+    StopRun { id: u64, session: str }
 }
 
 /// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
@@ -147,6 +157,8 @@ pub const ON_SYNC: i32 = 12
 pub const ON_NAV_RESULT: i32 = 15
 /// Server id, `Step`, failure code and a detail.
 pub const ON_AUTH: i32 = 25
+/// The text of a `ChatPage`.
+pub const ON_CHAT: i32 = 26
 
 pub enum Msg {
     Open(u64)
@@ -211,6 +223,18 @@ pub enum Msg {
     OpenWeb
     /// Cycle the native identity profile of the active server and save it.
     CycleTheme
+    Chat(ChatPage)
+    SendNow
+    StopNow
+    /// Send a refused message again.
+    SendAgain(str)
+    /// Fold or unfold a row of the transcript.
+    ToggleEntry(str)
+    /// Go to the end of the transcript and stay there.
+    Latest
+    ShowChat
+    ReloadChat
+    CopyAnswer
 }
 
 /// Uploaded pictures and their sizes in points.
@@ -232,6 +256,10 @@ pub struct Model {
     pub user: ui.android.Editor = user_editor()
     pub password: ui.android.Editor = password_editor()
     pub remote: Remote = Remote {}
+    /// The open session, and what was typed in it and in others. None of it is saved.
+    pub chat: Chat = Chat {}
+    pub composer: ui.android.Editor = message_editor()
+    pub drafts: Vec<Draft> = []
     pub problem: Option<Problem> = .None
     /// Server whose page is loading or has failed.
     pub target: u64 = 0
@@ -259,6 +287,7 @@ pub struct Model {
     pub panel: u8 = 0
     /// Window width in points, kept current by the host on EV_RESIZE.
     pub window_w: f32 = 360.0
+    pub window_h: f32 = 640.0
 }
 
 priv fn address_editor() -> ui.android.Editor {
@@ -306,6 +335,9 @@ pub fn Model.set_text_scale(mut s: Model, table: [u8]) {
     s.user.line_height = line
     s.password.size = size
     s.password.line_height = line
+    s.composer.size = size
+    s.composer.line_height = line
+    s.fit_composer()
 }
 
 /// Read the saved list at launch.
@@ -347,7 +379,9 @@ pub fn Model.advance(mut s: Model, now_ns: u64) -> bool {
     if s.panel == 0 && s.screen is .Remote && s.remote.id != 0 {
         if s.server(s.remote.id) is .Some(_) { s.fx.icon_on = true }
     }
-    let waiting = s.panel == 0 && s.screen is .Remote && s.remote.waits()
+    // The mark of an open session moves only while the session works.
+    if s.panel == 0 && s.screen is .Session && s.sheet is .None && s.chat.running && s.remote.sync is .Live { s.fx.icon_on = true }
+    let waiting = s.panel == 0 && ((s.screen is .Remote && s.remote.waits()) || (s.screen is .Session && s.chat_waits()))
     let swept = s.fx.load(waiting, now_ns)
     s.fx.advance(now_ns) || swept
 }
@@ -469,12 +503,18 @@ priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
         }
         .Help => ()
         .Session => {
+            s.close_chat()
+            cmds.focus(ui.Id.none())
             s.show(.Remote)
             return
         }
         .SignIn => {
             s.forget_sign_in()
             cmds.focus(ui.Id.none())
+            if s.chat.on {
+                s.show(.Session)
+                return
+            }
             if s.remote.page.listed() {
                 s.show(.Remote)
                 return
@@ -692,11 +732,36 @@ impl ui.App<Msg> for Model {
             .OpenSession(id) => {
                 let .Some(row) = s.remote.page.session(id) else { return }
                 s.remote.session = .Some(row)
+                s.open_chat(id)
                 s.show(.Session)
             }
             .NewSession => s.new_session(mut cmds)
             .Create(workspace) => s.create(workspace)
             .OpenWeb => { if s.remote.on { s.open_web(mut cmds) } }
+            .Chat(page) => s.on_chat(page)
+            .SendNow => s.send_message()
+            .StopNow => s.stop_run()
+            .SendAgain(request) => {
+                if s.chat.on { s.requests.push(.PromptAgain { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
+            }
+            .ToggleEntry(id) => s.toggle_entry(id)
+            .Latest => s.follow_chat()
+            .ShowChat => {
+                cmds.focus(ui.Id.none())
+                s.sheet = .Chat
+                s.fx.enter_sheet()
+            }
+            .ReloadChat => {
+                s.sheet = .None
+                s.ask_chat()
+            }
+            .CopyAnswer => {
+                s.sheet = .None
+                let text = s.chat.last_answer()
+                if text == "" { return }
+                s.requests.push(.Copy { text })
+                s.notify("Answer copied", true, mut cmds)
+            }
             .CycleTheme => {
                 let id = if s.remote.id != 0 { s.remote.id } else { s.book.active }
                 if s.server(id) is .Some(server) {
@@ -729,6 +794,10 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
         ON_ROWS => {
             let .Some(page) = Page.parse(text) else { return .None }
             return .Some(.Rows(page))
+        }
+        ON_CHAT => {
+            let .Some(page) = ChatPage.parse(text) else { return .None }
+            return .Some(.Chat(page))
         }
         ON_SYNC | ON_NAV_RESULT | ON_AUTH => return native_msg(code, std.text.splitn(text, "\n", 4))
         _ => ()
