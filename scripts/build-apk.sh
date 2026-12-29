@@ -69,7 +69,7 @@ find android/java app/android/java "$WORK/gen" -name '*.java' -print0 | sort -z 
 step "Java tests"
 javac -encoding UTF-8 -classpath "$WORK/classes:$ZXING" -d "$WORK/tests" android/tests/*.java
 java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.PolicyTest"
-for test in CookieJarTest DshHttpTest DshSocketTest DshLoginTest DshClientTest DshTlsTest DshSessionStreamTest JsonTest \
+for test in CookieJarTest DshHttpTest DshSocketTest DshLoginTest DshClientTest DshTlsTest DshSessionStreamTest ChatDecodeTest JsonTest \
     SessionMergeTest RowsCodecTest HomePageTest HarnessSessionTest DshAdapterTest; do
   java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.$test"
 done
