@@ -1,0 +1,167 @@
+/// Tests of the appearances and of the widget kit.
+namespace remote
+
+/// The appearance as it is after the list was read, without a message.
+fn in_look(mut m: Model, look: u8) {
+    m.book.appearance = look
+    m.paint_fields()
+}
+
+/// What lint finds on the native screens in one appearance.
+priv fn look_findings(look: u8, size: (f32, f32), scale: f32) -> str fails { Rejected } {
+    let out = ""
+    for step in [Step.Checking, .Password, .Link, .Pairing, .Failed] {
+        let m = started()
+        in_look(mut m, look)
+        m.screen = .SignIn
+        m.remote = Remote { on: true, id: 1, step, failure: if step is .Password { .WrongPassword } else { .Tls }, detail: "http", loaded: true }
+        out.push(findings("sign-in", mut m, size, scale))
+    }
+    for text in [LISTED, UNLISTED, "V1\t1\t1\tlive\t14:32\t0\t0\t0\t0\t0\n"] {
+        let m = listed_model(text)
+        in_look(mut m, look)
+        out.push(findings("list", mut m, size, scale))
+        m.remote.sync = .Offline
+        m.remote.sync_failure = .HostLookup
+        m.remote.quiet = false
+        out.push(findings("notice", mut m, size, scale))
+        m.sheet = .Style
+        out.push(findings("style", mut m, size, scale))
+    }
+    let many = listed_model(LISTED)
+    in_look(mut many, look)
+    for i in 2..8 {
+        let _ = many.book.add(parse("192.168.1.$i:9001")?, "Computer $i")
+        if i == 3 || i == 7 { out.push(findings("servers-$i", mut many, size, scale)) }
+    }
+    out
+}
+
+test "every appearance has no cut text, lost target or weak color" {
+    for look in 0..LOOKS {
+        let found = ""
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] { found.push(look_findings(look, size, scale)?) }
+        }
+        assert found == ""
+    }
+}
+
+priv fn bars(out: [Request]) -> Vec<bool> {
+    let found: Vec<bool> = []
+    for r in out { if r is .Bars { light } { found.push(light) } }
+    found
+}
+
+priv fn saves(out: [Request]) -> u64 {
+    let n: u64 = 0
+    for r in out { if r is .Save { .. } { n += 1 } }
+    n
+}
+
+test "an appearance applies at once, is saved once and survives a restart" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert m.book.appearance == LOOK_OBSIDIAN && m.look().bg == OBSIDIAN.bg
+    let _ = send(mut w, mut m, .ShowStyle)
+    assert m.sheet == .Style
+    let out = send(mut w, mut m, .SetAppearance(LOOK_DAMDAST))
+    assert saves(out) == 1 && bars(out) == [true]
+    // The sheet stays open, so that the appearances can be compared.
+    assert m.sheet == .Style && m.look().bg == DAMDAST.bg
+    assert m.user.rgb == DAMDAST.label_1 && m.password.rgb == DAMDAST.label_1 && m.composer.rgb == DAMDAST.label_1
+    let again = send(mut w, mut m, .SetAppearance(LOOK_DAMDAST))
+    assert saves(again) == 0 && bars(again).is_empty()
+    let wrong = send(mut w, mut m, .SetAppearance(LOOKS))
+    assert saves(wrong) == 0 && m.book.appearance == LOOK_DAMDAST
+
+    let next = Model {}
+    next.load(m.book.encode())
+    assert next.book.appearance == LOOK_DAMDAST && next.composer.rgb == DAMDAST.label_1
+    let dark = send(mut w, mut m, .SetAppearance(LOOK_MINT))
+    assert saves(dark) == 1 && bars(dark) == [false]
+}
+
+test "the screens around the web view stay dark" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    in_look(mut m, LOOK_DAMDAST)
+    assert m.look().bg == OBSIDIAN.bg
+    let _ = send(mut w, mut m, .Native(1))
+    assert m.look().bg == DAMDAST.bg && m.light_bars
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    assert !m.light_bars
+    let _ = post(mut w, mut m, ON_DOCK, "prepare:left:4")
+    assert m.panel == 1 && m.look().bg == OBSIDIAN.bg
+    let back = send(mut w, mut m, .Open(1))
+    assert m.look().bg == DAMDAST.bg && bars(back) == [true]
+}
+
+test "a harness is chosen for the open server only" {
+    let m = flagged()
+    let _ = m.book.add(parse("https://b.example/")?, "B")
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let out = send(mut w, mut m, .SetTheme(THEME_OPENCODE))
+    assert saves(out) == 1 && m.book.servers[0].theme == THEME_OPENCODE && m.book.servers[1].theme == THEME_DSH
+    let _ = send(mut w, mut m, .SetTheme(9))
+    assert m.book.servers[0].theme == THEME_OPENCODE
+}
+
+test "the summary counts every session once" {
+    let sum = Summary.of(Page.parse(LISTED) ?? Page {})
+    assert sum == Summary { needs: 1, running: 1, failed: 1, idle: 6 }
+    assert sum.total() == 9 && sum.center().0 == 1 && sum.center().1 == "Needs you"
+    assert sum.words() == "9 sessions, 1 waiting for you, 1 running, 1 failed, 6 idle"
+    let calm = Summary { idle: 1 }
+    assert calm.center().0 == 1 && calm.center().1 == "Session" && calm.words() == "1 session, 1 idle"
+    assert Summary.of(Page {}).total() == 0 && Summary {}.words() == "0 sessions"
+}
+
+test "the choices of the appearance sheet are in reach in every window" {
+    for size in SIZES {
+        for scale in [1.0f32, 2.0] {
+            let m = listed_model(LISTED)
+            m.set_text_scale(font_table(scale))
+            m.sheet = .Style
+            let w = draw_at(mut m, size.0, size.1)
+            let panel = ui.key("app").child("style-sheet").child("place").child("panel")
+            let list = panel.child("list")
+            assert inside(w, panel, size, 200.0) && inside(w, list, size, 104.0)
+            assert inside(w, list.child("looks").child("appearance-0"), size, 48.0)
+            for i in 0..3 {
+                let look = w.rect_of(list.child("looks").child("appearance-$i")) ?? ui.Rect.zero()
+                let harness = w.rect_of(list.child("harnesses").child("identity-$i")) ?? ui.Rect.zero()
+                assert look.w >= 48.0 && look.h >= 48.0 && harness.w >= 48.0 && harness.h >= 48.0
+            }
+        }
+    }
+    let m = listed_model(LISTED)
+    m.sheet = .Style
+    let w = draw_at(mut m, 400.0, 860.0)
+    let list = ui.key("app").child("style-sheet").child("place").child("panel").child("list")
+    tap(mut w, mut m, w.rect_of(list.child("looks").child("appearance-1")) ?? ui.Rect.zero())
+    assert m.book.appearance == LOOK_DAMDAST
+}
+
+test "the ring sweeps once after the counts change, then the screen is still" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert m.fx.ring.moving()
+    for i in 0..60 { let _ = m.advance(1_000_000_000 + i * 16_000_000) }
+    assert !m.fx.ring.moving() && m.fx.ring.value() == 1.0
+    // The same list again is no reason to move.
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    assert !m.fx.ring.moving()
+
+    let still = flagged()
+    still.fx.reduce = true
+    let s = scene_of(mut still)
+    online(mut s, mut still)
+    assert !still.fx.ring.moving() && still.fx.ring.value() == 1.0
+}

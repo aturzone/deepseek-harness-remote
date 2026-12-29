@@ -17,17 +17,20 @@ GUARDED = {
     # DownloadSink.SharedDownloads runs only on Android 10 (API 29) and later.
     "android/provider/MediaStore$Downloads",
     "android/provider/MediaStore$Downloads.EXTERNAL_CONTENT_URI",
-    # MainActivity.drawBehindBars and padForBars use these on Android 11 (API 30) and later.
+    # MainActivity.drawBehindBars, padForBars and setLightBars use these on Android 11 (API 30) and later.
     "android/graphics/Insets",
     "android/graphics/Insets.bottom",
     "android/graphics/Insets.left",
     "android/graphics/Insets.right",
     "android/graphics/Insets.top",
     "android/view/Window.setDecorFitsSystemWindows(Z)V",
+    "android/view/Window.getInsetsController()Landroid/view/WindowInsetsController;",
     "android/view/WindowInsets$Type",
     "android/view/WindowInsets$Type.displayCutout()I",
     "android/view/WindowInsets$Type.ime()I",
     "android/view/WindowInsets$Type.systemBars()I",
+    "android/view/WindowInsetsController",
+    "android/view/WindowInsetsController.setSystemBarsAppearance(II)V",
     "android/view/WindowInsets.getInsets(I)Landroid/graphics/Insets;",
     # ShellDock.exclude sets the drawer's gesture exclusion band only on Android 10 (API 29) and later.
     "android/view/View.setSystemGestureExclusionRects(Ljava/util/List;)V",

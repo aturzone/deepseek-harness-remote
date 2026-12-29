@@ -258,6 +258,18 @@ final class JsonTest {
         equal("\u062e\u0627\u0646\u0647", damaged.servers.get(1).name);
         equal(7L, damaged.nextId);
 
+        String look = "{\"schema\":2,\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"image\":0,\"native\":true,\"theme\":2}],"
+                + "\"active\":1,\"next_id\":2,\"appearance\":1}";
+        for (String saved : new String[] {look, look.replace(",\"appearance\":1", "").replace(",\"theme\":2", ""),
+                look.replace("\"appearance\":1", "\"appearance\":200")}) {
+            Store.ParsedBook book3 = Store.parseBook(saved);
+            yes(book3.valid);
+            equal(1, book3.servers.size());
+            equal(1L, book3.active);
+            equal(2L, book3.nextId);
+            equal(Store.OPEN_NATIVE, book3.servers.get(0).openMode());
+        }
+
         yes(Store.parseBook("").valid);
         equal(0, Store.parseBook("").servers.size());
         yes(Store.parseBook("{not json").valid == false);

@@ -70,4 +70,4 @@ The root view is `ShellDock` (page layer, scrim, one opaque BloodView). When a p
 
 - **DSH stays a web page.** A native copy of its interface would be incomplete and would have to chase every DSH change; Android WebView gives full feature parity. Blood owns the native app UI, server list, connection flow, QR scanner UI integration and state.
 - **A scanned code connects at once.** Codes can be single-use and short-lived; servers can be renamed or removed afterwards.
-- **Dark only, neutral only.** No blue; state colors are minimal. Local plain-HTTP servers are labelled with their scheme.
+- **Dark and neutral by default.** No blue; state colors are minimal. The native client can also be shown in DamDast (light paper) or Night mint; see [Appearances and the hub widget kit](plans/DESIGN-SYSTEM.md). Every other screen stays dark. Local plain-HTTP servers are labelled with their scheme.

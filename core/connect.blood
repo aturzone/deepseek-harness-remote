@@ -361,8 +361,10 @@ fn Model.refresh(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 fn Model.on_rows(mut s: Model, page: Page) {
     if !s.remote.on || s.remote.id != page.server { return }
     if s.remote.session is .Some(open) && page.session(open.id) is .Some(fresh) { s.remote.session = .Some(fresh) }
+    let news = Summary.of(page) != Summary.of(s.remote.page)
     s.remote.page = page.clone()
     s.remote.loaded = true
+    if news && s.screen is .Remote { s.fx.enter_ring() }
     s.settle()
 }
 
@@ -457,31 +459,43 @@ priv fn server_address(s: Model) -> str {
     if s.server(s.remote.id) is .Some(server) { address_label(server) } else { "" }
 }
 
+/// A scrolling area with one card, `above` points under its top.
+priv fn card_column(s: Model, mut v: ui.View<Msg>, above: f32, center: bool, body: |mut ui.View<Msg>| -> ()) {
+    let w = std.num.min<f32>(v.width() - s.insets.left - s.insets.right, COLUMN) - 2.0 * MARGIN
+    let pad = if s.is_short(v.height()) { 14.0 } else { 22.0 }
+    let side = if v.width() < 240.0 * s.font_scale() { 8.0 } else { 18.0 }
+    v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { align: .Center }) { mut v =>
+            v.spacer("above", .Fill, .Fixed(above))
+            let st = hub_card(mut v, s.look(), ui.Insets.xy(side, pad))
+            v.col("column", ui.Box { w: .Fixed(w), align: if center { .Center } else { .Start }, style: st }) { mut v => body(mut v) }
+            v.spacer("below", .Fill, .Fixed(16.0))
+        }
+    }
+}
+
 /// A centered message under the bar, with buttons at the bottom of the screen.
 fn step_page(s: Model, mut v: ui.View<Msg>, message: |mut ui.View<Msg>| -> (), buttons: |mut ui.View<Msg>| -> ()) {
-    let low = if s.is_short(v.height()) { 4.0 } else { (v.height() - s.insets.top - s.insets.bottom) * 0.2 - 56.0 }
-    scroll_column(mut v, ui.Box { max_w: COLUMN, align: .Center, pad: ui.Insets.xy(MARGIN + 8.0, 0.0) }) { mut v =>
-        v.spacer("above", .Fill, .Fixed(std.num.max<f32>(low, 4.0)))
-        message(mut v)
-        v.spacer("below", .Fill, .Fixed(16.0))
-    }
+    let low = if s.is_short(v.height()) { 4.0 } else { (v.height() - s.insets.top - s.insets.bottom) * 0.2 - 76.0 }
+    card_column(s, mut v, std.num.max<f32>(low, 4.0), true) { mut v => message(mut v) }
     let pad = ui.Insets { left: MARGIN, top: 8.0, right: MARGIN, bottom: 16.0 }
     v.col("buttons", ui.Box { max_w: COLUMN, gap: 10.0, pad }) { mut v => buttons(mut v) }
 }
 
 /// The icon, title and text of a step.
 priv fn step_text(s: Model, mut v: ui.View<Msg>, glyph: Icon, title: str, text: str) {
+    let p = s.look()
     let short = s.is_short(v.height())
     if !short {
-        tile(mut v, "tile", glyph, 64.0, if glyph is .Warning { WARN_TILE } else { RAISED }, if glyph is .Warning { WARN } else { LABEL_1 })
+        tile(mut v, "tile", glyph, 64.0, if glyph is .Warning { p.warn_tile } else { p.raised }, if glyph is .Warning { p.warn } else { p.label_1 })
         v.spacer("tile-gap", .Fill, .Fixed(24.0))
     }
     status_title(s, mut v, title)
     v.spacer("title-gap", .Fill, .Fixed(8.0))
-    s.paragraph(mut v, "message", text, 14.0, 22.0, LABEL_2, true)
+    s.paragraph(mut v, "message", text, 14.0, 22.0, p.label_2, true)
     v.describe_live_polite()
     v.spacer("address-gap", .Fill, .Fixed(12.0))
-    s.paragraph(mut v, "address", server_address(s), 13.0, 18.0, LABEL_4, true)
+    s.paragraph(mut v, "address", server_address(s), 13.0, 18.0, p.label_3, true)
 }
 
 /// Whether two buttons stand side by side: the window is low, and their labels fit.
@@ -499,56 +513,57 @@ priv fn button_pair(s: Model, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> (
 }
 
 priv fn checking(s: Model, mut v: ui.View<Msg>, name: str) {
+    let p = s.look()
     step_page(s, mut v, { mut v =>
         connecting_ring(s, mut v)
         v.spacer("ring-gap", .Fill, .Fixed(28.0))
         status_title(s, mut v, "Connecting to ${shorten(name, 40)}")
         v.spacer("title-gap", .Fill, .Fixed(6.0))
         let line = if s.remote.quiet { server_address(s) } else { "Still connecting. Check that DSH is running on the computer and that this phone can reach it." }
-        s.paragraph(mut v, "message", line, 14.0, 22.0, LABEL_3, true)
+        s.paragraph(mut v, "message", line, 14.0, 22.0, p.label_3, true)
         v.describe_live_polite()
     }, { mut v => s.button(mut v, "cancel", "Cancel", .None, .Ghost, .Back) })
 }
 
 priv fn password_form(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
     let open = s.remote.detail == "http"
     let failure = s.remote.failure
     let problem = if s.remote.problem != "" { s.remote.problem.clone() }
         else if failure is .None | .SignIn { "" } else { failure.message("") }
     let wrong = s.remote.problem != "" || failure is .WrongPassword
-    scroll_column(mut v, ui.Box { max_w: COLUMN, pad: ui.Insets.xy(MARGIN, 8.0) }) { mut v =>
-        s.paragraph(mut v, "lead", "This server asks for its user name and password.", 14.0, 22.0, LABEL_3, false)
+    card_column(s, mut v, 8.0, false) { mut v =>
+        s.paragraph(mut v, "lead", "This server asks for its user name and password.", 14.0, 22.0, p.label_3, false)
         v.spacer("lead-gap", .Fill, .Fixed(16.0))
         field_label(s, mut v, "user-label", "User name")
-        let user = field_box(mut v, wrong)
+        let user = field_box(mut v, s.look(), wrong)
         v.row("user-box", ui.Box { h: .Fixed(FIELD_H), align: .Center, style: user }) { mut v =>
             s.user.declare(mut v, "user", "User name", field_style())
         }
         v.spacer("user-gap", .Fill, .Fixed(16.0))
         field_label(s, mut v, "password-label", "Password")
-        let password = field_box(mut v, wrong)
+        let password = field_box(mut v, s.look(), wrong)
         v.row("password-box", ui.Box { h: .Fixed(FIELD_H), align: .Center, style: password }) { mut v =>
             s.password.declare(mut v, "password", "Password", field_style())
         }
         v.spacer("note-gap", .Fill, .Fixed(6.0))
         if problem != "" {
-            s.paragraph(mut v, "problem", problem, 13.0, 18.0, DANGER, false)
+            s.paragraph(mut v, "problem", problem, 13.0, 18.0, p.danger, false)
             v.describe_live_polite()
         } else {
-            s.paragraph(mut v, "note", "The password is sent to the server once and is not saved.", 13.0, 18.0, LABEL_4, false)
+            s.paragraph(mut v, "note", "The password is sent to the server once and is not saved.", 13.0, 18.0, p.label_3, false)
         }
         if open {
             v.spacer("open-gap", .Fill, .Fixed(12.0))
             v.row("open", ui.Box { gap: 10.0 }) { mut v =>
-                icon(mut v, "icon", .Warning, 18.0, rgb(WARN))
-                s.paragraph(mut v, "text", "This connection is not encrypted. Others on the same network can read the password.", 13.0, 18.0, LABEL_2, false)
+                icon(mut v, "icon", .Warning, 18.0, rgb(p.warn))
+                s.paragraph(mut v, "text", "This connection is not encrypted. Others on the same network can read the password.", 13.0, 18.0, p.label_2, false)
             }
         }
         v.spacer("button-gap", .Fill, .Fixed(24.0))
         s.button(mut v, "submit", "Sign in", .None, .Primary, .SignInNow)
         v.spacer("web-gap", .Fill, .Fixed(10.0))
-        s.button(mut v, "web", s.fit_label("Open web view instead", "Open web view"), .Some(.Globe), .Ghost, .OpenWeb)
-        v.spacer("end", .Fill, .Fixed(16.0))
+        s.button(mut v, "web", s.fit_label("Open web view instead", "Web view"), .Some(.Globe), .Ghost, .OpenWeb)
     }
 }
 

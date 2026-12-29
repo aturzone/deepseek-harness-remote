@@ -1,0 +1,623 @@
+/// Widgets of the native client: squircle cards and tiles that nest, the summary ring, the marks of
+/// servers and harnesses, and the sheet that chooses the appearance. They take every color from the
+/// palette and know nothing about a certain harness. See docs/plans/DESIGN-SYSTEM.md.
+namespace remote
+
+// Cards and tiles
+
+/// Corner radius of a tile that lies `inset` points inside a corner of radius `outer`, so that both
+/// corners share a center.
+pub fn nest_radius(outer: f32, inset: f32) -> f32 { std.num.max<f32>(outer - inset, R_CHIP) }
+
+/// A card of the native client.
+pub fn hub_card<Msg>(mut v: ui.View<Msg>, p: Palette, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(p.surface)), border_w: 1.0, border: .Some(p.veil(A_HAIRLINE)), radius: R_HUB, squircle: true, pad
+        shadow_blur: if p.lift > 0.0 { 18.0 } else { 0.0 }, shadow_dy: if p.lift > 0.0 { 6.0 } else { 0.0 }, shadow_alpha: p.lift
+    })
+}
+
+/// A card that reacts to a press as a whole.
+pub fn hub_button_card<Msg>(mut v: ui.View<Msg>, p: Palette, pad: ui.Insets) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(p.surface)), pressed_bg: .Some(rgb(p.surface_pressed)), border_w: 1.0, border: .Some(p.veil(A_HAIRLINE))
+        radius: R_HUB, squircle: true, pad, transition: .Snap
+        shadow_blur: if p.lift > 0.0 { 18.0 } else { 0.0 }, shadow_dy: if p.lift > 0.0 { 6.0 } else { 0.0 }, shadow_alpha: p.lift
+    })
+}
+
+/// An icon on a tile, `inset` points inside the corner of a hub card.
+pub fn hub_icon<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, glyph: Icon, size: f32, inset: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(p.raised)), radius: std.num.min<f32>(nest_radius(R_HUB, inset), size * 0.4), squircle: true })
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: st }) { mut v =>
+        icon(mut v, "icon", glyph, std.f32.round(size * 0.48), rgb(p.label_2))
+    }
+    v.decorative()
+}
+
+/// A round icon button: the face is 38 points large, and the touch target 48.
+pub fn hub_round(s: Model, mut v: ui.View<Msg>, key: str, label: str, glyph: Icon, size: f32, color: u32, move msg: Msg) {
+    let p = s.look()
+    let touch = v.style(ui.Style { corners: .Circle })
+    v.row(key, ui.Box { w: .Fixed(TOUCH), h: .Fixed(TOUCH), align: .Center, justify: .Center, style: touch }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        let face = v.style(ui.Style {
+            bg: .Some(rgb(p.surface)), pressed_bg: .Some(rgb(p.raised_pressed)), inherit_hover: true
+            border_w: 1.0, border: .Some(p.veil(A_HAIRLINE)), corners: .Circle, transition: .Snap
+        })
+        v.row("face", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0), align: .Center, justify: .Center, style: face }) { mut v =>
+            icon(mut v, "icon", glyph, size, rgb(color))
+        }
+        v.decorative()
+    }
+}
+
+/// A small capsule with a colored dot. The control around it owns its name.
+pub fn hub_pill(s: Model, mut v: ui.View<Msg>, key: str, text: str, dot: u32) {
+    let p = s.look()
+    let st = v.style(ui.Style { bg: .Some(rgb(p.raised)), corners: .Capsule, pad: ui.Insets.xy(10.0, 4.0) })
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
+        swatch(mut v, "dot", dot, 8.0)
+        let label = ink(mut v, p.label_2, s.font(12.0, 16.0, ui.FACE_MEDIUM))
+        v.text("label", text, label)
+    }
+    v.decorative()
+}
+
+priv fn swatch<Msg>(mut v: ui.View<Msg>, key: str, color: u32, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(color)), radius: size * 0.34, squircle: true })
+    v.rect(key, ui.Box { w: .Fixed(size), h: .Fixed(size), style: st })
+    v.decorative()
+}
+
+// Marks of servers and harnesses
+
+/// What a harness mark shows besides the mark.
+@derive(Copy)
+pub struct HubMark {
+    /// The server that is open: a ring.
+    pub current: bool = false
+    /// It is connected: a dot.
+    pub live: bool = false
+}
+
+/// The mark of a harness on a dark tile, `size` points large. The marks have light inks, so the tile
+/// is dark in every appearance.
+pub fn hub_mark(s: Model, mut v: ui.View<Msg>, key: str, theme: u8, size: f32, state: HubMark) {
+    let p = s.look()
+    let ring = if p.light { p.primary } else { p.ring }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(p.mark)), radius: std.f32.round(size * 0.32), squircle: true
+        border_w: if state.current { 2.0 } else { 1.0 }, border: .Some(if state.current { rgb(ring) } else { white(A_EDGE) })
+    })
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.row("tile", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+            identity_mark(s, mut v, "mark", theme, std.f32.round(size * 0.74))
+        }
+        if state.live {
+            v.row("state", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                let dot = v.style(ui.Style { bg: .Some(rgb(p.done)), border_w: 2.0, border: .Some(rgb(p.surface)), corners: .Circle })
+                v.rect("dot", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: dot })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// State of the connection to the server that is open, in one or two words.
+fn link_words(s: Model) -> str {
+    if s.remote.signed_out() || s.remote.sync is .Unauthorized { return "Signed out" }
+    if s.remote.sync is .Live && s.remote.step is .Ready { return "Connected" }
+    if s.remote.step is .Failed || s.remote.sync is .Offline | .Error { return if s.remote.quiet { "Connecting…" } else { "Offline" } }
+    "Connecting…"
+}
+
+/// How much of a server its tile shows.
+@derive(Copy, Eq, Show)
+pub enum HubSize {
+    /// The mark over the name.
+    Compact
+    /// The mark beside the name and the state.
+    Medium
+}
+
+/// A saved server as a tile. Tiles of one size stand in a row.
+pub fn hub_server(s: Model, mut v: ui.View<Msg>, key: str, server: Server, size: HubSize, w: f32) {
+    let p = s.look()
+    let current = s.remote.id == server.id
+    let words = if current { link_words(s) } else { identity_name(server.theme) }
+    let mark = HubMark { current, live: current && words == "Connected" }
+    let st = hub_button_card(mut v, p, if size is .Medium { ui.Insets.all(10.0) } else { ui.Insets { left: 6.0, top: 10.0, right: 6.0, bottom: 8.0 } })
+    let named = v.style(ui.Style {
+        color: .Some(rgb(p.label_1)), font: s.font(if size is .Medium { 14.0 } else { 12.0 }, if size is .Medium { 20.0 } else { 16.0 }, ui.FACE_MEDIUM)
+        text_align: .Some(if size is .Medium { ui.TextAlign.Left } else { ui.TextAlign.Center })
+    })
+    let label = "${server.name}, $words${if current { ", open" } else { "" }}"
+    if size is .Compact {
+        v.col(key, ui.Box { w: .Fixed(w), gap: 6.0, align: .Center, style: st }) { mut v =>
+            if !current {
+                v.on_click(.Open(server.id))
+                v.describe_click_label("Open server")
+            }
+            v.describe_label(label)
+            hub_mark(s, mut v, "mark", server.theme, 40.0, mark)
+            v.text("name", clip(server.name, letters(s, w - 14.0, 12.0)), named)
+        }
+        return
+    }
+    v.row(key, ui.Box { w: .Fixed(w), gap: 12.0, align: .Center, style: st }) { mut v =>
+        if !current {
+            v.on_click(.Open(server.id))
+            v.describe_click_label("Open server")
+        }
+        v.describe_label(label)
+        hub_mark(s, mut v, "mark", server.theme, 40.0, mark)
+        v.col("text", ui.Box { gap: 0.0 }) { mut v =>
+            v.text("name", clip(server.name, letters(s, w - 76.0, 14.0)), named)
+            let second = ink(mut v, p.label_3, s.font(12.0, 16.0, ui.FACE_REGULAR))
+            v.text("state", clip(words, letters(s, w - 76.0, 12.0)), second)
+        }
+    }
+}
+
+/// Letters of `size` that fit on a line of `w` points.
+priv fn letters(s: Model, w: f32, size: f32) -> u64 { std.num.clamp<f32>(w / (size * 0.62 * s.font_scale()), 3.0, 60.0).to_u64() }
+
+/// Space between tiles.
+priv const TILE_GAP: f32 = 10.0
+
+/// How many tiles of at least `least` points stand in a row `w` wide, and how wide each is then.
+pub fn tiles_across(w: f32, least: f32) -> (u64, f32) {
+    let count = std.num.max<f32>(std.f32.floor((w + TILE_GAP) / (least + TILE_GAP)), 1.0)
+    (count.to_u64(), std.f32.floor((w + TILE_GAP) / count) - TILE_GAP)
+}
+
+/// The saved servers in one row `w` points wide, the open one first. Those that do not fit are in the
+/// list of servers, where the last tile leads.
+pub fn server_strip(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let servers: Vec<Server> = []
+    if s.server(s.remote.id) is .Some(open) { servers.push(open.clone()) }
+    for one in s.book.servers { if one.id != s.remote.id { servers.push(one.clone()) } }
+    let (wide, wide_w) = tiles_across(w, 168.0 * s.font_scale())
+    let medium = servers.len() <= wide
+    let (fit, compact_w) = tiles_across(w, 76.0 * std.num.max<f32>(s.font_scale(), 1.0))
+    let all = medium || servers.len() <= fit
+    let shown = if all { servers.len() } else { std.num.max<u64>(fit, 1) - 1 }
+    v.row("servers", ui.Box { gap: TILE_GAP, align: .Center }) { mut v =>
+        for i in 0..shown {
+            if medium { hub_server(s, mut v, "server-${servers[i].id}", servers[i], .Medium, if servers.len() == wide { wide_w } else { (w + TILE_GAP) / servers.len().to_f32() - TILE_GAP }) }
+            else { hub_server(s, mut v, "server-${servers[i].id}", servers[i], .Compact, compact_w) }
+        }
+        if !all {
+            let p = s.look()
+            let st = hub_button_card(mut v, p, ui.Insets { left: 6.0, top: 10.0, right: 6.0, bottom: 8.0 })
+            v.col("all", ui.Box { w: .Fixed(compact_w), gap: 6.0, align: .Center, style: st }) { mut v =>
+                v.on_click(.Back)
+                v.describe_label("All ${servers.len()} servers")
+                hub_icon(mut v, p, "icon", .More, 40.0, 10.0)
+                let text = ink(mut v, p.label_2, s.font(12.0, 16.0, ui.FACE_MEDIUM))
+                v.text("name", "All", text)
+            }
+        }
+    }
+}
+
+/// The harness of the open server and what is on it. It leads to the sheet with the appearance.
+pub fn harness_card(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let p = s.look()
+    let theme = if s.server(s.remote.id) is .Some(server) { server.theme } else { THEME_DSH }
+    let folders = s.remote.page.workspaces().len()
+    let total = s.remote.page.total
+    let about = "${if folders == 1 { "1 workspace" } else { "$folders workspaces" }} · ${if total == 1 { "1 session" } else { "$total sessions" }}"
+    let st = hub_button_card(mut v, p, ui.Insets { left: 10.0, top: 10.0, right: 14.0, bottom: 10.0 })
+    v.row("harness", ui.Box { min_h: 64.0, gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.ShowStyle)
+        v.describe_label("${identity_name(theme)}, $about, appearance ${look_name(s.book.appearance)}")
+        v.describe_click_label("Change appearance and harness")
+        hub_mark(s, mut v, "mark", theme, 44.0, HubMark {})
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            let name = v.style(ui.Style { color: .Some(rgb(p.label_1)), font: s.font(15.0, 21.0, ui.FACE_SEMIBOLD) })
+            v.text_box("name", identity_name(theme), .Fill, .Hug, name)
+            s.paragraph(mut v, "about", about, 13.0, 18.0, p.label_3, false)
+        }
+        if w >= 320.0 * s.font_scale() { hub_pill(s, mut v, "look", look_name(s.book.appearance), p.accent) }
+        else { icon(mut v, "more", .Forward, 14.0, rgb(p.label_4)) }
+    }
+}
+
+// The summary
+
+/// A part of the summary ring.
+@derive(Copy, Eq, Show)
+pub enum Part { Needs, Running, Failed, Idle }
+
+priv const PARTS: [Part; 4] = [Part.Needs, Part.Running, Part.Failed, Part.Idle]
+
+pub fn Part.name(part: Part) -> str {
+    match part { .Needs => "Needs you", .Running => "Running", .Failed => "Failed", .Idle => "Idle" }
+}
+
+pub fn Part.ink(part: Part, p: Palette) -> u32 {
+    match part { .Needs => p.input, .Running => p.running, .Failed => p.failed, .Idle => p.idle }
+}
+
+/// How many sessions of a server are in each state. Every session counts once.
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    pub needs: u64 = 0
+    pub running: u64 = 0
+    pub failed: u64 = 0
+    /// The rest, with the finished ones.
+    pub idle: u64 = 0
+}
+
+/// Count the page. The server gives the totals; only the failed sessions are counted from the rows,
+/// so one that no row shows counts as idle.
+pub fn Summary.of(page: Page) -> Summary {
+    let needs: u64 = 0
+    let failed: Vec<str> = []
+    let asks = false
+    for r in page.rows {
+        match r {
+            .Group(name) => { asks = name == "Needs you" }
+            .Workspace(_) => { asks = false }
+            .Session(row) => {
+                if row.state is .Failed {
+                    let known = false
+                    for id in failed { if id == row.id { known = true } }
+                    if !known { failed.push(row.id.clone()) }
+                } else if asks { needs += 1 }
+            }
+            .More { .. } => ()
+        }
+    }
+    let out = Summary { needs: std.num.max<u64>(needs, page.input), running: page.running, failed: failed.len() }
+    let busy = out.needs + out.running + out.failed
+    out.idle = if page.total > busy { page.total - busy } else { 0u64 }
+    out
+}
+
+pub fn Summary.count(s: Summary, part: Part) -> u64 {
+    match part { .Needs => s.needs, .Running => s.running, .Failed => s.failed, .Idle => s.idle }
+}
+
+pub fn Summary.total(s: Summary) -> u64 { s.needs + s.running + s.failed + s.idle }
+
+/// The number inside the ring, and what it counts. The ring draws the sessions that wait for the
+/// user in the color of their part, and the total in the color of text.
+pub fn Summary.center(s: Summary) -> (u64, str) {
+    if s.needs > 0 { (s.needs, "Needs you") } else { (s.total(), if s.total() == 1 { "Session" } else { "Sessions" }) }
+}
+
+/// What a screen reader says for the ring and its legend.
+pub fn Summary.words(s: Summary) -> str {
+    let out = if s.total() == 1 { "1 session" } else { "${s.total()} sessions" }
+    for part in PARTS {
+        if s.count(part) == 0 { continue }
+        out.push(", ${s.count(part)} ${match part { .Needs => "waiting for you", .Running => "running", .Failed => "failed", .Idle => "idle" }}")
+    }
+    out
+}
+
+/// A colored stretch of the ring, as shares of its length clockwise from the top.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub part: Part
+    pub from: f32
+    pub to: f32
+}
+
+/// Least share of a part, so that one session of a hundred is still visible.
+priv const LEAST_SHARE: f32 = 0.05
+
+/// The stretches of the ring with `gap` between them. A single part closes the ring.
+pub fn Summary.spans(s: Summary, gap: f32) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let total = s.total().to_f32()
+    let sum: f32 = 0.0
+    let lit: f32 = 0.0
+    for part in PARTS {
+        if s.count(part) == 0 { continue }
+        lit += 1.0
+        sum += std.num.max<f32>(s.count(part).to_f32() / total, LEAST_SHARE)
+    }
+    let room = if lit > 1.0 { std.num.max<f32>(1.0 - gap * lit, 0.0) } else { 1.0 }
+    let at = if lit > 1.0 { gap * 0.5 } else { 0.0 }
+    for part in PARTS {
+        if s.count(part) == 0 { continue }
+        let share = std.num.max<f32>(s.count(part).to_f32() / total, LEAST_SHARE) / sum * room
+        out.push(Span { part, from: at, to: at + share })
+        at += share + if lit > 1.0 { gap } else { 0.0 }
+    }
+    out
+}
+
+/// The line of a rounded square, `inset` points inside a square of `size`.
+@derive(Copy)
+priv struct Track {
+    size: f32
+    inset: f32
+    r: f32
+}
+
+priv fn Track.side(t: Track) -> f32 { t.size - 2.0 * (t.inset + t.r) }
+priv fn Track.length(t: Track) -> f32 { 4.0 * t.side() + motion.TAU * t.r }
+
+/// Draw the line between two shares of its length. The ink is opaque: the round ends of the pieces
+/// cover each other.
+priv fn Track.draw(t: Track, mut c: ui.canvas.Ctx, from: f32, to: f32, st: ui.canvas.StrokeStyle) {
+    let lo = t.inset
+    let hi = t.size - t.inset
+    let side = t.side()
+    let bend = motion.TAU * 0.25 * t.r
+    let a = from * t.length()
+    let b = to * t.length()
+    let at: f32 = 0.0
+    // Half of the top side, then corner and side in turn, and the other half of the top.
+    for i in 0..9 {
+        let len = if i % 2 == 1 { bend } else if i == 0 || i == 8 { side * 0.5 } else { side }
+        let x = std.num.max<f32>(a - at, 0.0)
+        let y = std.num.min<f32>(b - at, len)
+        at += len
+        if y <= x { continue }
+        if i % 2 == 1 {
+            let turn = (i / 2).to_f32() * motion.TAU * 0.25 - motion.TAU * 0.25
+            let right = i == 1 || i == 3
+            let low = i == 3 || i == 5
+            let center = ui.canvas.Pt { x: if right { hi - t.r } else { lo + t.r }, y: if low { hi - t.r } else { lo + t.r } }
+            c.arc(center, t.r, turn + x / t.r, turn + y / t.r, st)
+            continue
+        }
+        let (px, py, dx, dy) = match i {
+            0 => (t.size * 0.5, lo, 1.0f32, 0.0f32)
+            2 => (hi, lo + t.r, 0.0f32, 1.0f32)
+            4 => (hi - t.r, hi, -1.0f32, 0.0f32)
+            6 => (lo, hi - t.r, 0.0f32, -1.0f32)
+            _ => (lo + t.r, lo, 1.0f32, 0.0f32)
+        }
+        c.line(ui.canvas.Pt { x: px + dx * x, y: py + dy * x }, ui.canvas.Pt { x: px + dx * y, y: py + dy * y }, st)
+    }
+}
+
+/// The summary as a ring in the form of a rounded square, with the count that matters in it. It
+/// sweeps in when the counts change. The running part breathes with the marks of the screen.
+pub fn summary_ring(s: Model, mut v: ui.View<Msg>, key: str, sum: Summary, size: f32) {
+    let p = s.look()
+    let width = std.f32.round(size * 0.115)
+    let inset = width * 0.5 + 0.5
+    let track = Track { size, inset, r: (size - 2.0 * inset) * 0.34 }
+    let spans = sum.spans((width + 3.5) / track.length())
+    let shown = s.fx.ring.value()
+    let wave = (1.0 - std.f32.abs(2.0 * s.fx.icon_phase - 1.0)) * s.fx.icon_level
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.canvas("ring", ui.Size { w: size, h: size }) { mut c, _ =>
+            let base = ui.canvas.StrokeStyle { width, ink: rgb(p.veiled(p.surface, A_PRESSED)), caps: ui.CAP_ROUND }
+            track.draw(mut c, 0.0, 1.0, base)
+            for one in spans {
+                let to = std.num.min<f32>(one.to, shown)
+                if to <= one.from { continue }
+                let color = one.part.ink(p)
+                let quiet = if one.part is .Running { 0.3 * wave } else { 0.0 }
+                track.draw(mut c, one.from, to, ui.canvas.StrokeStyle { width, ink: rgb(mix_over(color, p.surface, quiet)), caps: ui.CAP_ROUND })
+            }
+        }
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let (count, _) = sum.center()
+            let text = if count > 9999 { "9999+" } else { "$count" }
+            // The number stays inside the ring at every text size.
+            let most = (size - 2.0 * width - 10.0) / (0.62 * text.len().to_f32() * s.font_scale())
+            let pt = std.num.min<f32>(size * 0.34, most)
+            let number = v.style(ui.Style {
+                color: .Some(rgb(if sum.needs > 0 { p.input } else { p.label_1 })), font: ui.Font { tabular_digits: true, ..s.font(pt, pt * 1.15, ui.FACE_SEMIBOLD) }
+            })
+            v.text("count", text, number)
+        }
+    }
+    v.decorative()
+}
+
+/// One line of the legend, or a tile of the low form of the summary.
+priv fn legend_row(s: Model, mut v: ui.View<Msg>, part: Part, count: u64) {
+    let p = s.look()
+    v.row("part-${part.name()}", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        swatch(mut v, "swatch", part.ink(p), 10.0)
+        let name = v.style(ui.Style { color: .Some(rgb(if count > 0 { p.label_2 } else { p.label_3 })), font: s.font(13.0, 20.0, ui.FACE_REGULAR) })
+        v.text_box("name", part.name(), .Fill, .Hug, name)
+        let number = ink(mut v, if count > 0 { p.label_1 } else { p.label_3 }, ui.Font { tabular_digits: true, ..s.font(13.0, 20.0, ui.FACE_SEMIBOLD) })
+        v.text("count", "$count", number)
+    }
+}
+
+/// A count over its name, on a tile of its own.
+pub fn metric_tile(s: Model, mut v: ui.View<Msg>, key: str, count: u64, name: str, color: u32, w: f32) {
+    let p = s.look()
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface)), border_w: 1.0, border: .Some(p.veil(A_HAIRLINE)), radius: nest_radius(R_HUB, 8.0), squircle: true
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    v.col(key, ui.Box { w: .Fixed(w), align: .Center, style: st }) { mut v =>
+        v.row("head", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            swatch(mut v, "swatch", color, 8.0)
+            let number = ink(mut v, p.label_1, ui.Font { tabular_digits: true, ..s.font(15.0, 20.0, ui.FACE_SEMIBOLD) })
+            v.text("count", "$count", number)
+        }
+        let label = ink(mut v, p.label_3, s.font(11.0, 15.0, ui.FACE_REGULAR))
+        v.text("name", name, label)
+    }
+}
+
+/// Whether the window has the height for the cards above the list.
+pub fn Model.has_room(_s: Model, h: f32) -> bool { h >= 600.0 }
+
+/// The summary in the form that fits: the ring with its legend, the legend alone for large text in a
+/// narrow window, small tiles in a low window, and nothing where the tiles do not fit either. The
+/// headings of the list carry their counts in every form.
+pub fn summary_card(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let sum = Summary.of(s.remote.page)
+    let p = s.look()
+    if !s.has_room(v.height()) {
+        let each = std.f32.floor((w - 3.0 * 8.0) / 4.0)
+        if each < 72.0 * s.font_scale() { return }
+        v.row("summary", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0 } }) { mut v =>
+            for part in PARTS { metric_tile(s, mut v, "part-${part.name()}", sum.count(part), part.name(), part.ink(p), each) }
+        }
+        v.describe_label(sum.words())
+        return
+    }
+    let size = 92.0 * std.num.clamp<f32>(s.font_scale(), 1.0, 1.4)
+    let ring = w - 36.0 - size - 20.0 >= 122.0 * s.font_scale()
+    let st = hub_card(mut v, p, ui.Insets.xy(18.0, 16.0))
+    v.row("summary", ui.Box { gap: 20.0, align: .Center, style: st }) { mut v =>
+        if ring { summary_ring(s, mut v, "ring", sum, size) }
+        v.col("legend", ui.Box { gap: 3.0 }) { mut v =>
+            for part in PARTS { legend_row(s, mut v, part, sum.count(part)) }
+        }
+    }
+    v.describe_label(sum.words())
+    v.spacer("summary-gap", .Fill, .Fixed(12.0))
+}
+
+// The appearance
+
+/// A small picture of the native screens in an appearance.
+priv fn look_picture<Msg>(mut v: ui.View<Msg>, look: u8, w: f32, h: f32) {
+    let q = palette(look)
+    let page = v.style(ui.Style {
+        bg: .Some(rgb(q.bg)), border_w: 1.0, border: .Some(q.veil(A_EDGE)), radius: nest_radius(R_HUB, 10.0), squircle: true, pad: ui.Insets.all(7.0)
+    })
+    v.row("picture", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 5.0, style: page }) { mut v =>
+        let sheet = v.style(ui.Style { bg: .Some(rgb(q.surface)), border_w: 1.0, border: .Some(q.veil(A_HAIRLINE)), radius: 8.0, squircle: true, pad: ui.Insets.all(6.0) })
+        v.col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 5.0, justify: .Center, style: sheet }) { mut v =>
+            let shares = [q.label_1, q.label_4]
+            for i in 0..2 {
+                let bar = v.style(ui.Style { bg: .Some(rgb(shares[i])), corners: .Capsule })
+                v.rect("bar$i", ui.Box { w: .Fixed(std.f32.round((w - 30.0) * if i == 0 { 0.5 } else { 0.32 })), h: .Fixed(4.0), style: bar })
+            }
+            let key = v.style(ui.Style { bg: .Some(rgb(q.primary)), corners: .Capsule })
+            if h >= 54.0 { v.rect("key", ui.Box { w: .Fill, h: .Fixed(8.0), style: key }) }
+        }
+    }
+    v.decorative()
+}
+
+/// What one entry of the sheet chooses.
+priv struct Choice {
+    key: str
+    name: str
+    about: str
+    chosen: bool
+}
+
+/// One of a few alternatives: a tile, or a row where three tiles do not fit.
+priv fn choice(s: Model, mut v: ui.View<Msg>, one: Choice, tile_w: Option<f32>, move msg: Msg, art: |mut ui.View<Msg>| -> ()) {
+    let p = s.look()
+    let st = v.style(ui.Style {
+        bg: .Some(if one.chosen { rgb(p.surface_pressed) } else { ui.Color.clear() }), pressed_bg: .Some(p.veil(A_PRESSED))
+        border_w: if one.chosen { 2.0 } else { 1.0 }, border: .Some(if one.chosen { rgb(p.strong) } else { p.veil(A_EDGE) })
+        radius: R_HUB, squircle: true, transition: .Snap, pad: ui.Insets.all(10.0)
+    })
+    if tile_w is .Some(w) {
+        v.col(one.key, ui.Box { w: .Fixed(w), gap: 8.0, align: .Center, style: st }) { mut v =>
+            v.on_click(move msg)
+            v.describe_label("${one.name}, ${one.about}")
+            v.describe_radio(one.chosen)
+            art(mut v)
+            let name = ink(mut v, p.label_1, s.font(13.0, 18.0, if one.chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+            v.text("name", one.name, name)
+        }
+        return
+    }
+    v.row(one.key, ui.Box { min_h: 64.0, gap: 14.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label("${one.name}, ${one.about}")
+        v.describe_radio(one.chosen)
+        art(mut v)
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            s.paragraph(mut v, "name", one.name, 15.0, 21.0, p.label_1, false)
+            s.paragraph(mut v, "about", one.about, 13.0, 18.0, p.label_3, false)
+        }
+        if one.chosen { icon(mut v, "check", .Check, 16.0, rgb(p.accent)) }
+    }
+}
+
+/// Three alternatives beside each other, or below each other in the list of the sheet.
+priv fn three(mut v: ui.View<Msg>, key: str, across: bool, body: |mut ui.View<Msg>| -> ()) {
+    if across { v.row(key, ui.Box { gap: TILE_GAP, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => body(mut v) } }
+    else { v.col(key, ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => body(mut v) } }
+}
+
+/// The appearance of the native screens, and the harness of the open server.
+fn style_sheet(s: Model, mut v: ui.View<Msg>) {
+    let id = s.themed()
+    sheet(s, mut v, "style-sheet") { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+            sheet_title(s, mut v, "Appearance")
+        }
+        let w = std.num.min<f32>(v.width(), 560.0) - s.insets.left - s.insets.right - 34.0
+        let each = std.f32.floor((w - 2.0 * TILE_GAP) / 3.0)
+        let across = each >= 96.0 * s.font_scale()
+        let tile_w: Option<f32> = if across { .Some(each) } else { .None }
+        sheet_scroll(s, mut v) { mut v =>
+            three(mut v, "looks", across) { mut v =>
+                for i in 0..LOOKS.to_u64() {
+                    let look = i.to_u8()
+                    let one = Choice { key: "appearance-$i", name: look_name(look), about: look_about(look), chosen: s.book.appearance == look }
+                    choice(s, mut v, one, tile_w, .SetAppearance(look)) { mut v =>
+                        if across { look_picture(mut v, look, each - 20.0, 64.0) } else { look_picture(mut v, look, 60.0, 44.0) }
+                    }
+                }
+            }
+            if s.server(id) is .Some(server) {
+                v.spacer("harness-gap", .Fill, .Fixed(20.0))
+                v.row("harness-label", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    s.paragraph(mut v, "title", "Harness of ${shorten(server.name, 28)}", 13.0, 20.0, s.look().label_3, false)
+                }
+                v.spacer("label-gap", .Fill, .Fixed(8.0))
+                three(mut v, "harnesses", across) { mut v =>
+                    for i in 0..3 {
+                        let theme = i.to_u8()
+                        let full = identity_name(theme)
+                        let name = if across && theme == THEME_DSH { "DSH" } else { full.clone() }
+                        let about = if name == full { "Mark and motion" } else { full.clone() }
+                        let one = Choice { key: "identity-$i", name, about, chosen: server.theme == theme }
+                        choice(s, mut v, one, tile_w, .SetTheme(theme)) { mut v => hub_mark(s, mut v, "mark", theme, 44.0, HubMark {}) }
+                    }
+                }
+            }
+            v.spacer("end", .Fill, .Fixed(8.0))
+        }
+    }
+}
+
+test "a nested corner shares its center with the corner around it" {
+    assert nest_radius(24.0, 10.0) == 14.0
+    assert nest_radius(24.0, 30.0) == R_CHIP
+}
+
+test "the ring shows every part, and its stretches fill it once" {
+    let none = Summary {}
+    assert none.spans(0.05).is_empty() && none.center() == (0u64, "Sessions")
+    let one = Summary { idle: 7 }
+    assert one.spans(0.05) == [Span { part: .Idle, from: 0.0, to: 1.0 }]
+    let sum = Summary { needs: 1, running: 2, failed: 0, idle: 400 }
+    let spans = sum.spans(0.05)
+    assert spans.len() == 3
+    let filled: f32 = 0.0
+    for i in 0..spans.len() {
+        assert spans[i].to - spans[i].from >= 0.03
+        if i > 0 { assert std.f32.abs(spans[i].from - spans[i - 1].to - 0.05) < 0.001 }
+        filled += spans[i].to - spans[i].from
+    }
+    assert std.f32.abs(filled + 0.15 - 1.0) < 0.001
+    assert spans[0].part is .Needs && std.f32.abs(spans[2].to - 0.975) < 0.001
+    assert sum.center() == (1u64, "Needs you")
+    assert sum.words() == "403 sessions, 1 waiting for you, 2 running, 400 idle"
+}
+
+test "tiles share the width of their row" {
+    let (count, w) = tiles_across(320.0, 76.0)
+    assert count == 3 && w * 3.0 + 20.0 <= 320.0
+    let (least, narrow) = tiles_across(60.0, 76.0)
+    assert least == 1 && narrow == 60.0
+}

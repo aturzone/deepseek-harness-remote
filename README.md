@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.6 is a preview. It is not an official DeepSeek product.
+Version 0.0.7 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -18,7 +18,7 @@ Version 0.0.6 is a preview. It is not an official DeepSeek product.
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.6.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.7.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -44,6 +44,10 @@ Removing a server also deletes its cookies from the phone, unless another saved 
 ## 0.0.5 native DSH client preview with harness identities
 
 Server options now include **Open native client (preview)**: a native Blood sign-in flow (address/login link/QR, gateway user+password, DSH login-code screen) and a native cache-first Home with Needs you / Running / Workspaces / Sessions, backed by the native DSH HTTP/WebSocket transport, Store v2 cache and CookieBridge. The WebView path remains available as fallback ("Open web view instead" / "Use the web view for this server"); the native session chat comes in the next milestone. 510 transport checks and 111 Blood tests pass in the build.
+
+## Appearances of the native client
+
+The native Home, sign-in and session screens come in three appearances: **Obsidian** (neutral dark, the default), **DamDast** (warm paper with mint) and **Night mint**. Open the picture button in the header of Home, or **Appearance and harness** in the menu of a server or session. The choice applies at once and is kept. Home also shows a summary ring of the sessions, the harness of the server and tiles for switching servers. Colors, widgets and limits are in [`docs/plans/DESIGN-SYSTEM.md`](docs/plans/DESIGN-SYSTEM.md).
 
 ## Device test and login notes
 
@@ -88,7 +92,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.6.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.7.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.

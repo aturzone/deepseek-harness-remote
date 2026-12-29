@@ -46,6 +46,8 @@ final class Contract {
     static final int OP_PROMPT = 32;
     static final int OP_PROMPT_AGAIN = 33;
     static final int OP_STOP = 34;
+    /** The page behind the system bars is light (id 1) or dark (id 0). */
+    static final int OP_BARS = 35;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;

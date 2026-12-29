@@ -25,6 +25,8 @@ pub enum Sheet {
     Workspaces
     /// What is done with the open session.
     Chat
+    /// The appearance of the native screens, and the identity of their server.
+    Style
 }
 
 /// Why a page could not be shown, or a request of the native client failed. The numbers are shared
@@ -133,6 +135,8 @@ pub enum Request {
     /// Send a refused message again under its id.
     PromptAgain { id: u64, session: str, request: str }
     StopRun { id: u64, session: str }
+    /// Draw the icons of the system bars for a light page, or for a dark one.
+    Bars { light: bool }
 }
 
 /// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
@@ -223,6 +227,10 @@ pub enum Msg {
     OpenWeb
     /// Cycle the native identity profile of the active server and save it.
     CycleTheme
+    ShowStyle
+    SetAppearance(u8)
+    /// Choose the identity profile of the server that is open.
+    SetTheme(u8)
     Chat(ChatPage)
     SendNow
     StopNow
@@ -285,6 +293,8 @@ pub struct Model {
     pub requests: Vec<Request> = []
     /// 0 while Blood shows a screen; 1 while the left server drawer is drawn; 2 for the right quick panel.
     pub panel: u8 = 0
+    /// Whether Android was told that the page is light.
+    pub light_bars: bool = false
     /// Window width in points, kept current by the host on EV_RESIZE.
     pub window_w: f32 = 360.0
     pub window_h: f32 = 640.0
@@ -348,6 +358,29 @@ pub fn Model.load(mut s: Model, json: str) {
             Book {}
         }
     }
+    s.paint_fields()
+}
+
+/// Colors of the screen that is drawn now. The screens around the web view and the panels over it
+/// keep the dark look; the appearance applies to the native client.
+pub fn Model.look(s: Model) -> Palette {
+    if s.panel == 0 && s.screen.is_native() { palette(s.book.appearance) } else { OBSIDIAN }
+}
+
+/// Give the text fields of the native client the colors of the appearance. Android draws them.
+fn Model.paint_fields(mut s: Model) {
+    let p = palette(s.book.appearance)
+    s.user = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.user }
+    s.password = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.password }
+    s.composer = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.composer }
+}
+
+/// Tell Android when the page behind the system bars turns light or dark. The web pages are dark.
+priv fn Model.match_bars(mut s: Model) {
+    let light = s.look().light && !s.remote.web
+    if light == s.light_bars { return }
+    s.light_bars = light
+    s.requests.push(.Bars { light })
 }
 
 fn Model.save(mut s: Model) { s.requests.push(.Save { json: s.book.encode() }) }
@@ -366,6 +399,7 @@ fn Model.show(mut s: Model, screen: Screen) {
     if s.screen == screen { return }
     s.screen = screen
     s.fx.enter_screen()
+    if screen is .Remote { s.fx.enter_ring() }
 }
 
 /// Move the transitions to the frame at `now_ns`. Returns whether the screen must be drawn again.
@@ -546,232 +580,251 @@ impl ui.App<Msg> for Model {
     fn draw(s: Model, mut v: ui.View<Msg>) { draw_app(s, mut v) }
 
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-        match msg {
-            .Open(id) => {
-                s.leave_panel(mut cmds)
-                s.sheet = .None
-                s.enter_server(id, .None, mut cmds)
-            }
-            .Add => {
-                s.leave_panel(mut cmds)
-                s.leave_native(mut cmds)
-                s.clear_form(mut cmds)
-                s.show(.Form)
-            }
-            .Edit(id) => {
-                s.leave_panel(mut cmds)
-                s.edit(id, mut cmds)
-            }
-            .EditServer(id) => {
-                s.leave_panel(mut cmds)
-                s.edit(id, mut cmds)
-            }
-            .Submit => {
-                let entered = s.address.value.clone()
-                let label = s.name.value.clone()
-                s.problem = if s.editing == 0 { s.connect(entered, label, mut cmds) } else { s.save_edit(mut cmds) }
-            }
-            .Paste => s.requests.push(.Paste)
-            .Clear => {
-                s.address.set("", 0, 0)
-                s.problem = .None
-            }
-            .Scan => {
-                s.leave_panel(mut cmds)
-                s.sheet = .None
-                cmds.focus(ui.Id.none())
-                s.requests.push(.Scan)
-            }
-            .ShowServer(id) => {
-                s.sheet = .Server(id)
-                s.fx.enter_sheet()
-            }
-            .AskRemove(id) => {
-                s.leave_panel(mut cmds)
-                s.sheet = .Remove(id)
-                s.fx.enter_sheet()
-            }
-            .Remove(id) => {
-                s.sheet = .None
-                let .Some(server) = s.server(id) else { return }
-                let shared = s.book.shares_host(id)
-                if !s.book.remove(id) { return }
-                s.forget_live(id)
-                s.drop_native(id)
-                let clear: Clear = if s.book.servers.is_empty() { .All } else if shared { .None } else { .Host }
-                s.requests.push(.Close { id, base: server.url.clone(), clear })
-                s.save()
-                s.notify("Removed ${server.name}", true, mut cmds)
-            }
-            .Reload(id) => {
-                s.sheet = .None
-                if s.remote.on && s.remote.id == id && !s.remote.web { s.cover() }
-                s.requests.push(.Reload { id })
-            }
-            .Browser(id) => {
-                s.sheet = .None
-                if s.server(id) is .Some(server) { s.requests.push(.Browser { url: server.url.clone() }) }
-            }
-            .CloseSheet => s.sheet = .None
-            .Retry => {
-                s.begin(s.target, mut cmds)
-                s.requests.push(.Retry { id: s.target })
-            }
-            .EditFailed => {
-                s.requests.push(.Cancel { id: s.target })
-                s.edit(s.target, mut cmds)
-            }
-            .Help => s.show(.Help)
-            .Back => s.go_back(mut cmds)
-            .Slow(attempt) => { if attempt == s.attempt && s.screen is .Connecting { s.slow = true } }
-            .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
-            .Scanned(text) => {
-                // The code may be single-use, so it is opened at once instead of being shown for review.
-                let problem = if s.remote.on && !s.remote.web { s.connect_native(text, "", mut cmds) } else { s.connect(text, "", mut cmds) }
-                if problem is .Some(_) {
-                    s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", false, mut cmds)
-                }
-            }
-            .Pasted(text) => {
-                let found = extract(text)
-                let checked = parse(found) catch {
-                    Rejected { problem } => {
-                        s.refuse_paste(problem, mut cmds)
-                        return
-                    }
-                }
-                let _ = checked
-                if s.remote.on && s.screen is .SignIn {
-                    let _ = s.connect_native(found, "", mut cmds)
-                    return
-                }
-                let end = found.len()
-                s.address.set(move found, end, end)
-                s.problem = .None
-            }
-            .Notice(text) => s.notify(text, false, mut cmds)
-            .PageLoading(id) => {
-                if s.left_page(id) { return }
-                if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) }
-            }
-            .PageShown(id) => {
-                if !s.is_live(id) { s.live.push(id) }
-                if s.left_page(id) { s.cover() }
-                // The page covers this app now, so the screen under it needs no entrance; Back leads to it.
-                s.screen = s.behind(id)
-                s.sheet = .None
-            }
-            .PageFailed { id, failure, detail } => {
-                if s.book.find(id) is .None { return }
-                s.forget_live(id)
-                if s.left_page(id) { return }
-                s.target = id
-                s.failure = failure
-                s.detail = detail.clone()
-                s.sheet = .None
-                s.show(.Failed)
-            }
-            .PageLeft(id) => {
-                // The list was drawn under the page already. Only the server that was left lights up.
-                s.screen = s.behind(id)
-                if s.screen.is_native() { s.return_native(mut cmds) } else { s.fx.mark_server(id) }
-            }
-            .PageGone(id) => s.forget_live(id)
-            .DockEvent(text) => {
-                if std.text.starts_with(text, "prepare:") {
-                    let parts = std.text.splitn(text, ":", 3)
-                    let side = if parts.len() > 1 { parts[1].clone() } else { "" }
-                    if side == "left" { s.panel = 1 }
-                    else if side == "right" { s.panel = 2 }
-                    else { s.panel = 0 }
-                    let seq = if parts.len() > 2 { std.text.parse_u64(parts[2]) ?? 0 } else { 0 }
-                    s.requests.push(.DockReady { seq })
-                } else if std.text.starts_with(text, "settled:") {
-                    let parts = std.text.splitn(text, ":", 2)
-                    let side = if parts.len() > 1 { parts[1].clone() } else { "" }
-                    if side == "left" { s.panel = 1 }
-                    else if side == "right" { s.panel = 2 }
-                    else { s.panel = 0 }
-                }
-            }
-            .ClosePanel => {
-                if s.panel != 0 { s.requests.push(.Dock { side: "parked" }) }
-            }
-            .CopyAddress => {
-                if s.current() is .Some(server) {
-                    s.requests.push(.Copy { text: server.url.clone() })
-                }
-                if s.panel != 0 { s.requests.push(.Dock { side: "parked" }) }
-            }
-            .Reopen(id) => {
-                if s.remote.on && s.remote.id == id { s.open_web(mut cmds) } else { s.open(id, .None, mut cmds) }
-            }
-            .Native(id) => {
-                let known = if s.server(id) is .Some(server) { server.native } else { false }
-                s.open_native(id, "", if known { .Remote } else { .SignIn }, mut cmds)
-            }
-            .UseWeb(id) => {
-                s.sheet = .None
-                if s.book.set_native(id, false) { s.save() }
-                s.open(id, .None, mut cmds)
-            }
-            .FormNative => s.problem = s.connect_native(s.address.value.clone(), s.name.value.clone(), mut cmds)
-            .Auth { id, step, failure, detail } => s.on_auth(id, step, failure, detail)
-            .Synced { id, sync, failure, clock } => s.on_sync(id, sync, failure, clock, mut cmds)
-            .Rows(page) => s.on_rows(page)
-            .Created { id, failure, session } => s.on_created(id, failure, session, mut cmds)
-            .Quiet(attempt) => { if attempt == s.remote.attempt { s.remote.quiet = false } }
-            .Resume => { if s.remote.on { s.hush(mut cmds) } }
-            .NextField => cmds.focus(password_field())
-            .SignInNow => s.sign_in(mut cmds)
-            .CheckAgain => { if s.remote.on { s.check_again(mut cmds) } }
-            .ShowSignIn => { if s.remote.on { s.show(.SignIn) } }
-            .Refresh => s.refresh(mut cmds)
-            .Fold(workspace) => s.fold(workspace)
-            .ShowAll(workspace) => s.show_all(workspace)
-            .OpenSession(id) => {
-                let .Some(row) = s.remote.page.session(id) else { return }
-                s.remote.session = .Some(row)
-                s.open_chat(id)
-                s.show(.Session)
-            }
-            .NewSession => s.new_session(mut cmds)
-            .Create(workspace) => s.create(workspace)
-            .OpenWeb => { if s.remote.on { s.open_web(mut cmds) } }
-            .Chat(page) => s.on_chat(page)
-            .SendNow => s.send_message()
-            .StopNow => s.stop_run()
-            .SendAgain(request) => {
-                if s.chat.on { s.requests.push(.PromptAgain { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
-            }
-            .ToggleEntry(id) => s.toggle_entry(id)
-            .Latest => s.follow_chat()
-            .ShowChat => {
-                cmds.focus(ui.Id.none())
-                s.sheet = .Chat
-                s.fx.enter_sheet()
-            }
-            .ReloadChat => {
-                s.sheet = .None
-                s.ask_chat()
-            }
-            .CopyAnswer => {
-                s.sheet = .None
-                let text = s.chat.last_answer()
-                if text == "" { return }
-                s.requests.push(.Copy { text })
-                s.notify("Answer copied", true, mut cmds)
-            }
-            .CycleTheme => {
-                let id = if s.remote.id != 0 { s.remote.id } else { s.book.active }
-                if s.server(id) is .Some(server) {
-                    if s.book.set_theme(id, identity_next(server.theme)) {
-                        s.save()
-                        s.fx.wake()
-                    }
-                }
+        s.handle(msg, mut cmds)
+        s.match_bars()
+    }
+}
+
+priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Open(id) => {
+            s.leave_panel(mut cmds)
+            s.sheet = .None
+            s.enter_server(id, .None, mut cmds)
+        }
+        .Add => {
+            s.leave_panel(mut cmds)
+            s.leave_native(mut cmds)
+            s.clear_form(mut cmds)
+            s.show(.Form)
+        }
+        .Edit(id) => {
+            s.leave_panel(mut cmds)
+            s.edit(id, mut cmds)
+        }
+        .EditServer(id) => {
+            s.leave_panel(mut cmds)
+            s.edit(id, mut cmds)
+        }
+        .Submit => {
+            let entered = s.address.value.clone()
+            let label = s.name.value.clone()
+            s.problem = if s.editing == 0 { s.connect(entered, label, mut cmds) } else { s.save_edit(mut cmds) }
+        }
+        .Paste => s.requests.push(.Paste)
+        .Clear => {
+            s.address.set("", 0, 0)
+            s.problem = .None
+        }
+        .Scan => {
+            s.leave_panel(mut cmds)
+            s.sheet = .None
+            cmds.focus(ui.Id.none())
+            s.requests.push(.Scan)
+        }
+        .ShowServer(id) => {
+            s.sheet = .Server(id)
+            s.fx.enter_sheet()
+        }
+        .AskRemove(id) => {
+            s.leave_panel(mut cmds)
+            s.sheet = .Remove(id)
+            s.fx.enter_sheet()
+        }
+        .Remove(id) => {
+            s.sheet = .None
+            let .Some(server) = s.server(id) else { return }
+            let shared = s.book.shares_host(id)
+            if !s.book.remove(id) { return }
+            s.forget_live(id)
+            s.drop_native(id)
+            let clear: Clear = if s.book.servers.is_empty() { .All } else if shared { .None } else { .Host }
+            s.requests.push(.Close { id, base: server.url.clone(), clear })
+            s.save()
+            s.notify("Removed ${server.name}", true, mut cmds)
+        }
+        .Reload(id) => {
+            s.sheet = .None
+            if s.remote.on && s.remote.id == id && !s.remote.web { s.cover() }
+            s.requests.push(.Reload { id })
+        }
+        .Browser(id) => {
+            s.sheet = .None
+            if s.server(id) is .Some(server) { s.requests.push(.Browser { url: server.url.clone() }) }
+        }
+        .CloseSheet => s.sheet = .None
+        .Retry => {
+            s.begin(s.target, mut cmds)
+            s.requests.push(.Retry { id: s.target })
+        }
+        .EditFailed => {
+            s.requests.push(.Cancel { id: s.target })
+            s.edit(s.target, mut cmds)
+        }
+        .Help => s.show(.Help)
+        .Back => s.go_back(mut cmds)
+        .Slow(attempt) => { if attempt == s.attempt && s.screen is .Connecting { s.slow = true } }
+        .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
+        .Scanned(text) => {
+            // The code may be single-use, so it is opened at once instead of being shown for review.
+            let problem = if s.remote.on && !s.remote.web { s.connect_native(text, "", mut cmds) } else { s.connect(text, "", mut cmds) }
+            if problem is .Some(_) {
+                s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", false, mut cmds)
             }
         }
+        .Pasted(text) => {
+            let found = extract(text)
+            let checked = parse(found) catch {
+                Rejected { problem } => {
+                    s.refuse_paste(problem, mut cmds)
+                    return
+                }
+            }
+            let _ = checked
+            if s.remote.on && s.screen is .SignIn {
+                let _ = s.connect_native(found, "", mut cmds)
+                return
+            }
+            let end = found.len()
+            s.address.set(move found, end, end)
+            s.problem = .None
+        }
+        .Notice(text) => s.notify(text, false, mut cmds)
+        .PageLoading(id) => {
+            if s.left_page(id) { return }
+            if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) }
+        }
+        .PageShown(id) => {
+            if !s.is_live(id) { s.live.push(id) }
+            if s.left_page(id) { s.cover() }
+            // The page covers this app now, so the screen under it needs no entrance; Back leads to it.
+            s.screen = s.behind(id)
+            s.sheet = .None
+        }
+        .PageFailed { id, failure, detail } => {
+            if s.book.find(id) is .None { return }
+            s.forget_live(id)
+            if s.left_page(id) { return }
+            s.target = id
+            s.failure = failure
+            s.detail = detail.clone()
+            s.sheet = .None
+            s.show(.Failed)
+        }
+        .PageLeft(id) => {
+            // The list was drawn under the page already. Only the server that was left lights up.
+            s.screen = s.behind(id)
+            if s.screen.is_native() { s.return_native(mut cmds) } else { s.fx.mark_server(id) }
+        }
+        .PageGone(id) => s.forget_live(id)
+        .DockEvent(text) => {
+            if std.text.starts_with(text, "prepare:") {
+                let parts = std.text.splitn(text, ":", 3)
+                let side = if parts.len() > 1 { parts[1].clone() } else { "" }
+                if side == "left" { s.panel = 1 }
+                else if side == "right" { s.panel = 2 }
+                else { s.panel = 0 }
+                let seq = if parts.len() > 2 { std.text.parse_u64(parts[2]) ?? 0 } else { 0 }
+                s.requests.push(.DockReady { seq })
+            } else if std.text.starts_with(text, "settled:") {
+                let parts = std.text.splitn(text, ":", 2)
+                let side = if parts.len() > 1 { parts[1].clone() } else { "" }
+                if side == "left" { s.panel = 1 }
+                else if side == "right" { s.panel = 2 }
+                else { s.panel = 0 }
+            }
+        }
+        .ClosePanel => {
+            if s.panel != 0 { s.requests.push(.Dock { side: "parked" }) }
+        }
+        .CopyAddress => {
+            if s.current() is .Some(server) {
+                s.requests.push(.Copy { text: server.url.clone() })
+            }
+            if s.panel != 0 { s.requests.push(.Dock { side: "parked" }) }
+        }
+        .Reopen(id) => {
+            if s.remote.on && s.remote.id == id { s.open_web(mut cmds) } else { s.open(id, .None, mut cmds) }
+        }
+        .Native(id) => {
+            let known = if s.server(id) is .Some(server) { server.native } else { false }
+            s.open_native(id, "", if known { .Remote } else { .SignIn }, mut cmds)
+        }
+        .UseWeb(id) => {
+            s.sheet = .None
+            if s.book.set_native(id, false) { s.save() }
+            s.open(id, .None, mut cmds)
+        }
+        .FormNative => s.problem = s.connect_native(s.address.value.clone(), s.name.value.clone(), mut cmds)
+        .Auth { id, step, failure, detail } => s.on_auth(id, step, failure, detail)
+        .Synced { id, sync, failure, clock } => s.on_sync(id, sync, failure, clock, mut cmds)
+        .Rows(page) => s.on_rows(page)
+        .Created { id, failure, session } => s.on_created(id, failure, session, mut cmds)
+        .Quiet(attempt) => { if attempt == s.remote.attempt { s.remote.quiet = false } }
+        .Resume => { if s.remote.on { s.hush(mut cmds) } }
+        .NextField => cmds.focus(password_field())
+        .SignInNow => s.sign_in(mut cmds)
+        .CheckAgain => { if s.remote.on { s.check_again(mut cmds) } }
+        .ShowSignIn => { if s.remote.on { s.show(.SignIn) } }
+        .Refresh => s.refresh(mut cmds)
+        .Fold(workspace) => s.fold(workspace)
+        .ShowAll(workspace) => s.show_all(workspace)
+        .OpenSession(id) => {
+            let .Some(row) = s.remote.page.session(id) else { return }
+            s.remote.session = .Some(row)
+            s.open_chat(id)
+            s.show(.Session)
+        }
+        .NewSession => s.new_session(mut cmds)
+        .Create(workspace) => s.create(workspace)
+        .OpenWeb => { if s.remote.on { s.open_web(mut cmds) } }
+        .Chat(page) => s.on_chat(page)
+        .SendNow => s.send_message()
+        .StopNow => s.stop_run()
+        .SendAgain(request) => {
+            if s.chat.on { s.requests.push(.PromptAgain { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
+        }
+        .ToggleEntry(id) => s.toggle_entry(id)
+        .Latest => s.follow_chat()
+        .ShowChat => {
+            cmds.focus(ui.Id.none())
+            s.sheet = .Chat
+            s.fx.enter_sheet()
+        }
+        .ReloadChat => {
+            s.sheet = .None
+            s.ask_chat()
+        }
+        .CopyAnswer => {
+            s.sheet = .None
+            let text = s.chat.last_answer()
+            if text == "" { return }
+            s.requests.push(.Copy { text })
+            s.notify("Answer copied", true, mut cmds)
+        }
+        .CycleTheme => { if s.server(s.themed()) is .Some(server) { s.set_identity(identity_next(server.theme)) } }
+        .SetTheme(theme) => { if theme <= THEME_OPENCODE { s.set_identity(theme) } }
+        .ShowStyle => {
+            cmds.focus(ui.Id.none())
+            s.sheet = .Style
+            s.fx.enter_sheet()
+        }
+        .SetAppearance(look) => {
+            if s.book.set_appearance(look) {
+                s.save()
+                s.paint_fields()
+            }
+        }
+    }
+}
+
+/// Server whose identity a message changes.
+fn Model.themed(s: Model) -> u64 { if s.remote.id != 0 { s.remote.id } else { s.book.active } }
+
+priv fn Model.set_identity(mut s: Model, theme: u8) {
+    if s.book.set_theme(s.themed(), theme) {
+        s.save()
+        s.fx.wake()
     }
 }
 

@@ -20,6 +20,8 @@ pub struct Book {
     pub active: u64 = 0
     /// Ids are never reused, because a page may still belong to a removed one.
     pub next_id: u64 = 1
+    /// Appearance of the native screens: `LOOK_OBSIDIAN` and the others of tokens.blood.
+    pub appearance: u8 = 0
 }
 
 pub fn Book.find(b: Book, id: u64) -> Option<u64> {
@@ -76,6 +78,13 @@ pub fn Book.set_theme(mut b: Book, id: u64, theme: u8) -> bool {
     true
 }
 
+/// Choose the appearance of the native screens. Returns whether that changed anything.
+pub fn Book.set_appearance(mut b: Book, look: u8) -> bool {
+    if look >= LOOKS || b.appearance == look { return false }
+    b.appearance = look
+    true
+}
+
 pub fn Book.remove(mut b: Book, id: u64) -> bool {
     let .Some(i) = b.find(id) else { return false }
     let _ = b.servers.remove(i) catch { NotFound => return false }
@@ -103,13 +112,14 @@ pub fn Book.encode(b: Book) -> str { std.json.encode(b) }
 pub fn Book.decode(text: str) -> Book fails { Unreadable } {
     if std.text.trim(text) == "" { return Book {} }
     let raw = std.json.decode<Book>(text) catch { _ => fail Unreadable {} }
-    let out = Book {}
+    let out = Book { appearance: if raw.appearance < LOOKS { raw.appearance } else { 0 } }
     for s in raw.servers {
         let a = parse(s.url) catch { Rejected { .. } => continue }
         if s.id == 0 || out.find(s.id) is .Some(_) || out.find_url(a.base) is .Some(_) { continue }
         let name = std.text.trim(s.name)
         let label = if name == "" { default_name(a) } else { name }
-        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone(), native: s.native })
+        let theme: u8 = if s.theme <= THEME_OPENCODE { s.theme } else { THEME_DSH }
+        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone(), native: s.native, theme })
         if s.id >= out.next_id { out.next_id = s.id + 1 }
     }
     if raw.next_id > out.next_id { out.next_id = raw.next_id }
@@ -179,6 +189,18 @@ test "a list from before the native client opens its servers in the web view" {
     // Adding the same address again keeps the choice.
     let _ = back.add(parse("https://a.example/?token=x")?, "")
     assert back.servers[0].native
+}
+
+test "the appearance and each identity are saved, and an older list keeps its look" {
+    let old = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\"}],\"active\":1,\"next_id\":2}")?
+    assert old.appearance == LOOK_OBSIDIAN && old.servers[0].theme == THEME_DSH
+    assert old.set_appearance(LOOK_DAMDAST) && !old.set_appearance(LOOK_DAMDAST) && !old.set_appearance(LOOKS)
+    assert old.set_theme(1, THEME_CLAUDE)
+    let back = Book.decode(old.encode())?
+    assert back.appearance == LOOK_DAMDAST && back.servers[0].theme == THEME_CLAUDE && back.servers == old.servers
+    // Values of a later version fall back to the first ones.
+    let later = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"theme\":9}],\"appearance\":9}")?
+    assert later.appearance == LOOK_OBSIDIAN && later.servers[0].theme == THEME_DSH && later.servers.len() == 1
 }
 
 test "ports of one host share their cookies" {

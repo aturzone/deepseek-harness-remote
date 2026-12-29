@@ -12,6 +12,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import java.nio.charset.StandardCharsets;
@@ -268,8 +269,26 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
                 harness.shareSignIn(id);
                 pages.open(id, a);
                 break;
+            case Contract.OP_BARS:
+                setLightBars(id == 1);
+                break;
             default:
                 throw new IllegalArgumentException("Unknown request " + op);
+        }
+    }
+
+    /** Dark icons on both system bars over a light page, light icons over a dark one. */
+    @SuppressWarnings("deprecation")
+    private void setLightBars(boolean light) {
+        blood.setDarkStatusBarIcons(light);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController bars = getWindow().getInsetsController();
+            int flag = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            if (bars != null) bars.setSystemBarsAppearance(light ? flag : 0, flag);
+        } else {
+            int flags = blood.getSystemUiVisibility();
+            int flag = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            blood.setSystemUiVisibility(light ? flags | flag : flags & ~flag);
         }
     }
 
