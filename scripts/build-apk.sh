@@ -69,6 +69,9 @@ find android/java app/android/java "$WORK/gen" -name '*.java' -print0 | sort -z 
 step "Java tests"
 javac -encoding UTF-8 -classpath "$WORK/classes:$ZXING" -d "$WORK/tests" android/tests/*.java
 java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.PolicyTest"
+for test in DshHttpTest DshSocketTest DshLoginTest DshClientTest JsonTest; do
+  java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.$test"
+done
 
 step "Framework API levels"
 python3 scripts/check_api_levels.py "$PLATFORM/data/api-versions.xml" "$WORK/classes" "$MIN_SDK"

@@ -14,6 +14,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Locale;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
@@ -72,6 +73,9 @@ final class DshSocket {
             SSLSocket ssl = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                     .createSocket(raw, host, port, true);
             ssl.setSoTimeout(READ_TIMEOUT_MS);
+            SSLParameters params = ssl.getSSLParameters();
+            params.setEndpointIdentificationAlgorithm("HTTPS");
+            ssl.setSSLParameters(params);
             ssl.startHandshake();
             connection = ssl;
         } else {
@@ -131,6 +135,7 @@ final class DshSocket {
             connection.close();
             throw new IOException("unexpected websocket extension");
         }
+        this.closed = false;
         this.socket = connection;
         this.input = in;
         this.output = out;
@@ -272,6 +277,8 @@ final class DshSocket {
     private void closeQuietly() {
         closed = true;
         Socket s = socket;
+        socket = null;
+        output = null;
         if (s != null) try { s.close(); } catch (IOException ignored) { }
     }
 }

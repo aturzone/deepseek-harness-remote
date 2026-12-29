@@ -82,10 +82,12 @@ final class DshLogin {
         String lower = html.toLowerCase(Locale.ROOT);
         if (response.status == 401 || response.status == 403) {
             Form form = parseForm(html, response.url);
-            if (form == null) form = gatewayForm;
-            if (form != null) gatewayForm = form;
-            return new Result(form == null ? State.ERROR : State.GATEWAY_FORM, form,
-                    "sign in required", response.url);
+            if (form != null) {
+                gatewayForm = form;
+                return new Result(State.GATEWAY_FORM, form, "sign in required", response.url);
+            }
+            // DSH itself answers 401 text/plain when its own browser sign-in is still needed.
+            return new Result(State.DSH_LOGIN, null, "sign in required", response.url);
         }
         if (response.status >= 400) {
             return new Result(State.ERROR, null, "http " + response.status, response.url);

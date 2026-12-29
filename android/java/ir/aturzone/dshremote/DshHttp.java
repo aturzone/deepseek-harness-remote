@@ -57,7 +57,7 @@ final class DshHttp {
         String text() { return new String(body, StandardCharsets.UTF_8); }
     }
 
-    private final URI base;
+    private URI base;
     private final CookieJar cookies;
 
     DshHttp(String baseUrl, File cookieFile) throws DshException {
@@ -91,19 +91,48 @@ final class DshHttp {
     }
 
     /** Resolve a relative API path against the server's base URL, keeping its path prefix. */
-    URI resolve(String path) {
-        if (path.startsWith("http://") || path.startsWith("https://")) return URI.create(path);
-        return base.resolve(path.startsWith("/") ? path.substring(1) : path);
+    URI resolve(String path) throws DshException {
+        try {
+            if (path.startsWith("http://") || path.startsWith("https://")) return URI.create(path);
+            return base.resolve(path.startsWith("/") ? path.substring(1) : path);
+        } catch (RuntimeException bad) {
+            throw new DshException("address/invalid", 0, false, "Invalid URL");
+        }
+    }
+
+    /** Cookies and request bodies never leave the base host; http->https upgrade on the same host is allowed. */
+    private void allowTarget(URI target, boolean redirect) throws DshException {
+        String scheme = target.getScheme() == null ? "" : target.getScheme().toLowerCase(java.util.Locale.ROOT);
+        if (!scheme.equals("http") && !scheme.equals("https")) throw new DshException("network/bad-scheme", 0, true, "Unsupported scheme");
+        String host = target.getHost();
+        if (host == null || !host.equalsIgnoreCase(base.getHost())) throw new DshException("network/cross-origin", 0, true, "Refused another host");
+        int bp = effectivePort(base), tp = effectivePort(target);
+        boolean upgrade = base.getScheme().equalsIgnoreCase("http") && scheme.equals("https") && redirect;
+        if (upgrade) {
+            try {
+                base = new URI("https", null, base.getHost(), tp == 443 ? -1 : tp, base.getPath(), null, null);
+            } catch (Exception impossible) { throw new DshException("network/bad-url", 0, true, "Bad upgrade"); }
+            return;
+        }
+        if (!scheme.equalsIgnoreCase(base.getScheme()) || bp != tp) {
+            throw new DshException("network/cross-origin", 0, true, "Refused another origin");
+        }
+    }
+
+    private static int effectivePort(URI u) {
+        int port = u.getPort();
+        if (port != -1) return port;
+        return "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
     }
 
     /** GET a relative path or absolute URL, following redirects and keeping cookies. */
     Response get(String path) throws DshException {
-        return request("GET", resolve(path).toString(), null, null);
+        return request("GET", resolve(path).toString(), null, null, true);
     }
 
     /** GET an absolute login link, following redirects and capturing any cookie the server sets. */
     Response open(String absoluteUrl) throws DshException {
-        return request("GET", absoluteUrl, null, null);
+        return request("GET", absoluteUrl, null, null, true);
     }
 
     Response postForm(String path, Map<String, String> fields) throws DshException {
@@ -113,12 +142,12 @@ final class DshHttp {
             body.append(encode(e.getKey())).append('=').append(encode(e.getValue() == null ? "" : e.getValue()));
         }
         return request("POST", resolve(path).toString(), "application/x-www-form-urlencoded",
-                body.toString().getBytes(StandardCharsets.UTF_8));
+                body.toString().getBytes(StandardCharsets.UTF_8), true);
     }
 
     Response postJson(String path, String json) throws DshException {
         return request("POST", resolve(path).toString(), "application/json",
-                json.getBytes(StandardCharsets.UTF_8));
+                json.getBytes(StandardCharsets.UTF_8), false);
     }
 
     /** Call one unary DSH RPC and return its value. Throws DshException for transport or business errors. */
@@ -137,9 +166,13 @@ final class DshHttp {
         if (response.status < 200 || response.status >= 300) {
             throw new DshException("http/" + response.status, response.status, true, "HTTP " + response.status);
         }
+        try {
+            if (response.status >= 300 && response.status < 400)
+                throw new DshException("auth/sign-in", response.status, true, "Sign-in required");
+        } catch (RuntimeException ignored) { }
         Object parsed;
         try {
-            parsed = Json.parse(response.text());
+            parsed = Json.parse(response.text(), Json.DEFAULT_MAX_DEPTH, 6_000_000);
         } catch (Json.ParseException bad) {
             throw new DshException("rpc/bad-json", response.status, true, "Malformed response");
         }
@@ -161,13 +194,19 @@ final class DshHttp {
     Object rpc(String method) throws DshException { return rpc(method, new LinkedHashMap<String, Object>()); }
 
     /** Requests one resource and returns the final response after redirects. */
-    Response request(String method, String urlText, String contentType, byte[] body) throws DshException {
+    Response request(String method, String urlText, String contentType, byte[] body, boolean followRedirects) throws DshException {
         String current = urlText;
         String currentMethod = method;
         byte[] currentBody = body;
         for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
             HttpURLConnection connection = null;
             try {
+                URI target;
+                try { target = URI.create(current); } catch (RuntimeException bad) {
+                    throw new DshException("network/bad-url", 0, true, "Invalid URL");
+                }
+                allowTarget(target, redirects > 0);
+                if (redirects > 0) current = target.toString();
                 connection = (HttpURLConnection) new URL(current).openConnection();
                 connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
@@ -190,7 +229,20 @@ final class DshHttp {
                 captureCookies(connection);
                 String location = connection.getHeaderField("Location");
                 if (isRedirect(status) && location != null && !location.isEmpty()) {
-                    current = new URL(new URL(current), location).toString();
+                    if (!followRedirects) return new Response(status, current, connection.getContentType(), new byte[0]);
+                    String next;
+                    try { next = new URL(new URL(current), location).toString(); } catch (IOException | RuntimeException bad) {
+                        throw new DshException("network/bad-redirect", 0, true, "Bad redirect");
+                    }
+                    URI nextUri;
+                    try { nextUri = URI.create(next); } catch (RuntimeException bad) {
+                        throw new DshException("network/bad-redirect", 0, true, "Bad redirect");
+                    }
+                    allowTarget(nextUri, true);
+                    if (base.getScheme().equalsIgnoreCase("https") && !nextUri.getScheme().equalsIgnoreCase("https")) {
+                        throw new DshException("network/downgrade", 0, true, "Refused https downgrade");
+                    }
+                    current = next;
                     if (status == 303 || ((status == 301 || status == 302) && currentMethod.equals("POST"))) {
                         currentMethod = "GET";
                         currentBody = null;
@@ -203,6 +255,8 @@ final class DshHttp {
             } catch (IOException failed) {
                 throw new DshException("network/" + failureCode(failed), 0, true,
                         "Network " + failed.getClass().getSimpleName());
+            } catch (RuntimeException bad) {
+                throw new DshException("network/bad-url", 0, true, "Invalid URL");
             } finally {
                 if (connection != null) connection.disconnect();
             }

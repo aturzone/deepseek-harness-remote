@@ -34,6 +34,7 @@ final class DshClient {
 
     private final DshHttp http;
     private final Listener listener;
+    private final boolean customTransport;
     private Transport transport;
     private final Map<String, String> streams = new LinkedHashMap<>();
     private int nextStream = 1;
@@ -43,17 +44,22 @@ final class DshClient {
     DshClient(DshHttp http, Listener listener) {
         this.http = http;
         this.listener = listener == null ? new Listener() {} : listener;
+        this.customTransport = false;
     }
 
     DshClient(DshHttp http, Listener listener, Transport transport) {
-        this(http, listener);
+        this.http = http;
+        this.listener = listener == null ? new Listener() {} : listener;
         this.transport = transport;
+        this.customTransport = true;
     }
 
     /** Connect the stream socket and open the three baseline streams. */
     void connect() throws IOException, DshHttp.DshException {
-        if (closed) return;
-        if (transport == null) {
+        closed = false;
+        open = false;
+        streams.clear();
+        if (!customTransport) {
             DshSocket socket = new DshSocket(http.baseUri(), http.origin(), http.cookieHeader(), new DshSocket.Listener() {
                 @Override public void onOpen() { DshClient.this.socketOpen(); }
                 @Override public void onText(String message) { DshClient.this.socketText(message); }
@@ -65,12 +71,14 @@ final class DshClient {
                 @Override public void close() { socket.close(); }
             };
         }
+        if (transport == null) throw new IOException("no transport");
         transport.connect();
     }
 
     /** Called by the socket when the WebSocket upgrade succeeded. */
-    void socketOpen() {
+    synchronized void socketOpen() {
         if (closed) return;
+        streams.clear();
         open = true;
         listener.onSocketOpen();
         openStream(STREAM_WORKSPACES, emptyArgs());
@@ -78,14 +86,14 @@ final class DshClient {
         openStream(STREAM_CONTROL, emptyArgs());
     }
 
-    void socketClosed(String reason) {
+    synchronized void socketClosed(String reason) {
         open = false;
         streams.clear();
         if (!closed) listener.onSocketClosed(reason == null ? "closed" : reason);
     }
 
     /** Handle one mux frame (item/error/end). */
-    void socketText(String message) {
+    synchronized void socketText(String message) {
         if (closed || message == null) return;
         Object parsed;
         try {
@@ -114,7 +122,7 @@ final class DshClient {
     }
 
     /** Send an open frame for one stream endpoint and return its stream id, or null when offline. */
-    String openStream(String endpoint, Map<String, Object> args) {
+    synchronized String openStream(String endpoint, Map<String, Object> args) {
         if (!open || transport == null) return null;
         String id = "s" + (nextStream++);
         Map<String, Object> frame = new LinkedHashMap<>();
@@ -132,7 +140,7 @@ final class DshClient {
         return id;
     }
 
-    void cancelStream(String streamId) {
+    synchronized void cancelStream(String streamId) {
         if (streamId == null || !open || transport == null) return;
         streams.remove(streamId);
         Map<String, Object> frame = new LinkedHashMap<>();
@@ -200,12 +208,13 @@ final class DshClient {
 
     boolean isOpen() { return open; }
 
-    void close() {
+    synchronized void close() {
         if (closed) return;
         closed = true;
         open = false;
         streams.clear();
         if (transport != null) transport.close();
+        if (!customTransport) transport = null;
     }
 
     private static Map<String, Object> emptyArgs() {
