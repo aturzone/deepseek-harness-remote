@@ -671,3 +671,107 @@ test "a server keeps its native identity profile and theme cycles" {
     assert m.book.servers[0].theme == 0
     assert identity_next(2) == 0
 }
+
+/// Server 1 listed with one workspace, so that a new session needs no choice.
+priv const ONE_WORKSPACE: str = "V1\t1\t2\tlive\t14:32\t0\t0\t0\t0\t0\nW\tw1\tHarness\t0\t1\n"
+
+test "a widget opens a session of the native client over any screen" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    // From the server list, before anything is known about the server.
+    let out = post(mut w, mut m, ON_LINK, "open\n1\ns1\n")
+    assert out == [Request.Rows { id: 1, view: "" }, .Connect { id: 1, base: DSH, link: "" }, .OpenChat { id: 1, session: "s1" }]
+    assert m.screen == .Session && m.remote.on
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    assert (m.remote.session ?? SessionRow { id: "", title: "" }).title == "Fix the build"
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    // From another session, without a new connection.
+    let next = post(mut w, mut m, ON_LINK, "open\n1\ns4\n")
+    assert next == [Request.CloseChat { id: 1, session: "s1" }, .OpenChat { id: 1, session: "s4" }]
+    assert m.screen == .Session && m.chat.id == "s4"
+    // The session that is open already keeps what the user typed.
+    m.composer.set("half a", 0, 0)
+    assert post(mut w, mut m, ON_LINK, "open\n0\ns4\n") == [Request.OpenChat { id: 1, session: "s4" }]
+    assert m.composer.value == "half a"
+    // The server without a session is its list. Back leaves the native client as before.
+    let _ = post(mut w, mut m, ON_LINK, "open\n1\n\n")
+    assert m.screen == .Remote
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Home && !m.remote.on
+}
+
+test "a widget closes the page that covers the native client" {
+    for panel in [false, true] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        online(mut w, mut m)
+        let _ = send(mut w, mut m, .OpenWeb)
+        let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+        if panel { let _ = post(mut w, mut m, ON_DOCK, "prepare:left:4") }
+        let out = post(mut w, mut m, ON_LINK, "open\n1\ns1\n")
+        let hides = false
+        for r in out { if r is .Rows { .. } { hides = true } }
+        assert hides && connects(out.view_of()) == 0
+        assert m.screen == .Session && m.panel == 0 && !m.remote.web && m.remote.on
+    }
+}
+
+test "a widget starts one new session as soon as the server is ready" {
+    // Not connected yet.
+    let m = flagged()
+    let w = scene_of(mut m)
+    let out = post(mut w, mut m, ON_LINK, "new\n1\n\n")
+    assert connects(out.view_of()) == 1 && m.screen == .Remote && m.toast == ""
+    assert post(mut w, mut m, ON_ROWS, UNLISTED).is_empty()
+    assert post(mut w, mut m, ON_AUTH, "1\nready\n99\n").is_empty()
+    assert post(mut w, mut m, ON_ROWS, ONE_WORKSPACE) == [Request.NewSession { id: 1, workspace: "w1" }]
+    let _ = post(mut w, mut m, ON_NAV_RESULT, "1\n99\ns77")
+    assert m.screen == .Session
+    let _ = send(mut w, mut m, .Back)
+    assert post(mut w, mut m, ON_ROWS, ONE_WORKSPACE).is_empty() && post(mut w, mut m, ON_AUTH, "1\nready\n99\n").is_empty()
+    // Connected already.
+    assert post(mut w, mut m, ON_LINK, "new\n1\n\n") == [Request.NewSession { id: 1, workspace: "w1" }]
+    // Several workspaces need a choice.
+    let n = flagged()
+    let v = scene_of(mut n)
+    online(mut v, mut n)
+    assert post(mut v, mut n, ON_LINK, "new\n0\n\n").is_empty() && n.sheet == .Workspaces
+}
+
+test "a new session of a widget is forgotten when it cannot start or the user goes on" {
+    for step in ["1\nfailed\n3\n", "1\npassword\n99\n"] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        let _ = post(mut w, mut m, ON_LINK, "new\n1\n\n")
+        let _ = post(mut w, mut m, ON_ROWS, ONE_WORKSPACE)
+        assert m.remote.fresh
+        let _ = post(mut w, mut m, ON_AUTH, step)
+        assert !m.remote.fresh
+        assert post(mut w, mut m, ON_AUTH, "1\nready\n99\n").is_empty()
+    }
+    let m = flagged()
+    let w = scene_of(mut m)
+    let _ = post(mut w, mut m, ON_LINK, "new\n1\n\n")
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    let _ = send(mut w, mut m, .OpenSession("s1"))
+    assert post(mut w, mut m, ON_AUTH, "1\nready\n99\n").is_empty() && m.screen == .Session
+    let _ = post(mut w, mut m, ON_LINK, "new\n1\n\n")
+    m.sheet = .None
+    let _ = send(mut w, mut m, .Back)
+    assert !m.remote.fresh
+}
+
+test "a widget of a web server opens its page, and unknown links do nothing" {
+    let m = started()
+    let w = scene_of(mut m)
+    let page = Request.Open { id: 1, base: DSH, url: DSH }
+    for text in ["open\n1\n\n", "open\n0\n\n", "open\n1\ns1\nw1", "new\n1\n\n"] {
+        assert post(mut w, mut m, ON_LINK, text) == [page.clone()]
+        assert !m.remote.on
+    }
+    assert post(mut w, mut m, ON_LINK, "scan\n0\n\n") == [Request.Scan]
+    for text in ["open\n9\n\n", "delete\n1\n\n", "dictate\n1\n\n", "search\n1\n\n"] {
+        assert post(mut w, mut m, ON_LINK, text).is_empty()
+    }
+    for text in ["", "open", "open\nx\n\n", "open\n1\n"] { assert event_msg(ON_LINK, text) is .None }
+}

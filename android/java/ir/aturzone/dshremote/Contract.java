@@ -21,7 +21,9 @@ package ir.aturzone.dshremote;
  * {@code id\nstate\nfailure\ntime of the last update}, {@link #ON_ROWS} is a {@link HomePage} page and {@link #ON_NAV_RESULT} is
  * {@code id\nfailure\nsession id}. {@link #ON_CHAT} is a page of {@link ChatRoom} and
  * {@link #ON_ASKS} one of {@link AskRoom}. {@link #ON_DRAFT} is {@code id\nsession id\nkind\ntext} for the composer; kind is
- * {@code r} for the text of an earlier start and {@code e} for a message to edit. Failures are {@link HarnessFailure} numbers.
+ * {@code r} for the text of an earlier start and {@code e} for a message to edit.
+ * {@link #ON_LINK} is {@code action\nserver\nsession\nworkspace} of a home-screen widget, checked by {@link Links}; server is
+ * 0 for the current one and an id is empty when the link has none. Failures are {@link HarnessFailure} numbers.
  */
 final class Contract {
     private Contract() {}

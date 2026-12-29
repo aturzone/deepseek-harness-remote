@@ -14,6 +14,9 @@ final class WidgetSnapshotTest {
         privacyAndSanitizing();
         parsing();
         hashAndDebounce();
+        members();
+        groups();
+        plan();
         System.out.println(checks + " checks passed");
     }
 
@@ -137,6 +140,9 @@ final class WidgetSnapshotTest {
         no(json.contains("pass"));
         no(json.contains("http://"));
         no(json.contains("https://"));
+        no(json.contains("8443"));
+        // The mark is that of the address without the login link, as in the app.
+        yes(json.contains("\"mark\":\"" + MarkBitmap.code(base) + "\""));
         equal(128, ((String) Json.map(Json.list(Json.map(Json.parse(json)).get("servers")).get(0)).get("name")).length());
         Map<?, ?> server = Json.map(Json.list(Json.map(Json.parse(json)).get("servers")).get(0));
         equal("", server.get("firstInputSessionId"));
@@ -272,6 +278,86 @@ final class WidgetSnapshotTest {
         equal("h1", gate.lastHash());
         gate.markUpdated("h2", 2000);
         equal("h2", gate.lastHash());
+    }
+
+    private static void members() {
+        WidgetSnapshot.Tally tally = new WidgetSnapshot.Tally();
+        tally.add(row("s1", "T1", "w", "W", 30, "failed"));
+        tally.add(row("s2", "T2", "w", "W", 20, "idle"));
+        WidgetSnapshot.ServerData server = tally.server(1, "A", "https://a.example/", 0, "ok", 9, true, 2);
+        String json = WidgetSnapshot.build(new WidgetSnapshot.Data(1, Arrays.asList(server,
+                server(2, "B", "https://b.example/", 0, 0, 0, "")), 1), false, false, 1L);
+        WidgetSnapshot.Parsed parsed = WidgetSnapshot.parse(json);
+        equal(1, parsed.look);
+        WidgetSnapshot.ServerData first = parsed.servers.get(0);
+        equal(1, first.failedCount);
+        equal(1, first.idleCount);
+        yes(first.opensNative);
+        equal(2, first.theme);
+        no(parsed.servers.get(1).opensNative);
+        equal(0, parsed.servers.get(1).theme);
+        equal(0, WidgetSnapshot.parse(json.replace("\"look\":1", "\"look\":3")).look);
+        // Another look is another picture.
+        yes(!WidgetSnapshot.hash(json).equals(WidgetSnapshot.hash(json.replace("\"look\":1", "\"look\":2"))));
+    }
+
+    /** The groups and the hidden rows of the native Home page. */
+    private static void groups() {
+        WidgetSnapshot.Tally tally = new WidgetSnapshot.Tally();
+        WidgetSnapshot.SessionData agent = row("agent", "Agent", "w", "W", 90, "running");
+        agent.origin = "subagent";
+        WidgetSnapshot.SessionData archived = row("archived", "Archived", "w", "W", 80, "input");
+        archived.archived = true;
+        WidgetSnapshot.SessionData blank = row("blank", "", "w", "W", 70, "idle");
+        blank.blank = true;
+        WidgetSnapshot.SessionData busyBlank = row("busy", "", "w", "W", 60, "running");
+        busyBlank.blank = true;
+        WidgetSnapshot.SessionData unknown = row("unknown", "", "w", "W", 0, "idle");
+        WidgetSnapshot.SessionData failedUnread = row("failed", "F", "w", "W", 50, "failed");
+        failedUnread.manualUnread = true;
+        for (WidgetSnapshot.SessionData row : Arrays.asList(agent, archived, blank, busyBlank, unknown, failedUnread,
+                row("in1", "I", "w", "W", 40, "input"), row("in2", "I", "w", "W", 30, "input"),
+                row("done", "D", "w", "W", 20, "unread"), row("idle", "X", "w", "W", 10, "idle"))) {
+            tally.add(row);
+        }
+        equal(2, tally.input);
+        equal(1, tally.running);
+        equal(1, tally.failed);
+        equal(1, tally.done);
+        equal(1, tally.idle);
+        equal("in1", tally.firstInput);
+        List<String> ids = new ArrayList<>();
+        for (WidgetSnapshot.SessionData row : tally.recent) ids.add(row.id);
+        equal(Arrays.asList("busy", "failed", "in1", "in2", "done", "idle"), ids);
+        for (int i = 0; i < 20; i++) tally.add(row("more" + i, "M", "w", "W", 5, "idle"));
+        equal(21, tally.idle);
+        equal(WidgetSnapshot.MAX_RECENT, tally.recent.size());
+    }
+
+    private static void plan() {
+        WidgetSnapshot.UpdateGate gate = new WidgetSnapshot.UpdateGate();
+        equal(0L, gate.remainingMs(5));
+        WidgetSnapshot.Plan plan = new WidgetSnapshot.Plan();
+        equal(-1L, plan.delayMs(1000, gate));
+        plan.change(1000, false);
+        no(plan.immediate());
+        equal(2000L, plan.delayMs(1000, gate));
+        // A steady stream of changes is shown after ten seconds.
+        for (long at = 2000; at <= 10_000; at += 1000) plan.change(at, false);
+        equal(1000L, plan.delayMs(10_000, gate));
+        equal(0L, plan.delayMs(12_000, gate));
+        plan.done();
+        equal(-1L, plan.delayMs(12_000, gate));
+        gate.markUpdated("h", 12_000);
+        plan.change(13_000, false);
+        equal(29_000L, plan.delayMs(13_000, gate));
+        // A change that the user waits for does not wait for the gate, and later changes do not delay it.
+        plan.change(13_100, true);
+        plan.change(13_200, false);
+        yes(plan.immediate());
+        equal(WidgetSnapshot.Plan.SOON_MS, plan.delayMs(13_200, gate));
+        plan.done();
+        no(plan.immediate());
     }
 
     private static String repeat(char c, int count) {

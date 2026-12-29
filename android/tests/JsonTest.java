@@ -268,6 +268,21 @@ final class JsonTest {
             equal(1L, book3.active);
             equal(2L, book3.nextId);
             equal(Store.OPEN_NATIVE, book3.servers.get(0).openMode());
+            boolean set = saved.equals(look);
+            equal(set ? 1 : 0, book3.appearance);
+            equal(saved.contains("theme") ? 2 : 0, book3.servers.get(0).theme);
+        }
+        // The look and the themes that the widgets read back from the key-value table.
+        String kept = Store.parseBook(look.replace("}],", "},{\"id\":12,\"name\":\"B\",\"url\":\"https://b.example/\"},"
+                + "{\"id\":11,\"name\":\"C\",\"url\":\"https://c.example/\",\"theme\":1}],")).looks();
+        equal("1,1:2,11:1", kept);
+        equal(1, Store.lookOf(kept));
+        equal(2, Store.themeOf(kept, 1));
+        equal(1, Store.themeOf(kept, 11));
+        equal(0, Store.themeOf(kept, 12));
+        for (String damagedLook : new String[] {null, "", "9", "x,1:7", ",", "1:2:"}) {
+            equal(0, Store.lookOf(damagedLook));
+            equal(0, Store.themeOf(damagedLook, 1));
         }
 
         yes(Store.parseBook("").valid);

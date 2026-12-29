@@ -7,7 +7,11 @@ import ir.aturzone.dshremote.WidgetRenderer.RecentView;
 import ir.aturzone.dshremote.WidgetRenderer.ServerView;
 import ir.aturzone.dshremote.WidgetRenderer.Snapshot;
 import ir.aturzone.dshremote.WidgetRenderer.State;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashSet;
 import java.util.List;
@@ -30,8 +34,13 @@ final class WidgetRendererTest {
             timeLabels();
             serverView();
             recentView();
+            shownHealth();
+            looks();
+            marks();
             actions();
+            sentences();
             links();
+            selfContained();
         } finally {
             TimeZone.setDefault(original);
         }
@@ -135,13 +144,13 @@ final class WidgetRendererTest {
     private static void statePriority() {
         equal(State.INPUT, WidgetRenderer.deriveState(true, true, true, true));
         equal(State.RUNNING, WidgetRenderer.deriveState(false, true, true, true));
-        equal(State.UNREAD, WidgetRenderer.deriveState(false, false, true, true));
-        equal(State.FAILED, WidgetRenderer.deriveState(false, false, false, true));
+        equal(State.FAILED, WidgetRenderer.deriveState(false, false, true, true));
+        equal(State.UNREAD, WidgetRenderer.deriveState(false, false, true, false));
         equal(State.IDLE, WidgetRenderer.deriveState(false, false, false, false));
         equal(State.INPUT, State.values()[0]);
         equal(State.RUNNING, State.values()[1]);
-        equal(State.UNREAD, State.values()[2]);
-        equal(State.FAILED, State.values()[3]);
+        equal(State.FAILED, State.values()[2]);
+        equal(State.UNREAD, State.values()[3]);
         equal(State.IDLE, State.values()[4]);
         equal(State.INPUT, State.parse("input"));
         equal(State.RUNNING, State.parse("running"));
@@ -162,7 +171,8 @@ final class WidgetRendererTest {
         equal("", WidgetRenderer.freshness(0, NOW, UTC));
         equal("14:32", WidgetRenderer.clockLabel(NOW, NOW, UTC));
         equal("", WidgetRenderer.clockLabel(0, NOW, UTC));
-        equal("now", WidgetRenderer.shortTime(NOW - 30_000, NOW, UTC));
+        // A widget can stay unchanged for half an hour, so a row never says "now".
+        equal("14:31", WidgetRenderer.shortTime(NOW - 30_000, NOW, UTC));
         equal("09:05", WidgetRenderer.shortTime(utc(2026, 12, 29, 9, 5), NOW, UTC));
         equal("Mon", WidgetRenderer.shortTime(utc(2026, 12, 28, 9, 5), NOW, UTC));
         equal("12 Nov", WidgetRenderer.shortTime(utc(2026, 11, 12, 9, 5), NOW, UTC));
@@ -186,7 +196,16 @@ final class WidgetRendererTest {
         equal(3, normal.counts.unread);
         equal(1, normal.counts.needsInput);
         yes(normal.showInput);
-        equal("s-1", normal.inputSessionId);
+        // The web view cannot open a session directly, so the row opens the server.
+        equal("", normal.inputSessionId);
+        ServerView direct = WidgetRenderer.serverView(Snapshot.parse(nativeServer(json, "")), 110, 110, NOW);
+        equal("s-1", direct.inputSessionId);
+        no(direct.showAdd);
+        yes(WidgetRenderer.serverView(Snapshot.parse(nativeServer(json, "")), 250, 110, NOW).showAdd);
+        no(WidgetRenderer.serverView(snapshot, 250, 110, NOW).showAdd);
+        no(normal.showHost);
+        yes(WidgetRenderer.serverView(snapshot, 110, 140, NOW).showHost);
+        no(WidgetRenderer.serverView(snapshot, 250, 40, NOW).showHost);
         equal(NOW, normal.updatedAt);
         equal("14:32", normal.updatedClock);
         no(normal.showLast);
@@ -223,6 +242,9 @@ final class WidgetRendererTest {
         ServerView unnamed = WidgetRenderer.serverView(Snapshot.parse(snapshot(false, false, 3, 0,
                 server(3, "", "host.example", 0, "unknown", 0, 0, 0, 0, "", ""))), 110, 110, NOW);
         equal("host.example", unnamed.name);
+        // The name is the host already.
+        no(WidgetRenderer.serverView(Snapshot.parse(snapshot(false, false, 3, 0,
+                server(3, "", "host.example", 0, "ok", 0, 0, 0, 0, "", ""))), 250, 180, NOW).showHost);
         equal(Health.UNKNOWN, unnamed.health);
         equal("", unnamed.updatedClock);
 
@@ -263,9 +285,11 @@ final class WidgetRendererTest {
         equal("s-1", normal.rows.get(0).sessionId);
         equal("Fix login redirect", normal.rows.get(0).title);
         equal("api", normal.rows.get(0).workspace);
-        equal("now", normal.rows.get(0).time);
+        equal("14:31", normal.rows.get(0).time);
         equal(State.INPUT, normal.rows.get(0).state);
         equal(WidgetRenderer.State.RUNNING, normal.rows.get(1).state);
+        no(normal.opensNative);
+        yes(WidgetRenderer.recentView(Snapshot.parse(nativeServer(json, "")), 250, 110, NOW).opensNative);
         equal("09:00", normal.rows.get(2).time);
         equal(State.UNREAD, normal.rows.get(2).state);
 
@@ -326,47 +350,125 @@ final class WidgetRendererTest {
         yes(WidgetRenderer.recentView(null, 250, 110, NOW).empty);
     }
 
+    private static void shownHealth() {
+        long limit = WidgetRenderer.ONLINE_MS;
+        equal(Health.OK, healthAt("ok", NOW - limit));
+        // Nobody has asked the server since, so the widget does not say that it is online.
+        equal(Health.UNKNOWN, healthAt("ok", NOW - limit - 1));
+        equal(Health.UNKNOWN, healthAt("ok", 0));
+        equal(Health.OFFLINE, healthAt("offline", NOW - limit - 1));
+        equal(Health.SIGNIN, healthAt("signin", 0));
+        equal(Health.ERROR, healthAt("error", NOW));
+    }
+
+    private static Health healthAt(String health, long lastOkAt) {
+        return WidgetRenderer.recentView(Snapshot.parse(snapshot(false, false, 3, NOW,
+                server(3, "W", "h", 0, health, lastOkAt, 0, 0, 0, ""))), 250, 110, NOW).health;
+    }
+
+    private static void looks() {
+        String json = snapshot(false, false, 3, NOW, server(3, "W", "h", 0, "ok", NOW, 1, 0, 0, ""));
+        equal(WidgetLook.OBSIDIAN, Snapshot.parse(json).look.id);
+        for (int look : new int[] {WidgetLook.OBSIDIAN, WidgetLook.DAMDAST, WidgetLook.NIGHT_MINT}) {
+            Snapshot snapshot = Snapshot.parse(json.replace("\"schema\":1", "\"schema\":1,\"look\":" + look));
+            equal(look, snapshot.look.id);
+            WidgetLook colours = snapshot.look;
+            for (int colour : new int[] {colours.title, colours.body, colours.quiet, colours.input, colours.running,
+                    colours.failed, colours.unread, colours.online, colours.warning}) {
+                yes(contrast(colour, colours.surface) >= 4.5);
+            }
+            yes(contrast(colours.title, colours.raised) >= 4.5);
+            yes(contrast(colours.body, colours.raised) >= 4.5);
+            yes(contrast(colours.idle, colours.surface) >= 3);
+            // The dots of a mark are light in every look.
+            yes(contrast(0xFFF9FAFB, colours.markTile) >= 12);
+            Set<Integer> states = new HashSet<>();
+            for (State state : State.values()) states.add(colours.state(state));
+            equal(State.values().length, states.size());
+        }
+        equal(WidgetLook.OBSIDIAN, Snapshot.parse(json.replace("\"schema\":1", "\"schema\":1,\"look\":9")).look.id);
+        equal(2, WidgetRenderer.serverView(Snapshot.parse(nativeServer(json, "\"theme\":2,")), 110, 110, NOW).theme);
+        equal(0, WidgetRenderer.serverView(Snapshot.parse(nativeServer(json, "\"theme\":7,")), 110, 110, NOW).theme);
+        WidgetRenderer.Counts counts = Snapshot.parse(json.replace("\"running\":1", "\"running\":1,\"failed\":4,\"idle\":6"))
+                .servers.get(0).counts;
+        equal(4, counts.failed);
+        equal(6, counts.idle);
+        equal(0, counts.needsYou());
+        no(counts.none());
+        equal(5, new Counts(1, 3, 2, 4, 6).needsYou());
+        yes(Counts.ZERO.none());
+    }
+
+    private static double contrast(int first, int second) {
+        double a = luminance(first);
+        double b = luminance(second);
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    }
+
+    private static double luminance(int argb) {
+        return 0.2126 * linear(argb >> 16) + 0.7152 * linear(argb >> 8) + 0.0722 * linear(argb);
+    }
+
+    private static double linear(int channel) {
+        double value = (channel & 0xFF) / 255.0;
+        return value <= 0.03928 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4);
+    }
+
+    private static void marks() {
+        String base = "https://dsh.example.com/";
+        WidgetSnapshot.ServerData data = new WidgetSnapshot.ServerData(3, "W", base, 0, "ok", NOW, 0, 0, 0, "",
+                new ArrayList<>());
+        String json = WidgetSnapshot.build(new WidgetSnapshot.Data(3, Arrays.asList(data)), false, false, NOW);
+        byte[] expected = MarkBitmap.dots(base);
+        yes(Arrays.equals(expected, WidgetRenderer.serverView(Snapshot.parse(json), 110, 110, NOW).mark));
+        yes(Arrays.equals(expected, WidgetRenderer.recentView(Snapshot.parse(json), 250, 110, NOW).mark));
+        yes(Arrays.equals(expected, MarkBitmap.decode(MarkBitmap.code(base))));
+        // A file without a usable mark still gives each server its own.
+        for (String bad : new String[] {"", "0123", "3".repeat(25), "x".repeat(25), "0".repeat(26)}) {
+            equal(null, MarkBitmap.decode(bad));
+            String changed = json.replace(MarkBitmap.code(base), bad);
+            yes(Arrays.equals(MarkBitmap.dots("dsh.example.com"),
+                    WidgetRenderer.serverView(Snapshot.parse(changed), 110, 110, NOW).mark));
+        }
+        equal(null, MarkBitmap.decode(null));
+    }
+
     private static void actions() {
-        Snapshot voiceOff = Snapshot.parse(snapshot(false, false, 3, NOW,
-                server(3, "W", "h", 0, "ok", NOW, 0, 0, 0, "")));
-        List<Action> off = WidgetRenderer.actions(voiceOff, 250);
-        equal(3, off.size());
-        equal(WidgetIntents.ACTION_NEW, off.get(0).kind);
-        equal(WidgetIntents.ACTION_SEARCH, off.get(1).kind);
-        equal(WidgetIntents.ACTION_SCAN, off.get(2).kind);
-        yes(off.get(0).tokenRequired);
-        no(off.get(1).tokenRequired);
-        no(off.get(2).tokenRequired);
-        equal(3L, off.get(0).serverId);
-        equal(3L, off.get(1).serverId);
-        equal(0L, off.get(2).serverId);
+        String web = snapshot(false, true, 3, NOW, server(3, "W", "h", 0, "ok", NOW, 0, 0, 0, ""));
+        kinds(web, 250, WidgetIntents.ACTION_OPEN, WidgetIntents.ACTION_SCAN);
+        String direct = nativeServer(web, "");
+        kinds(direct, 250, WidgetIntents.ACTION_NEW, WidgetIntents.ACTION_REFRESH, WidgetIntents.ACTION_OPEN,
+                WidgetIntents.ACTION_SCAN);
+        kinds(direct, 180, WidgetIntents.ACTION_NEW, WidgetIntents.ACTION_REFRESH, WidgetIntents.ACTION_OPEN);
+        kinds(direct, 110, WidgetIntents.ACTION_NEW, WidgetIntents.ACTION_REFRESH);
+        // Signed out: only opening the server helps.
+        kinds(direct.replace("\"ok\"", "\"signin\""), 250, WidgetIntents.ACTION_OPEN, WidgetIntents.ACTION_SCAN);
+        kinds(direct.replace("\"ok\"", "\"offline\""), 110, WidgetIntents.ACTION_NEW, WidgetIntents.ACTION_REFRESH);
+        // The current server was removed.
+        kinds(snapshot(false, true, 9, NOW, server(3, "W", "h", 0, "ok", NOW, 0, 0, 0, "")), 250,
+                WidgetIntents.ACTION_SCAN);
+        kinds(null, 250, WidgetIntents.ACTION_SCAN);
 
-        Snapshot voiceOn = Snapshot.parse(snapshot(false, true, 3, NOW,
-                server(3, "W", "h", 0, "ok", NOW, 0, 0, 0, "")));
-        List<Action> on = WidgetRenderer.actions(voiceOn, 250);
-        equal(4, on.size());
-        equal(WidgetIntents.ACTION_NEW, on.get(0).kind);
-        equal(WidgetIntents.ACTION_SEARCH, on.get(1).kind);
-        equal(WidgetIntents.ACTION_DICTATE, on.get(2).kind);
-        equal(WidgetIntents.ACTION_SCAN, on.get(3).kind);
-        yes(on.get(2).tokenRequired);
-        equal(3L, on.get(2).serverId);
+        List<Action> all = WidgetRenderer.actions(Snapshot.parse(direct), 250);
+        yes(all.get(0).tokenRequired);
+        no(all.get(1).tokenRequired);
+        no(all.get(2).tokenRequired);
+        no(all.get(3).tokenRequired);
+        for (int i = 0; i < 3; i++) equal(3L, all.get(i).serverId);
+        equal(0L, all.get(3).serverId);
+    }
 
-        equal(2, WidgetRenderer.actions(voiceOn, 110).size());
-        equal(WidgetIntents.ACTION_NEW, WidgetRenderer.actions(voiceOn, 110).get(0).kind);
-        equal(WidgetIntents.ACTION_SCAN, WidgetRenderer.actions(voiceOn, 110).get(1).kind);
-        equal(2, WidgetRenderer.actions(voiceOff, 110).size());
-        equal(3, WidgetRenderer.actions(voiceOn, 180).size());
-        equal(WidgetIntents.ACTION_SCAN, WidgetRenderer.actions(voiceOn, 180).get(2).kind);
-        equal(3, WidgetRenderer.actions(voiceOff, 180).size());
+    private static void kinds(String json, int widthDp, String... expected) {
+        List<String> kinds = new ArrayList<>();
+        for (Action action : WidgetRenderer.actions(json == null ? null : Snapshot.parse(json), widthDp)) {
+            kinds.add(action.kind);
+        }
+        equal(Arrays.asList(expected), kinds);
+    }
 
-        Snapshot noServer = Snapshot.parse(snapshot(false, true, 9, NOW,
-                server(3, "W", "h", 0, "ok", NOW, 0, 0, 0, "")));
-        List<Action> orphan = WidgetRenderer.actions(noServer, 250);
-        equal(0L, orphan.get(0).serverId);
-        equal(0L, orphan.get(1).serverId);
-        equal(0L, orphan.get(2).serverId);
-        equal(3, WidgetRenderer.actions(null, 250).size());
+    private static void sentences() {
+        equal("Work, Online. Open", WidgetRenderer.sentence("Open", "Work", "", "Online"));
+        equal("Open", WidgetRenderer.sentence("Open", "", ""));
     }
 
     private static void links() {
@@ -382,6 +484,8 @@ final class WidgetRendererTest {
         }
         no(WidgetIntents.validAction(null));
         no(WidgetIntents.validAction("delete"));
+        // Refresh is a broadcast inside the app, never a link.
+        no(WidgetIntents.validAction(WidgetIntents.ACTION_REFRESH));
         yes(WidgetIntents.tokenRequired("new"));
         yes(WidgetIntents.tokenRequired("dictate"));
         no(WidgetIntents.tokenRequired("open"));
@@ -411,6 +515,25 @@ final class WidgetRendererTest {
         }
     }
 
+    /** The widget process must not load the web view, Blood or the main activity to draw. */
+    private static void selfContained() {
+        for (String name : new String[] {"WidgetProvider", "WidgetServer", "WidgetRecent", "WidgetActions", "WidgetRefresh",
+                "WidgetUpdater", "WidgetRenderer", "WidgetSnapshot", "WidgetSync", "WidgetFetch", "WidgetLook",
+                "WidgetIntents", "MarkBitmap", "Store"}) {
+            String code;
+            try (InputStream in = WidgetRendererTest.class.getResourceAsStream(name + ".class")) {
+                code = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+            } catch (IOException failed) {
+                throw new AssertionError(name, failed);
+            }
+            for (String heavy : new String[] {"ir/aturzone/dshremote/MainActivity", "ir/aturzone/dshremote/NativeBridge",
+                    "ir/aturzone/dshremote/CookieBridge", "android/webkit"}) {
+                if (code.contains(heavy)) throw new AssertionError(name + " uses " + heavy);
+                checks++;
+            }
+        }
+    }
+
     private static long utc(int year, int month, int day, int hour, int minute) {
         Calendar calendar = Calendar.getInstance(UTC, Locale.US);
         calendar.clear();
@@ -430,6 +553,11 @@ final class WidgetRendererTest {
                 + ",\"imageRev\":" + imageRev + ",\"health\":" + quote(health) + ",\"lastOkAt\":" + lastOkAt
                 + ",\"counts\":{\"running\":" + running + ",\"unread\":" + unread + ",\"needsInput\":" + needsInput
                 + "},\"firstInputSessionId\":" + quote(firstInput) + ",\"recent\":[" + join(recent) + "]}";
+    }
+
+    /** The same snapshot with servers of the native client and {@code more} members. */
+    private static String nativeServer(String snapshot, String more) {
+        return snapshot.replace("\"imageRev\":", more + "\"native\":true,\"imageRev\":");
     }
 
     private static String recent(String id, String title, String workspace, long updatedAt, String state) {

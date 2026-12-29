@@ -38,7 +38,11 @@ for expected in AndroidManifest.xml resources.arsc classes.dex lib/arm64-v8a/lib
 done
 [[ "$(grep -c '^lib/' <<< "$files")" == 1 ]] || die "unexpected native libraries"
 if grep -iE 'keystore|\.properties$|\.jks$|\.p12$|\.env$' <<< "$files"; then die "key material inside the APK"; fi
-if "$TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK" | grep -E 'debuggable.*true|testOnly.*true'; then
-  die "the APK is debuggable"
-fi
+manifest="$("$TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK")"
+if grep -E 'debuggable.*true|testOnly.*true' <<< "$manifest"; then die "the APK is debuggable"; fi
+# Only the launcher activity can be opened by other apps.
+receivers="$(grep -A 3 'E: receiver' <<< "$manifest" | sed -n 's/.*:name([^)]*)="\([^"]*\)".*/\1/p' | sort | xargs)"
+[[ "$receivers" == ".WidgetActions .WidgetRecent .WidgetRefresh .WidgetServer" ]] \
+  || die "unexpected receivers: $receivers"
+[[ "$(grep -c ':exported([^)]*)=true' <<< "$manifest")" == 1 ]] || die "unexpected exported components"
 grep -E "^(package|minSdkVersion|sdkVersion|targetSdkVersion|application-label:|launchable-activity|uses-permission|native-code)" <<< "$badging"

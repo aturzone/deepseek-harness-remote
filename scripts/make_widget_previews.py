@@ -8,16 +8,18 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "android" / "res" / "drawable-nodpi"
 
 SURFACE = "#212123"
-BACKGROUND = "#151517"
 LABEL_1 = "#F9FAFB"
 LABEL_2 = "#CFD3D6"
 LABEL_3 = "#ADB2B8"
 LABEL_DIM = "#43454A"
-SUCCESS = "#4ED17E"
-DANGER = "#F25A5A"
-WARN = "#F7AD31"
-IDLE = "#545557"
-TILE = "#2C2C2E"
+ONLINE = "#4ED17E"
+NEEDS_YOU = "#F59E0B"
+RUNNING = "#7FE0C2"
+UNREAD = "#22C55E"
+TILE = "#1B1B1C"
+BUTTON = "#2C2C2E"
+# The hub hashes the saved address, which ends with a slash.
+ADDRESS = "https://dsh.example.com/"
 
 SCALE = 2
 
@@ -144,18 +146,18 @@ def widget_frame(canvas):
 def draw_server():
     c = Canvas(512, 512)
     widget_frame(c)
-    pad = 52
-    c.mark(pad, pad, 150, "https://dsh.example.com")
-    text_x = pad + 150 + 36
+    pad = 44
+    c.mark(pad, pad, 132, ADDRESS)
+    text_x = pad + 132 + 28
     c.text(text_x, pad + 28, "Workstation", 38, LABEL_1, bold=True)
-    c.dot(text_x + 10, pad + 88, 8, SUCCESS)
-    c.text(text_x + 28, pad + 88, "Online", 34, LABEL_2)
-    input_y = pad + 190
-    c.dot(pad + 9, input_y, 8, WARN)
-    c.text(pad + 30, input_y, "1 needs input", 36, WARN, bold=True)
-    counts_y = input_y + 56
-    c.text(pad, counts_y, "2 running · 3 unread", 36, LABEL_2)
-    c.text(pad, counts_y + 56, "Updated 14:32", 34, LABEL_3)
+    c.dot(text_x + 10, pad + 86, 8, ONLINE)
+    c.text(text_x + 28, pad + 86, "Online", 34, LABEL_2)
+    input_y = pad + 216
+    c.dot(pad + 9, input_y, 8, NEEDS_YOU)
+    c.text(pad + 30, input_y, "1 needs you", 36, NEEDS_YOU, bold=True)
+    counts_y = input_y + 72
+    c.text(pad, counts_y, "2 running · 5 idle", 36, LABEL_2)
+    c.text(pad, counts_y + 72, "Updated 14:32", 34, LABEL_3)
     c.save("widget_preview_server.png")
 
 
@@ -163,16 +165,17 @@ def draw_recent():
     c = Canvas(800, 400)
     widget_frame(c)
     pad = 34
-    c.mark(pad, pad, 54, "https://dsh.example.com")
+    c.mark(pad, pad, 54, ADDRESS)
     c.text(pad + 70, pad + 18, "Workstation", 42, LABEL_1, bold=True)
-    c.dot(510, pad + 27, 8, SUCCESS)
-    c.text(532, pad + 27, "Updated 14:32", 30, LABEL_3)
+    c.dot(464, pad + 27, 8, ONLINE)
+    c.text(486, pad + 27, "Updated 14:32", 30, LABEL_3)
+    icon_refresh(c, c.width - pad - 18, pad + 27, 15)
     hairline_y = pad + 74
     c.rect(pad, hairline_y, c.width - pad, hairline_y + 1, blend(LABEL_1, SURFACE, 0.06))
     rows = [
-        (WARN, "Fix login redirect", "api", "14:02", None),
-        (LABEL_3, "Drawer spec", "dsh", "now", "ring"),
-        (SUCCESS, "Release notes", "docs", "Mon", None),
+        (NEEDS_YOU, "Fix login redirect", "api", "14:02", None),
+        (RUNNING, "Drawer spec", "dsh", "14:31", "ring"),
+        (UNREAD, "Release notes", "docs", "Mon", None),
     ]
     first = hairline_y + 24
     row_height = (c.height - pad - first) / 3.0
@@ -193,17 +196,20 @@ def icon_plus(c, cx, cy):
     c.line(cx, cy - 16, cx, cy + 16, LABEL_1, 5)
 
 
-def icon_search(c, cx, cy):
-    c.dot(cx - 4, cy - 4, 13, LABEL_1, width=5)
-    c.line(cx + 7, cy + 7, cx + 20, cy + 20, LABEL_1, 5)
+def icon_refresh(c, cx, cy, radius=20):
+    box = (c.s(cx - radius), c.s(cy - radius), c.s(cx + radius), c.s(cy + radius))
+    c.draw.arc(box, start=0, end=312, fill=rgb(LABEL_1), width=c.s(4))
+    x = cx + radius
+    y = cy - radius * 0.45
+    c.line(x, y - radius * 0.55, x, y, LABEL_1, 4)
+    c.line(x - radius * 0.55, y, x, y, LABEL_1, 4)
 
 
-def icon_mic(c, cx, cy):
-    c.rounded(cx - 8, cy - 22, cx + 8, cy + 4, 8, rgb(LABEL_1))
-    c.draw.arc((c.s(cx - 17), c.s(cy - 10), c.s(cx + 17), c.s(cy + 20)),
-               start=0, end=180, fill=rgb(LABEL_1), width=c.s(4))
-    c.line(cx, cy + 20, cx, cy + 30, LABEL_1, 4)
-    c.line(cx - 12, cy + 30, cx + 12, cy + 30, LABEL_1, 4)
+def icon_globe(c, cx, cy):
+    c.dot(cx, cy, 20, LABEL_1, width=4)
+    c.draw.ellipse((c.s(cx - 9), c.s(cy - 20), c.s(cx + 9), c.s(cy + 20)),
+                   outline=rgb(LABEL_1), width=c.s(3))
+    c.line(cx - 19, cy, cx + 19, cy, LABEL_1, 3)
 
 
 def icon_scan(c, cx, cy):
@@ -223,12 +229,12 @@ def draw_actions():
     pad = 16
     gap = 12
     button_width = (c.width - 2 * pad - 3 * gap) / 4.0
-    labels = ["New", "Search", "Dictate", "Scan"]
-    icons = [icon_plus, icon_search, icon_mic, icon_scan]
+    labels = ["New", "Refresh", "Open", "Scan"]
+    icons = [icon_plus, icon_refresh, icon_globe, icon_scan]
     for index, label in enumerate(labels):
         x0 = pad + index * (button_width + gap)
         x1 = x0 + button_width
-        c.rounded(x0, pad, x1, c.height - pad, 14, blend(LABEL_1, SURFACE, 0.05))
+        c.rounded(x0, pad, x1, c.height - pad, 14, rgb(BUTTON))
         cx = (x0 + x1) / 2
         icons[index](c, cx, 58)
         c.text(cx, 115, label, 30, LABEL_1, anchor="mm")

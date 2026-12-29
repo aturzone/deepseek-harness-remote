@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.8 is a preview. It is not an official DeepSeek product.
+Version 0.0.9 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -18,7 +18,7 @@ Version 0.0.8 is a preview. It is not an official DeepSeek product.
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.8.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.9.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -39,7 +39,7 @@ Removing a server also deletes its cookies from the phone, unless another saved 
 
 - **In-page server drawer and quick panel.** The 0.0.3 dock translates the opaque Blood surface instead of hiding it, so native panels slide over the live DSH page without resizing or reloading it. Swipe from the left edge to open **Servers** (switch server, add, scan QR, edit or remove); swipe from the right edge for **Quick actions** (reload page, copy server address, switch server, add, scan). The scrim tap and system Back close an open panel. A server switch opens the target page without leaving the app.
 - **Motion foundation.** New DSH-token icons, server-face motion helpers, skeletons, scanner sweep, voice waveform helpers and spring/breath primitives (`core/motion.blood`, `server_face.blood`, `skeleton.blood`); the home mark breath rests after ~10 s instead of drawing every vsync forever.
-- **Groundwork in the repository, not yet wired into the UI:** persistent SQLite store + page bridge (`Store`, `PageBridge`), Telegram TinyASR native voice engine (`TinyAsr`, `VoiceController`, `vendor/tinyasr`, GPL-3.0-or-later), and three AppWidget providers (`WidgetServer/Recent/Actions`). These pass host-JVM tests but are not reachable in the 0.0.3 APK yet; the app is licensed GPL-3.0-or-later (see `LICENSE` and `NOTICE.md`/`licenses/`).
+- **Groundwork in the repository, not yet wired into the UI:** persistent SQLite store + page bridge (`Store`, `PageBridge`) and Telegram TinyASR native voice engine (`TinyAsr`, `VoiceController`, `vendor/tinyasr`, GPL-3.0-or-later). These pass host-JVM tests but are not reachable in the 0.0.3 APK yet; the app is licensed GPL-3.0-or-later (see `LICENSE` and `NOTICE.md`/`licenses/`).
 
 ## 0.0.5 native DSH client preview with harness identities
 
@@ -48,6 +48,10 @@ Server options now include **Open native client (preview)**: a native Blood sign
 ## Appearances of the native client
 
 The native Home, sign-in and session screens come in three appearances: **Obsidian** (neutral dark, the default), **DamDast** (warm paper with mint) and **Night mint**. Open the picture button in the header of Home, or **Appearance and harness** in the menu of a server or session. The choice applies at once and is kept. Home also shows a summary ring of the sessions, the harness of the server and tiles for switching servers. Colors, widgets and limits are in [`docs/plans/DESIGN-SYSTEM.md`](docs/plans/DESIGN-SYSTEM.md).
+
+## Home-screen widgets
+
+**DSH server**, **DSH recent sessions** and **DSH quick actions** are in the widget picker of the launcher. They show the current server in the appearance of the app: its state, how many sessions need you, run, failed or are idle, and the newest sessions. A tap opens the server or the session; servers that use the web view open their page. **Refresh** reads a native server without opening the app. While the app is closed, Android updates the widgets about every 30 minutes. Session titles are visible on the home screen. How it works, limits and the test list for a phone are in [`docs/plans/WIDGETS.md`](docs/plans/WIDGETS.md).
 
 ## Device test and login notes
 
@@ -92,7 +96,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.8.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.9.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.

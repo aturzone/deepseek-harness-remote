@@ -172,6 +172,7 @@ final class HarnessHost {
     void foreground(boolean shown) {
         if (foreground == shown) return;
         foreground = shown;
+        WidgetSync.appShown(shown);
         if (current != null) current.show(shown);
         if (shown && rowsId != 0) updateRows();
     }
@@ -207,8 +208,9 @@ final class HarnessHost {
         private volatile boolean closed;
         private volatile DshHttp http;
         private volatile HarnessSession session;
-        /** The last state in the Store and the last https address there. Only on the worker. */
+        /** The last state in the Store, the last state of the connection, and the last https address there. Only on the worker. */
         private String stored = "";
+        private String last = "";
         private String secured = "";
         private volatile HarnessAdapter.Step step = HarnessAdapter.Step.CHECKING;
         final ChatRoom chat;
@@ -311,6 +313,13 @@ final class HarnessHost {
             shown = visible;
             HarnessSession active = session;
             if (active != null) active.foreground(visible);
+            run(() -> {
+                // While the app is not shown, a widget can save another state.
+                stored = "";
+                if (closed || visible || !last.equals(SessionSync.LIVE)) return;
+                // The Store has the time of the first answer. The widgets show when the server last answered.
+                store.setSyncState(id, SessionSync.LIVE, HarnessFailure.NONE);
+            });
             if (visible) return;
             saveChats();
             saveDrafts();
@@ -401,6 +410,7 @@ final class HarnessHost {
             String time = okAt == 0 ? "" : HomePage.clock(okAt, System.currentTimeMillis(), TimeZone.getDefault());
             post(Contract.ON_SYNC, id + "\n" + state + "\n" + failure + "\n" + time);
             String next = state + failure;
+            last = state;
             if (closed || state.equals(SessionSync.CONNECTING) || next.equals(stored)) return;
             stored = next;
             store.setSyncState(id, state, failure);

@@ -56,7 +56,16 @@ final class WidgetSnapshot {
         boolean failed;
         boolean pinned;
         boolean archived;
+        String origin = "";
         String stateOverride = "";
+
+        /** The rule of the native Home page: archived rows, sub-agents and hidden blank rows are left out. */
+        boolean shown() {
+            if (archived || "subagent".equals(origin)) return false;
+            if (running || needsInput()) return true;
+            boolean unknown = updatedAt <= 0 && (title == null || title.isEmpty());
+            return !blank && !unknown;
+        }
 
         boolean needsInput() {
             return pendingInput != null && !pendingInput.isEmpty();
@@ -74,9 +83,51 @@ final class WidgetSnapshot {
             }
             if (needsInput()) return "input";
             if (running) return "running";
-            if (unread()) return "unread";
             if (failed) return "failed";
+            if (unread()) return "unread";
             return "idle";
+        }
+    }
+
+    /**
+     * Counts the sessions of one server the way the native Home does: every session is in one group. Rows come
+     * newest first.
+     */
+    static final class Tally {
+        int input;
+        int running;
+        int failed;
+        int done;
+        int idle;
+        String firstInput = "";
+        final List<SessionData> recent = new ArrayList<>();
+
+        void add(SessionData row) {
+            if (!row.shown()) return;
+            switch (row.stateName()) {
+                case "input":
+                    input++;
+                    if (firstInput.isEmpty()) firstInput = row.id;
+                    break;
+                case "running":
+                    running++;
+                    break;
+                case "failed":
+                    failed++;
+                    break;
+                case "unread":
+                    done++;
+                    break;
+                default:
+                    idle++;
+            }
+            if (recent.size() < MAX_RECENT) recent.add(row);
+        }
+
+        ServerData server(long id, String name, String base, long imageRev, String health, long lastOkAt,
+                boolean opensNative, int theme) {
+            return new ServerData(id, name, base, imageRev, health, lastOkAt, running, done, input, firstInput,
+                    recent, failed, idle, opensNative, theme);
         }
     }
 
@@ -90,12 +141,24 @@ final class WidgetSnapshot {
         final int runningCount;
         final int unreadCount;
         final int needsInputCount;
+        final int failedCount;
+        final int idleCount;
+        /** Whether the server opens in the native client. Only then can a session be opened or created directly. */
+        final boolean opensNative;
+        final int theme;
         final String firstInputSessionId;
         final List<SessionData> recent;
 
         ServerData(long id, String name, String base, long imageRev, String health, long lastOkAt,
                 int runningCount, int unreadCount, int needsInputCount, String firstInputSessionId,
                 List<SessionData> recent) {
+            this(id, name, base, imageRev, health, lastOkAt, runningCount, unreadCount, needsInputCount,
+                    firstInputSessionId, recent, 0, 0, false, 0);
+        }
+
+        ServerData(long id, String name, String base, long imageRev, String health, long lastOkAt,
+                int runningCount, int unreadCount, int needsInputCount, String firstInputSessionId,
+                List<SessionData> recent, int failedCount, int idleCount, boolean opensNative, int theme) {
             this.id = id;
             this.name = name == null ? "" : name;
             this.base = base == null ? "" : base;
@@ -105,6 +168,10 @@ final class WidgetSnapshot {
             this.runningCount = runningCount;
             this.unreadCount = unreadCount;
             this.needsInputCount = needsInputCount;
+            this.failedCount = failedCount;
+            this.idleCount = idleCount;
+            this.opensNative = opensNative;
+            this.theme = theme;
             this.firstInputSessionId = firstInputSessionId == null ? "" : firstInputSessionId;
             this.recent = recent == null ? Collections.<SessionData>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(recent));
@@ -114,10 +181,17 @@ final class WidgetSnapshot {
     /** Store data passed to the pure builder; server order is Book order. */
     static final class Data {
         final long currentId;
+        /** The look of the app: 0 Obsidian, 1 DamDast, 2 Night mint. */
+        final int look;
         final List<ServerData> servers;
 
         Data(long currentId, List<ServerData> servers) {
+            this(currentId, servers, 0);
+        }
+
+        Data(long currentId, List<ServerData> servers, int look) {
             this.currentId = currentId;
+            this.look = look;
             this.servers = servers == null ? Collections.<ServerData>emptyList()
                     : Collections.unmodifiableList(new ArrayList<>(servers));
         }
@@ -134,15 +208,17 @@ final class WidgetSnapshot {
         final boolean hideTitles;
         final boolean voiceReady;
         final long current;
+        final int look;
         final List<ServerData> servers;
 
-        Parsed(int schema, long generatedAt, boolean hideTitles, boolean voiceReady, long current,
+        Parsed(int schema, long generatedAt, boolean hideTitles, boolean voiceReady, long current, int look,
                 List<ServerData> servers) {
             this.schema = schema;
             this.generatedAt = generatedAt;
             this.hideTitles = hideTitles;
             this.voiceReady = voiceReady;
             this.current = current;
+            this.look = look;
             this.servers = Collections.unmodifiableList(new ArrayList<>(servers));
         }
     }
@@ -183,6 +259,7 @@ final class WidgetSnapshot {
         root.put("hideTitles", hideTitles);
         root.put("voiceReady", voiceReady);
         root.put("current", current);
+        root.put("look", choice(source.look));
         root.put("servers", servers);
         return Json.write(root);
     }
@@ -207,6 +284,8 @@ final class WidgetSnapshot {
         object.put("id", server.id);
         object.put("name", SessionMerge.bound(server.name == null ? "" : server.name, MAX_NAME));
         object.put("host", hostOf(server.base));
+        // The app draws the mark from the full address, which this file must not contain.
+        object.put("mark", MarkBitmap.code(server.base));
         object.put("imageRev", Math.max(0, server.imageRev));
         object.put("health", normalizeHealth(server.health));
         object.put("lastOkAt", Math.max(0, server.lastOkAt));
@@ -214,7 +293,11 @@ final class WidgetSnapshot {
         counts.put("running", Math.max(0, server.runningCount));
         counts.put("unread", Math.max(0, server.unreadCount));
         counts.put("needsInput", Math.max(0, server.needsInputCount));
+        counts.put("failed", Math.max(0, server.failedCount));
+        counts.put("idle", Math.max(0, server.idleCount));
         object.put("counts", counts);
+        object.put("native", server.opensNative);
+        object.put("theme", choice(server.theme));
         object.put("firstInputSessionId",
                 SessionMerge.validId(server.firstInputSessionId) ? server.firstInputSessionId : "");
         List<Object> recent = new ArrayList<>();
@@ -248,6 +331,11 @@ final class WidgetSnapshot {
         }
     }
 
+    /** One of the three looks or themes of the Book. Anything else is the first. */
+    static int choice(long value) {
+        return value >= 0 && value <= 2 ? (int) value : 0;
+    }
+
     private static String normalizeHealth(String value) {
         if ("ok".equals(value) || "offline".equals(value) || "signin".equals(value)
                 || "error".equals(value)) {
@@ -260,7 +348,7 @@ final class WidgetSnapshot {
     // Parsing
 
     static Parsed parse(String json) {
-        Parsed empty = new Parsed(SCHEMA, 0, false, false, 0, Collections.<ServerData>emptyList());
+        Parsed empty = new Parsed(SCHEMA, 0, false, false, 0, 0, Collections.<ServerData>emptyList());
         if (json == null || json.isEmpty() || json.length() > MAX_BYTES) return empty;
         Object root;
         try {
@@ -285,7 +373,8 @@ final class WidgetSnapshot {
                 if (server != null) servers.add(server);
             }
         }
-        return new Parsed(SCHEMA, generatedAt, hideTitles, voiceReady, current, servers);
+        return new Parsed(SCHEMA, generatedAt, hideTitles, voiceReady, current,
+                choice(Json.longValue(top.get("look"), 0)), servers);
     }
 
     private static ServerData parseServer(Map<?, ?> map) {
@@ -300,11 +389,15 @@ final class WidgetSnapshot {
         int running = 0;
         int unread = 0;
         int needsInput = 0;
+        int failed = 0;
+        int idle = 0;
         Map<?, ?> counts = Json.map(map.get("counts"));
         if (counts != null) {
             running = clampCount(Json.longValue(counts.get("running"), 0));
             unread = clampCount(Json.longValue(counts.get("unread"), 0));
             needsInput = clampCount(Json.longValue(counts.get("needsInput"), 0));
+            failed = clampCount(Json.longValue(counts.get("failed"), 0));
+            idle = clampCount(Json.longValue(counts.get("idle"), 0));
         }
         String firstInput = Json.string(map.get("firstInputSessionId"));
         if (!SessionMerge.validId(firstInput)) firstInput = "";
@@ -333,7 +426,8 @@ final class WidgetSnapshot {
         }
         String health = normalizeHealth(Json.string(map.get("health")));
         return new ServerData(id, name, host, imageRev, health, lastOkAt, running, unread, needsInput,
-                firstInput, recent);
+                firstInput, recent, failed, idle, Json.booleanValue(map.get("native"), false),
+                choice(Json.longValue(map.get("theme"), 0)));
     }
 
     private static final class MatcherResult {
@@ -394,6 +488,10 @@ final class WidgetSnapshot {
             if (out != null) atomic.failWrite(out);
             return false;
         }
+    }
+
+    static void delete(Context context) {
+        new AtomicFile(new File(context.getFilesDir(), FILE_NAME)).delete();
     }
 
     /** Read widget.json as UTF-8 text, or null when missing, oversized or unreadable. */
@@ -486,6 +584,41 @@ final class WidgetSnapshot {
         }
     }
 
+    /**
+     * When to rebuild the snapshot after a change. A change that the user made or waits for is shown at once. Other
+     * changes come in bursts: they wait for a pause, for {@link #MAX_WAIT_MS} at most, and for the {@link UpdateGate}.
+     */
+    static final class Plan {
+        static final long SOON_MS = 150L;
+        static final long MAX_WAIT_MS = 10_000L;
+
+        private final Debounce pause = new Debounce();
+        private long firstChangeAt = -1;
+        private boolean soon;
+
+        void change(long nowMs, boolean atOnce) {
+            if (firstChangeAt < 0) firstChangeAt = nowMs;
+            pause.onChange(nowMs);
+            soon |= atOnce;
+        }
+
+        boolean immediate() { return soon; }
+
+        /** Milliseconds until the update, or -1 when there is nothing to update. */
+        long delayMs(long nowMs, UpdateGate gate) {
+            if (!pause.isPending()) return -1;
+            if (soon) return SOON_MS;
+            long quiet = Math.min(pause.remainingMs(nowMs), Math.max(0, firstChangeAt + MAX_WAIT_MS - nowMs));
+            return Math.max(quiet, gate.remainingMs(nowMs));
+        }
+
+        void done() {
+            pause.reset();
+            firstChangeAt = -1;
+            soon = false;
+        }
+    }
+
     /** Update gate: hash changes only, at most once per 30 s unless immediate. */
     static final class UpdateGate {
         private String lastHash = "";
@@ -496,6 +629,11 @@ final class WidgetSnapshot {
             if (contentHash.equals(lastHash)) return false;
             if (immediate || lastUpdateAt == 0 || nowMs - lastUpdateAt >= UPDATE_MIN_INTERVAL_MS) return true;
             return false;
+        }
+
+        /** Milliseconds until the next update that is not immediate is allowed. */
+        long remainingMs(long nowMs) {
+            return lastUpdateAt == 0 ? 0 : Math.max(0, lastUpdateAt + UPDATE_MIN_INTERVAL_MS - nowMs);
         }
 
         void markUpdated(String contentHash, long nowMs) {

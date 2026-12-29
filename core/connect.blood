@@ -73,6 +73,8 @@ pub struct Remote {
     pub session: Option<SessionRow> = .None
     pub refreshing: bool = false
     pub creating: bool = false
+    /// A home-screen widget asked for a new session. It is created once, when the server is ready.
+    pub fresh: bool = false
     /// A login link that has not been used. It is never saved.
     pub link: str = ""
     /// What the sign-in form lacks.
@@ -217,6 +219,33 @@ fn Model.open_native(mut s: Model, id: u64, link: str, screen: Screen, mut cmds:
     s.hush(mut cmds)
 }
 
+/// Open one session of a server, which may have no row yet.
+fn Model.open_session(mut s: Model, id: u64, session: str, mut cmds: ui.Cmds<Msg>) {
+    let shown = s.left_page(id) && s.chat.on && s.chat.id == session
+    if !shown { s.open_native(id, "", .Remote, mut cmds) }
+    s.sheet = .None
+    s.remote.fresh = false
+    s.remote.session = .Some(s.remote.page.session(session) ?? SessionRow { id: session.clone(), title: "Session" })
+    s.open_chat(session)
+    s.show(.Session)
+}
+
+/// Open a server and start a new session in it.
+fn Model.open_new(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
+    s.open_native(id, "", .Remote, mut cmds)
+    s.remote.fresh = true
+    s.start_fresh(mut cmds)
+}
+
+/// Create the session that a widget asked for, unless the user went on to something else.
+priv fn Model.start_fresh(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.fresh { return }
+    if s.remote.step is .Checking || (s.remote.step is .Ready && !(s.remote.loaded && s.remote.page.listed())) { return }
+    s.remote.fresh = false
+    // The screen says already why the server is not ready.
+    if s.remote.step is .Ready && s.screen is .Remote && s.sheet is .None { s.new_session(mut cmds) }
+}
+
 /// Save the address and open it in the native client. Returns the problem when it is not an address.
 fn Model.connect_native(mut s: Model, input: str, name: str, mut cmds: ui.Cmds<Msg>) -> Option<Problem> {
     let a = parse(input) catch { Rejected { problem } => return .Some(problem) }
@@ -254,6 +283,7 @@ priv fn Model.stop_native(mut s: Model) {
     s.forget_sign_in()
     s.remote.on = false
     s.remote.web = false
+    s.remote.fresh = false
     s.remote.link = ""
     s.remote.session = .None
     s.drop_chat()
@@ -306,7 +336,7 @@ priv fn Model.settle(mut s: Model) {
     if !(s.remote.step is .Ready | .Checking) { s.go(.SignIn) }
 }
 
-fn Model.on_auth(mut s: Model, id: u64, step: Step, failure: Failure, detail: str) {
+fn Model.on_auth(mut s: Model, id: u64, step: Step, failure: Failure, detail: str, mut cmds: ui.Cmds<Msg>) {
     if !s.remote.on || s.remote.id != id { return }
     // Android repeats a failed try by itself. The explanation stays until there is another answer.
     if step is .Checking && s.remote.step is .Failed { return }
@@ -329,6 +359,7 @@ fn Model.on_auth(mut s: Model, id: u64, step: Step, failure: Failure, detail: st
         if s.native_screen() is .SignIn { s.go(if s.chat.on { .Session } else { .Remote }) }
     } else if step is .Link { s.remote.link = "" }
     s.settle()
+    s.start_fresh(mut cmds)
 }
 
 fn Model.on_sync(mut s: Model, id: u64, sync: Sync, failure: Failure, clock: str, mut cmds: ui.Cmds<Msg>) {
@@ -343,6 +374,7 @@ fn Model.on_sync(mut s: Model, id: u64, sync: Sync, failure: Failure, clock: str
         s.remote.attempt += 1
         return
     }
+    if s.remote.step is .Ready && !(sync is .Connecting) { s.remote.fresh = false }
     if was is .Live { s.hush(mut cmds) }
     if s.remote.refreshing && !(sync is .Connecting) {
         // The user asked, so the answer is not held back.
@@ -358,7 +390,7 @@ fn Model.refresh(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     s.remote.refreshing = true
 }
 
-fn Model.on_rows(mut s: Model, page: Page) {
+fn Model.on_rows(mut s: Model, page: Page, mut cmds: ui.Cmds<Msg>) {
     if !s.remote.on || s.remote.id != page.server { return }
     if s.remote.session is .Some(open) && page.session(open.id) is .Some(fresh) { s.remote.session = .Some(fresh) }
     let news = Summary.of(page) != Summary.of(s.remote.page)
@@ -366,6 +398,7 @@ fn Model.on_rows(mut s: Model, page: Page) {
     s.remote.loaded = true
     if news && s.screen is .Remote { s.fx.enter_ring() }
     s.settle()
+    s.start_fresh(mut cmds)
 }
 
 fn Model.sign_in(mut s: Model, mut cmds: ui.Cmds<Msg>) {
@@ -387,6 +420,7 @@ fn Model.sign_in(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 /// Create a session, after the choice of a workspace when there are several.
 fn Model.new_session(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if !s.remote.on || s.remote.creating { return }
+    s.remote.fresh = false
     if !(s.remote.step is .Ready) {
         s.notify(if s.remote.signed_out() { "Sign in again to start a session." } else { "The server is not connected yet." }, false, mut cmds)
         return

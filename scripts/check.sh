@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check, lint and test the Blood code, and test the download script of the web pages when Chrome is there.
+# Check, lint and test the Blood code, check the widget resources, and test the download script of the web pages when Chrome is there.
 # scripts/build-apk.sh runs the Java tests. Needs the same tools as that script and downloads nothing.
 set -euo pipefail
 
@@ -20,12 +20,15 @@ done
 step "Native client classes"
 # The native client knows nothing of the web view, and its protocol classes run without Android.
 SOURCES=android/java/ir/aturzone/dshremote
-PURE=("$SOURCES"/{Ask,AskRoom,ChatCache,ChatDecode,ChatRoom,PageText,Json,CookieJar,HarnessAdapter,HarnessSession,HarnessFailure,SessionMerge,RowsCodec,HomePage,SessionSync,StoreSchema}.java
+PURE=("$SOURCES"/{Ask,AskRoom,ChatCache,ChatDecode,ChatRoom,PageText,Json,CookieJar,HarnessAdapter,HarnessSession,HarnessFailure,SessionMerge,RowsCodec,HomePage,SessionSync,StoreSchema,WidgetFetch,WidgetLook,WidgetSync}.java
   "$SOURCES"/Dsh*.java)
 if grep -nE 'android\.webkit|R\.raw\.|evaluateJavascript' "${PURE[@]}" "$SOURCES"/{HarnessHost,CookieFiles,Store}.java; then
   die "the native client must not use the web view; CookieBridge.java is its only connection to it"
 fi
 if grep -nE '^import (static )?android\.' "${PURE[@]}"; then die "these classes are tested without Android"; fi
+
+step "Widget resources"
+python3 android/tests/widget_resources_test.py
 
 step "Blood tests"
 "$BLOOD" test core

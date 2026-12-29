@@ -36,7 +36,12 @@ import java.util.function.Consumer;
  * hooks. Rows are encoded through {@link RowsCodec}; batches merge through {@link SessionMerge}.
  */
 final class Store {
+    /** The preferences file and the key of the saved Book. */
+    static final String BOOK_PREFERENCES = "servers";
+    static final String KEY_BOOK = "book";
     static final String KEY_ACTIVE_SERVER = "ui.activeServer";
+    /** The look and the server themes of the mirrored Book, as {@code look,id:theme,...}. */
+    static final String KEY_APPEARANCE = "ui.appearance";
     static final String STREAM_META = "meta";
     /** Values of {@code servers.open_mode}. */
     static final String OPEN_AUTO = "auto";
@@ -328,14 +333,16 @@ final class Store {
         final int position;
         /** The user opens this server in the native client. */
         final boolean opensNative;
+        final int theme;
 
-        BookServer(long id, String name, String base, long image, int position, boolean opensNative) {
+        BookServer(long id, String name, String base, long image, int position, boolean opensNative, int theme) {
             this.id = id;
             this.name = name;
             this.base = base;
             this.image = image;
             this.position = position;
             this.opensNative = opensNative;
+            this.theme = theme;
         }
 
         String openMode() { return opensNative ? OPEN_NATIVE : OPEN_AUTO; }
@@ -346,12 +353,23 @@ final class Store {
         final List<BookServer> servers;
         final long active;
         final long nextId;
+        final int appearance;
 
-        ParsedBook(boolean valid, List<BookServer> servers, long active, long nextId) {
+        ParsedBook(boolean valid, List<BookServer> servers, long active, long nextId, int appearance) {
             this.valid = valid;
+            this.appearance = appearance;
             this.servers = Collections.unmodifiableList(servers);
             this.active = active;
             this.nextId = nextId;
+        }
+
+        /** The value of {@link #KEY_APPEARANCE}. */
+        String looks() {
+            StringBuilder out = new StringBuilder().append(appearance);
+            for (BookServer server : servers) {
+                if (server.theme != 0) out.append(',').append(server.id).append(':').append(server.theme);
+            }
+            return out.toString();
         }
     }
 
@@ -363,15 +381,15 @@ final class Store {
     static ParsedBook parseBook(String bookJson) {
         List<BookServer> servers = new ArrayList<>();
         if (bookJson == null || bookJson.trim().isEmpty()) {
-            return new ParsedBook(true, servers, 0, 1);
+            return new ParsedBook(true, servers, 0, 1, 0);
         }
         Object root;
         try {
             root = Json.parse(bookJson);
         } catch (Json.ParseException invalid) {
-            return new ParsedBook(false, servers, 0, 1);
+            return new ParsedBook(false, servers, 0, 1, 0);
         }
-        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1);
+        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1, 0);
         Map<?, ?> map = (Map<?, ?>) root;
         Set<Long> ids = new HashSet<>();
         Set<String> bases = new HashSet<>();
@@ -400,7 +418,8 @@ final class Store {
                 if (name.isEmpty()) name = address.host;
                 long image = Math.max(0, Json.longValue(entry.get("image"), 0));
                 boolean opensNative = Json.booleanValue(entry.get("native"), false);
-                servers.add(new BookServer(id, name, base, image, position++, opensNative));
+                int theme = WidgetSnapshot.choice(Json.longValue(entry.get("theme"), 0));
+                servers.add(new BookServer(id, name, base, image, position++, opensNative, theme));
                 if (id > maxId) maxId = id;
             }
         }
@@ -408,7 +427,8 @@ final class Store {
         if (!ids.contains(active)) active = 0;
         long nextId = Json.longValue(map.get("next_id"), maxId + 1);
         if (nextId <= maxId) nextId = maxId + 1;
-        return new ParsedBook(true, servers, active, nextId);
+        return new ParsedBook(true, servers, active, nextId,
+                WidgetSnapshot.choice(Json.longValue(map.get("appearance"), 0)));
     }
 
     /** Mirror an encoded Book into the servers table on the writer thread. */
@@ -426,6 +446,7 @@ final class Store {
         Set<Long> affected = new HashSet<>();
         boolean serversChanged = false;
         boolean activeChanged = false;
+        boolean looksChanged = false;
         try {
             db.beginTransaction();
             Map<Long, Object[]> existing = new HashMap<>();
@@ -502,6 +523,12 @@ final class Store {
                 kvCache.put(KEY_ACTIVE_SERVER, activeText);
                 activeChanged = true;
             }
+            String looks = book.looks();
+            if (!looks.equals(kvCache.get(KEY_APPEARANCE))) {
+                putKvRaw(db, KEY_APPEARANCE, looks);
+                kvCache.put(KEY_APPEARANCE, looks);
+                looksChanged = true;
+            }
             db.setTransactionSuccessful();
         } catch (RuntimeException failed) {
             // Keep the previous mirrored state on a failed transaction; no content is logged.
@@ -522,6 +549,7 @@ final class Store {
         }
         refreshCaches(db);
         if (activeChanged) publishKvChanged(KEY_ACTIVE_SERVER);
+        if (looksChanged) publishKvChanged(KEY_APPEARANCE);
         if (serversChanged) {
             postServers();
             for (Long id : affected) postChanged(id);
@@ -1013,6 +1041,9 @@ final class Store {
         });
     }
 
+    /** Run {@code callback} on the main thread after every change that was requested before this call. */
+    void settled(Runnable callback) { submit(() -> main.post(callback)); }
+
     /** Remember the https address that {@code base} moved to; an empty text forgets it. The Book keeps {@code base}. */
     void setSecureBase(long serverId, String base, String secureBase) {
         submit(() -> {
@@ -1125,35 +1156,50 @@ final class Store {
         kvCache.put(SYNC_KEY_PREFIX + serverId, packed);
         submit(() -> {
             SQLiteDatabase db = helper.getWritableDatabase();
-            ContentValues kv = new ContentValues();
-            kv.put("key", SYNC_KEY_PREFIX + serverId);
-            kv.put("value", packed);
-            db.insertWithOnConflict("kv", null, kv, SQLiteDatabase.CONFLICT_REPLACE);
-            ContentValues server = new ContentValues();
-            long now = System.currentTimeMillis();
-            if ("live".equals(normalized)) {
-                server.put("health", "ok");
-                server.put("last_ok_at", now);
-                server.put("last_error", "");
-            } else if ("unauthorized".equals(normalized)) {
-                server.put("health", "signin");
-                server.put("last_error", "unauthorized");
-            } else if ("offline".equals(normalized)) {
-                server.put("health", "offline");
-                server.put("last_error", "offline");
-            } else if ("error".equals(normalized)) {
-                server.put("health", "error");
-                server.put("last_error", "sync");
-            }
-            if (server.size() > 0) {
-                db.update("servers", server, "id=?", new String[] {Long.toString(serverId)});
-            }
-            refreshCaches(db);
-            postServers();
-            postChanged(serverId);
-            refreshRowsAfterChange(db, serverId);
-            publishKvChanged(SYNC_KEY_PREFIX + serverId);
+            saveSyncState(db, serverId, normalized, packed);
         });
+    }
+
+    /** The same, unless the server was removed or no longer has the address {@code base} that was asked. */
+    void setSyncState(long serverId, String base, String state, long code) {
+        submit(() -> {
+            SQLiteDatabase db = helper.getWritableDatabase();
+            if (base.isEmpty() || !base.equals(serverText(db, serverId, "base"))) return;
+            String packed = state + ":" + Math.max(0, code);
+            kvCache.put(SYNC_KEY_PREFIX + serverId, packed);
+            saveSyncState(db, serverId, state, packed);
+        });
+    }
+
+    private void saveSyncState(SQLiteDatabase db, long serverId, String normalized, String packed) {
+        ContentValues kv = new ContentValues();
+        kv.put("key", SYNC_KEY_PREFIX + serverId);
+        kv.put("value", packed);
+        db.insertWithOnConflict("kv", null, kv, SQLiteDatabase.CONFLICT_REPLACE);
+        ContentValues server = new ContentValues();
+        long now = System.currentTimeMillis();
+        if ("live".equals(normalized)) {
+            server.put("health", "ok");
+            server.put("last_ok_at", now);
+            server.put("last_error", "");
+        } else if ("unauthorized".equals(normalized)) {
+            server.put("health", "signin");
+            server.put("last_error", "unauthorized");
+        } else if ("offline".equals(normalized)) {
+            server.put("health", "offline");
+            server.put("last_error", "offline");
+        } else if ("error".equals(normalized)) {
+            server.put("health", "error");
+            server.put("last_error", "sync");
+        }
+        if (server.size() > 0) {
+            db.update("servers", server, "id=?", new String[] {Long.toString(serverId)});
+        }
+        refreshCaches(db);
+        postServers();
+        postChanged(serverId);
+        refreshRowsAfterChange(db, serverId);
+        publishKvChanged(SYNC_KEY_PREFIX + serverId);
     }
 
     /** Update page-version metadata reported by the server page; resets search mode when it changes. */
@@ -1634,7 +1680,7 @@ final class Store {
         voiceReady = readyModels > 0;
         List<WidgetSnapshot.ServerData> widgetServers = new ArrayList<>();
         for (ServerInfo info : infos) {
-            widgetServers.add(loadWidgetServer(db, info));
+            widgetServers.add(loadWidgetServer(db, info, themeOf(kvCache.get(KEY_APPEARANCE), info.id)));
         }
         long current = 0;
         String active = kvCache.get(KEY_ACTIVE_SERVER);
@@ -1645,32 +1691,34 @@ final class Store {
                 current = 0;
             }
         }
-        widgetData = new WidgetSnapshot.Data(current, widgetServers);
+        widgetData = new WidgetSnapshot.Data(current, widgetServers, lookOf(kvCache.get(KEY_APPEARANCE)));
     }
 
-    private static WidgetSnapshot.ServerData loadWidgetServer(SQLiteDatabase db, ServerInfo info) {
+    /** The look in a value of {@link #KEY_APPEARANCE}. */
+    static int lookOf(String value) {
+        String first = value == null ? "" : value.split(",", 2)[0];
+        return first.length() == 1 ? WidgetSnapshot.choice(first.charAt(0) - '0') : 0;
+    }
+
+    /** The theme of a server in a value of {@link #KEY_APPEARANCE}. */
+    static int themeOf(String value, long serverId) {
+        if (value == null) return 0;
+        String start = serverId + ":";
+        for (String part : value.split(",")) {
+            if (part.startsWith(start) && part.length() == start.length() + 1) {
+                return WidgetSnapshot.choice(part.charAt(start.length()) - '0');
+            }
+        }
+        return 0;
+    }
+
+    private WidgetSnapshot.ServerData loadWidgetServer(SQLiteDatabase db, ServerInfo info, int theme) {
         String sid = Long.toString(info.id);
-        int running = count(db, "SELECT COUNT(*) FROM sessions WHERE server_id=? AND archived=0 AND running=1", sid);
-        int unread = count(db, "SELECT COUNT(*) FROM sessions WHERE server_id=? AND archived=0 "
-                + "AND (manual_unread=1 OR completed_turn > read_turn)", sid);
-        int input = count(db, "SELECT COUNT(*) FROM sessions WHERE server_id=? AND archived=0 "
-                + "AND pending_input != ''", sid);
-        String firstInput = "";
-        try (Cursor cursor = db.rawQuery(
-                "SELECT session_id FROM sessions WHERE server_id=? AND archived=0 AND pending_input != '' "
-                        + "ORDER BY updated_at DESC, session_id ASC LIMIT 1", new String[] {sid})) {
-            if (cursor.moveToFirst()) firstInput = cursor.getString(0);
-        }
-        Map<String, String> workspaceTitles = new HashMap<>();
-        try (Cursor cursor = db.rawQuery("SELECT workspace_id,title FROM workspaces WHERE server_id=?",
-                new String[] {sid})) {
-            while (cursor.moveToNext()) workspaceTitles.put(cursor.getString(0), cursor.getString(1));
-        }
-        List<WidgetSnapshot.SessionData> recent = new ArrayList<>();
+        WidgetSnapshot.Tally tally = new WidgetSnapshot.Tally();
         try (Cursor cursor = db.rawQuery(
                 "SELECT session_id,workspace_id,title,updated_at,running,blank,pending_input,completed_turn,"
-                        + "read_turn,manual_unread,failed,pinned,archived FROM sessions WHERE server_id=? "
-                        + "AND archived=0 ORDER BY updated_at DESC, session_id ASC LIMIT 8", new String[] {sid})) {
+                        + "read_turn,manual_unread,failed,pinned,archived,origin FROM sessions WHERE server_id=? "
+                        + "AND archived=0 ORDER BY updated_at DESC, session_id ASC", new String[] {sid})) {
             while (cursor.moveToNext()) {
                 WidgetSnapshot.SessionData row = new WidgetSnapshot.SessionData();
                 row.id = cursor.getString(0);
@@ -1686,20 +1734,22 @@ final class Store {
                 row.failed = cursor.getInt(10) != 0;
                 row.pinned = cursor.getInt(11) != 0;
                 row.archived = cursor.getInt(12) != 0;
-                String title = workspaceTitles.get(row.workspaceId);
-                row.workspaceTitle = title == null ? "" : title;
-                recent.add(row);
+                row.origin = cursor.isNull(13) ? "" : cursor.getString(13);
+                tally.add(row);
             }
         }
-        return new WidgetSnapshot.ServerData(info.id, info.name, info.base, info.imageRev, info.health,
-                info.lastOkAt, running, unread, input, firstInput, recent);
-    }
-
-    private static int count(SQLiteDatabase db, String sql, String arg) {
-        try (Cursor cursor = db.rawQuery(sql, new String[] {arg})) {
-            if (cursor.moveToFirst()) return cursor.getInt(0);
+        Map<String, String> workspaceTitles = new HashMap<>();
+        try (Cursor cursor = db.rawQuery("SELECT workspace_id,title FROM workspaces WHERE server_id=?",
+                new String[] {sid})) {
+            while (cursor.moveToNext()) workspaceTitles.put(cursor.getString(0), cursor.getString(1));
         }
-        return 0;
+        for (WidgetSnapshot.SessionData row : tally.recent) {
+            String title = workspaceTitles.get(row.workspaceId);
+            row.workspaceTitle = title == null ? "" : title;
+        }
+        return tally.server(info.id, info.name, info.base, info.imageRev, info.health,
+                Math.max(info.lastOkAt, sessionListFetchedAt(info.id)),
+                OPEN_NATIVE.equals(serverText(db, info.id, "open_mode")), theme);
     }
 
     private void postChanged(long serverId) {

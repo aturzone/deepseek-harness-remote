@@ -10,7 +10,7 @@ import java.util.regex.Pattern;
 
 /**
  * Explicit, immutable widget intents for the {@code dshremote://} links. MainActivity receives them
- * through {@code onNewIntent}; the URI host is the action and the token guards new and dictate.
+ * through {@code onCreate} or {@code onNewIntent}; the URI host is the action and the token guards new and dictate.
  */
 final class WidgetIntents {
     static final String SCHEME = "dshremote";
@@ -20,6 +20,8 @@ final class WidgetIntents {
     static final String ACTION_SEARCH = "search";
     static final String ACTION_DICTATE = "dictate";
     static final String ACTION_SCAN = "scan";
+    /** Not a link: a broadcast to {@link WidgetRefresh}, which works without opening the app. */
+    static final String ACTION_REFRESH = "refresh";
 
     static final String QUERY_SERVER = "server";
     static final String QUERY_SESSION = "session";
@@ -107,6 +109,13 @@ final class WidgetIntents {
 
     static PendingIntent scan(Context context) {
         return pending(context, ACTION_SCAN, 0, null, null);
+    }
+
+    /** Ask {@link WidgetRefresh} for the sessions of a server. The extra is private to this app, and so is the receiver. */
+    static PendingIntent refresh(Context context, long serverId) {
+        Intent intent = new Intent(context, WidgetRefresh.class).setAction(ACTION_REFRESH)
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND).putExtra(QUERY_SERVER, serverId);
+        return PendingIntent.getBroadcast(context, Long.hashCode(serverId), intent, PENDING_FLAGS);
     }
 
     /** Existing per-install widget token, or an empty string when no widget has created one yet. */

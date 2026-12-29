@@ -166,6 +166,8 @@ pub const ON_ROWS: i32 = 11
 pub const ON_SYNC: i32 = 12
 /// Server id, failure code and the id of the created session.
 pub const ON_NAV_RESULT: i32 = 15
+/// Where a home-screen widget points: an action, a server id or 0 for the active one, a session and a workspace.
+pub const ON_LINK: i32 = 20
 /// Server id, `Step`, failure code and a detail.
 pub const ON_AUTH: i32 = 25
 /// The text of a `ChatPage`.
@@ -200,6 +202,7 @@ pub enum Msg {
     Scanned(str)
     Pasted(str)
     Notice(str)
+    Link { action: str, id: u64, session: str }
     PageLoading(u64)
     PageShown(u64)
     PageFailed { id: u64, failure: Failure, detail: str }
@@ -600,11 +603,39 @@ priv fn Model.leave_panel(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if s.panel == 0 { return }
     s.panel = 0
     s.requests.push(.Dock { side: "full" })
-    if s.remote.on && s.remote.web {
-        s.screen = s.remote.under
-        s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
-        s.return_native(mut cmds)
+    s.uncover(mut cmds)
+}
+
+/// Close the page that covers the native screens.
+priv fn Model.uncover(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || !s.remote.web { return }
+    s.screen = s.remote.under
+    s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
+    s.return_native(mut cmds)
+}
+
+/// Go where a home-screen widget points. It can arrive over any screen and over a page.
+priv fn Model.follow_link(mut s: Model, action: str, id: u64, session: str, mut cmds: ui.Cmds<Msg>) {
+    if action == "scan" {
+        s.handle(.Scan, mut cmds)
+        return
     }
+    if !(action == "open" || action == "new") { return }
+    let .Some(server) = s.server(if id == 0 { s.book.active } else { id }) else { return }
+    if server.native {
+        s.leave_panel(mut cmds)
+        s.uncover(mut cmds)
+        if action == "new" {
+            s.open_new(server.id, mut cmds)
+            return
+        }
+        if session != "" {
+            s.open_session(server.id, session, mut cmds)
+            return
+        }
+    }
+    // The web view starts at the page of the server: it cannot be told which session to show.
+    s.handle(.Open(server.id), mut cmds)
 }
 
 impl ui.App<Msg> for Model {
@@ -720,6 +751,7 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.address.set(move found, end, end)
             s.problem = .None
         }
+        .Link { action, id, session } => s.follow_link(action, id, session, mut cmds)
         .Notice(text) => s.notify(text, false, mut cmds)
         .PageLoading(id) => {
             if s.left_page(id) { return }
@@ -787,9 +819,9 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.open(id, .None, mut cmds)
         }
         .FormNative => s.problem = s.connect_native(s.address.value.clone(), s.name.value.clone(), mut cmds)
-        .Auth { id, step, failure, detail } => s.on_auth(id, step, failure, detail)
+        .Auth { id, step, failure, detail } => s.on_auth(id, step, failure, detail, mut cmds)
         .Synced { id, sync, failure, clock } => s.on_sync(id, sync, failure, clock, mut cmds)
-        .Rows(page) => s.on_rows(page)
+        .Rows(page) => s.on_rows(page, mut cmds)
         .Created { id, failure, session } => s.on_created(id, failure, session, mut cmds)
         .Quiet(attempt) => { if attempt == s.remote.attempt { s.remote.quiet = false } }
         .Resume => { if s.remote.on { s.hush(mut cmds) } }
@@ -803,6 +835,7 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .OpenSession(id) => {
             let .Some(row) = s.remote.page.session(id) else { return }
             s.remote.session = .Some(row)
+            s.remote.fresh = false
             s.open_chat(id)
             s.show(.Session)
         }
@@ -905,6 +938,12 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
             let f = std.text.splitn(text, "\n", 4)
             if f.len() < 4 || !(f[2] == "r" || f[2] == "e") { return .None }
             return .Some(.DraftText { id: std.text.parse_u64(f[0]) ?? 0, session: f[1].clone(), edit: f[2] == "e", text: f[3].clone() })
+        }
+        ON_LINK => {
+            let f = std.text.splitn(text, "\n", 4)
+            if f.len() < 4 { return .None }
+            let id = std.text.parse_u64(f[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            return .Some(.Link { action: f[0].clone(), id, session: f[2].clone() })
         }
         ON_SYNC | ON_NAV_RESULT | ON_AUTH => return native_msg(code, std.text.splitn(text, "\n", 4))
         _ => ()

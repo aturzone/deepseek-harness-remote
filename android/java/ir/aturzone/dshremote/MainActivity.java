@@ -16,6 +16,8 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 import org.bloodlang.ui.BloodView;
 
 /**
@@ -76,6 +78,23 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         harness = new HarnessHost(this, this::post);
         long front = state == null ? 0 : state.getLong(STATE_FRONT);
         if (front != 0) post(NativeBridge.ON_REOPEN, String.valueOf(front));
+        // With a saved state this is the intent of an earlier start.
+        if (state == null) openLink(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        openLink(intent);
+    }
+
+    /** Go where a home-screen widget points. Any other intent only opens the app. */
+    private void openLink(Intent intent) {
+        Set<Long> saved = new HashSet<>();
+        for (Store.BookServer server : Store.parseBook(NativeBridge.book()).servers) saved.add(server.id);
+        Links.LinkTarget target = Links.fromIntent(this, intent, Links.among(saved));
+        if (target != null) post(Contract.ON_LINK, Links.eventText(target));
     }
 
     /** Let the window cover the area of the status and navigation bars. */

@@ -41,8 +41,8 @@ final class NativeBridge {
     static final int ON_PAGE_GONE = 8;
     static final int ON_REOPEN = 9;
 
-    private static final String PREFERENCES = "servers";
-    private static final String KEY_BOOK = "book";
+    private static final String PREFERENCES = Store.BOOK_PREFERENCES;
+    private static final String KEY_BOOK = Store.KEY_BOOK;
 
     /** Runs requests on the main thread. */
     interface Host {
@@ -61,7 +61,8 @@ final class NativeBridge {
         app = context.getApplicationContext();
         host = receiver;
         CookieFiles.of(app);
-        Store.get(app).mirrorBook(preferences().getString(KEY_BOOK, ""));
+        Store.get(app).mirrorBook(book());
+        WidgetUpdater.get(app).start();
     }
 
     static void detach(Host receiver) {
@@ -101,6 +102,9 @@ final class NativeBridge {
         }
         return value == null ? null : value.getBytes(StandardCharsets.UTF_8);
     }
+
+    /** The saved Book, or an empty text. */
+    static String book() { return preferences().getString(KEY_BOOK, ""); }
 
     private static SharedPreferences preferences() {
         return app.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);

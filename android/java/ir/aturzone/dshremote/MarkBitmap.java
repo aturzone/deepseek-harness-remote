@@ -47,6 +47,26 @@ final class MarkBitmap {
         return out;
     }
 
+    /** The mark of {@code address} as 25 digits, so that a file can keep the mark without the address. */
+    static String code(String address) {
+        byte[] dots = dots(address);
+        StringBuilder out = new StringBuilder(dots.length);
+        for (byte dot : dots) out.append((char) ('0' + dot));
+        return out.toString();
+    }
+
+    /** The dots of a {@link #code}, or null when {@code code} is not one. */
+    static byte[] decode(String code) {
+        if (code == null || code.length() != SIDE * SIDE) return null;
+        byte[] out = new byte[SIDE * SIDE];
+        for (int i = 0; i < out.length; i++) {
+            char digit = code.charAt(i);
+            if (digit < '0' || digit > '2') return null;
+            out[i] = (byte) (digit - '0');
+        }
+        return out;
+    }
+
     /** Clamp a bitmap edge to the widget memory budget (16 to 96 pixels). */
     static int clampSize(int size) {
         if (size < MIN_SIZE) return MIN_SIZE;
@@ -103,19 +123,19 @@ final class MarkBitmap {
         return render(dots(address), size);
     }
 
-    /** Motif bitmap of {@code address}, at most 96 pixels on a side. */
-    static Bitmap patternBitmap(String address, int size) {
+    /** Bitmap of a mark, at most 96 pixels on a side. */
+    static Bitmap patternBitmap(byte[] dots, int size) {
         int target = clampSize(size);
-        int[] pixels = render(dots(address), target);
+        int[] pixels = render(dots, target);
         return Bitmap.createBitmap(pixels, target, target, Bitmap.Config.ARGB_8888);
     }
 
     /** Cached server image at 96 px if present and valid, otherwise the motif bitmap. */
-    static Bitmap forServer(Context context, long serverId, long imageRev, String address, int size) {
+    static Bitmap forServer(Context context, long serverId, long imageRev, byte[] dots, int size) {
         int target = clampSize(size);
         Bitmap cached = loadCachedImage(context, serverId, imageRev, target);
         if (cached != null) return cached;
-        return patternBitmap(address, target);
+        return patternBitmap(dots, target);
     }
 
     /** Decode and center-crop {@code <noBackupFilesDir>/server-images/<id>.<rev>.jpg} to square pixels. */
