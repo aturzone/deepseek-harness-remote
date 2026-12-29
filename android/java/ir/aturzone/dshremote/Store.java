@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.os.Handler;
 import android.os.Looper;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -15,11 +16,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
 /**
  * Framework SQLite store for every server's workspaces, sessions, sync markers, recents, assets,
@@ -35,6 +38,9 @@ import java.util.concurrent.RejectedExecutionException;
 final class Store {
     static final String KEY_ACTIVE_SERVER = "ui.activeServer";
     static final String STREAM_META = "meta";
+    /** Values of {@code servers.open_mode}. */
+    static final String OPEN_AUTO = "auto";
+    static final String OPEN_NATIVE = "native";
     private static final String SYNC_KEY_PREFIX = "ui.sync.";
     private static final int MAX_KV_VALUE_CHARS = 64 * 1024;
     private static final int MAX_RECENTS_RETURN = 100;
@@ -188,7 +194,8 @@ final class Store {
     }
 
     private final Context context;
-    private final Helper helper;
+    /** Replaced only by {@link #initialLoad}, before any other work runs on the writer thread. */
+    private volatile Helper helper;
     private final ExecutorService writer;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
@@ -325,14 +332,19 @@ final class Store {
         final String base;
         final long image;
         final int position;
+        /** The user opens this server in the native client. */
+        final boolean opensNative;
 
-        BookServer(long id, String name, String base, long image, int position) {
+        BookServer(long id, String name, String base, long image, int position, boolean opensNative) {
             this.id = id;
             this.name = name;
             this.base = base;
             this.image = image;
             this.position = position;
+            this.opensNative = opensNative;
         }
+
+        String openMode() { return opensNative ? OPEN_NATIVE : OPEN_AUTO; }
     }
 
     static final class ParsedBook {
@@ -393,7 +405,8 @@ final class Store {
                 if (name.length() > MAX_BOOK_NAME) name = SessionMerge.bound(name, MAX_BOOK_NAME);
                 if (name.isEmpty()) name = address.host;
                 long image = Math.max(0, Json.longValue(entry.get("image"), 0));
-                servers.add(new BookServer(id, name, base, image, position++));
+                boolean opensNative = Json.booleanValue(entry.get("native"), false);
+                servers.add(new BookServer(id, name, base, image, position++, opensNative));
                 if (id > maxId) maxId = id;
             }
         }
@@ -423,10 +436,10 @@ final class Store {
             db.beginTransaction();
             Map<Long, Object[]> existing = new HashMap<>();
             try (Cursor cursor = db.rawQuery(
-                    "SELECT id, base, name, position, image_rev FROM servers", null)) {
+                    "SELECT id, base, name, position, image_rev, open_mode FROM servers", null)) {
                 while (cursor.moveToNext()) {
                     existing.put(cursor.getLong(0), new Object[] {cursor.getString(1), cursor.getString(2),
-                            cursor.getInt(3), cursor.getLong(4)});
+                            cursor.getInt(3), cursor.getLong(4), cursor.getString(5)});
                 }
             }
             Set<Long> keep = new HashSet<>();
@@ -440,6 +453,7 @@ final class Store {
                     values.put("name", server.name);
                     values.put("position", server.position);
                     values.put("image_rev", server.image);
+                    values.put("open_mode", server.openMode());
                     db.insertOrThrow("servers", null, values);
                     affected.add(server.id);
                     serversChanged = true;
@@ -450,8 +464,10 @@ final class Store {
                     values.put("name", server.name);
                     values.put("position", server.position);
                     values.put("image_rev", server.image);
+                    values.put("open_mode", server.openMode());
                     boolean changed = !oldBase.equals(server.base) || !server.name.equals(old[1])
-                            || server.position != (Integer) old[2] || server.image != (Long) old[3];
+                            || server.position != (Integer) old[2] || server.image != (Long) old[3]
+                            || !server.openMode().equals(old[4]);
                     if (!oldBase.equals(server.base)) {
                         clearServerChildren(db, server.id);
                         values.put("health", "unknown");
@@ -464,6 +480,9 @@ final class Store {
                         values.putNull("last_session_id");
                         values.putNull("last_workspace_id");
                         values.put("last_opened_at", 0);
+                        values.put("secure_base", "");
+                        values.put("capabilities", "");
+                        forgetSyncState(db, server.id);
                         addressChanges.add(new Object[] {server.id, oldBase, server.base});
                     }
                     db.update("servers", values, "id=?", new String[] {Long.toString(server.id)});
@@ -478,6 +497,7 @@ final class Store {
                     removed.add(entry.getKey());
                     removedBases.put(entry.getKey(), (String) entry.getValue()[0]);
                     db.delete("servers", "id=?", new String[] {Long.toString(entry.getKey())});
+                    forgetSyncState(db, entry.getKey());
                     affected.add(entry.getKey());
                     serversChanged = true;
                 }
@@ -532,6 +552,13 @@ final class Store {
         db.delete("recents", "server_id=?", arg);
     }
 
+    /** The state of an earlier address says nothing about the next one. */
+    private void forgetSyncState(SQLiteDatabase db, long serverId) {
+        String key = SYNC_KEY_PREFIX + serverId;
+        kvCache.remove(key);
+        db.delete("kv", "key=?", new String[] {key});
+    }
+
     private void invokeRemoved(long serverId, String base) {
         for (RemovalHook hook : removalHooks) {
             try {
@@ -580,6 +607,7 @@ final class Store {
                     activeChanged = true;
                 }
                 db.delete("sync", "server_id=?", new String[] {Long.toString(id)});
+                forgetSyncState(db, id);
             }
             db.setTransactionSuccessful();
         } catch (RuntimeException failed) {
@@ -615,6 +643,17 @@ final class Store {
             List<SessionMerge.Batch> list = new ArrayList<>();
             list.add(batch);
             applyOnWriter(serverId, list);
+        });
+    }
+
+    /**
+     * Apply batches of one connection in one transaction. They are dropped when the server was removed or no
+     * longer has the address {@code base} that the connection used.
+     */
+    void apply(long serverId, String base, List<SessionMerge.Batch> batches) {
+        List<SessionMerge.Batch> list = new ArrayList<>(batches);
+        submit(() -> {
+            if (base.equals(serverText(helper.getWritableDatabase(), serverId, "base"))) applyOnWriter(serverId, list);
         });
     }
 
@@ -892,7 +931,20 @@ final class Store {
         }
     }
 
+    /** Encode the native Home page of a server, then call {@code callback} on the main thread. */
+    void requestHome(long serverId, HomePage.View view, RowsCallback callback) {
+        submit(() -> {
+            RowsCodec.Input input = loadInput(helper.getWritableDatabase(), serverId);
+            String page = HomePage.build(input, view, System.currentTimeMillis(), TimeZone.getDefault());
+            main.post(() -> callback.onRows(serverId, page));
+        });
+    }
+
     private String buildRowsPage(SQLiteDatabase db, long serverId, RowsCodec.Query query) {
+        return RowsCodec.build(loadInput(db, serverId), query, System.currentTimeMillis());
+    }
+
+    private RowsCodec.Input loadInput(SQLiteDatabase db, long serverId) {
         RowsCodec.Input input = new RowsCodec.Input();
         input.serverId = serverId;
         input.generation = generationOf(db, serverId);
@@ -929,7 +981,7 @@ final class Store {
         }
         input.workspaces = workspaces;
         input.sessions = sessions;
-        return RowsCodec.build(input, query, System.currentTimeMillis());
+        return input;
     }
 
     private static String syncStateOf(String stored) {
@@ -950,6 +1002,43 @@ final class Store {
 
     // ---------------------------------------------------------------------------------------------
     // Server metadata, sync state, recents and queries
+
+    /**
+     * Deliver on the main thread the address to connect to: the https address that {@code base} last moved to, or
+     * {@code base} itself. The callback runs after every Book that was mirrored before this call.
+     */
+    void requestAddress(long serverId, String base, Consumer<String> callback) {
+        submit(() -> {
+            String address = base;
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                String secure = serverText(db, serverId, "secure_base");
+                if (!secure.isEmpty() && base.equals(serverText(db, serverId, "base"))) address = secure;
+            } catch (RuntimeException unavailable) {
+                // The cache is not needed to connect.
+            }
+            String result = address;
+            main.post(() -> callback.accept(result));
+        });
+    }
+
+    /** Remember the https address that {@code base} moved to; an empty text forgets it. The Book keeps {@code base}. */
+    void setSecureBase(long serverId, String base, String secureBase) {
+        submit(() -> {
+            ContentValues values = new ContentValues();
+            values.put("secure_base", secureBase);
+            helper.getWritableDatabase().update("servers", values, "id=? AND base=?",
+                    new String[] {Long.toString(serverId), base});
+        });
+    }
+
+    /** One text column of a server, or an empty text when there is no such server. */
+    private static String serverText(SQLiteDatabase db, long serverId, String column) {
+        try (Cursor cursor = db.rawQuery("SELECT " + column + " FROM servers WHERE id=?",
+                new String[] {Long.toString(serverId)})) {
+            return cursor.moveToFirst() ? cursor.getString(0) : "";
+        }
+    }
 
     /** Update per-server sync state and health; pushes a refreshed rows page. */
     void setSyncState(long serverId, String state, long code) {
@@ -1396,6 +1485,35 @@ final class Store {
     // Cache loading and notifications
 
     private void initialLoad() {
+        try {
+            load();
+        } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+            // A corrupt database is the only failure that may be set aside; all other errors keep data.
+            setAside();
+            try {
+                load();
+            } catch (RuntimeException failed) {
+                // For example a full disk. The app works without a cache.
+            }
+        } catch (RuntimeException failed) {
+            // A full disk or an unexpected bug must not discard settings or voice history.
+        }
+        try {
+            markReady();
+        } catch (RuntimeException ignored) { }
+    }
+
+    /** Keep a database that cannot be opened, for a report, and make room for a new one. */
+    private void setAside() {
+        helper.close();
+        File file = context.getDatabasePath(StoreSchema.DATABASE_NAME);
+        File broken = new File(file.getPath() + ".broken");
+        for (String suffix : new String[] {"-wal", "-shm", "-journal"}) new File(file.getPath() + suffix).delete();
+        if (!file.renameTo(broken)) file.delete();
+        helper = new Helper(context);
+    }
+
+    private void load() {
         SQLiteDatabase db = helper.getWritableDatabase();
         try {
             if (!db.isWriteAheadLoggingEnabled()) db.enableWriteAheadLogging();
@@ -1411,7 +1529,6 @@ final class Store {
         }
         refreshCaches(db);
         warmCachedRows(db, activeServerIdCached());
-        markReady();
     }
 
     private void refreshCaches(SQLiteDatabase db) {

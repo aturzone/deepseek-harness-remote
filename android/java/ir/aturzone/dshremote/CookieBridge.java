@@ -1,7 +1,10 @@
 package ir.aturzone.dshremote;
 
 import android.content.Context;
+import android.net.Uri;
 import android.webkit.CookieManager;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Moves session cookies between Android WebView (0.0.3 fallback/sign-in pages) and the native
@@ -24,46 +27,50 @@ final class CookieBridge {
         }
     }
 
-    /** Copy native cookies into WebView so an "Open Web view" fallback stays signed in. */
+    /**
+     * Copy native cookies into WebView, so that a page of the server is signed in. The caller must know that the
+     * server accepts them, because they replace WebView cookies with the same name.
+     */
     static boolean exportToWebView(Context context, String baseUrl, DshHttp http) {
         if (context == null || baseUrl == null || http == null) return false;
         try {
-            String header = http.cookieHeader();
-            if (header.isEmpty()) return false;
             CookieManager manager = CookieManager.getInstance();
             manager.setAcceptCookie(true);
-            for (String part : header.split(";")) {
-                String item = part.trim();
-                int eq = item.indexOf('=');
-                if (eq <= 0) continue;
-                String name = item.substring(0, eq).trim();
-                String value = item.substring(eq + 1).trim();
-                if (name.isEmpty() || value.isEmpty()) continue;
-                manager.setCookie(baseUrl, name + "=" + value + "; Path=/");
+            Map<String, String> known = pairs(manager.getCookie(baseUrl));
+            Uri uri = Uri.parse(baseUrl);
+            boolean secure = "https".equals(uri.getScheme());
+            boolean changed = false;
+            for (Map.Entry<String, String> cookie : pairs(http.cookieHeader()).entrySet()) {
+                String name = cookie.getKey();
+                if (cookie.getValue().equals(known.get(name))) continue;
+                if (known.containsKey(name)) {
+                    // The old one can have another path, and then the server would get both.
+                    for (String line : SiteData.expired(name + "=", uri.getHost(), uri.getPath(), secure)) {
+                        manager.setCookie(baseUrl, line);
+                    }
+                }
+                // TODO(DshHttp): use the path and expiry of the cookie once the jar can be read.
+                manager.setCookie(baseUrl, name + "=" + cookie.getValue() + "; Path=/; HttpOnly" + (secure ? "; Secure" : ""));
+                changed = true;
             }
-            manager.flush();
-            return true;
+            if (changed) manager.flush();
+            return changed;
         } catch (RuntimeException unavailable) {
             return false;
         }
     }
 
-    /** Remove both native and WebView cookies for a server when it is removed or signed out. */
-    static void clear(Context context, String baseUrl, DshHttp http) {
-        if (http != null) http.clearCookies();
-        if (context == null || baseUrl == null) return;
-        try {
-            CookieManager manager = CookieManager.getInstance();
-            String header = manager.getCookie(baseUrl);
-            if (header == null || header.isEmpty()) return;
-            for (String part : header.split(";")) {
-                String item = part.trim();
-                int eq = item.indexOf('=');
-                if (eq <= 0) continue;
-                String name = item.substring(0, eq).trim();
-                if (!name.isEmpty()) manager.setCookie(baseUrl, name + "=; Path=/; Max-Age=0");
-            }
-            manager.flush();
-        } catch (RuntimeException ignored) { }
+    private static Map<String, String> pairs(String header) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (header == null) return out;
+        for (String part : header.split(";")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            String name = part.substring(0, eq).trim();
+            String value = part.substring(eq + 1).trim();
+            // The first of two cookies with one name has the longest path, so the server uses it.
+            if (!name.isEmpty() && !value.isEmpty()) out.putIfAbsent(name, value);
+        }
+        return out;
     }
 }

@@ -22,7 +22,14 @@ const OP_BROWSER: u32 = 10
 const OP_SAVE: u32 = 11
 const OP_DOCK: u32 = 12
 const OP_DOCK_READY: u32 = 13
+const OP_NEW_SESSION: u32 = 15
+const OP_ROWS: u32 = 17
+const OP_SYNC: u32 = 18
 const OP_COPY: u32 = 21
+const OP_CONNECT: u32 = 26
+const OP_LOGIN: u32 = 27
+const OP_DISCONNECT: u32 = 29
+const OP_OPEN_WEB: u32 = 30
 const READ_SERVERS: u32 = 1
 const READ_VERSION: u32 = 2
 const READ_WEB_VERSION: u32 = 3
@@ -43,6 +50,8 @@ struct State {
     reader_waits: bool = false
     reader: Vec<u8> = []
     saved: str = ""
+    /// A frame has passed, so the scene has a clock and can run timers.
+    clocked: bool = false
 }
 
 @export("JNI_OnLoad")
@@ -58,7 +67,7 @@ pub fn open(snapshot: [u8]) -> u64 needs { Bridge } {
     model.load(read(READ_SERVERS))
     model.version = read(READ_VERSION)
     model.web_version = read(READ_WEB_VERSION)
-    if snapshot.len() > 0 { model.restore(std.text.from_utf8_lossy(snapshot)) }
+    if snapshot.len() > 0 { model.restore(std.text.from_utf8_lossy(snapshot)) } else { model.start() }
     std.hot.box_new<State>(State {
         model: move model
         surface: ui.android.Surface.new<remote.Msg>(512u64, ui.tokens.Theme.Dark)
@@ -91,6 +100,10 @@ pub fn event(
         // The scene's clock moves only with routed events. Routing the frame times lets its timers
         // fire when they are due, and moves flings and spinning strokes between touches.
         ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        if !s.clocked {
+            s.clocked = true
+            ui.dispatch(mut s.surface.inner.window, mut s.model, .Resume)
+        }
         if s.model.advance(now_ns) { s.surface.inner.window.invalidate() }
         editing = s.tick(handle)
     } else {
@@ -127,7 +140,7 @@ priv fn State.tick(mut s: State, handle: u64) -> bool needs { ui.WindowHost } {
 
 priv fn State.has_editor(s: State) -> bool {
     let id = s.surface.inner.window.focused()
-    id == remote.address_field() || id == remote.name_field()
+    id == remote.address_field() || id == remote.name_field() || id == remote.user_field() || id == remote.password_field()
 }
 
 priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
@@ -157,9 +170,7 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             if text.len() < 16 { return }
             let id = std.bytes.load_u64_le(text, 0)
             let revision = std.bytes.load_u64_le(text, 8)
-            let current = (id == remote.address_field().bits && revision == s.model.address.revision)
-                || (id == remote.name_field().bits && revision == s.model.name.revision)
-            if current && s.model.screen is .Form { ui.dispatch(mut s.surface.inner.window, mut s.model, .Submit) }
+            if s.submitted(id, revision) is .Some(msg) { ui.dispatch(mut s.surface.inner.window, mut s.model, msg) }
         }
         ui.android.EV_ACCESS => {
             s.reading = s.surface.reader_enabled(ev)
@@ -167,12 +178,17 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             if !s.reading { s.reader = [] }
         }
         ui.android.EV_ACCESS_ACTION => {
-            if s.surface.scroll_page(ev) || ev.mods != ui.android.SET_TEXT || !(s.model.screen is .Form) { return }
+            if s.surface.scroll_page(ev) || ev.mods != ui.android.SET_TEXT { return }
             let id = ui.engine.a11y_event_id(ev)
             let value = std.text.from_utf8_lossy(text)
             let end = value.len()
-            if id == remote.address_field() { s.model.address.set(move value, end, end) }
-            else if id == remote.name_field() { s.model.name.set(move value, end, end) }
+            if s.model.screen is .Form {
+                if id == remote.address_field() { s.model.address.set(move value, end, end) }
+                else if id == remote.name_field() { s.model.name.set(move value, end, end) }
+            } else if s.model.screen is .SignIn {
+                if id == remote.user_field() { s.model.user.set(move value, end, end) }
+                else if id == remote.password_field() { s.model.password.set(move value, end, end) }
+            }
             s.surface.inner.window.invalidate()
         }
         ui.android.EV_EDIT => {
@@ -180,6 +196,9 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
                 s.model.problem = .None
                 s.surface.inner.window.invalidate()
             } else if s.model.name.receive(remote.name_field(), ev, text) {
+                s.surface.inner.window.invalidate()
+            } else if s.model.user.receive(remote.user_field(), ev, text) || s.model.password.receive(remote.password_field(), ev, text) {
+                s.model.remote.problem = ""
                 s.surface.inner.window.invalidate()
             }
         }
@@ -191,6 +210,23 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             }
             ui.android.route(mut s.surface.inner.window, mut s.model, ev)
         }
+    }
+}
+
+/// What the action key of the keyboard does in field `id`. None when the text has changed since.
+priv fn State.submitted(s: State, id: u64, revision: u64) -> Option<remote.Msg> {
+    match s.model.screen {
+        .Form => {
+            let current = (id == remote.address_field().bits && revision == s.model.address.revision)
+                || (id == remote.name_field().bits && revision == s.model.name.revision)
+            if current { .Some(.Submit) } else { .None }
+        }
+        .SignIn => {
+            if id == remote.user_field().bits && revision == s.model.user.revision { return .Some(.NextField) }
+            if id == remote.password_field().bits && revision == s.model.password.revision { return .Some(.SignInNow) }
+            .None
+        }
+        _ => .None
     }
 }
 
@@ -252,6 +288,13 @@ priv fn send(r: remote.Request) needs { Bridge } {
         .Dock { side } => Bridge.request(OP_DOCK, 0, std.bytes.of_str(side), none)
         .DockReady { seq } => Bridge.request(OP_DOCK_READY, seq, none, none)
         .Copy { text } => Bridge.request(OP_COPY, 0, std.bytes.of_str(text), none)
+        .Rows { id, view } => Bridge.request(OP_ROWS, id, std.bytes.of_str(view), none)
+        .Connect { id, base, link } => Bridge.request(OP_CONNECT, id, std.bytes.of_str(link), std.bytes.of_str(base))
+        .Login { id, user, password } => Bridge.request(OP_LOGIN, id, std.bytes.of_str(user), std.bytes.of_str(password))
+        .Sync { id } => Bridge.request(OP_SYNC, id, none, none)
+        .NewSession { id, workspace } => Bridge.request(OP_NEW_SESSION, id, std.bytes.of_str(workspace), none)
+        .Disconnect { id } => Bridge.request(OP_DISCONNECT, id, none, none)
+        .OpenWeb { id, base } => Bridge.request(OP_OPEN_WEB, id, std.bytes.of_str(base), none)
     }
 }
 
@@ -270,6 +313,8 @@ pub fn editor(handle: u64, mut out: [u8]) -> u64 {
     let len = out.len()
     if id == remote.address_field() { return s.model.address.write(s.surface, id, mut out[0..len]) }
     if id == remote.name_field() { return s.model.name.write(s.surface, id, mut out[0..len]) }
+    if id == remote.user_field() { return s.model.user.write(s.surface, id, mut out[0..len]) }
+    if id == remote.password_field() { return s.model.password.write(s.surface, id, mut out[0..len]) }
     0u64
 }
 

@@ -9,17 +9,33 @@ import java.util.Map;
 /**
  * Native DSH remote client for one server: HTTP unary RPC plus the WebSocket stream mux.
  * Pure Java (no Android classes); UI layers subscribe to the Listener and render in Blood.
+ *
+ * <p>Every {@link #connect()} starts a new generation: it closes the previous socket and ignores everything that
+ * arrives from it later. The client does not reconnect by itself. After {@link Listener#onSocketClosed} the owner
+ * calls connect() again, which delivers new baselines, and then {@link #sessionList()}. No lock is held during a
+ * callback.
  */
 final class DshClient {
     static final String STREAM_WORKSPACES = "workspace/follow";
     static final String STREAM_STATUS = "sessionStatus/follow";
     static final String STREAM_CONTROL = "session/control";
+    private static final String[] BASELINES = {STREAM_WORKSPACES, STREAM_STATUS, STREAM_CONTROL};
 
+    /**
+     * onSocketOpen runs on the thread that called connect(), onSessions on the thread that called sessionList(), and
+     * the stream callbacks in order on the socket's event thread. Post to the main thread before touching a view.
+     */
     interface Listener {
         default void onSocketOpen() {}
+        /** The connection is lost. Comes at most once for each connect(), and not after close(). */
         default void onSocketClosed(String reason) {}
         default void onSessions(List<?> items) {}
         default void onStreamItem(String endpoint, Object value) {}
+        /**
+         * The server ended one stream with an error. If a baseline stream had delivered items, onSocketClosed
+         * follows, because its state can no longer be trusted. A baseline stream that fails before its first item
+         * leaves the connection open: this DSH version may not have it, and reconnecting would not help.
+         */
         default void onStreamError(String endpoint, String code, String message) {}
         default void onStreamEnd(String endpoint) {}
         default void onError(String code) {}
@@ -32,99 +48,198 @@ final class DshClient {
         void close();
     }
 
+    private static final class Stream {
+        final String endpoint;
+        final boolean baseline;
+        boolean delivered;
+
+        Stream(String endpoint, boolean baseline) {
+            this.endpoint = endpoint;
+            this.baseline = baseline;
+        }
+    }
+
     private final DshHttp http;
     private final Listener listener;
-    private final boolean customTransport;
+    /** The transport given by a test, or null to use a new {@link DshSocket} for each connection. */
+    private final Transport injected;
+
+    /** Guards the fields below. */
+    private final Object state = new Object();
+    private int generation;
     private Transport transport;
-    private final Map<String, String> streams = new LinkedHashMap<>();
+    private final Map<String, Stream> streams = new LinkedHashMap<>();
     private int nextStream = 1;
     private volatile boolean open;
     private volatile boolean closed;
 
     DshClient(DshHttp http, Listener listener) {
-        this.http = http;
-        this.listener = listener == null ? new Listener() {} : listener;
-        this.customTransport = false;
+        this(http, listener, null);
     }
 
     DshClient(DshHttp http, Listener listener, Transport transport) {
         this.http = http;
         this.listener = listener == null ? new Listener() {} : listener;
-        this.transport = transport;
-        this.customTransport = true;
+        this.injected = transport;
     }
 
-    /** Connect the stream socket and open the three baseline streams. */
+    /**
+     * Connect the stream socket and open the three baseline streams, replacing any earlier connection. A refused
+     * upgrade throws a DshException with the codes of {@link DshHttp#rpc}. After close() this always throws. When it
+     * throws, onSocketClosed does not follow.
+     */
     void connect() throws IOException, DshHttp.DshException {
-        closed = false;
-        open = false;
-        streams.clear();
-        if (!customTransport) {
-            DshSocket socket = new DshSocket(http.baseUri(), http.origin(), http.cookieHeader(), new DshSocket.Listener() {
-                @Override public void onOpen() { DshClient.this.socketOpen(); }
-                @Override public void onText(String message) { DshClient.this.socketText(message); }
-                @Override public void onClosed(String reason) { DshClient.this.socketClosed(reason); }
-            });
-            transport = new Transport() {
-                @Override public void connect() throws IOException { socket.connect(); }
-                @Override public boolean sendText(String text) { return socket.sendText(text); }
-                @Override public void close() { socket.close(); }
-            };
+        Transport previous;
+        Transport next;
+        int current;
+        synchronized (state) {
+            // close() on another thread can come before connect(); connecting then would leave a socket nobody closes.
+            if (closed) throw new IOException("client closed");
+            current = ++generation;
+            open = false;
+            streams.clear();
+            previous = transport;
+            next = injected != null ? injected : socket(current);
+            transport = next;
         }
-        if (transport == null) throw new IOException("no transport");
-        transport.connect();
+        if (previous != null && previous != next) previous.close();
+        try {
+            next.connect();
+        } catch (IOException failed) {
+            synchronized (state) {
+                if (current == generation) {
+                    open = false;
+                    streams.clear();
+                    transport = null;
+                }
+            }
+            if (failed instanceof DshSocket.RefusedException) {
+                DshSocket.RefusedException refused = (DshSocket.RefusedException) failed;
+                throw DshHttp.refused(refused.status, refused.authScheme);
+            }
+            throw failed;
+        }
     }
 
-    /** Called by the socket when the WebSocket upgrade succeeded. */
-    synchronized void socketOpen() {
-        if (closed) return;
-        streams.clear();
-        open = true;
+    private Transport socket(int current) {
+        DshSocket socket = new DshSocket(http.baseUri(), http.origin(), http.cookieHeader(), http.tls(), new DshSocket.Listener() {
+            @Override public void onOpen() { opened(current); }
+            @Override public void onText(String message) { received(current, message); }
+            @Override public void onClosed(String reason) { lost(current, reason); }
+        });
+        return new Transport() {
+            @Override public void connect() throws IOException { socket.connect(); }
+            @Override public boolean sendText(String text) { return socket.sendText(text); }
+            @Override public void close() { socket.close(); }
+        };
+    }
+
+    /** For an injected transport: the WebSocket upgrade succeeded. */
+    void socketOpen() { opened(generation()); }
+
+    /** For an injected transport: one text message arrived. */
+    void socketText(String message) { received(generation(), message); }
+
+    /** For an injected transport: the connection ended. */
+    void socketClosed(String reason) { lost(generation(), reason); }
+
+    private int generation() { synchronized (state) { return generation; } }
+
+    private boolean isCurrent(int number) { synchronized (state) { return !closed && number == generation; } }
+
+    private void opened(int number) {
+        synchronized (state) {
+            if (closed || number != generation) return;
+            streams.clear();
+            open = true;
+        }
         listener.onSocketOpen();
-        openStream(STREAM_WORKSPACES, emptyArgs());
-        openStream(STREAM_STATUS, emptyArgs());
-        openStream(STREAM_CONTROL, emptyArgs());
+        for (String endpoint : BASELINES) {
+            if (!isCurrent(number)) return;
+            if (send(number, endpoint, null, true) == null) {
+                lost(number, "send-failed");
+                return;
+            }
+        }
     }
 
-    synchronized void socketClosed(String reason) {
-        open = false;
-        streams.clear();
-        if (!closed) listener.onSocketClosed(reason == null ? "closed" : reason);
+    /** End this generation and report it once. */
+    private void lost(int number, String reason) {
+        Transport ended;
+        synchronized (state) {
+            if (closed || number != generation) return;
+            generation++;
+            open = false;
+            streams.clear();
+            ended = transport;
+            transport = null;
+        }
+        if (ended != null) ended.close();
+        listener.onSocketClosed(reason == null ? "closed" : reason);
     }
 
     /** Handle one mux frame (item/error/end). */
-    synchronized void socketText(String message) {
-        if (closed || message == null) return;
-        Object parsed;
+    private void received(int number, String message) {
+        if (message == null || !isCurrent(number)) return;
+        Map<?, ?> frame;
         try {
-            parsed = Json.parse(message);
+            frame = Json.map(Json.parse(message, Json.DEFAULT_MAX_DEPTH, DshSocket.MAX_MESSAGE_BYTES));
         } catch (Json.ParseException bad) {
+            frame = null;
+        }
+        if (frame == null) {
+            // An unknown update is missing now, so only new baselines can make the state right again.
             listener.onError("stream/bad-json");
+            lost(number, "bad-json");
             return;
         }
-        Map<?, ?> frame = Json.map(parsed);
-        if (frame == null) return;
         String type = Json.string(frame.get("type"));
         String streamId = Json.string(frame.get("streamId"));
-        String endpoint = streamId == null ? null : streams.get(streamId);
-        if (endpoint == null) return;
-        if ("item".equals(type)) {
-            listener.onStreamItem(endpoint, frame.get("value"));
-        } else if ("error".equals(type)) {
-            Map<?, ?> error = Json.map(frame.get("error"));
-            String code = error == null ? "stream/error" : Json.string(error.get("code"));
-            String text = error == null ? "" : Json.string(error.get("message"));
-            listener.onStreamError(endpoint, code == null ? "stream/error" : code, text == null ? "" : text);
-        } else if ("end".equals(type)) {
-            streams.remove(streamId);
-            listener.onStreamEnd(endpoint);
+        boolean item = "item".equals(type);
+        boolean error = "error".equals(type);
+        if (!item && !error && !"end".equals(type)) return;
+        Stream stream;
+        boolean hadItems;
+        synchronized (state) {
+            if (closed || number != generation) return;
+            stream = item ? streams.get(streamId) : streams.remove(streamId);
+            // A frame for a cancelled stream can still be on its way.
+            if (stream == null) return;
+            hadItems = stream.delivered;
+            if (item) stream.delivered = true;
         }
+        if (item) {
+            listener.onStreamItem(stream.endpoint, frame.get("value"));
+            return;
+        }
+        if (error) {
+            Map<?, ?> details = Json.map(frame.get("error"));
+            String code = details == null ? null : Json.string(details.get("code"));
+            String text = details == null ? null : Json.string(details.get("message"));
+            listener.onStreamError(stream.endpoint, code == null ? "stream/error" : code, text == null ? "" : text);
+        } else {
+            listener.onStreamEnd(stream.endpoint);
+        }
+        if (stream.baseline && hadItems) lost(number, "stream-lost");
     }
 
-    /** Send an open frame for one stream endpoint and return its stream id, or null when offline. */
-    synchronized String openStream(String endpoint, Map<String, Object> args) {
-        if (!open || transport == null) return null;
-        String id = "s" + (nextStream++);
+    /**
+     * Send an open frame for one stream endpoint and return its stream id, or null when offline. Blocks on the
+     * network, as do cancelStream and the RPC methods.
+     */
+    String openStream(String endpoint, Map<String, Object> args) {
+        return send(generation(), endpoint, args, false);
+    }
+
+    private String send(int number, String endpoint, Map<String, Object> args, boolean baseline) {
+        Transport target;
+        String id;
+        synchronized (state) {
+            if (!open || number != generation || transport == null) return null;
+            target = transport;
+            id = "s" + (nextStream++);
+            streams.put(id, new Stream(endpoint, baseline));
+        }
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("type", "open");
         frame.put("streamId", id);
@@ -132,24 +247,24 @@ final class DshClient {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("args", args == null ? new LinkedHashMap<String, Object>() : args);
         frame.put("payload", payload);
-        streams.put(id, endpoint);
-        if (!transport.sendText(Json.write(frame))) {
-            streams.remove(id);
-            return null;
-        }
-        return id;
+        if (target.sendText(Json.write(frame))) return id;
+        synchronized (state) { streams.remove(id); }
+        return null;
     }
 
-    synchronized void cancelStream(String streamId) {
-        if (streamId == null || !open || transport == null) return;
-        streams.remove(streamId);
+    void cancelStream(String streamId) {
+        Transport target;
+        synchronized (state) {
+            if (streamId == null || !open || transport == null || streams.remove(streamId) == null) return;
+            target = transport;
+        }
         Map<String, Object> frame = new LinkedHashMap<>();
         frame.put("type", "cancel");
         frame.put("streamId", streamId);
-        transport.sendText(Json.write(frame));
+        target.sendText(Json.write(frame));
     }
 
-    /** Fetch all session summaries; callbacks land on the caller thread. */
+    /** Fetch all session summaries. The callback lands on the caller thread, and is skipped after close(). */
     void sessionList() throws DshHttp.DshException {
         if (closed) return;
         Map<String, Object> request = new LinkedHashMap<>();
@@ -159,7 +274,9 @@ final class DshClient {
             Object value = http.rpc("session/list", args);
             Map<?, ?> map = Json.map(value);
             List<?> items = map == null ? null : Json.list(map.get("items"));
-            listener.onSessions(items == null ? new ArrayList<>() : items);
+            // An empty list would remove every cached session, so a reply without one is a failure.
+            if (items == null) throw new DshHttp.DshException("rpc/bad-value", 200, true, "Missing session list");
+            if (!closed) listener.onSessions(items);
         } catch (DshHttp.DshException failed) {
             if (!failed.transport) listener.onError(failed.code);
             throw failed;
@@ -208,16 +325,18 @@ final class DshClient {
 
     boolean isOpen() { return open; }
 
-    synchronized void close() {
-        if (closed) return;
-        closed = true;
-        open = false;
-        streams.clear();
-        if (transport != null) transport.close();
-        if (!customTransport) transport = null;
-    }
-
-    private static Map<String, Object> emptyArgs() {
-        return new LinkedHashMap<>();
+    /** Close for good without waiting for the network; no socket callback follows, except one that is already running. */
+    void close() {
+        Transport ended;
+        synchronized (state) {
+            if (closed) return;
+            closed = true;
+            generation++;
+            open = false;
+            streams.clear();
+            ended = transport;
+            transport = null;
+        }
+        if (ended != null) ended.close();
     }
 }

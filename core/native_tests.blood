@@ -1,0 +1,666 @@
+/// The native client, driven by the events that Android posts and drawn at the sizes of real windows.
+namespace remote
+
+priv const DSH: str = "https://dsh.example.com/"
+
+/// A list with every kind of row and every state.
+priv const LISTED: str = "V1\t1\t1\tlive\t14:32\t9\t0\t1\t1\t1\nG\tNeeds you\nS\ts1\tw1\ti\t-\tnow\tFix the build\tNeeds approval · Harness\nG\tRunning\nS\ts2\tw1\tr\t-\t2 min\tWrite the release notes for the next version of the app\tRunning · Harness\nG\tPinned\nS\ts3\t\t-\tp\t1 d\tNotes\t\nW\tw1\tHarness\t7\t1\nS\ts4\tw1\tf\t-\t3 h\tDeploy\tFailed\nS\ts5\tw1\tu\t-\t4 h\tReview\tFinished\nM\tw1\t4\nW\tw2\tخانه\t3\t0\nG\tUngrouped\nS\ts6\t\t-\t-\t2 d\tOld session\t\n"
+
+/// Android has nothing saved for server 1.
+priv const UNLISTED: str = "V1\t1\t1\tconnecting\t\t0\t0\t0\t0\t0\n"
+
+priv fn post(mut w: ui.Scene<Msg>, mut m: Model, code: i32, text: str) -> Vec<Request> {
+    let .Some(msg) = event_msg(code, text) else {
+        assert false
+        return []
+    }
+    send(mut w, mut m, msg)
+}
+
+priv fn flagged() -> Model {
+    let m = started()
+    let _ = m.book.set_native(1, true)
+    m
+}
+
+/// Server 1 signed in and listed.
+priv fn online(mut w: ui.Scene<Msg>, mut m: Model) {
+    let _ = send(mut w, mut m, .Native(1))
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:32")
+}
+
+priv fn connects(out: [Request]) -> u64 {
+    let n: u64 = 0
+    for r in out { if r is .Connect { .. } { n += 1 } }
+    n
+}
+
+test "the native client signs in with a password and then lists the sessions" {
+    let m = started()
+    let w = scene_of(mut m)
+    let out = send(mut w, mut m, .Native(1))
+    assert out == [Request.Rows { id: 1, view: "" }, .Connect { id: 1, base: DSH, link: "" }]
+    assert m.screen == .SignIn && m.remote.step == .Checking && !m.book.servers[0].native
+    assert post(mut w, mut m, ON_ROWS, UNLISTED).is_empty()
+    assert post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps").is_empty()
+    assert m.screen == .SignIn && m.remote.step == .Password
+    // Nothing is sent before both fields are filled.
+    assert send(mut w, mut m, .SignInNow).is_empty() && m.remote.problem != ""
+    m.user.set(" atur ", 0, 0)
+    m.password.set("hunter2 ", 0, 0)
+    assert !std.text.contains(m.snapshot(), "hunter2") && !std.text.contains(m.snapshot(), "atur")
+    let login = send(mut w, mut m, .SignInNow)
+    assert login == [Request.Login { id: 1, user: "atur", password: "hunter2 " }]
+    assert m.password.value == "" && m.user.value != "" && m.remote.step == .Checking && m.remote.problem == ""
+    // A wrong password keeps the user name.
+    let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n10\nhttps")
+    assert m.remote.step == .Password && m.remote.failure == .WrongPassword && m.user.value != ""
+    m.password.set("right", 0, 0)
+    let _ = send(mut w, mut m, .SignInNow)
+    let ready = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    assert ready.len() == 1 && is_save(ready[0]) && m.book.servers[0].native
+    assert m.screen == .Remote && m.user.value == "" && m.password.value == ""
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    assert m.remote.page.rows.len() == 13 && !m.remote.waits()
+}
+
+test "a scanned login link is given to the native client once and never saved" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    let link = "https://dsh.example.com/?login=qr#SECRET"
+    let out = send(mut w, mut m, .Scanned(link.clone()))
+    assert connects(out) == 1 && out[out.len() - 1] == Request.Connect { id: 1, base: DSH, link: link.clone() }
+    assert !std.text.contains(m.snapshot(), "SECRET")
+    for r in out { if r is .Save { json } { assert !std.text.contains(json, "SECRET") } }
+    // The server refuses it: the page explains that and offers another code, without a loop.
+    assert post(mut w, mut m, ON_AUTH, "1\nlink\n12\n").is_empty()
+    assert m.screen == .SignIn && m.remote.step == .Link && m.remote.failure == .LinkUsed && m.remote.link == ""
+    let next = send(mut w, mut m, .Pasted("Sign in: https://dsh.example.com/?token=NEXT"))
+    assert next[next.len() - 1] == Request.Connect { id: 1, base: DSH, link: "https://dsh.example.com/?token=NEXT" }
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    assert m.remote.link == "" && m.screen == .Remote
+}
+
+test "a login link is kept through the gateway sign-in" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Add)
+    m.address.set("https://dsh.example.com/?token=LATER", 0, 0)
+    let out = send(mut w, mut m, .FormNative)
+    assert connects(out) == 1 && m.screen == .SignIn && m.address.value == ""
+    let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
+    m.user.set("a", 0, 0)
+    m.password.set("b", 0, 0)
+    let _ = send(mut w, mut m, .SignInNow)
+    let again = post(mut w, mut m, ON_AUTH, "1\nlink\n11\n")
+    assert again == [Request.Connect { id: 1, base: DSH, link: "https://dsh.example.com/?token=LATER" }]
+    assert m.remote.step == .Checking
+    let _ = post(mut w, mut m, ON_AUTH, "1\nlink\n11\n")
+    assert m.remote.step == .Link
+}
+
+test "the native form refuses what is not an address" {
+    let m = Model {}
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Add)
+    assert send(mut w, mut m, .FormNative).is_empty() && m.problem == .Some(.Empty) && m.screen == .Form
+    m.address.set("dsh.example.com", 0, 0)
+    let out = send(mut w, mut m, .FormNative)
+    assert is_save(out[0]) && connects(out) == 1 && m.book.servers.len() == 1
+}
+
+test "a server that failed once can be tried again" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Native(1))
+    let _ = post(mut w, mut m, ON_ROWS, UNLISTED)
+    let _ = post(mut w, mut m, ON_AUTH, "1\nfailed\n17\n")
+    assert m.screen == .SignIn && m.remote.step == .Failed && m.remote.failure == .NotServer
+    // Android tries again by itself. The explanation stays.
+    let _ = post(mut w, mut m, ON_AUTH, "1\nchecking\n99\n")
+    assert m.remote.step == .Failed
+    assert connects(send(mut w, mut m, .CheckAgain)) == 1 && m.remote.step == .Checking
+    let _ = post(mut w, mut m, ON_AUTH, "1\nfailed\n3\n")
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    assert m.screen == .Remote
+}
+
+test "the last list is there before the connection, and a short loss is not mentioned" {
+    let m = flagged()
+    m.start()
+    assert m.screen == .Remote && m.requests.len() == 2 && m.remote.waits()
+    m.requests.clear()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Resume)
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    let _ = post(mut w, mut m, ON_SYNC, "1\noffline\n1\n")
+    assert !m.remote.waits() && m.remote.notice() is .None
+    let _ = send(mut w, mut m, .Quiet(m.remote.attempt - 1))
+    assert m.remote.notice() is .None
+    let _ = send(mut w, mut m, .Quiet(m.remote.attempt))
+    let .Some(n) = m.remote.notice() else {
+        assert false
+        return
+    }
+    assert n.text == "Offline · updated 14:32" && !n.sign_in
+    // The list stays through the failure, and the notice goes with the next answer.
+    assert m.remote.page.rows.len() == 13 && m.screen == .Remote
+    let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:40")
+    assert m.remote.notice() is .None && m.remote.clock == "14:40"
+    let _ = post(mut w, mut m, ON_SYNC, "1\nconnecting\n99\n")
+    assert m.remote.notice() is .None
+}
+
+test "the quiet time ends by the clock of the scene" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = post(mut w, mut m, ON_SYNC, "1\noffline\n3\n")
+    frame(mut w, mut m, 4_000_000_000)
+    assert m.remote.quiet
+    frame(mut w, mut m, 5_100_000_000)
+    assert !m.remote.quiet && m.remote.notice() is .Some(_)
+}
+
+test "an expired sign-in keeps the list and offers to sign in again" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
+    let _ = post(mut w, mut m, ON_SYNC, "1\nunauthorized\n11\n")
+    let .Some(n) = m.remote.notice() else {
+        assert false
+        return
+    }
+    assert n.sign_in && m.screen == .Remote && m.remote.page.rows.len() == 13
+    let _ = send(mut w, mut m, .ShowSignIn)
+    assert m.screen == .SignIn
+    // Back returns to the cached list.
+    m.password.set("typed", 0, 0)
+    assert send(mut w, mut m, .Back).is_empty() && m.screen == .Remote
+    assert m.password.value == ""
+    // The other sessions cannot be created now, and that is said.
+    assert send(mut w, mut m, .NewSession).is_empty() && m.toast != "" && m.sheet == .None
+}
+
+test "refresh asks once and says when it fails" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert send(mut w, mut m, .Refresh) == [Request.Sync { id: 1 }] && m.remote.refreshing
+    assert send(mut w, mut m, .Refresh).is_empty()
+    let _ = post(mut w, mut m, ON_SYNC, "1\nerror\n19\n")
+    assert !m.remote.refreshing && m.remote.notice() is .Some(_)
+    let _ = send(mut w, mut m, .Refresh)
+    let _ = post(mut w, mut m, ON_SYNC, "1\nlive\n99\n14:33")
+    assert !m.remote.refreshing && m.remote.notice() is .None
+}
+
+test "workspaces fold and show all of their sessions" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert send(mut w, mut m, .Fold("w1")) == [Request.Rows { id: 1, view: "w1" }]
+    assert send(mut w, mut m, .ShowAll("w2")) == [Request.Rows { id: 1, view: "w1,w2!" }]
+    assert send(mut w, mut m, .ShowAll("w2")) == [Request.Rows { id: 1, view: "w1,w2!" }]
+    assert send(mut w, mut m, .Fold("w1")) == [Request.Rows { id: 1, view: "w2!" }]
+    assert m.remote.is_full("w2") && !m.remote.is_folded("w1")
+}
+
+test "a new session is created in the chosen workspace and opened" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert send(mut w, mut m, .NewSession).is_empty() && m.sheet == .Workspaces
+    assert send(mut w, mut m, .Create("w2")) == [Request.NewSession { id: 1, workspace: "w2" }]
+    assert m.sheet == .None && m.remote.creating
+    assert send(mut w, mut m, .NewSession).is_empty()
+    let _ = post(mut w, mut m, ON_NAV_RESULT, "1\n20\n")
+    assert !m.remote.creating && m.toast != "" && m.screen == .Remote
+    let _ = send(mut w, mut m, .Create(""))
+    let _ = post(mut w, mut m, ON_NAV_RESULT, "1\n99\ns77")
+    assert m.screen == .Session
+    let .Some(row) = m.remote.session else {
+        assert false
+        return
+    }
+    assert row.id == "s77" && row.title != ""
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Remote
+}
+
+test "one workspace needs no choice" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = post(mut w, mut m, ON_ROWS, "V1\t1\t2\tlive\t14:32\t0\t0\t0\t0\t0\nW\tw1\tHarness\t0\t1\n")
+    assert send(mut w, mut m, .NewSession) == [Request.NewSession { id: 1, workspace: "w1" }]
+}
+
+test "an open session follows the list" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .OpenSession("gone"))
+    assert m.screen == .Remote
+    let _ = send(mut w, mut m, .OpenSession("s1"))
+    assert m.screen == .Session
+    let _ = post(mut w, mut m, ON_ROWS, std.text.replace(LISTED, "S\ts1\tw1\ti", "S\ts1\tw1\tr"))
+    let .Some(row) = m.remote.session else {
+        assert false
+        return
+    }
+    assert row.state == .Running
+}
+
+test "the web view covers the native client and gives way to it again" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .OpenSession("s4"))
+    assert send(mut w, mut m, .OpenWeb) == [Request.OpenWeb { id: 1, base: DSH }]
+    assert m.screen == .Connecting && m.remote.web
+    let _ = post(mut w, mut m, ON_PAGE_LOADING, "1")
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    assert m.screen == .Session && m.is_live(1)
+    // The list goes on under the page.
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    let _ = post(mut w, mut m, ON_PAGE_LEFT, "1")
+    assert m.screen == .Session && !m.remote.web && m.remote.on
+    // A loaded page opens at once.
+    let _ = send(mut w, mut m, .OpenWeb)
+    assert m.screen == .Session
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    let _ = post(mut w, mut m, ON_PAGE_LEFT, "1")
+    assert m.screen == .Session
+}
+
+test "a cancelled web view returns to the native client" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .OpenWeb)
+    assert send(mut w, mut m, .Back) == [Request.Cancel { id: 1 }] && m.screen == .Remote && !m.remote.web
+    // Events that were on their way change nothing.
+    let _ = post(mut w, mut m, ON_PAGE_LOADING, "1")
+    let _ = post(mut w, mut m, ON_PAGE_FAILED, "1\n3\n")
+    assert m.screen == .Remote
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_FAILED, "1\n3\n")
+    assert m.screen == .Failed
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Remote && m.remote.on
+}
+
+test "the native client looks again after the user paired in the web view" {
+    let m = started()
+    let w = scene_of(mut m)
+    let _ = send(mut w, mut m, .Native(1))
+    let _ = post(mut w, mut m, ON_AUTH, "1\npairing\n99\n")
+    assert m.remote.step == .Pairing
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    assert post(mut w, mut m, ON_PAGE_LEFT, "1") == [Request.Sync { id: 1 }]
+    assert m.screen == .SignIn && m.remote.step == .Checking
+    let _ = post(mut w, mut m, ON_AUTH, "1\nready\n99\n")
+    assert m.screen == .Remote
+}
+
+test "leaving the native client ends its connection and keeps the choice" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    assert send(mut w, mut m, .Back) == [Request.Disconnect { id: 1 }]
+    assert m.screen == .Home && !m.remote.on && m.book.servers[0].native
+    // Late events of the closed connection change nothing.
+    let _ = post(mut w, mut m, ON_AUTH, "1\npassword\n11\nhttps")
+    assert m.screen == .Home
+    let out = send(mut w, mut m, .Open(1))
+    assert connects(out) == 1 && m.screen == .Remote && m.remote.page.rows.len() == 13
+    // Another server opens in the web view as before.
+    let other = send(mut w, mut m, .Open(2))
+    assert other[0] == Request.Disconnect { id: 1 } && other[other.len() - 1] is .Open { id: 2, .. }
+    assert m.screen == .Connecting && m.target == 2 && !m.remote.on
+}
+
+test "the web view can be chosen again for a server" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .ShowServer(1))
+    let out = send(mut w, mut m, .UseWeb(1))
+    assert !m.book.servers[0].native && m.sheet == .None && !m.remote.on
+    assert out[out.len() - 1] == Request.Open { id: 1, base: DSH, url: DSH }
+}
+
+test "the drawer of the web view leads back to the native client" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    let _ = post(mut w, mut m, ON_DOCK, "prepare:left:4")
+    assert m.panel == 1
+    let out = send(mut w, mut m, .Open(1))
+    assert out == [Request.Dock { side: "full" }, .Rows { id: 1, view: "" }]
+    assert m.screen == .Remote && m.panel == 0 && !m.remote.web && m.remote.on
+}
+
+test "removing a server or changing its address forgets its native state" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .AskRemove(1))
+    let _ = send(mut w, mut m, .Remove(1))
+    assert m.screen == .Home && !m.remote.on && m.remote.page.rows.is_empty()
+    let n = flagged()
+    let v = scene_of(mut n)
+    online(mut v, mut n)
+    let _ = send(mut v, mut n, .Edit(1))
+    assert n.screen == .Form && !n.remote.on
+    n.address.set("https://new.example.com/", 0, 0)
+    let out = send(mut v, mut n, .Submit)
+    assert out[0] is .Close { .. } && n.remote.page.rows.is_empty() && n.remote.clock == ""
+}
+
+test "recreation returns to the native client and to its web view" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let text = m.snapshot()
+    assert !std.text.contains(text, "Fix the build")
+    let back = flagged()
+    back.restore(text)
+    assert back.screen == .Remote && back.remote.on && back.requests.len() == 2
+    back.requests.clear()
+    let v = scene_of(mut back)
+    assert post(mut v, mut back, ON_REOPEN, "1") == [Request.OpenWeb { id: 1, base: DSH }]
+    // A server of the web view reopens as before.
+    let old = started()
+    let u = scene_of(mut old)
+    assert post(mut u, mut old, ON_REOPEN, "1")[0] is .Open { id: 1, .. }
+}
+
+test "a server that opens in the web view never starts the native client" {
+    let m = started()
+    m.start()
+    assert m.screen == .Home && m.requests.is_empty()
+    let w = scene_of(mut m)
+    let out = send(mut w, mut m, .Open(1))
+    assert out == [Request.Open { id: 1, base: DSH, url: DSH }]
+}
+
+test "events for another server or with unknown words are ignored" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = post(mut w, mut m, ON_ROWS, "V1\t2\t9\tlive\t15:00\t0\t0\t0\t0\t0\n")
+    let _ = post(mut w, mut m, ON_SYNC, "2\nerror\n19\n")
+    let _ = post(mut w, mut m, ON_AUTH, "2\npassword\n11\n")
+    let _ = post(mut w, mut m, ON_NAV_RESULT, "2\n99\ns9")
+    assert m.remote.sync == .Live && m.remote.step == .Ready && m.screen == .Remote
+    assert event_msg(ON_AUTH, "1\nsoon\n0\n") is .None && event_msg(ON_SYNC, "1\n?\n0\n") is .None
+    assert event_msg(ON_AUTH, "0\nready\n99\n") is .None && event_msg(ON_ROWS, "") is .None && event_msg(ON_SYNC, "1") is .None
+}
+
+// Drawing
+
+priv const SIZES: [(f32, f32); 5] = [(320.0, 480.0), (360.0, 740.0), (400.0, 860.0), (860.0, 400.0), (1280.0, 800.0)]
+
+priv fn draw_at(mut m: Model, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(256, w, h)
+    frame(mut scene, mut m, 16_000_000)
+    scene
+}
+
+priv fn inside(w: ui.Scene<Msg>, id: ui.Id, size: (f32, f32), least: f32) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.0 + 0.5 && r.y + r.h <= size.1 + 0.5 && r.h >= least && r.w >= 48.0
+}
+
+priv fn at_step(step: Step, failure: Failure) -> Model {
+    let m = started()
+    m.screen = .SignIn
+    m.remote = Remote { on: true, id: 1, step, failure, loaded: true }
+    m
+}
+
+test "the sign-in fields are where the native editors look for them" {
+    for size in SIZES {
+        let m = at_step(.Password, .WrongPassword)
+        m.remote.detail = "http"
+        let w = draw_at(mut m, size.0, size.1)
+        assert w.rect_of(user_field()) is .Some(_) && w.rect_of(password_field()) is .Some(_)
+        assert inside(w, user_field(), size, 20.0)
+    }
+}
+
+test "every step of the sign-in keeps its buttons inside the window" {
+    let signin = ui.key("app").child("signin")
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] {
+            for step in [Step.Checking, .Link, .Pairing, .Failed] {
+                for failure in [Failure.None, .LinkUsed, .Method, .Tls] {
+                    let m = at_step(step, failure)
+                    m.set_text_scale(font_table(scale))
+                    let w = draw_at(mut m, size.0, size.1)
+                    let buttons = signin.child("buttons")
+                    assert inside(w, buttons, size, 48.0)
+                    let ids = match step {
+                        .Checking => [buttons.child("cancel"), buttons.child("cancel"), buttons.child("cancel")]
+                        _ => {
+                            let line = if m.pairs_buttons(size.0, size.1) { buttons.child("line") } else { buttons }
+                            match step {
+                                .Link => [line.child("scan"), line.child("paste"), buttons.child("web")]
+                                .Pairing => [line.child("web"), line.child("check"), line.child("web")]
+                                _ => if failure is .Method { [line.child("web"), line.child("retry"), line.child("web")] }
+                                    else { [line.child("retry"), line.child("edit"), buttons.child("web")] }
+                            }
+                        }
+                    }
+                    for id in ids { assert inside(w, id, size, 48.0) }
+                    let title = signin.child("scroll").child("center").child("column").child("title")
+                    assert w.rect_of(title) is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+priv fn tap(mut w: ui.Scene<Msg>, mut m: Model, r: ui.Rect) {
+    w.input(mut m, .Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    w.input(mut m, .Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+}
+
+/// The font size table that Android reports for a linear scale.
+priv fn font_table(scale: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(404, 0u8)
+    for sp in 0..101 {
+        let bits = std.f32.to_bits(sp.to_f32() * scale)
+        for b in 0..4 { out[sp * 4 + b] = ((bits >> (b.to_u32() * 8)) & 0xFFu32).to_u8() }
+    }
+    out
+}
+
+priv fn remote_id() -> ui.Id { ui.key("app").child("remote") }
+priv fn list_id() -> ui.Id { remote_id().child("scroll").child("center").child("column") }
+
+priv fn listed_model(text: str) -> Model {
+    let m = flagged()
+    m.screen = .Remote
+    m.remote = Remote { on: true, id: 1, step: .Ready, failure: .None, sync: .Live, loaded: true, page: Page.parse(text) ?? Page {} }
+    m
+}
+
+test "the list draws every kind of row, and its buttons stay in the window" {
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] { check_list(size, scale) }
+    }
+}
+
+priv fn check_list(size: (f32, f32), scale: f32) {
+    let m = listed_model(LISTED)
+    m.set_text_scale(font_table(scale))
+    let w = draw_at(mut m, size.0, size.1)
+    for name in ["back", "refresh", "more"] { assert inside(w, remote_id().child("bar").child(name), size, 48.0) }
+    let dock = remote_id().child("dock")
+    let pair = if m.stacks_dock(size.0) { dock } else { dock.child("pair") }
+    assert inside(w, pair.child("new"), size, 48.0) && inside(w, pair.child("web"), size, 48.0)
+    let first = list_id().child("group-Needs you").child("card").child("session-s1")
+    let r = w.rect_of(first) ?? ui.Rect.zero()
+    assert r.h >= 48.0 && r.x >= 0.0 && r.x + r.w <= size.0
+    let harness = list_id().child("workspace-w1")
+    let head = w.rect_of(harness.child("head")) ?? ui.Rect.zero()
+    assert head.h >= 48.0
+    assert w.rect_of(harness.child("card").child("session-s5")) is .Some(_)
+    let more = w.rect_of(harness.child("card").child("more")) ?? ui.Rect.zero()
+    assert more.h >= 48.0
+    // A folded workspace shows only its name.
+    assert w.rect_of(list_id().child("workspace-w2").child("head")) is .Some(_)
+    assert w.rect_of(list_id().child("workspace-w2").child("card")) is .None
+    let last = w.rect_of(list_id().child("group-Ungrouped").child("card").child("session-s6")) ?? ui.Rect.zero()
+    assert last.y > more.y && last.h >= 48.0
+}
+
+test "rows open sessions and fold workspaces when they are tapped" {
+    let m = listed_model(LISTED)
+    let w = draw_at(mut m, 400.0, 860.0)
+    frame(mut w, mut m, 32_000_000)
+    let row = w.rect_of(list_id().child("group-Needs you").child("card").child("session-s1")) ?? ui.Rect.zero()
+    tap(mut w, mut m, row)
+    assert m.screen == .Session
+    let n = listed_model(LISTED)
+    let v = draw_at(mut n, 400.0, 860.0)
+    frame(mut v, mut n, 32_000_000)
+    tap(mut v, mut n, v.rect_of(list_id().child("workspace-w1").child("head")) ?? ui.Rect.zero())
+    assert n.requests == [Request.Rows { id: 1, view: "w1" }] && n.screen == .Remote
+}
+
+test "the list says that it loads, that it is empty, and what is wrong" {
+    for size in SIZES {
+        let loading = listed_model(UNLISTED)
+        loading.remote.loaded = false
+        loading.remote.step = .Checking
+        assert loading.remote.waits()
+        let w = draw_at(mut loading, size.0, size.1)
+        assert w.rect_of(list_id().child("loading")) is .Some(_)
+        let empty = listed_model("V1\t1\t1\tlive\t14:32\t0\t0\t0\t0\t0\n")
+        let v = draw_at(mut empty, size.0, size.1)
+        assert v.rect_of(list_id().child("empty")) is .Some(_)
+        let lost = listed_model(LISTED)
+        lost.remote.sync = .Offline
+        lost.remote.sync_failure = .HostLookup
+        lost.remote.quiet = false
+        let u = draw_at(mut lost, size.0, size.1)
+        let panel = remote_id().child("notice").child("panel")
+        assert inside(u, panel.child("action"), size, 48.0)
+        assert u.rect_of(list_id().child("group-Needs you")) is .Some(_)
+    }
+}
+
+test "a session page and the choice of a workspace fit the window" {
+    for size in SIZES {
+        for row in ["s1", "s2", "s3", "s4", "s5"] {
+            let m = listed_model(LISTED)
+            m.screen = .Session
+            m.remote.session = m.remote.page.session(row)
+            let w = draw_at(mut m, size.0, size.1)
+            assert inside(w, ui.key("app").child("session").child("buttons").child("web"), size, 48.0)
+        }
+    }
+}
+
+test "the rows of a sheet scroll where they do not fit" {
+    let many = "V1\t1\t1\tlive\t14:32\t0\t0\t0\t0\t0\n"
+    for i in 0..30 { many.push("W\tw$i\tWorkspace $i\t0\t0\n") }
+    for size in SIZES {
+        for native in [false, true] {
+            let m = if native { flagged() } else { started() }
+            m.live.push(1)
+            m.sheet = .Server(1)
+            let w = draw_at(mut m, size.0, size.1)
+            let panel = ui.key("app").child("server-sheet").child("place").child("panel")
+            assert inside(w, panel, size, 200.0) && inside(w, panel.child("list"), size, 104.0)
+            assert inside(w, panel.child("list").child(if native { "use-web" } else { "native" }), size, 48.0)
+            let last = w.rect_of(panel.child("list").child("remove")) ?? ui.Rect.zero()
+            let list = w.rect_of(panel.child("list")) ?? ui.Rect.zero()
+            // On a phone that is upright, all rows are in view without scrolling.
+            if size.1 >= 740.0 { assert last.y + last.h <= list.y + list.h + 0.5 }
+        }
+        let few = listed_model(LISTED)
+        few.sheet = .Workspaces
+        let w = draw_at(mut few, size.0, size.1)
+        let panel = ui.key("app").child("workspaces-sheet").child("place").child("panel")
+        assert inside(w, panel.child("list").child("workspace-w2"), size, 48.0)
+        let long = listed_model(many)
+        long.sheet = .Workspaces
+        let v = draw_at(mut long, size.0, size.1)
+        assert inside(v, panel, size, 200.0) && inside(v, panel.child("list"), size, 104.0)
+    }
+}
+
+test "a full page of rows is drawn to its end" {
+    let text = "V1\t1\t1\tlive\t14:32\t400\t0\t0\t0\t0\n"
+    for g in 0..4 {
+        text.push("W\tw$g\tWorkspace $g\t100\t1\n")
+        for i in 0..49 { text.push("S\ts$g-$i\tw$g\tu\tp\t2 h\tSession number $i of the workspace\tFinished\n") }
+    }
+    let m = listed_model(text)
+    assert m.remote.page.rows.len() == 200
+    let w = ui.Scene.open<Msg>(512, 400.0, 860.0)
+    frame(mut w, mut m, 16_000_000)
+    let first = w.rect_of(list_id().child("workspace-w0").child("card").child("session-s0-0")) ?? ui.Rect.zero()
+    let last = w.rect_of(list_id().child("workspace-w3").child("card").child("session-s3-48")) ?? ui.Rect.zero()
+    assert first.h >= 48.0 && last.h == first.h && last.y > 195.0 * 48.0
+    assert w.rect_of(remote_id().child("dock").child("pair").child("new")) is .Some(_)
+}
+
+/// What Blood's layout and contrast checks find on a screen: text that is wider than its button,
+/// content that is cut off, targets without a size, and colors that are hard to read.
+priv fn findings(name: str, mut m: Model, size: (f32, f32), scale: f32) -> str {
+    m.set_text_scale(font_table(scale))
+    let w = draw_at(mut m, size.0, size.1)
+    let found = ui.lint_layout(w, ui.LayoutLintConfig {})
+    ui.lint_contrast(w, ui.ContrastConfig {}, mut found)
+    let out = ""
+    for f in found { out.push("$name ${size.0}x${size.1} at $scale: ${f.rule.slug()} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n") }
+    out
+}
+
+priv fn check_lint(size: (f32, f32), scale: f32) {
+    for step in [Step.Checking, .Password, .Link, .Pairing, .Failed] {
+        for failure in [Failure.None, .WrongPassword, .LinkUsed, .Method, .Tls] {
+            let m = at_step(step, failure)
+            m.remote.detail = "http"
+            assert findings("sign-in", mut m, size, scale) == ""
+        }
+    }
+    let long = "V1\t1\t1\tlive\t14:32\t1\t0\t0\t0\t0\nW\tw1\tA workspace with a name that is longer than its row\t1\t0\nW\tw2\tHarness\t0\t0\n"
+    for text in [LISTED, UNLISTED, "V1\t1\t1\tlive\t14:32\t0\t0\t0\t0\t0\n", long] {
+        let m = listed_model(text)
+        assert findings("list", mut m, size, scale) == ""
+        m.sheet = .Workspaces
+        assert findings("workspaces", mut m, size, scale) == ""
+    }
+    for sync in [Sync.Offline, .Unauthorized, .Error, .Connecting] {
+        let m = listed_model(LISTED)
+        m.remote.sync = sync
+        m.remote.sync_failure = .HostLookup
+        m.remote.quiet = false
+        assert findings("notice", mut m, size, scale) == ""
+    }
+    for row in ["s1", "s2", "s4", "s5"] {
+        let m = listed_model(LISTED)
+        m.screen = .Session
+        m.remote.session = m.remote.page.session(row)
+        assert findings("session", mut m, size, scale) == ""
+    }
+}
+
+test "the native screens have no cut text, lost target or weak color" {
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] { check_lint(size, scale) }
+    }
+}

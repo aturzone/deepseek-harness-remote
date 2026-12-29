@@ -1,0 +1,331 @@
+/// The list of the native client: what needs the user, what runs, and the sessions of every workspace.
+/// It draws the page that Android keeps, so the last known list is there before any connection.
+namespace remote
+
+/// Widest list, for tablets and landscape.
+priv const LIST_W: f32 = 560.0
+
+/// Rows under one heading.
+priv struct Section {
+    head: Row
+    rows: Vec<Row> = []
+}
+
+priv fn sections(page: Page) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for r in page.rows {
+        match r {
+            .Group(_) | .Workspace(_) => out.push(Section { head: r.clone() })
+            .Session(_) | .More { .. } => { if !out.is_empty() { out[out.len() - 1].rows.push(r.clone()) } }
+        }
+    }
+    out
+}
+
+/// `text` without its end when it is longer than `limit` characters.
+pub fn clip(text: str, limit: u64) -> str {
+    if std.text.char_count(text) <= limit { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..limit - 1 { at += std.text.decode_char(text, at).len }
+    "${std.text.trim(text[0..at])}…"
+}
+
+/// Height of the buttons under the list, with their padding.
+fn Model.remote_dock_height(s: Model, w: f32) -> f32 { if s.stacks_dock(w) { 126.0 } else { 68.0 } }
+
+/// Whether the buttons under the sessions go below each other.
+fn Model.stacks_dock(s: Model, w: f32) -> bool { s.stacks_actions(std.num.min<f32>(w, LIST_W)) }
+
+fn remote_home(s: Model, mut v: ui.View<Msg>) {
+    let w = v.width() - s.insets.left - s.insets.right
+    let st = s.enter(mut v)
+    v.col("remote", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
+        remote_bar(s, mut v)
+        if s.remote.notice() is .Some(n) { notice_line(s, mut v, n, w) }
+        scroll_column(mut v, ui.Box { max_w: LIST_W, pad: ui.Insets.xy(MARGIN, 0.0) }) { mut v =>
+            v.spacer("top", .Fill, .Fixed(8.0))
+            if s.remote.waits() {
+                skeleton_rows(mut v, "loading", std.num.min<f32>(w, LIST_W) - 2.0 * MARGIN, s.fx.sweep)
+            } else if s.remote.page.rows.is_empty() {
+                nothing_yet(s, mut v)
+            } else {
+                session_groups(s, mut v)
+            }
+            v.spacer("end", .Fill, .Fixed(16.0))
+        }
+        let pad = ui.Insets { left: MARGIN, top: 8.0, right: MARGIN, bottom: 12.0 }
+        v.col("dock", ui.Box { max_w: LIST_W, gap: 10.0, pad }) { mut v =>
+            if s.stacks_dock(w) { remote_actions(s, mut v) } else {
+                v.row("pair", ui.Box { gap: 10.0 }) { mut v => remote_actions(s, mut v) }
+            }
+        }
+    }
+}
+
+priv fn remote_actions(s: Model, mut v: ui.View<Msg>) {
+    let label = if s.remote.creating { "Creating session…" } else { "New session" }
+    s.button(mut v, "new", label, .Some(.NewChat), if s.remote.step is .Ready { .Primary } else { .Secondary }, .NewSession)
+    s.button(mut v, "web", "Open web view", .Some(.Globe), .Secondary, .OpenWeb)
+}
+
+/// The server and what is done with the whole list.
+priv fn remote_bar(s: Model, mut v: ui.View<Msg>) {
+    let (name, address, url) = if s.server(s.remote.id) is .Some(server) {
+        (server.name.clone(), address_label(server), server.url.clone())
+    } else { ("Server", "", "") }
+    let line = if s.remote.refreshing { "Refreshing…" } else { address }
+    v.row("bar", ui.Box { min_h: 56.0, gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        s.icon_button(mut v, "back", "Back to servers", .Back, 22.0, LABEL_1, .Back)
+        if v.width() >= 360.0 * s.font_scale() {
+            server_tile(mut v, "tile", url, 32.0, TileState { live: s.remote.sync is .Live }, BG)
+            v.spacer("tile-gap", .Fixed(4.0), .Fixed(1.0))
+        }
+        v.col("text", ui.Box { gap: 0.0 }) { mut v =>
+            let title = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(16.0, 22.0, ui.FACE_MEDIUM) })
+            v.text_box("title", clip(name, 28), .Fill, .Hug, title)
+            v.describe_heading()
+            let second = v.style(ui.Style { color: .Some(rgb(LABEL_3)), font: s.font(12.0, 16.0, ui.FACE_REGULAR) })
+            v.text_box("address", shorten(line, 32), .Fill, .Hug, second)
+        }
+        s.icon_button(mut v, "refresh", "Refresh the list", .Refresh, 18.0, if s.remote.refreshing { LABEL_4 } else { LABEL_3 }, .Refresh)
+        s.icon_button(mut v, "more", "Options for $name", .More, 18.0, LABEL_3, .ShowServer(s.remote.id))
+    }
+}
+
+/// What is wrong with the connection, and the way out of it. The list stays under it.
+priv fn notice_line(s: Model, mut v: ui.View<Msg>, n: Notice, w: f32) {
+    let pad = ui.Insets { left: MARGIN, top: 0.0, right: MARGIN, bottom: 4.0 }
+    v.row("notice", ui.Box { max_w: LIST_W, pad }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(WARN_TILE)), radius: R_CONTROL, squircle: true
+            pad: ui.Insets { left: 14.0, top: 2.0, right: 4.0, bottom: 2.0 }
+        })
+        // Large text in a low window leaves no room for the detail, and in a narrow one none beside the button.
+        let detail = if v.height() < 480.0 * s.font_scale() && s.font_scale() > 1.2 { "" } else { n.detail.clone() }
+        if w < 300.0 * s.font_scale() {
+            v.col("panel", ui.Box { style: st }) { mut v =>
+                notice_words(s, mut v, n.text, detail)
+                notice_action(s, mut v, n.sign_in)
+            }
+        } else {
+            v.row("panel", ui.Box { gap: 10.0, align: .Center, style: st }) { mut v =>
+                icon(mut v, "icon", if n.sign_in { .User } else if s.remote.sync is .Offline { .Offline } else { .Warning }, 16.0, rgb(WARN))
+                notice_words(s, mut v, n.text, detail)
+                notice_action(s, mut v, n.sign_in)
+            }
+        }
+    }
+}
+
+priv fn notice_words(s: Model, mut v: ui.View<Msg>, text: str, detail: str) {
+    v.col("text", ui.Box { gap: 2.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        s.paragraph(mut v, "title", text, 13.0, 18.0, LABEL_1, false)
+        v.describe_live_polite()
+        if detail != "" { s.paragraph(mut v, "detail", detail, 12.0, 17.0, LABEL_2, false) }
+    }
+}
+
+priv fn notice_action(s: Model, mut v: ui.View<Msg>, sign_in: bool) {
+    let press = v.style(ui.Style { pressed_bg: .Some(white(A_PRESSED)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
+    let action = if sign_in { "Sign in again" } else { "Retry" }
+    v.row("action", ui.Box { w: .Hug, h: .Fixed(TOUCH), align: .Center, style: press }) { mut v =>
+        v.on_click(if sign_in { Msg.ShowSignIn } else { Msg.Refresh })
+        v.describe_label(action)
+        let label = ink(mut v, LABEL_1, s.font(14.0, 20.0, ui.FACE_MEDIUM))
+        v.text("label", action, label)
+    }
+}
+
+priv fn nothing_yet(s: Model, mut v: ui.View<Msg>) {
+    v.col("empty", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 40.0) }) { mut v =>
+        tile(mut v, "tile", .NewChat, 56.0, RAISED, LABEL_2)
+        v.spacer("tile-gap", .Fill, .Fixed(20.0))
+        status_title(s, mut v, "No sessions yet")
+        v.spacer("title-gap", .Fill, .Fixed(6.0))
+        s.paragraph(mut v, "text", "Start a session here or on your computer, and it appears in this list.", 14.0, 22.0, LABEL_3, true)
+    }
+}
+
+priv fn session_groups(s: Model, mut v: ui.View<Msg>) {
+    let named = false
+    for section in sections(s.remote.page) {
+        match section.head {
+            .Group(name) => {
+                v.col("group-$name", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
+                    s.group_label(mut v, "label", name, section.rows.len())
+                    session_card(s, mut v, section.rows)
+                }
+            }
+            .Workspace(w) => {
+                if !named { s.group_label(mut v, "workspaces", "Workspaces", s.remote.page.workspaces().len()) }
+                named = true
+                v.col("workspace-${w.id}", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                    workspace_row(s, mut v, w)
+                    if w.open && !section.rows.is_empty() { session_card(s, mut v, section.rows) }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn sessions_text(count: u64) -> str { if count == 1 { "1 session" } else { "$count sessions" } }
+
+/// Name of a workspace, which folds and opens it.
+priv fn workspace_row(s: Model, mut v: ui.View<Msg>, w: WorkspaceRow) {
+    let st = v.style(ui.Style { pressed_bg: .Some(white(A_PRESSED)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(4.0, 4.0) })
+    v.row("head", ui.Box { min_h: TOUCH, gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Fold(w.id.clone()))
+        v.describe_label("${w.name}, ${sessions_text(w.count)}, ${if w.open { "expanded" } else { "collapsed" }}")
+        v.describe_click_label(if w.open { "Collapse" } else { "Expand" })
+        icon(mut v, "icon", .Folder, 18.0, rgb(LABEL_3))
+        let name = v.style(ui.Style { color: .Some(rgb(LABEL_1)), font: s.font(15.0, 22.0, ui.FACE_MEDIUM) })
+        v.text_box("name", clip(w.name, 48), .Fill, .Hug, name)
+        let count = v.style(ui.Style { color: .Some(rgb(LABEL_4)), font: ui.Font { tabular_digits: true, ..s.font(13.0, 20.0, ui.FACE_REGULAR) } })
+        v.text("count", "${w.count}", count)
+        icon(mut v, "chevron", if w.open { .ChevronDown } else { .Forward }, 14.0, rgb(LABEL_4))
+    }
+}
+
+priv fn session_card(s: Model, mut v: ui.View<Msg>, rows: [Row]) {
+    let group = card(mut v, ui.Insets.all(1.0))
+    v.col("card", ui.Box { style: group }) { mut v =>
+        for i in 0..rows.len() {
+            let edge = row_edge(i == 0, i + 1 == rows.len())
+            match rows[i] {
+                .Session(row) => {
+                    if i > 0 { hairline(mut v, "line-${row.id}", 46.0) }
+                    session_row(s, mut v, row, edge)
+                }
+                .More { workspace, count } => {
+                    if i > 0 { hairline(mut v, "line-more", 46.0) }
+                    more_row(s, mut v, workspace, count, edge)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// Corners of a row inside a card.
+priv fn row_edge(first: bool, last: bool) -> ui.CornerRadii {
+    let top: f32 = if first { R_CARD - 1.0 } else { 0.0 }
+    let bottom: f32 = if last { R_CARD - 1.0 } else { 0.0 }
+    ui.CornerRadii.new(top, top, bottom, bottom)
+}
+
+/// The mark of a session's state. Each state has a figure of its own, and the row names it.
+fn state_mark<Msg>(mut v: ui.View<Msg>, key: str, state: SessionState) {
+    v.row(key, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+        match state {
+            .Input => icon(mut v, "input", .Question, 18.0, rgb(STATE_INPUT))
+            .Failed => icon(mut v, "failed", .Warning, 18.0, rgb(STATE_FAILED))
+            .Running => v.canvas_static("running", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                let center = ui.canvas.Pt { x: 8.0, y: 8.0 }
+                c.arc(center, 6.5, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 2.0, ink: white(A_CHIP) })
+                c.arc(center, 6.5, 0.0, motion.TAU * 0.3, ui.canvas.StrokeStyle { width: 2.0, ink: rgb(STATE_RUNNING), caps: ui.CAP_ROUND })
+            }
+            .Unread => {
+                let dot = v.style(ui.Style { bg: .Some(rgb(STATE_DONE)), corners: .Circle })
+                v.rect("unread", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
+            }
+            .Idle => {
+                let ring = v.style(ui.Style { border_w: 1.5, border: .Some(rgb(STATE_IDLE)), corners: .Circle })
+                v.rect("idle", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: ring })
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// What a screen reader says for a session.
+fn session_label(row: SessionRow) -> str {
+    let out = row.title.clone()
+    if row.subtitle != "" { out.push(", ${row.subtitle}") }
+    if row.pinned { out.push(", pinned") }
+    if row.time != "" { out.push(", ${row.time}") }
+    out
+}
+
+priv fn session_row(s: Model, mut v: ui.View<Msg>, row: SessionRow, edge: ui.CornerRadii) {
+    let st = v.style(ui.Style {
+        pressed_bg: .Some(white(A_PRESSED)), radii: .Some(edge), transition: .Snap
+        pad: ui.Insets { left: 13.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    let loud = !(row.state is .Idle)
+    v.row("session-${row.id}", ui.Box { min_h: 52.0, gap: 13.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.OpenSession(row.id.clone()))
+        v.describe_label(session_label(row))
+        v.describe_click_label("Open")
+        state_mark(mut v, "state", row.state)
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            let title = v.style(ui.Style {
+                color: .Some(rgb(LABEL_1)), font: s.font(15.0, 21.0, if loud { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+            })
+            v.text_box("title", clip(row.title, 72), .Fill, .Hug, title)
+            if row.subtitle != "" { s.paragraph(mut v, "state-text", clip(row.subtitle, 60), 13.0, 18.0, LABEL_3, false) }
+        }
+        if row.pinned { icon(mut v, "pin", .Pin, 14.0, rgb(LABEL_3)) }
+        if row.time != "" {
+            let time = v.style(ui.Style { color: .Some(rgb(LABEL_3)), font: ui.Font { tabular_digits: true, ..s.font(12.0, 18.0, ui.FACE_REGULAR) } })
+            v.text("time", row.time, time)
+        }
+    }
+}
+
+/// The sessions of a workspace that are not in the list.
+priv fn more_row(s: Model, mut v: ui.View<Msg>, workspace: str, count: u64, edge: ui.CornerRadii) {
+    let all = s.remote.is_full(workspace)
+    let st = v.style(ui.Style {
+        pressed_bg: .Some(if all { ui.Color.clear() } else { white(A_PRESSED) }), radii: .Some(edge)
+        pad: ui.Insets { left: 46.0, top: 0.0, right: 14.0, bottom: 0.0 }
+    })
+    v.row("more", ui.Box { min_h: TOUCH, align: .Center, style: st }) { mut v =>
+        if !all { v.on_click(.ShowAll(workspace.clone())) }
+        let text = if all { "$count more in the web view" } else { "Show $count more" }
+        v.describe_label(text)
+        let label = ink(mut v, if all { LABEL_3 } else { LABEL_2 }, s.font(14.0, 20.0, ui.FACE_MEDIUM))
+        v.text("label", text, label)
+    }
+}
+
+// One session
+
+fn session_page(s: Model, mut v: ui.View<Msg>) {
+    let row = s.remote.session ?? SessionRow { id: "" }
+    let place = s.remote.page.workspace_name(row.workspace)
+    let st = s.enter(mut v)
+    v.col("session", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
+        s.title_bar(mut v, "Session")
+        step_page(s, mut v, { mut v =>
+            state_mark(mut v, "state", row.state)
+            v.spacer("state-gap", .Fill, .Fixed(12.0))
+            status_title(s, mut v, clip(row.title, 120))
+            v.spacer("title-gap", .Fill, .Fixed(6.0))
+            let line = if row.subtitle != "" { row.subtitle.clone() } else if place != "" { place.clone() } else { "No activity" }
+            s.paragraph(mut v, "state-text", if row.time == "" { line } else { "$line · ${row.time}" }, 14.0, 22.0, LABEL_2, true)
+            v.spacer("text-gap", .Fill, .Fixed(16.0))
+            let text = "Messages are not part of the native client yet. The web view opens the session that was used there last, so choose this one from its list."
+            s.paragraph(mut v, "text", text, 14.0, 22.0, LABEL_3, true)
+        }, { mut v => s.button(mut v, "web", "Open web view", .Some(.Globe), .Primary, .OpenWeb) })
+    }
+}
+
+// The workspace of a new session
+
+fn workspaces_sheet(s: Model, mut v: ui.View<Msg>) {
+    sheet(s, mut v, "workspaces-sheet") { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+            sheet_title(s, mut v, "New session in")
+        }
+        // A row has one line, and a letter takes about half of the text size.
+        let chars = std.num.clamp<f32>((std.num.min<f32>(v.width(), COLUMN) - 80.0) / (9.0 * s.font_scale()), 8.0, 36.0).to_u64()
+        sheet_scroll(s, mut v) { mut v =>
+            for w in s.remote.page.workspaces() {
+                sheet_row(s, mut v, "workspace-${w.id}", .Folder, clip(w.name, chars), LABEL_1, .Create(w.id.clone()))
+            }
+            v.row("line-box", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => hairline(mut v, "line", 12.0) }
+            sheet_row(s, mut v, "default", .Terminal, s.fit_label("Default workspace", "Default"), LABEL_1, .Create(""))
+        }
+    }
+}

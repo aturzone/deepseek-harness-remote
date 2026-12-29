@@ -35,6 +35,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     private WebPages pages;
     private FilePicker filePicker;
     private MicrophoneGate microphone;
+    private HarnessHost harness;
+    private boolean started;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -70,6 +72,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         filePicker = new FilePicker(this);
         microphone = new MicrophoneGate(this);
         pages = new WebPages(this, layer, filePicker, microphone, this);
+        harness = new HarnessHost(this, this::post);
         long front = state == null ? 0 : state.getLong(STATE_FRONT);
         if (front != 0) post(NativeBridge.ON_REOPEN, String.valueOf(front));
     }
@@ -99,6 +102,13 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        showHarness();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         pages.onResume();
@@ -112,6 +122,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
 
     @Override
     protected void onStop() {
+        started = false;
+        showHarness();
         pages.onStop();
         super.onStop();
     }
@@ -125,6 +137,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onDestroy() {
         NativeBridge.detach(this);
+        harness.destroy();
         pages.destroy();
         super.onDestroy();
     }
@@ -169,14 +182,18 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             case NativeBridge.OPEN:
                 pages.open(id, b);
                 break;
+            // Blood closes a server when it was removed or got another address.
             case NativeBridge.CLOSE:
+                harness.disconnect(id, true);
                 pages.close(id, false);
                 break;
             case NativeBridge.CLOSE_CLEAR_HOST:
+                harness.disconnect(id, true);
                 pages.close(id, true);
                 clearHost(a);
                 break;
             case NativeBridge.CLOSE_CLEAR_ALL:
+                harness.disconnect(id, true);
                 pages.close(id, true);
                 SiteData.clearAll(this);
                 break;
@@ -212,10 +229,36 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
                 android.widget.Toast.makeText(this, "Address copied", android.widget.Toast.LENGTH_SHORT).show();
                 break;
             }
+            case Contract.OP_CONNECT:
+                harness.connect(id, b, a);
+                break;
+            case Contract.OP_LOGIN:
+                harness.signIn(id, a, b);
+                break;
+            case Contract.OP_SYNC:
+                harness.refresh(id);
+                break;
+            case Contract.OP_ROWS:
+                pages.hide();
+                harness.rows(id, a);
+                break;
+            case Contract.OP_NEW_SESSION:
+                harness.create(id, a);
+                break;
+            case Contract.OP_DISCONNECT:
+                pages.hide();
+                harness.disconnect(id, false);
+                break;
+            case Contract.OP_OPEN_WEB:
+                harness.shareSignIn(id);
+                pages.open(id, a);
+                break;
             default:
                 throw new IllegalArgumentException("Unknown request " + op);
         }
     }
+
+    private void showHarness() { harness.foreground(started && !layer.isFront()); }
 
     private static void clearHost(String base) {
         try {
@@ -244,6 +287,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
 
     @Override
     public void onFrontChanged(boolean web) {
+        // Null while the first page is prepared and after onDestroy.
+        if (harness != null) harness.foreground(started && !web);
         // The Blood surface is docked by translation; it is never hidden, so pages stay visible beside
         // panels and the one surface survives every Home <-> page transition.
         if (dock != null) {

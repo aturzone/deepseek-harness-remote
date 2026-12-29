@@ -17,6 +17,16 @@ for package in core app; do
   "$BLOOD" lint "$package"
 done
 
+step "Native client classes"
+# The native client knows nothing of the web view, and its protocol classes run without Android.
+SOURCES=android/java/ir/aturzone/dshremote
+PURE=("$SOURCES"/{Json,CookieJar,HarnessAdapter,HarnessSession,HarnessFailure,SessionMerge,RowsCodec,HomePage,SessionSync,StoreSchema}.java
+  "$SOURCES"/Dsh*.java)
+if grep -nE 'android\.webkit|R\.raw\.|evaluateJavascript' "${PURE[@]}" "$SOURCES"/{HarnessHost,CookieFiles,Store}.java; then
+  die "the native client must not use the web view; CookieBridge.java is its only connection to it"
+fi
+if grep -nE '^import (static )?android\.' "${PURE[@]}"; then die "these classes are tested without Android"; fi
+
 step "Blood tests"
 "$BLOOD" test core
 

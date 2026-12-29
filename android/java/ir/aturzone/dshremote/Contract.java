@@ -1,8 +1,19 @@
 package ir.aturzone.dshremote;
 
 /**
- * Wire numbers shared by Blood, bridge.c, NativeBridge and the Java host for v0.0.3.
+ * Wire numbers shared by Blood, bridge.c, NativeBridge and the Java host.
  * Existing 0.0.2 numbers (ops 1..11, events 1..9, reads 1..3) stay in NativeBridge.
+ *
+ * <p>Native client requests carry the server id. Ops: {@link #OP_CONNECT} (a = login link or
+ * empty, b = base address),
+ * {@link #OP_LOGIN} (a = user, b = password), {@link #OP_DISCONNECT}, {@link #OP_OPEN_WEB}
+ * (a = base address),
+ * {@link #OP_NEW_SESSION} (a = workspace id or empty), {@link #OP_ROWS} (a = {@link HomePage.View} text) and
+ * {@link #OP_SYNC} (refresh, or connect again now).
+ *
+ * <p>Events: {@link #ON_AUTH} is {@code id\nstep\nfailure\ndetail}, {@link #ON_SYNC} is
+ * {@code id\nstate\nfailure\ntime of the last update}, {@link #ON_ROWS} is a {@link HomePage} page and {@link #ON_NAV_RESULT} is
+ * {@code id\nfailure\nsession id}. Failures are {@link HarnessFailure} numbers.
  */
 final class Contract {
     private Contract() {}
@@ -21,6 +32,12 @@ final class Contract {
     static final int OP_VOICE = 23;
     static final int OP_SETTING = 24;
     static final int OP_SEARCH = 25;
+    static final int OP_CONNECT = 26;
+    static final int OP_LOGIN = 27;
+    /** Reserved for native pairing. */
+    static final int OP_PAIR = 28;
+    static final int OP_DISCONNECT = 29;
+    static final int OP_OPEN_WEB = 30;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;
@@ -37,9 +54,11 @@ final class Contract {
     static final int ON_PAGE_READY = 22;
     static final int ON_SEARCH = 23;
     static final int ON_TRIM = 24;
+    static final int ON_AUTH = 25;
 
-    static final int Q_SERVER_IMAGE = 1;
-    static final int Q_SETTINGS = 2;
-    static final int Q_UI_STATE = 3;
+    // Reads 1 to 3 belong to NativeBridge: book, version and web version.
     static final int Q_ROWS_CACHED = 4;
+    static final int Q_SERVER_IMAGE = 5;
+    static final int Q_SETTINGS = 6;
+    static final int Q_UI_STATE = 7;
 }

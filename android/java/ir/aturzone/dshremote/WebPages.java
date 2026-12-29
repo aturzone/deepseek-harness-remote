@@ -208,6 +208,18 @@ final class WebPages {
         else leave();
     }
 
+    /** A native screen takes over from the page. Unlike {@link #back}, this posts no event: Blood asked for it. */
+    void hide() {
+        Page page = current;
+        if (page == null) return;
+        current = null;
+        if (layer.isFront()) {
+            WebShell.flushCookies();
+            hideLayer();
+        }
+        rest(page);
+    }
+
     void onResume() {
         resumed = true;
         if (current == null) return;

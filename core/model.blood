@@ -3,7 +3,17 @@
 namespace remote
 
 @derive(Copy, Eq, Show)
-pub enum Screen { Home, Form, Connecting, Failed, Help }
+pub enum Screen {
+    Home
+    Form
+    Connecting
+    Failed
+    Help
+    /// The native client: its sign-in, the workspaces and sessions, and one session.
+    SignIn
+    Remote
+    Session
+}
 
 /// A panel over the current screen.
 @derive(Copy, Eq)
@@ -11,11 +21,38 @@ pub enum Sheet {
     None
     Server(u64)
     Remove(u64)
+    /// The workspace of a new session.
+    Workspaces
 }
 
-/// Why a page could not be shown. The numbers are shared with `NativeBridge.java`.
+/// Why a page could not be shown, or a request of the native client failed. The numbers are shared
+/// with `WebPages.java` and `HarnessFailure.java`.
 @derive(Copy, Eq, Show)
-pub enum Failure { Other, Offline, HostLookup, Connect, Timeout, Tls, RedirectLoop, Renderer, WebView }
+pub enum Failure {
+    Other
+    Offline
+    HostLookup
+    Connect
+    Timeout
+    Tls
+    RedirectLoop
+    Renderer
+    WebView
+    WrongPassword
+    /// The server wants a sign-in.
+    SignIn
+    LinkUsed
+    Refused
+    /// A sign-in that only the web view supports.
+    Method
+    NotServer
+    Version
+    /// The server answered with an error of its own.
+    Server
+    /// The server refused one command.
+    Rejected
+    None
+}
 
 pub fn Failure.from_code(code: u64) -> Failure {
     match code {
@@ -27,6 +64,16 @@ pub fn Failure.from_code(code: u64) -> Failure {
         6 => .RedirectLoop
         7 => .Renderer
         8 => .WebView
+        10 => .WrongPassword
+        11 => .SignIn
+        12 => .LinkUsed
+        15 => .Refused
+        16 => .Method
+        17 => .NotServer
+        18 => .Version
+        19 => .Server
+        20 => .Rejected
+        99 => .None
         _ => .Other
     }
 }
@@ -63,6 +110,19 @@ pub enum Request {
     DockReady { seq: u64 }
     /// Put text on the Android clipboard.
     Copy { text: str }
+    /// A native screen shows the rows of a server. Android answers with the cached ones at once and
+    /// posts them again after each change. `view` is `Remote.view_text`.
+    Rows { id: u64, view: str }
+    /// Connect the native client. `link` is a login link or empty, and is used once.
+    Connect { id: u64, base: str, link: str }
+    Login { id: u64, user: str, password: str }
+    /// List again, or connect again now.
+    Sync { id: u64 }
+    NewSession { id: u64, workspace: str }
+    /// End the native connection. The sign-in stays.
+    Disconnect { id: u64 }
+    /// Show the page of the native server with the sign-in of the native client.
+    OpenWeb { id: u64, base: str }
 }
 
 /// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
@@ -79,6 +139,14 @@ pub const ON_PAGE_GONE: i32 = 8
 pub const ON_REOPEN: i32 = 9
 /// The dock asks Blood to prepare a panel or reports that it settled.
 pub const ON_DOCK: i32 = 10
+/// The text of a `Page`.
+pub const ON_ROWS: i32 = 11
+/// Server id, `Sync`, failure code and the time of the last answer.
+pub const ON_SYNC: i32 = 12
+/// Server id, failure code and the id of the created session.
+pub const ON_NAV_RESULT: i32 = 15
+/// Server id, `Step`, failure code and a detail.
+pub const ON_AUTH: i32 = 25
 
 pub enum Msg {
     Open(u64)
@@ -115,6 +183,32 @@ pub enum Msg {
     ClosePanel
     CopyAddress
     EditServer(u64)
+    /// Show the page of a server again after Android ended the process.
+    Reopen(u64)
+    /// Open a server in the native client, or in the web view from now on.
+    Native(u64)
+    UseWeb(u64)
+    /// Connect to the address of the form with the native client.
+    FormNative
+    Auth { id: u64, step: Step, failure: Failure, detail: str }
+    Synced { id: u64, sync: Sync, failure: Failure, clock: str }
+    Rows(Page)
+    Created { id: u64, failure: Failure, session: str }
+    /// A connection has been away long enough to say so.
+    Quiet(u64)
+    /// The host can run timers now, after `Model.start` or `Model.restore`.
+    Resume
+    NextField
+    SignInNow
+    CheckAgain
+    ShowSignIn
+    Refresh
+    Fold(str)
+    ShowAll(str)
+    OpenSession(str)
+    NewSession
+    Create(str)
+    OpenWeb
 }
 
 /// Uploaded pictures and their sizes in points.
@@ -132,6 +226,10 @@ pub struct Model {
     pub editing: u64 = 0
     pub address: ui.android.Editor = address_editor()
     pub name: ui.android.Editor = name_editor()
+    /// The sign-in of the native client. Neither is saved, and both are emptied when it is left.
+    pub user: ui.android.Editor = user_editor()
+    pub password: ui.android.Editor = password_editor()
+    pub remote: Remote = Remote {}
     pub problem: Option<Problem> = .None
     /// Server whose page is loading or has failed.
     pub target: u64 = 0
@@ -174,7 +272,7 @@ priv fn name_editor() -> ui.android.Editor {
     ui.android.Editor { keyboard: .Text, action: .Done, ..field_editor() }
 }
 
-priv fn field_editor() -> ui.android.Editor {
+fn field_editor() -> ui.android.Editor {
     ui.android.Editor { height: FIELD_H, rgb: LABEL_1, hint_rgb: LABEL_4, caret_rgb: .Some(LABEL_1) }
 }
 
@@ -202,6 +300,10 @@ pub fn Model.set_text_scale(mut s: Model, table: [u8]) {
     s.address.line_height = line
     s.name.size = size
     s.name.line_height = line
+    s.user.size = size
+    s.user.line_height = line
+    s.password.size = size
+    s.password.line_height = line
 }
 
 /// Read the saved list at launch.
@@ -214,10 +316,10 @@ pub fn Model.load(mut s: Model, json: str) {
     }
 }
 
-priv fn Model.save(mut s: Model) { s.requests.push(.Save { json: s.book.encode() }) }
+fn Model.save(mut s: Model) { s.requests.push(.Save { json: s.book.encode() }) }
 
 /// Show a short message. `done` marks it as the confirmation of an action.
-priv fn Model.notify(mut s: Model, text: str, done: bool, mut cmds: ui.Cmds<Msg>) {
+fn Model.notify(mut s: Model, text: str, done: bool, mut cmds: ui.Cmds<Msg>) {
     s.toast = text.clone()
     s.toast_done = done
     s.toast_no += 1
@@ -226,7 +328,7 @@ priv fn Model.notify(mut s: Model, text: str, done: bool, mut cmds: ui.Cmds<Msg>
 }
 
 /// Change the screen that the user sees, with its entrance.
-priv fn Model.show(mut s: Model, screen: Screen) {
+fn Model.show(mut s: Model, screen: Screen) {
     if s.screen == screen { return }
     s.screen = screen
     s.fx.enter_screen()
@@ -240,13 +342,15 @@ pub fn Model.advance(mut s: Model, now_ns: u64) -> bool {
             if s.current() is .Some(_) { s.fx.icon_on = true }
         }
     }
-    s.fx.advance(now_ns)
+    let waiting = s.panel == 0 && s.screen is .Remote && s.remote.waits()
+    let swept = s.fx.load(waiting, now_ns)
+    s.fx.advance(now_ns) || swept
 }
 
 /// The server that was opened last, shown first on the home screen.
 pub fn Model.current(s: Model) -> Option<Server> { s.server(s.book.active) }
 
-priv fn Model.begin(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
+fn Model.begin(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
     s.show(.Connecting)
     s.target = id
     s.slow = false
@@ -254,9 +358,20 @@ priv fn Model.begin(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
     cmds.after(std.time.millis(5000), .Slow(s.attempt))
 }
 
-/// Open a server, with a login link when one was entered.
+/// Open a server the way it was opened last, with a login link when one was entered.
+priv fn Model.enter_server(mut s: Model, id: u64, login: Option<str>, mut cmds: ui.Cmds<Msg>) {
+    let .Some(server) = s.server(id) else { return }
+    if !server.native {
+        s.open(id, login, mut cmds)
+        return
+    }
+    if login is .Some(link) { s.open_native(id, link, .SignIn, mut cmds) } else { s.open_native(id, "", .Remote, mut cmds) }
+}
+
+/// Open a server in the web view, with a login link when one was entered.
 priv fn Model.open(mut s: Model, id: u64, login: Option<str>, mut cmds: ui.Cmds<Msg>) {
     let .Some(server) = s.server(id) else { return }
+    s.leave_native(mut cmds)
     if s.book.active != id {
         s.book.active = id
         s.save()
@@ -276,11 +391,11 @@ priv fn Model.connect(mut s: Model, input: str, name: str, mut cmds: ui.Cmds<Msg
     s.sheet = .None
     s.clear_form(mut cmds)
     let login: Option<str> = if a.has_login() { .Some(a.entered.clone()) } else { .None }
-    s.open(id, login, mut cmds)
+    s.enter_server(id, login, mut cmds)
     .None
 }
 
-priv fn Model.clear_form(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+fn Model.clear_form(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     s.address.set("", 0, 0)
     s.name.set("", 0, 0)
     s.problem = .None
@@ -288,8 +403,9 @@ priv fn Model.clear_form(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     cmds.focus(ui.Id.none())
 }
 
-priv fn Model.edit(mut s: Model, id: u64) {
+priv fn Model.edit(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
     let .Some(server) = s.server(id) else { return }
+    s.leave_native(mut cmds)
     s.sheet = .None
     s.show(.Form)
     s.editing = id
@@ -315,6 +431,7 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
     if old != a.base {
         s.book.servers[i].url = a.base.clone()
         s.forget_live(id)
+        s.drop_native(id)
         s.requests.push(.Close { id, base: move old, clear: .None })
     }
     s.save()
@@ -322,7 +439,7 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
     let login: Option<str> = if a.has_login() { .Some(a.entered.clone()) } else { .None }
     s.clear_form(mut cmds)
     s.show(.Home)
-    if login is .Some(_) { s.open(id, login, mut cmds) } else {
+    if login is .Some(_) { s.enter_server(id, login, mut cmds) } else {
         s.fx.mark_server(id)
         s.notify("Saved", true, mut cmds)
     }
@@ -337,11 +454,47 @@ priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     match s.screen {
         .Home => ()
         .Form => s.clear_form(mut cmds)
-        .Connecting => s.requests.push(.Cancel { id: s.target })
-        .Failed => s.requests.push(.Cancel { id: s.target })
+        .Connecting | .Failed => {
+            s.requests.push(.Cancel { id: s.target })
+            if s.remote.on && s.remote.web {
+                s.show(s.behind(s.target))
+                s.return_native(mut cmds)
+                return
+            }
+        }
         .Help => ()
+        .Session => {
+            s.show(.Remote)
+            return
+        }
+        .SignIn => {
+            s.forget_sign_in()
+            cmds.focus(ui.Id.none())
+            if s.remote.page.listed() {
+                s.show(.Remote)
+                return
+            }
+            s.leave_native(mut cmds)
+        }
+        .Remote => {
+            s.fx.mark_server(s.remote.id)
+            s.leave_native(mut cmds)
+        }
     }
     s.show(.Home)
+}
+
+/// Leave an open panel for a whole screen. The page under it gives way to the native screens when it
+/// was opened from them.
+priv fn Model.leave_panel(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.panel == 0 { return }
+    s.panel = 0
+    s.requests.push(.Dock { side: "full" })
+    if s.remote.on && s.remote.web {
+        s.screen = s.remote.under
+        s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
+        s.return_native(mut cmds)
+    }
 }
 
 impl ui.App<Msg> for Model {
@@ -350,34 +503,23 @@ impl ui.App<Msg> for Model {
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         match msg {
             .Open(id) => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
+                s.leave_panel(mut cmds)
                 s.sheet = .None
-                s.open(id, .None, mut cmds)
+                s.enter_server(id, .None, mut cmds)
             }
             .Add => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
+                s.leave_panel(mut cmds)
+                s.leave_native(mut cmds)
                 s.clear_form(mut cmds)
                 s.show(.Form)
             }
             .Edit(id) => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
-                s.edit(id)
+                s.leave_panel(mut cmds)
+                s.edit(id, mut cmds)
             }
             .EditServer(id) => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
-                s.edit(id)
+                s.leave_panel(mut cmds)
+                s.edit(id, mut cmds)
             }
             .Submit => {
                 let entered = s.address.value.clone()
@@ -390,10 +532,7 @@ impl ui.App<Msg> for Model {
                 s.problem = .None
             }
             .Scan => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
+                s.leave_panel(mut cmds)
                 s.sheet = .None
                 cmds.focus(ui.Id.none())
                 s.requests.push(.Scan)
@@ -403,10 +542,7 @@ impl ui.App<Msg> for Model {
                 s.fx.enter_sheet()
             }
             .AskRemove(id) => {
-                if s.panel != 0 {
-                    s.panel = 0
-                    s.requests.push(.Dock { side: "full" })
-                }
+                s.leave_panel(mut cmds)
                 s.sheet = .Remove(id)
                 s.fx.enter_sheet()
             }
@@ -416,6 +552,7 @@ impl ui.App<Msg> for Model {
                 let shared = s.book.shares_host(id)
                 if !s.book.remove(id) { return }
                 s.forget_live(id)
+                s.drop_native(id)
                 let clear: Clear = if s.book.servers.is_empty() { .All } else if shared { .None } else { .Host }
                 s.requests.push(.Close { id, base: server.url.clone(), clear })
                 s.save()
@@ -423,6 +560,7 @@ impl ui.App<Msg> for Model {
             }
             .Reload(id) => {
                 s.sheet = .None
+                if s.remote.on && s.remote.id == id && !s.remote.web { s.cover() }
                 s.requests.push(.Reload { id })
             }
             .Browser(id) => {
@@ -436,7 +574,7 @@ impl ui.App<Msg> for Model {
             }
             .EditFailed => {
                 s.requests.push(.Cancel { id: s.target })
-                s.edit(s.target)
+                s.edit(s.target, mut cmds)
             }
             .Help => s.show(.Help)
             .Back => s.go_back(mut cmds)
@@ -444,7 +582,8 @@ impl ui.App<Msg> for Model {
             .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
             .Scanned(text) => {
                 // The code may be single-use, so it is opened at once instead of being shown for review.
-                if s.connect(text, "", mut cmds) is .Some(_) {
+                let problem = if s.remote.on && !s.remote.web { s.connect_native(text, "", mut cmds) } else { s.connect(text, "", mut cmds) }
+                if problem is .Some(_) {
                     s.notify("That code isn’t a DSH address. Scan the code from Settings → Remote connection.", false, mut cmds)
                 }
             }
@@ -457,21 +596,30 @@ impl ui.App<Msg> for Model {
                     }
                 }
                 let _ = checked
+                if s.remote.on && s.screen is .SignIn {
+                    let _ = s.connect_native(found, "", mut cmds)
+                    return
+                }
                 let end = found.len()
                 s.address.set(move found, end, end)
                 s.problem = .None
             }
             .Notice(text) => s.notify(text, false, mut cmds)
-            .PageLoading(id) => { if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) } }
+            .PageLoading(id) => {
+                if s.left_page(id) { return }
+                if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) }
+            }
             .PageShown(id) => {
                 if !s.is_live(id) { s.live.push(id) }
-                // The page covers this app now, so the list needs no entrance; Back leads to it.
-                s.screen = .Home
+                if s.left_page(id) { s.cover() }
+                // The page covers this app now, so the screen under it needs no entrance; Back leads to it.
+                s.screen = s.behind(id)
                 s.sheet = .None
             }
             .PageFailed { id, failure, detail } => {
                 if s.book.find(id) is .None { return }
                 s.forget_live(id)
+                if s.left_page(id) { return }
                 s.target = id
                 s.failure = failure
                 s.detail = detail.clone()
@@ -480,8 +628,8 @@ impl ui.App<Msg> for Model {
             }
             .PageLeft(id) => {
                 // The list was drawn under the page already. Only the server that was left lights up.
-                s.screen = .Home
-                s.fx.mark_server(id)
+                s.screen = s.behind(id)
+                if s.screen.is_native() { s.return_native(mut cmds) } else { s.fx.mark_server(id) }
             }
             .PageGone(id) => s.forget_live(id)
             .DockEvent(text) => {
@@ -510,6 +658,40 @@ impl ui.App<Msg> for Model {
                 }
                 if s.panel != 0 { s.requests.push(.Dock { side: "parked" }) }
             }
+            .Reopen(id) => {
+                if s.remote.on && s.remote.id == id { s.open_web(mut cmds) } else { s.open(id, .None, mut cmds) }
+            }
+            .Native(id) => {
+                let known = if s.server(id) is .Some(server) { server.native } else { false }
+                s.open_native(id, "", if known { .Remote } else { .SignIn }, mut cmds)
+            }
+            .UseWeb(id) => {
+                s.sheet = .None
+                if s.book.set_native(id, false) { s.save() }
+                s.open(id, .None, mut cmds)
+            }
+            .FormNative => s.problem = s.connect_native(s.address.value.clone(), s.name.value.clone(), mut cmds)
+            .Auth { id, step, failure, detail } => s.on_auth(id, step, failure, detail)
+            .Synced { id, sync, failure, clock } => s.on_sync(id, sync, failure, clock, mut cmds)
+            .Rows(page) => s.on_rows(page)
+            .Created { id, failure, session } => s.on_created(id, failure, session, mut cmds)
+            .Quiet(attempt) => { if attempt == s.remote.attempt { s.remote.quiet = false } }
+            .Resume => { if s.remote.on { s.hush(mut cmds) } }
+            .NextField => cmds.focus(password_field())
+            .SignInNow => s.sign_in(mut cmds)
+            .CheckAgain => { if s.remote.on { s.check_again(mut cmds) } }
+            .ShowSignIn => { if s.remote.on { s.show(.SignIn) } }
+            .Refresh => s.refresh(mut cmds)
+            .Fold(workspace) => s.fold(workspace)
+            .ShowAll(workspace) => s.show_all(workspace)
+            .OpenSession(id) => {
+                let .Some(row) = s.remote.page.session(id) else { return }
+                s.remote.session = .Some(row)
+                s.show(.Session)
+            }
+            .NewSession => s.new_session(mut cmds)
+            .Create(workspace) => s.create(workspace)
+            .OpenWeb => { if s.remote.on { s.open_web(mut cmds) } }
         }
     }
 }
@@ -530,6 +712,11 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
         ON_SCAN_FAILED => return .Some(.Notice(text.clone()))
         ON_PASTED => return .Some(.Pasted(text.clone()))
         ON_DOCK => return .Some(.DockEvent(text.clone()))
+        ON_ROWS => {
+            let .Some(page) = Page.parse(text) else { return .None }
+            return .Some(.Rows(page))
+        }
+        ON_SYNC | ON_NAV_RESULT | ON_AUTH => return native_msg(code, std.text.splitn(text, "\n", 4))
         _ => ()
     }
     let parts = std.text.splitn(text, "\n", 3)
@@ -544,13 +731,31 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
         }
         ON_PAGE_LEFT => .Some(.PageLeft(id))
         ON_PAGE_GONE => .Some(.PageGone(id))
-        ON_REOPEN => .Some(.Open(id))
+        ON_REOPEN => .Some(.Reopen(id))
         _ => .None
     }
 }
 
+/// The message for an event of the native client, whose text is split into its lines.
+priv fn native_msg(code: i32, parts: [str]) -> Option<Msg> {
+    if parts.len() < 3 { return .None }
+    let id = std.text.parse_u64(parts[0]) ?? 0
+    if id == 0 { return .None }
+    let last = if parts.len() > 3 { parts[3].clone() } else { "" }
+    if code == ON_NAV_RESULT {
+        return .Some(.Created { id, failure: Failure.from_code(std.text.parse_u64(parts[1]) ?? 0), session: parts[2].clone() })
+    }
+    let failure = Failure.from_code(std.text.parse_u64(parts[2]) ?? 0)
+    if code == ON_SYNC {
+        let .Some(sync) = Sync.from_wire(parts[1]) else { return .None }
+        return .Some(.Synced { id, sync, failure, clock: last })
+    }
+    let .Some(step) = Step.from_wire(parts[1]) else { return .None }
+    .Some(.Auth { id, step, failure, detail: last })
+}
+
 /// What survives when Android recreates the activity. A draft that may hold a login credential is
-/// left out.
+/// left out, and so is everything that was typed to sign in.
 @derive(std.Json)
 struct Saved {
     form: bool = false
@@ -558,6 +763,8 @@ struct Saved {
     editing: u64 = 0
     address: str = ""
     name: str = ""
+    /// Server that is open in the native client, or 0.
+    remote: u64 = 0
 }
 
 pub fn Model.snapshot(s: Model) -> str {
@@ -569,12 +776,18 @@ pub fn Model.snapshot(s: Model) -> str {
         editing: s.editing
         address: if form && clean { s.address.value.clone() } else { "" }
         name: if form { s.name.value.clone() } else { "" }
+        remote: if s.remote.on { s.remote.id } else { 0 }
     })
 }
 
 pub fn Model.restore(mut s: Model, text: str) {
     let saved = std.json.decode<Saved>(text) catch { std.json.Bad { .. } => return }
     if saved.help { s.screen = .Help }
+    if saved.remote != 0 && s.server(saved.remote) is .Some(_) {
+        s.start_native(saved.remote, "")
+        s.screen = .Remote
+        return
+    }
     if !saved.form { return }
     if saved.editing != 0 && s.book.find(saved.editing) is .None { return }
     s.screen = .Form

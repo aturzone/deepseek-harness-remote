@@ -231,12 +231,14 @@ final class JsonTest {
         yes(!v1.replace("SECRET", "kept").equals(v1) && v1.contains("SECRET"));
         yes(Store.parseBook(v1).servers.get(0).base.indexOf("SECRET") < 0);
 
-        String v2 = "{\"schema\":2,\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"image\":4},"
+        String v2 = "{\"schema\":2,\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\",\"image\":4,\"native\":true},"
                 + "{\"id\":2,\"name\":\"B\",\"url\":\"https://b.example/\",\"image\":0}],\"active\":0,\"next_id\":3}";
         Store.ParsedBook upgraded = Store.parseBook(v2);
         yes(upgraded.valid);
         equal(2, upgraded.servers.size());
         equal(4L, upgraded.servers.get(0).image);
+        equal(Store.OPEN_NATIVE, upgraded.servers.get(0).openMode());
+        equal(Store.OPEN_AUTO, upgraded.servers.get(1).openMode());
         equal(0, upgraded.servers.get(0).position);
         equal(1, upgraded.servers.get(1).position);
         equal(0L, upgraded.servers.get(1).image);

@@ -1,0 +1,589 @@
+/// The native client: one connection at a time, and the screens that sign in to a server. The state
+/// comes from Android in the words of `Contract.java` and is the same for every kind of server.
+namespace remote
+
+/// How far the sign-in is.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// The server is being asked, or a sign-in is on its way.
+    Checking
+    Ready
+    /// The server wants its gateway user name and password.
+    Password
+    /// The server wants a login link or code.
+    Link
+    /// The computer has to approve this phone.
+    Pairing
+    Failed
+}
+
+pub fn Step.from_wire(word: str) -> Option<Step> {
+    match word {
+        "checking" => .Some(.Checking)
+        "ready" => .Some(.Ready)
+        "password" => .Some(.Password)
+        "link" => .Some(.Link)
+        "pairing" => .Some(.Pairing)
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+/// Whether the rows on the screen follow the server.
+@derive(Copy, Eq, Show)
+pub enum Sync { Connecting, Live, Offline, Unauthorized, Error }
+
+pub fn Sync.from_wire(word: str) -> Option<Sync> {
+    match word {
+        "connecting" => .Some(.Connecting)
+        "live" => .Some(.Live)
+        "offline" => .Some(.Offline)
+        "unauthorized" => .Some(.Unauthorized)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+/// How long a lost connection stays unmentioned, in milliseconds.
+pub const QUIET_MS: i64 = 5000
+
+/// The server that is open in the native client.
+pub struct Remote {
+    /// The native screens are open, in front or behind the web view.
+    pub on: bool = false
+    pub id: u64 = 0
+    pub step: Step = .Checking
+    pub failure: Failure = .None
+    pub detail: str = ""
+    pub sync: Sync = .Connecting
+    pub sync_failure: Failure = .None
+    /// When the server last answered; empty before its first answer.
+    pub clock: str = ""
+    /// The connection was lost, or is being made, too recently to say so.
+    pub quiet: bool = true
+    /// Counts waits, so that a late timer of an earlier one is ignored.
+    pub attempt: u64 = 0
+    /// Android has sent the cached page, which may be empty.
+    pub loaded: bool = false
+    pub page: Page = Page {}
+    /// Workspaces that the user folded, and those that show all of their sessions.
+    pub folded: Vec<str> = []
+    pub full: Vec<str> = []
+    /// The session on the screen.
+    pub session: Option<SessionRow> = .None
+    pub refreshing: bool = false
+    pub creating: bool = false
+    /// A login link that has not been used. It is never saved.
+    pub link: str = ""
+    /// What the sign-in form lacks.
+    pub problem: str = ""
+    /// The web view covers the native screens, and the one to go back to.
+    pub web: bool = false
+    pub under: Screen = .Remote
+}
+
+/// The server waits for the user.
+pub fn Remote.signed_out(r: Remote) -> bool { r.step is .Password | .Link | .Pairing }
+
+pub fn Remote.is_folded(r: Remote, workspace: str) -> bool { holds(r.folded.view_of(), workspace) }
+
+pub fn Remote.is_full(r: Remote, workspace: str) -> bool { holds(r.full.view_of(), workspace) }
+
+priv fn holds(list: [str], id: str) -> bool {
+    for x in list { if x == id { return true } }
+    false
+}
+
+/// Nothing is listed yet, and the first answer is on its way.
+pub fn Remote.waits(r: Remote) -> bool { !r.loaded || (!r.page.listed() && r.step is .Checking | .Ready) }
+
+/// What the user folded and opened, as `HomePage.View` reads it.
+pub fn Remote.view_text(r: Remote) -> str {
+    let out = ""
+    for id in r.folded { out.push(if out == "" { id.clone() } else { ",$id" }) }
+    for id in r.full { out.push(if out == "" { "$id!" } else { ",$id!" }) }
+    out
+}
+
+/// The line under the header of the list.
+pub struct Notice {
+    pub text: str
+    pub detail: str = ""
+    /// Offers the sign-in instead of another try.
+    pub sign_in: bool = false
+}
+
+/// What to say about the connection. None while the list is current, and while a loss is so short
+/// that it may pass by itself.
+pub fn Remote.notice(r: Remote) -> Option<Notice> {
+    let time = if r.clock != "" { r.clock.clone() } else { r.page.clock.clone() }
+    let since = if time == "" { "" } else { " · updated $time" }
+    if r.signed_out() { return .Some(Notice { text: "Signed out$since", sign_in: true }) }
+    if r.quiet { return .None }
+    match r.sync {
+        .Live => .None
+        .Connecting => .Some(Notice { text: if time == "" { "Still connecting" } else { "Reconnecting$since" } })
+        .Offline => {
+            if r.sync_failure is .Offline { return .Some(Notice { text: "Offline$since" }) }
+            .Some(Notice { text: "Can’t reach the server$since", detail: r.sync_failure.message("") })
+        }
+        .Unauthorized => .Some(Notice { text: "Signed out$since", sign_in: true })
+        .Error => .Some(Notice { text: "Couldn’t refresh$since", detail: r.sync_failure.message(r.detail) })
+    }
+}
+
+pub fn user_editor() -> ui.android.Editor {
+    ui.android.Editor { keyboard: .Plain, action: .Next, ..field_editor() }
+}
+
+pub fn password_editor() -> ui.android.Editor {
+    ui.android.Editor { keyboard: .Password, action: .Go, ..field_editor() }
+}
+
+pub fn Screen.is_native(s: Screen) -> bool { s is .SignIn | .Remote | .Session }
+
+// Transitions
+
+/// Show a native screen now, or when the web view above it closes.
+fn Model.go(mut s: Model, screen: Screen) {
+    if !s.remote.web {
+        s.show(screen)
+        return
+    }
+    s.remote.under = screen
+    // The page covers the native screen already, so the change needs no entrance.
+    if s.screen.is_native() { s.screen = screen }
+}
+
+fn Model.native_screen(s: Model) -> Screen { if s.remote.web { s.remote.under } else { s.screen } }
+
+/// The screen that a closing page of server `id` uncovers.
+fn Model.behind(s: Model, id: u64) -> Screen {
+    if s.remote.on && s.remote.web && s.remote.id == id { s.remote.under } else { .Home }
+}
+
+/// Whether the native client is open and its web view was closed, so that a late event of the page is
+/// of no use.
+fn Model.left_page(s: Model, id: u64) -> bool { s.remote.on && s.remote.id == id && !s.remote.web }
+
+/// The web view is about to cover the native screen.
+fn Model.cover(mut s: Model) {
+    s.remote.under = if s.screen.is_native() { s.screen } else { .Remote }
+    s.remote.web = true
+}
+
+/// Ask Android for the cached rows and for a connection. The rows of the same server stay on the screen.
+fn Model.start_native(mut s: Model, id: u64, link: str) {
+    let .Some(server) = s.server(id) else { return }
+    let attempt = s.remote.attempt + 1
+    if s.remote.id != id { s.remote = Remote { id } }
+    let old = s.remote.session.clone()
+    s.remote = Remote {
+        on: true, id, attempt, loaded: s.remote.loaded, page: s.remote.page.clone(), session: old
+        folded: s.remote.folded.clone(), full: s.remote.full.clone(), link: link.clone()
+    }
+    s.requests.push(.Rows { id, view: s.remote.view_text() })
+    s.requests.push(.Connect { id, base: server.url.clone(), link: link.clone() })
+}
+
+/// Say nothing about the connection for some seconds.
+fn Model.hush(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.remote.quiet = true
+    s.remote.attempt += 1
+    cmds.after(std.time.millis(QUIET_MS), .Quiet(s.remote.attempt))
+}
+
+/// Open a server in the native client. A login link is used only if the server asks for it.
+fn Model.open_native(mut s: Model, id: u64, link: str, screen: Screen, mut cmds: ui.Cmds<Msg>) {
+    if s.server(id) is .None { return }
+    if s.left_page(id) && link == "" {
+        // It is connected already: the drawer of its web view leads back to it.
+        s.sheet = .None
+        s.show(screen)
+        return
+    }
+    if s.book.active != id {
+        s.book.active = id
+        s.save()
+    }
+    s.sheet = .None
+    s.forget_sign_in()
+    s.remote.session = .None
+    s.start_native(id, link)
+    s.show(screen)
+    s.hush(mut cmds)
+}
+
+/// Save the address and open it in the native client. Returns the problem when it is not an address.
+fn Model.connect_native(mut s: Model, input: str, name: str, mut cmds: ui.Cmds<Msg>) -> Option<Problem> {
+    let a = parse(input) catch { Rejected { problem } => return .Some(problem) }
+    let id = s.book.add(a, name)
+    s.book.active = id
+    s.save()
+    s.clear_form(mut cmds)
+    s.open_native(id, if a.has_login() { a.entered.clone() } else { "" }, .SignIn, mut cmds)
+    .None
+}
+
+/// Open the native client at launch, before Android has a clock for timers. `Msg.Resume` follows.
+pub fn Model.start(mut s: Model) {
+    if s.current() is .Some(server) && server.native {
+        s.start_native(server.id, "")
+        s.screen = .Remote
+    }
+}
+
+fn Model.forget_sign_in(mut s: Model) {
+    s.user.set("", 0, 0)
+    s.password.set("", 0, 0)
+    s.remote.problem = ""
+}
+
+/// Close the native client. The sign-in and the cached rows stay for the next time.
+fn Model.leave_native(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on { return }
+    s.requests.push(.Disconnect { id: s.remote.id })
+    s.stop_native()
+    cmds.focus(ui.Id.none())
+}
+
+priv fn Model.stop_native(mut s: Model) {
+    s.forget_sign_in()
+    s.remote.on = false
+    s.remote.web = false
+    s.remote.link = ""
+    s.remote.session = .None
+}
+
+/// Forget a server that was removed or has another address now. `Request.Close` ends its connection.
+fn Model.drop_native(mut s: Model, id: u64) {
+    if s.remote.id != id { return }
+    let shown = s.remote.on && s.screen.is_native()
+    s.stop_native()
+    s.remote = Remote { attempt: s.remote.attempt + 1 }
+    if shown { s.show(.Home) }
+}
+
+/// Show the web view of the native server. Back returns to the native screen.
+fn Model.open_web(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    let id = s.remote.id
+    let .Some(server) = s.server(id) else { return }
+    cmds.focus(ui.Id.none())
+    s.password.set("", 0, 0)
+    s.sheet = .None
+    if !s.remote.web { s.cover() }
+    if !s.is_live(id) { s.begin(id, mut cmds) }
+    s.requests.push(.OpenWeb { id, base: server.url.clone() })
+}
+
+/// The web view of the native server has closed. The user may have signed in or paired there.
+fn Model.return_native(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.remote.web = false
+    if !(s.remote.step is .Ready | .Checking) { s.check_again(mut cmds) }
+}
+
+/// Try again after the user did something about the last answer.
+fn Model.check_again(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.remote.step is .Failed {
+        // Android may have refused to connect at all, and then has nothing to refresh.
+        let link = s.remote.link.clone()
+        s.start_native(s.remote.id, link)
+    } else {
+        s.remote.step = .Checking
+        s.remote.failure = .None
+        s.requests.push(.Sync { id: s.remote.id })
+    }
+    s.hush(mut cmds)
+}
+
+/// Without cached rows there is nothing to show besides what the server waits for.
+priv fn Model.settle(mut s: Model) {
+    if !(s.native_screen() is .Remote) || !s.remote.loaded || s.remote.page.listed() { return }
+    if !(s.remote.step is .Ready | .Checking) { s.go(.SignIn) }
+}
+
+fn Model.on_auth(mut s: Model, id: u64, step: Step, failure: Failure, detail: str) {
+    if !s.remote.on || s.remote.id != id { return }
+    // Android repeats a failed try by itself. The explanation stays until there is another answer.
+    if step is .Checking && s.remote.step is .Failed { return }
+    if step is .Link && s.remote.link != "" && !(failure is .LinkUsed) {
+        let .Some(server) = s.server(id) else { return }
+        let link = s.remote.link.clone()
+        s.remote.link = ""
+        s.remote.step = .Checking
+        s.requests.push(.Connect { id, base: server.url.clone(), link })
+        return
+    }
+    s.remote.step = step
+    s.remote.failure = failure
+    s.remote.detail = detail.clone()
+    if step is .Ready {
+        s.remote.link = ""
+        s.forget_sign_in()
+        if s.book.set_native(id, true) { s.save() }
+        if s.native_screen() is .SignIn { s.go(.Remote) }
+    } else if step is .Link { s.remote.link = "" }
+    s.settle()
+}
+
+fn Model.on_sync(mut s: Model, id: u64, sync: Sync, failure: Failure, clock: str, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || s.remote.id != id { return }
+    let was = s.remote.sync
+    s.remote.sync = sync
+    s.remote.sync_failure = failure
+    if clock != "" { s.remote.clock = clock.clone() }
+    if sync is .Live {
+        s.remote.refreshing = false
+        s.remote.quiet = true
+        s.remote.attempt += 1
+        return
+    }
+    if was is .Live { s.hush(mut cmds) }
+    if s.remote.refreshing && !(sync is .Connecting) {
+        // The user asked, so the answer is not held back.
+        s.remote.refreshing = false
+        s.remote.quiet = false
+    }
+}
+
+/// List again because the user asked for it.
+fn Model.refresh(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || s.remote.refreshing { return }
+    if s.remote.step is .Ready { s.requests.push(.Sync { id: s.remote.id }) } else { s.check_again(mut cmds) }
+    s.remote.refreshing = true
+}
+
+fn Model.on_rows(mut s: Model, page: Page) {
+    if !s.remote.on || s.remote.id != page.server { return }
+    if s.remote.session is .Some(open) && page.session(open.id) is .Some(fresh) { s.remote.session = .Some(fresh) }
+    s.remote.page = page.clone()
+    s.remote.loaded = true
+    s.settle()
+}
+
+fn Model.sign_in(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || !(s.remote.step is .Password) { return }
+    let user = std.text.trim(s.user.value)
+    if user == "" || s.password.value == "" {
+        s.remote.problem = "Enter the user name and the password."
+        return
+    }
+    s.requests.push(.Login { id: s.remote.id, user, password: s.password.value.clone() })
+    s.password.set("", 0, 0)
+    s.remote.problem = ""
+    s.remote.step = .Checking
+    s.remote.failure = .None
+    cmds.focus(ui.Id.none())
+    s.hush(mut cmds)
+}
+
+/// Create a session, after the choice of a workspace when there are several.
+fn Model.new_session(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || s.remote.creating { return }
+    if !(s.remote.step is .Ready) {
+        s.notify(if s.remote.signed_out() { "Sign in again to start a session." } else { "The server is not connected yet." }, false, mut cmds)
+        return
+    }
+    let workspaces = s.remote.page.workspaces()
+    if workspaces.len() > 1 {
+        s.sheet = .Workspaces
+        s.fx.enter_sheet()
+        return
+    }
+    s.create(if workspaces.len() == 1 { workspaces[0].id.clone() } else { "" })
+}
+
+fn Model.create(mut s: Model, workspace: str) {
+    s.sheet = .None
+    if !s.remote.on || s.remote.creating { return }
+    s.remote.creating = true
+    s.requests.push(.NewSession { id: s.remote.id, workspace: workspace.clone() })
+}
+
+fn Model.on_created(mut s: Model, id: u64, failure: Failure, session: str, mut cmds: ui.Cmds<Msg>) {
+    if !s.remote.on || s.remote.id != id { return }
+    s.remote.creating = false
+    if !(failure is .None) || session == "" {
+        s.notify("The session was not created. ${failure.message("")}", false, mut cmds)
+        return
+    }
+    s.remote.session = .Some(s.remote.page.session(session) ?? SessionRow { id: session.clone(), title: "New session", blank: true })
+    s.go(.Session)
+}
+
+/// Change a name in a list: add it when it is missing, or take it out.
+priv fn toggle(mut list: Vec<str>, id: str) {
+    if holds(list.view_of(), id) { list.retain { x => x != id } } else { list.push(id.clone()) }
+}
+
+fn Model.fold(mut s: Model, workspace: str) {
+    toggle(mut s.remote.folded, workspace)
+    s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
+}
+
+fn Model.show_all(mut s: Model, workspace: str) {
+    if !holds(s.remote.full.view_of(), workspace) { s.remote.full.push(workspace.clone()) }
+    s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
+}
+
+// Sign-in screens
+
+pub fn user_field() -> ui.Id { sign_in_id().child("user-box").child("user") }
+pub fn password_field() -> ui.Id { sign_in_id().child("password-box").child("password") }
+priv fn sign_in_id() -> ui.Id { ui.key("app").child("signin").child("scroll").child("center").child("column") }
+
+fn sign_in(s: Model, mut v: ui.View<Msg>) {
+    let name = if s.server(s.remote.id) is .Some(server) { server.name.clone() } else { "Server" }
+    let st = s.enter(mut v)
+    v.col("signin", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
+        s.title_bar(mut v, shorten(name, 32))
+        match s.remote.step {
+            .Checking | .Ready => checking(s, mut v, name)
+            .Password => password_form(s, mut v)
+            .Link => link_page(s, mut v)
+            .Pairing => pairing_page(s, mut v)
+            .Failed => failed_page(s, mut v)
+        }
+    }
+}
+
+priv fn server_address(s: Model) -> str {
+    if s.server(s.remote.id) is .Some(server) { address_label(server) } else { "" }
+}
+
+/// A centered message under the bar, with buttons at the bottom of the screen.
+fn step_page(s: Model, mut v: ui.View<Msg>, message: |mut ui.View<Msg>| -> (), buttons: |mut ui.View<Msg>| -> ()) {
+    let low = if s.is_short(v.height()) { 4.0 } else { (v.height() - s.insets.top - s.insets.bottom) * 0.2 - 56.0 }
+    scroll_column(mut v, ui.Box { max_w: COLUMN, align: .Center, pad: ui.Insets.xy(MARGIN + 8.0, 0.0) }) { mut v =>
+        v.spacer("above", .Fill, .Fixed(std.num.max<f32>(low, 4.0)))
+        message(mut v)
+        v.spacer("below", .Fill, .Fixed(16.0))
+    }
+    let pad = ui.Insets { left: MARGIN, top: 8.0, right: MARGIN, bottom: 16.0 }
+    v.col("buttons", ui.Box { max_w: COLUMN, gap: 10.0, pad }) { mut v => buttons(mut v) }
+}
+
+/// The icon, title and text of a step.
+priv fn step_text(s: Model, mut v: ui.View<Msg>, glyph: Icon, title: str, text: str) {
+    let short = s.is_short(v.height())
+    if !short {
+        tile(mut v, "tile", glyph, 64.0, if glyph is .Warning { WARN_TILE } else { RAISED }, if glyph is .Warning { WARN } else { LABEL_1 })
+        v.spacer("tile-gap", .Fill, .Fixed(24.0))
+    }
+    status_title(s, mut v, title)
+    v.spacer("title-gap", .Fill, .Fixed(8.0))
+    s.paragraph(mut v, "message", text, 14.0, 22.0, LABEL_2, true)
+    v.describe_live_polite()
+    v.spacer("address-gap", .Fill, .Fixed(12.0))
+    s.paragraph(mut v, "address", server_address(s), 13.0, 18.0, LABEL_4, true)
+}
+
+/// Whether two buttons stand side by side: the window is low, and their labels fit.
+fn Model.pairs_buttons(s: Model, w: f32, h: f32) -> bool {
+    s.is_short(h) && std.num.min<f32>(w - s.insets.left - s.insets.right, COLUMN) >= 400.0 * s.font_scale()
+}
+
+/// Two buttons below each other, or side by side where the window is low.
+priv fn button_pair(s: Model, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    if s.pairs_buttons(v.width(), v.height()) {
+        v.row("line", ui.Box { gap: 10.0 }) { mut v => body(mut v) }
+    } else {
+        body(mut v)
+    }
+}
+
+priv fn checking(s: Model, mut v: ui.View<Msg>, name: str) {
+    step_page(s, mut v, { mut v =>
+        connecting_ring(s, mut v)
+        v.spacer("ring-gap", .Fill, .Fixed(28.0))
+        status_title(s, mut v, "Connecting to ${shorten(name, 40)}")
+        v.spacer("title-gap", .Fill, .Fixed(6.0))
+        let line = if s.remote.quiet { server_address(s) } else { "Still connecting. Check that DSH is running on the computer and that this phone can reach it." }
+        s.paragraph(mut v, "message", line, 14.0, 22.0, LABEL_3, true)
+        v.describe_live_polite()
+    }, { mut v => s.button(mut v, "cancel", "Cancel", .None, .Ghost, .Back) })
+}
+
+priv fn password_form(s: Model, mut v: ui.View<Msg>) {
+    let open = s.remote.detail == "http"
+    let failure = s.remote.failure
+    let problem = if s.remote.problem != "" { s.remote.problem.clone() }
+        else if failure is .None | .SignIn { "" } else { failure.message("") }
+    let wrong = s.remote.problem != "" || failure is .WrongPassword
+    scroll_column(mut v, ui.Box { max_w: COLUMN, pad: ui.Insets.xy(MARGIN, 8.0) }) { mut v =>
+        s.paragraph(mut v, "lead", "This server asks for its user name and password.", 14.0, 22.0, LABEL_3, false)
+        v.spacer("lead-gap", .Fill, .Fixed(16.0))
+        field_label(s, mut v, "user-label", "User name")
+        let user = field_box(mut v, wrong)
+        v.row("user-box", ui.Box { h: .Fixed(FIELD_H), align: .Center, style: user }) { mut v =>
+            s.user.declare(mut v, "user", "User name", field_style())
+        }
+        v.spacer("user-gap", .Fill, .Fixed(16.0))
+        field_label(s, mut v, "password-label", "Password")
+        let password = field_box(mut v, wrong)
+        v.row("password-box", ui.Box { h: .Fixed(FIELD_H), align: .Center, style: password }) { mut v =>
+            s.password.declare(mut v, "password", "Password", field_style())
+        }
+        v.spacer("note-gap", .Fill, .Fixed(6.0))
+        if problem != "" {
+            s.paragraph(mut v, "problem", problem, 13.0, 18.0, DANGER, false)
+            v.describe_live_polite()
+        } else {
+            s.paragraph(mut v, "note", "The password is sent to the server once and is not saved.", 13.0, 18.0, LABEL_4, false)
+        }
+        if open {
+            v.spacer("open-gap", .Fill, .Fixed(12.0))
+            v.row("open", ui.Box { gap: 10.0 }) { mut v =>
+                icon(mut v, "icon", .Warning, 18.0, rgb(WARN))
+                s.paragraph(mut v, "text", "This connection is not encrypted. Others on the same network can read the password.", 13.0, 18.0, LABEL_2, false)
+            }
+        }
+        v.spacer("button-gap", .Fill, .Fixed(24.0))
+        s.button(mut v, "submit", "Sign in", .None, .Primary, .SignInNow)
+        v.spacer("web-gap", .Fill, .Fixed(10.0))
+        s.button(mut v, "web", s.fit_label("Open web view instead", "Open web view"), .Some(.Globe), .Ghost, .OpenWeb)
+        v.spacer("end", .Fill, .Fixed(16.0))
+    }
+}
+
+priv fn link_page(s: Model, mut v: ui.View<Msg>) {
+    let used = s.remote.failure is .LinkUsed
+    let text = if used { s.remote.failure.message("") } else {
+        "On your computer, open DSH and go to Settings → Remote connection. Create a login code there, or copy the login link."
+    }
+    step_page(s, mut v, { mut v =>
+        step_text(s, mut v, if used { .Warning } else { .Qr }, if used { "That link no longer works" } else { "Sign in with a login code" }, text)
+    }, { mut v =>
+        button_pair(s, mut v) { mut v =>
+            s.button(mut v, "scan", s.fit_label("Scan login code", "Scan code"), .Some(.Qr), .Primary, .Scan)
+            s.button(mut v, "paste", s.fit_label("Paste login link", "Paste link"), .Some(.Link), .Secondary, .Paste)
+        }
+        s.button(mut v, "web", s.fit_label("Open web view instead", "Open web view"), .Some(.Globe), .Ghost, .OpenWeb)
+    })
+}
+
+priv fn pairing_page(s: Model, mut v: ui.View<Msg>) {
+    let text = "Open the web view and choose “Connect to this Host”. Then approve this phone on your computer under Settings → Remote connection, and come back here."
+    step_page(s, mut v, { mut v => step_text(s, mut v, .Shield, "Pair this phone", text) }, { mut v =>
+        button_pair(s, mut v) { mut v =>
+            s.button(mut v, "web", "Open web view", .Some(.Globe), .Primary, .OpenWeb)
+            s.button(mut v, "check", "Check again", .Some(.Refresh), .Secondary, .CheckAgain)
+        }
+    })
+}
+
+priv fn failed_page(s: Model, mut v: ui.View<Msg>) {
+    let failure = s.remote.failure
+    // The web view helps where the native client does not know the server's sign-in or version.
+    let web = failure is .Method | .Version
+    step_page(s, mut v, { mut v =>
+        step_text(s, mut v, .Warning, failure.title(), failure.message(s.remote.detail))
+    }, { mut v =>
+        button_pair(s, mut v) { mut v =>
+            if web { s.button(mut v, "web", "Open web view", .Some(.Globe), .Primary, .OpenWeb) }
+            s.button(mut v, "retry", "Try again", .Some(.Refresh), if web { .Secondary } else { .Primary }, .CheckAgain)
+            if !web { s.button(mut v, "edit", "Edit address", .Some(.Edit), .Secondary, .Edit(s.remote.id)) }
+        }
+        if !web { s.button(mut v, "web", s.fit_label("Open web view instead", "Open web view"), .Some(.Globe), .Ghost, .OpenWeb) }
+    })
+}

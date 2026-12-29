@@ -6,6 +6,8 @@ pub struct Server {
     pub id: u64
     pub name: str
     pub url: str
+    /// Open with the native client instead of the web view. Set once the native client has signed in.
+    pub native: bool = false
 }
 
 /// Saved servers in the order they were added, and the one that was opened last.
@@ -56,6 +58,14 @@ pub fn Book.rename(mut b: Book, id: u64, name: str) -> bool {
     true
 }
 
+/// Choose how a server opens. Returns whether that changed anything.
+pub fn Book.set_native(mut b: Book, id: u64, native: bool) -> bool {
+    let .Some(i) = b.find(id) else { return false }
+    if b.servers[i].native == native { return false }
+    b.servers[i].native = native
+    true
+}
+
 pub fn Book.remove(mut b: Book, id: u64) -> bool {
     let .Some(i) = b.find(id) else { return false }
     let _ = b.servers.remove(i) catch { NotFound => return false }
@@ -89,7 +99,7 @@ pub fn Book.decode(text: str) -> Book fails { Unreadable } {
         if s.id == 0 || out.find(s.id) is .Some(_) || out.find_url(a.base) is .Some(_) { continue }
         let name = std.text.trim(s.name)
         let label = if name == "" { default_name(a) } else { name }
-        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone() })
+        out.servers.push(Server { id: s.id, name: move label, url: a.base.clone(), native: s.native })
         if s.id >= out.next_id { out.next_id = s.id + 1 }
     }
     if raw.next_id > out.next_id { out.next_id = raw.next_id }
@@ -148,6 +158,17 @@ test "a saved list survives damage without losing the good entries" {
     let kept = Book.decode("{not json") catch { Unreadable { .. } => { damaged = true
         Book {} } }
     assert damaged && kept.servers.len() == 0
+}
+
+test "a list from before the native client opens its servers in the web view" {
+    let b = Book.decode("{\"servers\":[{\"id\":1,\"name\":\"A\",\"url\":\"https://a.example/\"}],\"active\":1,\"next_id\":2}")?
+    assert !b.servers[0].native
+    assert b.set_native(1, true) && !b.set_native(1, true) && !b.set_native(9, true)
+    let back = Book.decode(b.encode())?
+    assert back.servers[0].native
+    // Adding the same address again keeps the choice.
+    let _ = back.add(parse("https://a.example/?token=x")?, "")
+    assert back.servers[0].native
 }
 
 test "ports of one host share their cookies" {

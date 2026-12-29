@@ -336,13 +336,13 @@ final class RowsCodec {
         }
     }
 
-    private static void line(StringBuilder out, String tag, String... fields) {
+    static void line(StringBuilder out, String tag, String... fields) {
         out.append(tag);
         for (String field : fields) out.append('\t').append(clean(field));
         out.append('\n');
     }
 
-    private static Comparator<SessionMerge.Session> recentFirst() {
+    static Comparator<SessionMerge.Session> recentFirst() {
         return new Comparator<SessionMerge.Session>() {
             @Override
             public int compare(SessionMerge.Session a, SessionMerge.Session b) {
@@ -352,7 +352,7 @@ final class RowsCodec {
         };
     }
 
-    private static Comparator<SessionMerge.Session> workspaceOrder() {
+    static Comparator<SessionMerge.Session> workspaceOrder() {
         return new Comparator<SessionMerge.Session>() {
             @Override
             public int compare(SessionMerge.Session a, SessionMerge.Session b) {
@@ -401,7 +401,7 @@ final class RowsCodec {
         return text != null && text.toLowerCase(Locale.ROOT).contains(lowerNeedle);
     }
 
-    private static String flags(SessionMerge.Session session) {
+    static String flags(SessionMerge.Session session) {
         StringBuilder out = new StringBuilder(4);
         if (session.pinned) out.append('p');
         if (session.archived) out.append('a');
@@ -425,13 +425,13 @@ final class RowsCodec {
         return "";
     }
 
-    private static String displayWorkspace(SessionMerge.Workspace workspace) {
+    static String displayWorkspace(SessionMerge.Workspace workspace) {
         if (workspace.title != null && !workspace.title.isEmpty()) return workspace.title;
         if (workspace.path != null && !workspace.path.isEmpty()) return workspace.path;
         return workspace.id;
     }
 
-    private static String clean(String value) {
+    static String clean(String value) {
         if (value == null) return "";
         StringBuilder out = null;
         for (int i = 0; i < value.length(); i++) {

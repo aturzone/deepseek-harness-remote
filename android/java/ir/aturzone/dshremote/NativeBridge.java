@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * The calls that the Blood code makes through app/native/bridge.c. They arrive on BloodView's thread. The
- * numbers are shared with app/host.blood and core/model.blood.
+ * numbers are shared with app/host.blood and core/model.blood. Later numbers are in {@link Contract}.
  */
 final class NativeBridge {
     static final int OPEN = 1;
@@ -60,6 +60,8 @@ final class NativeBridge {
     static void attach(Context context, Host receiver) {
         app = context.getApplicationContext();
         host = receiver;
+        CookieFiles.of(app);
+        Store.get(app).mirrorBook(preferences().getString(KEY_BOOK, ""));
     }
 
     static void detach(Host receiver) {
@@ -72,6 +74,7 @@ final class NativeBridge {
         String second = text(b);
         if (op == SAVE) {
             preferences().edit().putString(KEY_BOOK, first).apply();
+            Store.get(app).mirrorBook(first);
             return;
         }
         MAIN.post(() -> {

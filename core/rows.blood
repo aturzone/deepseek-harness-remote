@@ -1,0 +1,160 @@
+/// The native Home page as Android posts it: rows that are ready to draw. `HomePage.java` writes this
+/// text; nothing in it depends on the kind of server.
+namespace remote
+
+/// What a session row shows. The words of the row carry the same state.
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    Idle
+    /// Waits for an approval or an answer.
+    Input
+    Running
+    Failed
+    /// Finished, or marked as unread, and not seen yet.
+    Unread
+}
+
+pub fn SessionState.from_code(code: str) -> SessionState {
+    match code {
+        "i" => .Input
+        "r" => .Running
+        "f" => .Failed
+        "u" => .Unread
+        _ => .Idle
+    }
+}
+
+@derive(Eq)
+pub struct SessionRow {
+    pub id: str
+    /// Empty for a session outside of every workspace.
+    pub workspace: str = ""
+    pub state: SessionState = .Idle
+    pub pinned: bool = false
+    /// A session without a message.
+    pub blank: bool = false
+    pub time: str = ""
+    pub title: str = ""
+    /// The state in words, and the workspace where the group does not name it.
+    pub subtitle: str = ""
+}
+
+@derive(Eq)
+pub struct WorkspaceRow {
+    pub id: str
+    pub name: str
+    pub count: u64 = 0
+    pub open: bool = true
+}
+
+/// One line of the page.
+@derive(Eq)
+pub enum Row {
+    Group(str)
+    Session(SessionRow)
+    Workspace(WorkspaceRow)
+    /// Sessions of a workspace that the page leaves out.
+    More { workspace: str, count: u64 }
+}
+
+pub struct Page {
+    pub server: u64 = 0
+    /// Time of the last session list from the server; empty when there was none.
+    pub clock: str = ""
+    pub total: u64 = 0
+    pub running: u64 = 0
+    pub unread: u64 = 0
+    pub input: u64 = 0
+    pub rows: Vec<Row> = []
+}
+
+priv const PAGE_VERSION: str = "V1"
+
+priv fn number(parts: [str], at: u64) -> u64 {
+    if at < parts.len() { std.text.parse_u64(parts[at]) ?? 0 } else { 0 }
+}
+
+/// Read a page. A text with another first line gives none; an unknown line is left out.
+pub fn Page.parse(text: str) -> Option<Page> {
+    let lines = std.text.split(text, "\n")
+    let head = std.text.split(lines[0], "\t")
+    if head.len() < 10 || head[0] != PAGE_VERSION { return .None }
+    let server = std.text.parse_u64(head[1]) ?? 0
+    if server == 0 { return .None }
+    let page = Page {
+        server
+        clock: head[4].clone()
+        total: number(head, 5)
+        running: number(head, 7)
+        unread: number(head, 8)
+        input: number(head, 9)
+    }
+    for i in 1..lines.len() {
+        let f = std.text.split(lines[i], "\t")
+        match f[0] {
+            "G" => { if f.len() > 1 { page.rows.push(.Group(f[1].clone())) } }
+            "S" => {
+                if f.len() < 8 || f[1] == "" { continue }
+                page.rows.push(.Session(SessionRow {
+                    id: f[1].clone(), workspace: f[2].clone(), state: SessionState.from_code(f[3])
+                    pinned: std.text.contains(f[4], "p"), blank: std.text.contains(f[4], "b")
+                    time: f[5].clone(), title: f[6].clone(), subtitle: f[7].clone()
+                }))
+            }
+            "W" => {
+                if f.len() < 5 || f[1] == "" { continue }
+                page.rows.push(.Workspace(WorkspaceRow { id: f[1].clone(), name: f[2].clone(), count: number(f, 3), open: f[4] != "0" }))
+            }
+            "M" => {
+                if f.len() < 3 || number(f, 2) == 0 { continue }
+                page.rows.push(.More { workspace: f[1].clone(), count: number(f, 2) })
+            }
+            _ => ()
+        }
+    }
+    .Some(page)
+}
+
+/// Whether the server has ever answered with a session list on this phone.
+pub fn Page.listed(p: Page) -> bool { p.clock != "" }
+
+pub fn Page.session(p: Page, id: str) -> Option<SessionRow> {
+    for r in p.rows { if r is .Session(s) && s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn Page.workspaces(p: Page) -> Vec<WorkspaceRow> {
+    let out: Vec<WorkspaceRow> = []
+    for r in p.rows { if r is .Workspace(w) { out.push(w.clone()) } }
+    out
+}
+
+pub fn Page.workspace_name(p: Page, id: str) -> str {
+    for r in p.rows { if r is .Workspace(w) && w.id == id { return w.name.clone() } }
+    ""
+}
+
+test "a page keeps its groups, sessions and workspaces in order" {
+    let text = "V1\t3\t7\tlive\t14:32\t8\t0\t1\t2\t1\nG\tNeeds you\nS\ts1\tw1\ti\t-\tnow\tFix the build\tNeeds approval · Harness\nW\tw1\tHarness\t7\t1\nS\ts2\tw1\t-\tpb\t2 h\tNew session\t\nM\tw1\t4\nW\tw2\tخانه\t0\t0\nX\tfrom a later version\n"
+    let page = Page.parse(text) ?? Page {}
+    assert page.server == 3 && page.clock == "14:32" && page.listed()
+    assert page.total == 8 && page.running == 1 && page.unread == 2 && page.input == 1
+    assert page.rows.len() == 6
+    assert page.rows[0] == Row.Group("Needs you")
+    let .Some(first) = page.session("s1") else { return }
+    assert first.state == .Input && first.title == "Fix the build" && first.subtitle == "Needs approval · Harness"
+    let .Some(second) = page.session("s2") else { return }
+    assert second.pinned && second.blank && second.state == .Idle && second.time == "2 h"
+    assert page.rows[4] == Row.More { workspace: "w1", count: 4 }
+    assert page.workspaces().len() == 2 && page.workspace_name("w2") == "خانه" && page.workspace_name("w9") == ""
+    assert page.session("s9") is .None
+}
+
+test "a damaged page is refused and a damaged line is left out" {
+    assert Page.parse("") is .None
+    assert Page.parse("3\nerror") is .None
+    assert Page.parse("V2\t3\t7\tlive\t14:32\t8\t0\t1\t2\t1\n") is .None
+    assert Page.parse("V1\t0\t0\t\t\t0\t0\t0\t0\t0\n") is .None
+    let page = Page.parse("V1\t4\t0\t\t\t0\t0\t0\t0\t0\nS\ts1\tw1\nW\tw1\nM\tw1\tx\nG\n") ?? Page {}
+    assert page.rows.is_empty() && !page.listed()
+}
