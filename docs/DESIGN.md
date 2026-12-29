@@ -52,6 +52,10 @@ Color is reserved for state, never decoration. The white primary button is the s
 - A remote access gateway in front of a DSH server may still show its own username/password page first. The app restyles that gateway form (white button, neutral fields/focus, DSH typography) in WebView without changing its fields, actions or credentials; after it, DSH's own native sign-in page appears. The gateway remains in place because removing it requires a production edge change; DSH native pairing itself is unchanged.
 - QR login links from DSH Settings → Remote connection are used once and only the clean base URL is stored.
 
+## Native dock panels
+
+The root view is `ShellDock` (page layer, scrim, one opaque BloodView). When a page is in front the BloodView is parked by translation and never hidden, so its surface survives page switches. The left panel draws the Servers page in the trailing panel column; the right panel draws Quick actions in the leading column. Edge drags of 20 dp open them, a 20 dp scrim drag/tap or Back closes them, and a 300 ms spring (ω=28) settles motion. Panels use `DRAWER` (#1B1B1C), DSH tokens only, server tiles, 48 dp controls and the same focus/accessibility labels as the rest of the app.
+
 ## Loading, white screen and slow connections
 
 - **No blank WebView.** A WebView reports its first commit while the document is still an empty HTML shell. The app now keeps the native dark Blood connecting screen until the page has real content (text or a control), checked in the page; only then is the WebView presented and the Blood surface hidden. A finished but genuinely empty page is shown after a short grace period.

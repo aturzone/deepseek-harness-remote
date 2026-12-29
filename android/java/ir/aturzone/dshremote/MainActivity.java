@@ -31,6 +31,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
 
     private BloodView blood;
     private WebLayer layer;
+    private ShellDock dock;
     private WebPages pages;
     private FilePicker filePicker;
     private MicrophoneGate microphone;
@@ -41,21 +42,30 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         drawBehindBars(this);
         NativeBridge.attach(this, this);
 
-        FrameLayout root = new FrameLayout(this);
+        ShellDock.Mode mode = ShellDock.Mode.parse(Settings.get(this).overlayMode().value);
+        dock = new ShellDock(this, mode, new ShellDock.Listener() {
+            @Override
+            public void onPrepare(ShellDock.Dock to, int seq) {
+                post(Contract.ON_DOCK, to.prepareText(seq));
+            }
+
+            @Override
+            public void onSettled(ShellDock.Dock at) {
+                post(Contract.ON_DOCK, at.settledText());
+            }
+        });
         layer = new WebLayer(this);
-        blood = new BloodView(this, BloodView.Blending.SRGB);
+        blood = new BloodView(this, BloodView.Blending.SRGB, ShellDock.surfaceMode(mode));
         // A fixed id lets Android hand the saved Blood state to the recreated view.
         blood.setId(R.id.blood);
         blood.setDarkStatusBarIcons(false);
-        int match = ViewGroup.LayoutParams.MATCH_PARENT;
-        // The pages come first and the BloodView second, always. See onFrontChanged().
-        root.addView(layer, new FrameLayout.LayoutParams(match, match));
-        root.addView(blood, new FrameLayout.LayoutParams(match, match));
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
+        // The dock owns the layer order: pages, scrim, then the one BloodView.
+        dock.attach(layer, blood);
+        layer.setOnApplyWindowInsetsListener((view, insets) -> {
             padForBars(layer, insets);
             return insets;
         });
-        setContentView(root);
+        setContentView(dock);
 
         filePicker = new FilePicker(this);
         microphone = new MicrophoneGate(this);
@@ -123,7 +133,9 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
         boolean released = event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled();
-        if (layer.isFront()) {
+        if (dock != null && dock.isPanel()) {
+            if (released) dock.onBack();
+        } else if (layer.isFront()) {
             if (released) pages.back();
         } else if (!blood.dispatchKeyEvent(event) && released) {
             // Finishing would end the pages that are kept open.
@@ -186,6 +198,20 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             case NativeBridge.BROWSER:
                 ExternalLinks.openBrowser(this, Uri.parse(a));
                 break;
+            case Contract.OP_DOCK: {
+                ShellDock.Dock to = ShellDock.Dock.parse(a);
+                if (to != null && dock != null) dock.set(to, true);
+                break;
+            }
+            case Contract.OP_DOCK_READY:
+                if (dock != null) dock.ready((int) id);
+                break;
+            case Contract.OP_COPY: {
+                ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                if (clipboard != null) clipboard.setPrimaryClip(ClipData.newPlainText("DSH server", a));
+                android.widget.Toast.makeText(this, "Address copied", android.widget.Toast.LENGTH_SHORT).show();
+                break;
+            }
             default:
                 throw new IllegalArgumentException("Unknown request " + op);
         }
@@ -218,11 +244,15 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
 
     @Override
     public void onFrontChanged(boolean web) {
-        // BloodView draws through a SurfaceView, which shows through a hole in the window. Android works
-        // that hole out in a layout pass, so only the visibility of the BloodView decides whether a page is
-        // seen: GONE removes the hole at once. The order of the two children never changes; a page layer
-        // moved after the BloodView would cover it for good.
-        blood.setVisibility(web ? View.GONE : View.VISIBLE);
+        // The Blood surface is docked by translation; it is never hidden, so pages stay visible beside
+        // panels and the one surface survives every Home <-> page transition.
+        if (dock != null) {
+            if (web) {
+                if (dock.dock() == ShellDock.Dock.FULL) dock.set(ShellDock.Dock.PARKED, false);
+            } else {
+                dock.set(ShellDock.Dock.FULL, true);
+            }
+        }
         blood.setImportantForAccessibility(web
                 ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         if (web) return;

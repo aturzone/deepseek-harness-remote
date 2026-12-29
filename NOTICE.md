@@ -1,12 +1,5 @@
 # Third-party notices
 
-DSH Remote contains the following works. The full license texts are in `licenses/` in the repository and in `assets/licenses/` inside the APK.
+DSH Remote is licensed under the GNU General Public License v3.0 or later (see LICENSE).
 
-| Work | Copyright | License | Used for |
-| --- | --- | --- | --- |
-| [Blood](https://blood-lang.org) 0.0.25 | see `licenses/Blood.txt` | MIT, with parts under other licenses listed in `licenses/Blood-third-party.md` | The user interface library in `vendor/blood/`, and the Android host files in `app/android/`, `app/mac/` and `app/ui_*.h`. Copied without changes; `vendor/blood/UPSTREAM-COMMIT` names the source commit. |
-| [ZXing core](https://github.com/zxing/zxing) 3.5.3 | ZXing authors | Apache License 2.0 | Reading QR codes and bar codes (`vendor/zxing-core-3.5.3.jar`). |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | Copyright (c) 2026 DeepSeek | MIT | The whale mark, the dotted whale and the interface icons in `assets/`. |
-| Unicode character data | Copyright © 1991-2026 Unicode, Inc. | Unicode License V3 | Host names, through the Blood standard library. |
-
-The DeepSeek name and the whale mark belong to DeepSeek. The license of the artwork does not grant trademark rights.
+The repository contains source from tinyasr (https://github.com/dkaraush/tinyasr, commit 39021c5372df3d311c9968583c60331e03ab097b) under GPL-3.0-or-later, its quantized speech models (downloaded on demand, GPL-3.0-or-later), Silero VAD (MIT), and test clips referenced in scripts/test-voice-host.sh (LibriSpeech CC BY 4.0; hezarai/common-voice-13-fa). See licenses/tinyasr.txt, licenses/Silero-VAD.txt and licenses/GPL-3.0.txt. The 0.0.3 APK does not link the TinyASR native library yet; it is packaged in a later release.
