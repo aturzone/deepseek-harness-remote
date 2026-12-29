@@ -9,7 +9,7 @@ final class StoreSchema {
     private StoreSchema() {}
 
     static final String DATABASE_NAME = "dsh.db";
-    static final int VERSION = 1;
+    static final int VERSION = 2;
 
     static final String PRAGMA_WAL = "PRAGMA journal_mode=WAL";
     static final String PRAGMA_FOREIGN_KEYS = "PRAGMA foreign_keys=ON";
@@ -20,7 +20,10 @@ final class StoreSchema {
             + " last_ok_at INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',"
             + " dsh_version TEXT NOT NULL DEFAULT '', search_mode INTEGER NOT NULL DEFAULT -1,"
             + " boot_rev TEXT NOT NULL DEFAULT '', boot_bytes INTEGER NOT NULL DEFAULT 0,"
-            + " last_session_id TEXT, last_workspace_id TEXT, last_opened_at INTEGER NOT NULL DEFAULT 0)";
+            + " last_session_id TEXT, last_workspace_id TEXT, last_opened_at INTEGER NOT NULL DEFAULT 0,"
+            + " harness TEXT NOT NULL DEFAULT 'dsh', adapter_id TEXT NOT NULL DEFAULT '',"
+            + " capabilities TEXT NOT NULL DEFAULT '', secure_base TEXT NOT NULL DEFAULT '',"
+            + " open_mode TEXT NOT NULL DEFAULT 'auto')";
 
     static final String CREATE_WORKSPACES = "CREATE TABLE workspaces("
             + "server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,"
@@ -89,5 +92,15 @@ final class StoreSchema {
 
     static List<String> createStatements() {
         return Arrays.asList(CREATE_STATEMENTS);
+    }
+
+    /** Safe v1 -> v2 migration; adds the harness-hub columns without touching existing rows. */
+    static List<String> migrate1To2() {
+        return Collections.unmodifiableList(Arrays.asList(
+                "ALTER TABLE servers ADD COLUMN harness TEXT NOT NULL DEFAULT 'dsh'",
+                "ALTER TABLE servers ADD COLUMN adapter_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE servers ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE servers ADD COLUMN secure_base TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE servers ADD COLUMN open_mode TEXT NOT NULL DEFAULT 'auto'"));
     }
 }

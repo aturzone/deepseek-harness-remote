@@ -145,6 +145,11 @@ final class DshHttp {
                 body.toString().getBytes(StandardCharsets.UTF_8), true);
     }
 
+    /** POST a plain-text body without following redirects; used by DSH QR login redemption. */
+    Response postText(String url, String text) throws DshException {
+        return request("POST", url, "text/plain", (text == null ? "" : text).getBytes(StandardCharsets.UTF_8), false);
+    }
+
     Response postJson(String path, String json) throws DshException {
         return request("POST", resolve(path).toString(), "application/json",
                 json.getBytes(StandardCharsets.UTF_8), false);
@@ -309,6 +314,21 @@ final class DshHttp {
     void clearCookies() { cookies.clear(); }
     String cookieHeader() { return cookies.header(); }
 
+    /** Import a browser Cookie header ("a=b; c=d") into the native jar; values are re-persisted. */
+    void importCookieHeader(String header) {
+        if (header == null || header.isEmpty()) return;
+        for (String part : header.split(";")) {
+            String item = part.trim();
+            int eq = item.indexOf('=');
+            if (eq <= 0 || eq == item.length() - 1) continue;
+            String name = item.substring(0, eq).trim();
+            String value = item.substring(eq + 1).trim();
+            if (name.isEmpty() || value.isEmpty()) continue;
+            if (name.indexOf(' ') >= 0 || name.indexOf('\t') >= 0 || name.indexOf('\r') >= 0 || name.indexOf('\n') >= 0) continue;
+            cookies.put(name, value);
+        }
+    }
+
     /** Minimal single-origin cookie jar, persisted as name=value lines with owner-only permissions. */
     static final class CookieJar {
         private final File file;
@@ -361,6 +381,12 @@ final class DshHttp {
                 out.append(e.getKey()).append('=').append(e.getValue());
             }
             return out.toString();
+        }
+
+        synchronized void put(String name, String value) {
+            if (name == null || name.isEmpty() || value == null) return;
+            values.put(name, value);
+            save();
         }
 
         synchronized void clear() {

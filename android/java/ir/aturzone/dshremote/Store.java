@@ -256,6 +256,17 @@ final class Store {
 
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            if (oldVersion == 1 && newVersion >= 2) {
+                db.beginTransaction();
+                try {
+                    for (String statement : StoreSchema.migrate1To2()) db.execSQL(statement);
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                if (newVersion > 2) throw new SQLiteException("unsupported store schema version");
+                return;
+            }
             throw new SQLiteException("unsupported store schema version");
         }
     }

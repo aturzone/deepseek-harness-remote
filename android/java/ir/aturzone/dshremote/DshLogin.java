@@ -54,8 +54,22 @@ final class DshLogin {
     /** Load the entry address (or scanned login link) and decide which step is needed. */
     Result begin(String url) throws DshHttp.DshException {
         pendingEntry = url;
-        DshHttp.Response response = http.open(url);
-        return analyze(response, url);
+        String entry = url;
+        int hash = url.indexOf('#');
+        if (url.contains("login=qr") && hash > 0 && hash < url.length() - 1) {
+            String token = url.substring(hash + 1);
+            String endpoint = url.substring(0, hash);
+            DshHttp.Response redeemed = http.postText(endpoint, token);
+            if (redeemed.status == 410) return new Result(State.DSH_LOGIN, null, "login link expired or used", url);
+            if (redeemed.status < 200 || redeemed.status >= 300) {
+                return new Result(State.ERROR, null, "login link refused", url);
+            }
+            entry = endpoint;
+        } else if (hash > 0) {
+            entry = url.substring(0, hash);
+        }
+        DshHttp.Response response = http.open(entry);
+        return analyze(response, entry);
     }
 
     /** Submit the gateway sign-in form; after success reopen the pending link if there was one. */
@@ -93,6 +107,11 @@ final class DshLogin {
             return new Result(State.ERROR, null, "http " + response.status, response.url);
         }
         if (looksBooted(html)) return new Result(State.READY, null, "", response.url);
+        if (lower.contains("id=\"token-form\"") || lower.contains("id='token-form'") || lower.contains("id=token-form")
+                || lower.contains("<dsh-device-pairing")) {
+            // DSH's own login page has a token/pairing form, not the gateway password form.
+            return new Result(State.DSH_LOGIN, null, "", response.url);
+        }
         Form form = parseForm(html, response.url);
         if (form != null && form.passField != null) {
             gatewayForm = form;
