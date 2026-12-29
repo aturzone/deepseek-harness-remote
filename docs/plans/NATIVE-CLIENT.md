@@ -37,3 +37,86 @@ WebView adds load time (DSH 4.32 MB gzip boot), WebView DOM/render lag in drawer
 - Keep Blood for every native pixel; Java only transport/persistence/platform (WebSocket/audio/widgets).
 - Security: server-origin checks, no secrets in logs/widgets, TLS fatal errors, untrusted page-free API input validation.
 - Tests: pure protocol/JSON/merge/login parsing on host JVM; end-to-end against a local fake DSH HTTP+WS server; real DSH device test via Agent Phone; regression for 0.0.3 native panels, QR scan, voice, widgets.
+
+## OpenBot and OpenCode remote UI/UX review — plan update (2026-12-29)
+
+Legend: **[V]** read in source or official page, **[I]** inferred, **[U]** not verified. No app was run; store pages returned no readable content, so screenshots and ratings are **[U]**.
+
+### 1. Findings
+
+**OpenBot.** The name is ambiguous. The closest match is `openbot-hub/openbot` (commit `78ec5b91`, v0.96.9): a local-first desktop workspace for Codex, Claude Code, Gemini, Grok and others, with a mobile app (`run.openbot.mobile`). `CopilotKit/OpenBot` is a different product and was not reviewed.
+
+- **Type [V]:** Expo/React Native with native navigation, not a WebView. Providers run on the host; the phone speaks one Team API over WebRTC (`rpc`, `events`, `files` channels) with an end-to-end encrypted WebSocket relay as fallback.
+- **License [V]:** PolyForm Noncommercial 1.0.0. Take ideas only; copy no code, assets or strings.
+- **Start and offline [V]:** encrypted per-server cache, small index read first, chat pages second. The list shows at once and the first reconnect stays quiet for 5 s. Then one status line shows the retry countdown, "Saved copy" and "Try now"; the list stays.
+- **Outbox [V]:** the composer works offline. Messages persist, send in order, and carry a client ID against duplicates. "Not sent" and "Not confirmed" are separate states.
+- **Lists [V]:** needs the user → working → new replies → failed → waiting. Order is held while the screen is open, so a row cannot move under the finger.
+- **Chat [V]:** inline approval cards (allow, deny, allow for this request), inline question forms, grouped activity rows, queue, context usage. Word reveal stops above 2,000 characters.
+- **Motion [V]:** one drawer progress value follows the finger and settles on a critically damped spring without bounce; only transform and opacity animate. State sheets: 120 ms in, 80 ms out. Search: 220 ms in, 160 ms out. Reduced motion is honored.
+- **Platform [V]:** widgets, quick actions, share target, app lock, WorkManager refresh, dictation, voice calls, Android assistant panel.
+
+**OpenCode.** Details are in `docs/research/01-opencode-deep.md`; this review adds:
+
+- **An official mobile app exists [V]** (`opencode.ai/mobile`; App Store, Google Play `ai.opencode.mobilecode`). This replaces the [U] entry in research 01 §1.10. It controls sessions on the computer and is voice-first: call a session and hear the answer.
+- **Implementation [U]:** native or web rendering, widgets, tablet layout and motion values.
+- **Still relevant [V]:** multi-address QR, named failure classes, in-place sign-in repair, one search across servers, skeleton from the saved layout, state re-read after a stream gap.
+
+**Conclusion.** Both products keep execution on the host and treat the phone as a fast, cached control surface. Our openings are widgets fed from real state, one hub without a vendor account, and approvals as the primary phone task.
+
+### 2. Plan changes
+
+| Phase | Change | Priority |
+| --- | --- | --- |
+| N1 | **Keep** Java transport, gateway form, token link, native lists | P0 |
+| N1 | **Add** failure classes, each with one message and one action; repair an expired sign-in without deleting the server | P0 |
+| N1 | **Add** cache-first start: server, workspace and session index first, transcripts later; quiet reconnect for 5 s | P0 |
+| N1 | **Move from N3** the `harness`, `adapterId` and `capabilities` columns and the `HarnessAdapter` interface, with DSH as the only implementation; this avoids a later Store migration | P0 |
+| N1 | **Add** Keystore-encrypted cookie jar and `dshremote://open?server=&session=` routing | P1 |
+| N1 | **Change** the hidden WebView auth bridge to a visible sign-in page, used only when the gateway form is not recognized | P1 |
+| N2a | **Split** N2. First: transcript, streaming, prompt, stop, new session, drafts, unread | P0 |
+| N2b | **Then:** approvals and questions, queue/steer, model picker, search, rename | P0 for approvals, P1 for the rest |
+| N2b | **Add** persistent outbox. First verify that DSH deduplicates `session/prompt` by `requestId`; until then never resend automatically after an unknown outcome | P1 |
+| N3 | **Keep** widgets, TinyASR dictation, OpenCode adapter | P1 |
+| N3 | **Change** the hub: direct adapters only for harnesses with a network API (DSH, OpenCode). Reach Claude Code, Codex, Gemini and others through one host-side gateway (ACP first, PTY last), not one phone adapter each | P1 |
+| N3 | **Add** notifications while connected and WorkManager refresh (moved from N4) | P1 |
+| N3 | **Drop** the durable WebView asset cache; native screens remove its purpose | – |
+| N4 | **Add** app lock, share target, app shortcuts, wide-window two-pane layout, reduced motion and TalkBack passes | P2 |
+| N4 | **Decide** background push, which needs a host-side relay, and spoken replies. Voice calls stay out of scope | P2 |
+
+Exit checks: N1 shows cached Home with networking off. N2a survives a socket drop mid-stream without lost or repeated text. N2b answers an approval natively and DSH Web shows it resolved. N3 runs the same screens on two harnesses with no harness checks in Blood code.
+
+### 3. Native UX flow
+
+**Connect.** First run offers **Scan QR code**, **Paste link** and **Enter address**. Probe, then show only the step needed: gateway sign-in, token redemption, or "Waiting for approval" with cancel. DSH QR tickets are single-use and last about 2 minutes by default, so redeem immediately and never retry a used one. Success opens Home directly.
+
+**Home.** Top: server name with harness mark and one status line. Body: **Needs you**, **Running**, **Pinned**, then workspaces with recent sessions. Bottom, in thumb reach: search and **New session**. Hold row order while the screen is visible; re-sort on return. Cold start without cache uses a skeleton of this layout; "No sessions yet" appears only after a successful load.
+
+**Session.** Open from cache at the last read position, then merge the live snapshot. Consecutive tool calls fold into one activity row; errors and pending requests never fold. Follow the stream only when already at the bottom, otherwise show **Jump to latest**. Composer: multiline field, attach and microphone slots, model chip, and one primary button that changes between Send, Queue and Stop. Drafts are saved per session. **Open Web view** stays in the overflow menu until parity.
+
+**Approvals.** `session/state` drives badges passively; open `$events` only for a visible session that can answer. The card names the tool, exact command or path, working directory and server. **Allow** and **Deny** are separate, equal-size buttons; never swipe to approve. Broader scopes appear only when DSH offers them. If the text is truncated, require the full view before Allow. Disable the card while sending, offline, or once answered elsewhere. Notifications open the card; they do not approve.
+
+**Switching.** The left drawer lists servers with harness mark, status and attention count. Each server restores its own last session, scroll and draft. `capabilities` hides unsupported features; an unavailable server stays listed with its cause and **Try now**. Cross-server search reads the Store and labels results by server.
+
+**Motion and interaction.** Starting values, to be tuned on device:
+
+- Drawer and back gesture follow the finger, reversible at any point, no bounce.
+- Screen change 220 ms in, 160 ms out; sheets 120 ms in, 80 ms out; offline dimming 280 ms.
+- Animate transform and opacity only; no blur over moving content.
+- Batch streamed text per frame; stop loops off-screen and in battery saver.
+- Haptics for send, approval result and failure only.
+- Dark monochrome from `core/tokens.blood`, no blue. State uses shape, weight and a label, never color alone.
+
+**Top 8 ideas to adopt**
+
+1. Cache-first Home with a quiet reconnect.
+2. **Needs you** first, shared by Home, drawer, widgets and notifications.
+3. Row order held while visible.
+4. Inline approvals with exact command and server.
+5. Outbox with distinct "Not sent" and "Not confirmed".
+6. Failure classes with in-place repair.
+7. Capability-driven screens plus one host gateway for non-network harnesses.
+8. Finger-driven, interruptible motion with short exits.
+
+**Do not copy:** OpenBot code or assets, mascots, backdrops, colored accents, glass effects, vendor accounts, WebRTC/TURN infrastructure or its large settings tree; OpenCode's WASM shell, `localStorage` tokens or voice-first home.
+
+**Sources:** [OpenBot](https://github.com/openbot-hub/openbot) (`apps/mobile/DESIGN.md`, `apps/mobile/README.md`, `remote/README.md`), [OpenCode Mobile](https://opencode.ai/mobile), research 01.
