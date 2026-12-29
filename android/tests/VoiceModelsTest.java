@@ -18,6 +18,7 @@ final class VoiceModelsTest {
         hashingAndGzip();
         filesAndInstall();
         states();
+        importing();
         resume();
         misc();
         System.out.println(checks + " checks passed");
@@ -86,7 +87,7 @@ final class VoiceModelsTest {
         String[] vadSources = VoiceModels.VAD.sources();
         yes(vadSources[0].endsWith("/silero_vad.onnx.gz"));
         yes(vadSources[1].endsWith("/silero_vad.onnx.gz"));
-        yes(VoiceModels.isAllowedUrl("http://h.example/model.gz"));
+        no(VoiceModels.isAllowedUrl("http://h.example/model.gz"));
         yes(VoiceModels.isAllowedUrl("https://h.example:8443/model.gz"));
         no(VoiceModels.isAllowedUrl("file:///sdcard/model.gz"));
         no(VoiceModels.isAllowedUrl("ftp://h.example/model.gz"));
@@ -209,6 +210,57 @@ final class VoiceModelsTest {
         }
     }
 
+    private static void importing() throws IOException {
+        File dir = tempDir();
+        File temp = VoiceModels.partFile(dir, "import");
+        try {
+            byte[] other = new byte[100_000];
+            // Any file that is not one of the pinned ones is refused and leaves nothing.
+            for (byte[] file : new byte[][] {other, gzip(other), new byte[0], {0x1f}}) {
+                VoiceModels.Result result =
+                        VoiceModels.importFrom(dir, VoiceModels.Pack.FA, new java.io.ByteArrayInputStream(file));
+                no(result.ok);
+                equal(VoiceModels.Error.HASH_MISMATCH, result.error);
+                equal(VoiceModels.Pack.FA, result.pack);
+                no(temp.exists());
+            }
+            // A damaged archive and a file that ends early because it was cancelled or its card was removed.
+            byte[] cut = java.util.Arrays.copyOf(gzip(other), 40);
+            equal(VoiceModels.Error.IO,
+                    VoiceModels.importFrom(dir, null, new java.io.ByteArrayInputStream(cut)).error);
+            equal(VoiceModels.Error.IO, VoiceModels.importFrom(dir, null, new java.io.InputStream() {
+                @Override
+                public int read() throws IOException {
+                    throw new IOException("gone");
+                }
+            }).error);
+            // A file that never ends stops at the size limit.
+            equal(VoiceModels.Error.HASH_MISMATCH, VoiceModels.importFrom(dir, null, new java.io.InputStream() {
+                @Override
+                public int read() {
+                    return 1;
+                }
+
+                @Override
+                public int read(byte[] buffer, int offset, int length) {
+                    return length;
+                }
+            }).error);
+            no(temp.exists());
+            equal(0, dir.list().length);
+        } finally {
+            removeTree(dir);
+        }
+    }
+
+    private static byte[] gzip(byte[] plain) throws IOException {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream packed = new java.util.zip.GZIPOutputStream(out)) {
+            packed.write(plain);
+        }
+        return out.toByteArray();
+    }
+
     private static void resume() {
         equal(100L, VoiceModels.parseContentRangeStart("bytes 100-199/1000"));
         equal(0L, VoiceModels.parseContentRangeStart("BYTES 0-9/10"));
@@ -243,6 +295,28 @@ final class VoiceModelsTest {
         equal("onnx", VoiceModels.extensionHint("silero_vad.onnx"));
         equal("", VoiceModels.extensionHint("readme.txt"));
         equal("", VoiceModels.extensionHint(null));
+
+        // A pack and the speech detector download as one: 100 and 300 bytes here.
+        long[] seen = new long[2];
+        VoiceModels.Progress whole = (id, done, total) -> {
+            seen[0] = done;
+            seen[1] = total;
+        };
+        VoiceModels.Progress first = VoiceModels.partOf(whole, 0L, 100L, 400L);
+        VoiceModels.Progress second = VoiceModels.partOf(whole, 100L, 300L, 400L);
+        first.onProgress("vad", 50L, 100L);
+        equal(50L, seen[0]);
+        equal(400L, seen[1]);
+        first.onProgress("vad", 130L, 100L);
+        equal(100L, seen[0]);
+        // Unpacking reports other sizes.
+        second.onProgress("fa", 600L, 1_200L);
+        equal(250L, seen[0]);
+        second.onProgress("fa", 5L, 0L);
+        equal(100L, seen[0]);
+        second.onProgress("fa", 1_200L, 1_200L);
+        equal(400L, seen[0]);
+        equal(null, VoiceModels.partOf(null, 0L, 1L, 1L));
     }
 
     private static File tempDir() {

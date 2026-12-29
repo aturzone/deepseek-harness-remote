@@ -24,6 +24,10 @@ package ir.aturzone.dshremote;
  * {@code r} for the text of an earlier start and {@code e} for a message to edit.
  * {@link #ON_LINK} is {@code action\nserver\nsession\nworkspace} of a home-screen widget, checked by {@link Links}; server is
  * 0 for the current one and an id is empty when the link has none. Failures are {@link HarnessFailure} numbers.
+ *
+ * <p>Voice typing belongs to the app and has id 0. {@link #OP_VOICE} has a = a command of {@link VoiceController}.
+ * {@link #ON_VOICE} is a {@link VoiceEvents.State} line, {@link #ON_VOICE_LEVEL} has one byte for each level, oldest first, and
+ * {@link #ON_VOICE_TEXT} is {@link VoiceEvents#formatText}.
  */
 final class Contract {
     private Contract() {}

@@ -118,8 +118,13 @@ final class MicrophoneGate {
         List<Waiter> requests = queue.close();
         if (requests.isEmpty()) return;
         boolean allowed = allowed();
-        for (Waiter request : requests) request.answer(allowed);
-        if (!allowed) Toast.makeText(activity, R.string.microphone_denied, Toast.LENGTH_LONG).show();
+        boolean page = false;
+        for (Waiter request : requests) {
+            page |= request.isPage();
+            request.answer(allowed);
+        }
+        // Voice typing says it on its own screen.
+        if (!allowed && page) Toast.makeText(activity, R.string.microphone_denied, Toast.LENGTH_LONG).show();
     }
 
     /** Deny the waiting page requests because their page is closing. An open prompt and native waiter stay. */

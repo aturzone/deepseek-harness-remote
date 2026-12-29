@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-/** Answers page file inputs with the system document picker, which needs no storage permission. */
+/** Answers page file inputs and model imports with the system document picker, which needs no storage permission. */
 final class FilePicker {
     static final int REQUEST_CODE = 101;
 
@@ -37,6 +37,17 @@ final class FilePicker {
         String[] types = mimeTypes(params.getAcceptTypes());
         intent.setType(types.length == 1 ? types[0] : "*/*");
         if (types.length > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, types);
+        launch(intent);
+    }
+
+    /** Asks for one file of any type for the app itself. The answer is null when nothing was chosen. */
+    void openOne(ValueCallback<Uri[]> callback) {
+        cancel();
+        pending = callback;
+        launch(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"));
+    }
+
+    private void launch(Intent intent) {
         if (start(intent)) return;
         // Some devices ship without the document picker but still have a gallery or file manager.
         if (start(intent.setAction(Intent.ACTION_GET_CONTENT))) return;

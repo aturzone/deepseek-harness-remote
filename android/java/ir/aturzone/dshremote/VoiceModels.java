@@ -8,8 +8,10 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
@@ -31,7 +33,7 @@ import java.util.zip.GZIPInputStream;
  * Two on-demand TinyASR model packs and the shared Silero VAD model.
  *
  * <p>Files live under {@code noBackupFilesDir/tinyasr}. Downloads use {@code HttpURLConnection}
- * (HTTP or HTTPS only) with Range resume into a {@code .part} file, then unpack the gzip stream
+ * (HTTPS only, also after a redirect) with Range resume into a {@code .part} file, then unpack the gzip stream
  * while hashing to a temporary file and atomically rename it after the pinned unpacked SHA-256 and
  * byte length match. Imports through {@link android.content.ContentResolver} accept either
  * {@code .tzf} or {@code .tzf.gz} (and {@code silero_vad.onnx} or its {@code .gz}) and verify the
@@ -52,6 +54,8 @@ final class VoiceModels implements AutoCloseable {
     static final long VAD_UNPACKED_BYTES = 2_204_103L;
     static final long VAD_DOWNLOAD_BYTES = 1_936_861L;
     static final long REQUIRED_FREE_BYTES = 80L * 1024 * 1024;
+    /** Room for the unpacked copy of an imported file. */
+    static final long IMPORT_FREE_BYTES = 48L * 1024 * 1024;
     static final long MAX_UNPACKED_BYTES = 64L * 1024 * 1024;
     static final int MAX_REDIRECTS = 5;
     private static final int BUFFER_BYTES = 64 * 1024;
@@ -297,13 +301,16 @@ final class VoiceModels implements AutoCloseable {
         return out;
     }
 
-    /** Delete a pack's model file and its partial downloads. */
+    /** Delete a pack's model file and its partial downloads, and with the last pack also the VAD model. */
     boolean delete(Pack pack) {
         if (pack == null) return false;
         Artifact artifact = pack.artifact();
         boolean removed = deleteIfExists(new File(dir, artifact.targetFile));
         removed |= deleteIfExists(partFile(dir, artifact.targetFile));
         removed |= deleteIfExists(compressedPartFile(dir, artifact));
+        boolean last = true;
+        for (Pack other : Pack.values()) last &= VoiceEvents.PACK_ABSENT.equals(packState(other));
+        if (last) deleteVad();
         return removed || !modelFile(pack).exists();
     }
 
@@ -339,15 +346,17 @@ final class VoiceModels implements AutoCloseable {
             if (completion != null) completion.onComplete(Result.failed(null, Error.INVALID_PACK));
             return;
         }
+        cancelled = false;
         submit(completion, () -> downloadSync(pack, progress));
     }
 
     /** Import a chosen {@code .tzf}, {@code .tzf.gz}, {@code .onnx} or {@code .onnx.gz} file. */
     void importAsync(Pack expected, Uri uri, Progress progress, Completion completion) {
+        cancelled = false;
         submit(completion, () -> importSync(expected, uri, progress));
     }
 
-    /** Cancel the active download or import; the partial download file stays for Range resume. */
+    /** Cancel the active or waiting download or import; the partial download file stays for Range resume. */
     void cancel() {
         cancelled = true;
         HttpURLConnection connection = activeConnection;
@@ -382,7 +391,6 @@ final class VoiceModels implements AutoCloseable {
 
     private Result downloadSync(Pack pack, Progress progress) {
         if (!hasConsent()) return Result.failed(pack, Error.CONSENT_REQUIRED);
-        cancelled = false;
         if (!ensureDir()) return Result.failed(pack, Error.IO);
         Artifact packArtifact = pack.artifact();
         boolean modelValid = verifyFile(new File(dir, packArtifact.targetFile), packArtifact.unpackedBytes,
@@ -393,14 +401,17 @@ final class VoiceModels implements AutoCloseable {
             return Result.ok(pack, pack.id, true, true);
         }
         if (!hasFreeSpace(dir, REQUIRED_FREE_BYTES)) return Result.failed(pack, Error.SPACE);
+        long vadBytes = vadValid ? 0L : VAD.downloadBytes;
+        long all = vadBytes + (modelValid ? 0L : packArtifact.downloadBytes);
         if (!vadValid) {
             if (vadFile().exists()) deleteIfExists(vadFile());
-            Error vadError = ensureArtifact(VAD, progress);
+            Error vadError = ensureArtifact(VAD, partOf(progress, 0L, VAD.downloadBytes, all));
             if (vadError != Error.NONE) return Result.failed(pack, vadError);
         }
         if (!modelValid) {
             if (new File(dir, packArtifact.targetFile).exists()) deleteIfExists(new File(dir, packArtifact.targetFile));
-            Error packError = ensureArtifact(packArtifact, progress);
+            Error packError = ensureArtifact(packArtifact,
+                    partOf(progress, vadBytes, packArtifact.downloadBytes, all));
             if (packError != Error.NONE) return Result.failed(pack, packError);
         }
         notifyProgress(progress, pack.id, packArtifact.downloadBytes, packArtifact.downloadBytes);
@@ -442,7 +453,7 @@ final class VoiceModels implements AutoCloseable {
         try {
             URL url = new URL(source);
             long existing = gzPart.isFile() ? gzPart.length() : 0L;
-            if (existing > MAX_UNPACKED_BYTES) {
+            if (existing > artifact.downloadBytes) {
                 deleteIfExists(gzPart);
                 existing = 0L;
             }
@@ -454,8 +465,10 @@ final class VoiceModels implements AutoCloseable {
                 current.setConnectTimeout(15_000);
                 current.setReadTimeout(30_000);
                 current.setRequestProperty("Accept-Encoding", "identity");
-                current.setRequestProperty("User-Agent", "DSHRemote/0.0.3");
+                current.setRequestProperty("User-Agent", "DSHRemote");
                 if (existing > 0L) current.setRequestProperty("Range", "bytes=" + existing + "-");
+                activeConnection = current;
+                if (cancelled) return Error.CANCELLED;
                 int code = current.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String location = current.getHeaderField("Location");
@@ -469,7 +482,6 @@ final class VoiceModels implements AutoCloseable {
                 break;
             }
             if (connection == null) return Error.HTTP;
-            activeConnection = connection;
             if (response == 416) {
                 if (existing > 0L) return Error.NONE;
                 return Error.HTTP;
@@ -485,6 +497,7 @@ final class VoiceModels implements AutoCloseable {
             if (total <= 0L) total = artifact.downloadBytes;
             long written = append ? existing : 0L;
             long readThisResponse = 0L;
+            boolean oversized = false;
             InputStream input = connection.getInputStream();
             try (InputStream in = new BufferedInputStream(input);
                     FileOutputStream out = new FileOutputStream(gzPart, append)) {
@@ -495,6 +508,10 @@ final class VoiceModels implements AutoCloseable {
                     int count = in.read(buffer);
                     if (count < 0) break;
                     if (count == 0) continue;
+                    if (written + count > artifact.downloadBytes) {
+                        oversized = true;
+                        break;
+                    }
                     out.write(buffer, 0, count);
                     written += count;
                     readThisResponse += count;
@@ -506,13 +523,18 @@ final class VoiceModels implements AutoCloseable {
                 out.flush();
                 out.getFD().sync();
             }
+            if (oversized) {
+                // The pinned file is smaller, so this is another file.
+                deleteIfExists(gzPart);
+                return Error.HASH_MISMATCH;
+            }
             if (contentLength >= 0L && readThisResponse < contentLength) return Error.NETWORK;
             notifyProgress(progress, artifact.id, written, total);
             return Error.NONE;
         } catch (IOException io) {
-            return Error.NETWORK;
+            return cancelled ? Error.CANCELLED : Error.NETWORK;
         } catch (RuntimeException runtime) {
-            return Error.NETWORK;
+            return cancelled ? Error.CANCELLED : Error.NETWORK;
         } finally {
             activeConnection = null;
             if (connection != null) connection.disconnect();
@@ -556,37 +578,38 @@ final class VoiceModels implements AutoCloseable {
 
     private Result importSync(Pack expected, Uri uri, Progress progress) {
         if (!hasConsent()) return Result.failed(expected, Error.CONSENT_REQUIRED);
-        cancelled = false;
         if (uri == null) return Result.failed(expected, Error.IO);
         if (!ensureDir()) return Result.failed(expected, Error.IO);
-        File temp = partFile(dir, "import");
-        deleteIfExists(temp);
-        DigestResult digest;
+        deleteIfExists(partFile(dir, "import"));
+        if (!hasFreeSpace(dir, IMPORT_FREE_BYTES)) return Result.failed(expected, Error.SPACE);
+        Result result;
         try {
             InputStream raw = context.getContentResolver().openInputStream(uri);
             if (raw == null) return Result.failed(expected, Error.IO);
-            try (InputStream buffered = new BufferedInputStream(raw)) {
-                buffered.mark(2);
-                int b0 = buffered.read();
-                int b1 = buffered.read();
-                buffered.reset();
-                boolean gzip = b0 == 0x1f && b1 == 0x8b;
-                try (FileOutputStream out = new FileOutputStream(temp)) {
-                    if (gzip) {
-                        try (GZIPInputStream gzipped = new GZIPInputStream(buffered)) {
-                            digest = copyAndHash(gzipped, out, MAX_UNPACKED_BYTES);
-                        }
-                    } else {
-                        digest = copyAndHash(buffered, out, MAX_UNPACKED_BYTES);
-                    }
-                    out.flush();
-                    out.getFD().sync();
-                }
-            }
+            result = importFrom(dir, expected, new CancellableInput(raw));
+        } catch (IOException | RuntimeException unreadable) {
+            result = Result.failed(expected, Error.IO);
+        }
+        return cancelled && !result.ok ? Result.failed(expected, Error.CANCELLED) : result;
+    }
+
+    /** Installs the pinned file that {@code input} holds, packed or not, and closes it. Any other content leaves nothing. */
+    static Result importFrom(File dir, Pack expected, InputStream input) {
+        File temp = partFile(dir, "import");
+        DigestResult digest;
+        try (InputStream buffered = new BufferedInputStream(input);
+                FileOutputStream out = new FileOutputStream(temp)) {
+            buffered.mark(2);
+            boolean gzip = isGzipHeader(buffered.read(), buffered.read());
+            buffered.reset();
+            digest = gzip ? gunzipAndHash(buffered, out, MAX_UNPACKED_BYTES)
+                    : copyAndHash(buffered, out, MAX_UNPACKED_BYTES);
+            out.flush();
+            out.getFD().sync();
         } catch (SizeLimitExceededException oversized) {
             deleteIfExists(temp);
             return Result.failed(expected, Error.HASH_MISMATCH);
-        } catch (IOException io) {
+        } catch (IOException | RuntimeException unreadable) {
             deleteIfExists(temp);
             return Result.failed(expected, Error.IO);
         }
@@ -606,12 +629,39 @@ final class VoiceModels implements AutoCloseable {
             deleteIfExists(temp);
             return Result.failed(expected, Error.IO);
         }
-        notifyProgress(progress, found.id, found.unpackedBytes, found.unpackedBytes);
         Pack installedPack = isVad ? expected : Pack.fromModelFile(found.targetFile);
         if (isVad) {
             return Result.ok(expected, VAD_ID, false, true);
         }
         return Result.ok(installedPack, found.id, installedPack != null, false);
+    }
+
+    /** Ends an import between two reads after {@link #cancel()}. */
+    private final class CancellableInput extends FilterInputStream {
+        CancellableInput(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (cancelled) throw new InterruptedIOException();
+            return super.read();
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (cancelled) throw new InterruptedIOException();
+            return super.read(buffer, offset, length);
+        }
+    }
+
+    /** Progress of one file as a part of {@code all} bytes, after the {@code before} bytes of other files. */
+    static Progress partOf(Progress progress, long before, long size, long all) {
+        if (progress == null) return null;
+        return (artifactId, done, total) -> {
+            long part = total <= 0L ? 0L : (long) ((double) Math.min(done, total) / total * size);
+            progress.onProgress(artifactId, before + part, all);
+        };
     }
 
     private void notifyProgress(Progress progress, String artifactId, long done, long total) {
@@ -790,7 +840,7 @@ final class VoiceModels implements AutoCloseable {
         try {
             URL url = new URL(value);
             String protocol = url.getProtocol();
-            if (!"http".equalsIgnoreCase(protocol) && !"https".equalsIgnoreCase(protocol)) return false;
+            if (!"https".equalsIgnoreCase(protocol)) return false;
             if (url.getHost() == null || url.getHost().isEmpty()) return false;
             return url.getUserInfo() == null;
         } catch (MalformedURLException bad) {

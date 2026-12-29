@@ -2,7 +2,7 @@ package ir.aturzone.dshremote;
 
 import java.util.List;
 
-/** Host-JVM tests for voice state lines, level bytes, transcript events, history rules and PromptQueue. */
+/** Host-JVM tests for voice state lines, level bytes, transcript events and PromptQueue. */
 final class VoiceEventsTest {
     private static int checks;
 
@@ -12,7 +12,6 @@ final class VoiceEventsTest {
         levels();
         transcriptEvents();
         fileWords();
-        history();
         promptQueue();
         System.out.println(checks + " checks passed");
     }
@@ -32,11 +31,10 @@ final class VoiceEventsTest {
         state.pack = "fa";
         state.progress = 42;
         state.notice = VoiceEvents.NOTICE_NO_SOUND;
-        state.delivered = VoiceEvents.DELIVERED_CLIPBOARD;
-        state.history = 7;
+        state.seconds = 7;
         String line = state.format();
         yes(line.startsWith("V1\t"));
-        equal(15, count(line, '\t'));
+        equal(14, count(line, '\t'));
         VoiceEvents.State parsed = VoiceEvents.State.parse(line);
         yes(parsed != null);
         equal(VoiceEvents.PHASE_LISTENING, parsed.phase);
@@ -49,15 +47,15 @@ final class VoiceEventsTest {
         equal("fa", parsed.pack);
         equal(42, parsed.progress);
         equal(VoiceEvents.NOTICE_NO_SOUND, parsed.notice);
-        equal(VoiceEvents.DELIVERED_CLIPBOARD, parsed.delivered);
-        equal(7, parsed.history);
+        equal(7, parsed.seconds);
+        equal(line, parsed.copy().format());
 
         VoiceEvents.State dirty = new VoiceEvents.State();
         dirty.notice = "bad\tline\nwith=eq";
         dirty.progress = -1;
         dirty.pack = "";
         String dirtyLine = dirty.format();
-        equal(15, count(dirtyLine, '\t'));
+        equal(14, count(dirtyLine, '\t'));
         VoiceEvents.State clean = VoiceEvents.State.parse(dirtyLine);
         equal("bad_line_with_eq", clean.notice);
         equal(-1, clean.progress);
@@ -66,11 +64,11 @@ final class VoiceEventsTest {
         no(VoiceEvents.State.parse(null) != null);
         no(VoiceEvents.State.parse("") != null);
         no(VoiceEvents.State.parse("V2\tstate=idle") != null);
-        VoiceEvents.State partial = VoiceEvents.State.parse("V1\tstate=weird\tprogress=x\thist=-4\tunknown=1\tpack=");
+        VoiceEvents.State partial = VoiceEvents.State.parse("V1\tstate=weird\tprogress=x\tsecs=-4\tunknown=1\tpack=");
         yes(partial != null);
         equal("weird", partial.phase);
         equal(-1, partial.progress);
-        equal(0, partial.history);
+        equal(0, partial.seconds);
         equal("", partial.pack);
         yes(partial.library);
     }
@@ -179,46 +177,6 @@ final class VoiceEventsTest {
         equal("Mr. Quilter is سطر\nدوم", transcript.finishText());
         VoiceEvents.Transcript bad = new VoiceEvents.Transcript();
         no(bad.consumeFileWords("[{\"text\":\"ok\"},]"));
-    }
-
-    private static void history() {
-        VoiceEvents.History history = new VoiceEvents.History();
-        for (int i = 1; i <= 55; i++) {
-            VoiceEvents.HistoryEntry entry = history.record(1000L + i, 3L, "s-1", i % 2 == 0 ? "en" : "fa",
-                    "fa.tzf", 2500L, "متن\t" + i + "\nline\\end", i % 3 == 0 ? "clipboard" : "invalid");
-            equal((long) i, entry.id);
-            equal(i % 3 == 0 ? VoiceEvents.DELIVERED_CLIPBOARD : VoiceEvents.DELIVERED_NONE, entry.delivered);
-        }
-        equal(50, history.size());
-        equal(55L, history.entries().get(0).id);
-        equal(6L, history.entries().get(49).id);
-        no(history.find(1L) != null);
-        yes(history.find(55L) != null);
-        history.updateDelivered(55L, VoiceEvents.DELIVERED_INSERTED);
-        equal(VoiceEvents.DELIVERED_INSERTED, history.find(55L).delivered);
-        String encoded = history.encode();
-        yes(encoded.contains("\\t"));
-        yes(encoded.contains("\\n"));
-        yes(encoded.contains("\\\\end"));
-        VoiceEvents.History decoded = VoiceEvents.History.decode(encoded);
-        equal(50, decoded.size());
-        equal("متن\t55\nline\\end", decoded.find(55L).text);
-        equal(VoiceEvents.DELIVERED_INSERTED, decoded.find(55L).delivered);
-        VoiceEvents.HistoryEntry next = decoded.record(2000L, 0L, "", "fa", "fa.tzf", 1000L, "next", "none");
-        equal(56L, next.id);
-        equal(50, decoded.size());
-        equal(7L, decoded.entries().get(49).id);
-
-        VoiceEvents.History damaged = VoiceEvents.History.decode("bad\n"
-                + "1\t2\t3\t\ts\tm\t10\tinserted\tfirst\n"
-                + "1\t2\t3\t\ts\tm\t10\tinserted\tduplicate\n"
-                + "2\tnot-a-number\t3\t\ts\tm\t10\tnone\tbad\n");
-        equal(1, damaged.size());
-        equal("first", damaged.find(1L).text);
-        damaged.clear();
-        equal(0, damaged.size());
-        equal(0, VoiceEvents.History.decode("").size());
-        equal(0, VoiceEvents.History.decode(null).size());
     }
 
     private static void promptQueue() {

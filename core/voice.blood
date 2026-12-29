@@ -1,21 +1,8 @@
-/// Voice dictation state and Blood panels. The state mirrors the ON_VOICE line from
-/// VoiceEvents.java; the wire commands mirror OP_VOICE in Contract.java. Nothing here changes the
-/// existing Model or Msg: integration adds a VoiceUi field, a Voice(VoiceMsg) message, and routes
-/// VoiceMsg.command(...) to Request.Voice.
-///
-/// Integration sketch: add `pub voice: VoiceUi = VoiceUi {}` to Model, add `Voice(VoiceMsg)` to
-/// Msg and `fn voice_msg(m: VoiceMsg) -> Msg { .Voice(move m) }`; in Model.on handle `.Voice(msg)`
-/// by pushing the string from `VoiceMsg.command(msg)`. In draw_app call
-/// `voice_strip(s, mut v, s.voice, voice_msg)` for the VOICE dock and
-/// `voice_packs(s, mut v, s.voice, voice_msg)` for the models page. ON_VOICE calls
-/// `s.voice.apply_state(line)`, ON_VOICE_LEVEL calls `s.voice.apply_levels(bytes)`, and
-/// ON_VOICE_TEXT calls `s.voice.apply_text(text)`.
+/// Voice typing: its state, the strip over the message field and the sheet with the speech models. The state
+/// mirrors the ON_VOICE line of VoiceEvents.java, and the commands are those of VoiceController.java.
 namespace remote
 
-pub const VOICE_STRIP_H: f32 = 148.0
-pub const VOICE_WAVEFORM_H: f32 = 44.0
 pub const VOICE_LEVEL_BARS: u64 = 32
-pub const VOICE_HISTORY_LIMIT: u64 = 50
 
 @derive(Copy, Eq, Show)
 pub enum VoicePhase { Idle, Loading, Listening, Paused, Finishing, Error, Disabled }
@@ -29,40 +16,29 @@ pub enum VoicePackState { Absent, Partial, Ready }
 @derive(Copy, Eq, Show)
 pub enum VoiceOp { None, Download, Import, Delete }
 
-@derive(Copy, Eq, Show)
-pub enum VoiceButtonKind { Primary, Secondary, Ghost, Danger }
-
-/// Actions the voice panels send to the model; each maps to one OP_VOICE command.
+/// What the user does with voice typing. Each one is a command of OP_VOICE.
 @derive(Copy, Eq)
 pub enum VoiceMsg {
+    /// Report the state, and forget the last notice.
     Open
     Start
+    /// End the recording and keep its text.
     Stop
+    /// End the recording and drop its text.
     Cancel
-    Pause
-    Resume
     Lang(VoicePackId)
     Download(VoicePackId)
     Import(VoicePackId)
     Delete(VoicePackId)
+    /// Stop a download or an import.
+    CancelModel
     Consent
-    Reuse(u64)
-    ClearHistory
 }
 
-/// One dictation history row shown by the history panel.
-pub struct VoiceHistory {
-    pub id: u64 = 0
-    pub created_at: u64 = 0
-    pub lang: VoicePackId = .Fa
-    pub duration_ms: u64 = 0
-    pub text: str = ""
-    pub delivered: str = "none"
-}
-
-/// Voice panel state parsed from ON_VOICE/ON_VOICE_LEVEL/ON_VOICE_TEXT.
+/// What the native screens know of voice typing.
 pub struct VoiceUi {
-    pub open: bool = false
+    /// Android has reported the state once.
+    pub known: bool = false
     pub phase: VoicePhase = .Idle
     pub lang: VoicePackId = .Fa
     pub loaded: bool = false
@@ -76,11 +52,15 @@ pub struct VoiceUi {
     pub pack: Option<VoicePackId> = .None
     pub progress: i32 = -1
     pub notice: str = "none"
-    pub delivered: str = "none"
-    pub history: u64 = 0
+    /// Seconds of sound in the current dictation.
+    pub secs: u64 = 0
     pub partial: str = ""
-    pub last_final: str = ""
     pub levels: Vec<u8> = []
+    /// The server and the session whose message field takes the text.
+    pub server: u64 = 0
+    pub session: str = ""
+    /// The user dropped the dictation. What Android still says about it does not count.
+    pub dropped: bool = false
 }
 
 pub fn VoicePackId.code(p: VoicePackId) -> str {
@@ -90,8 +70,6 @@ pub fn VoicePackId.code(p: VoicePackId) -> str {
     }
 }
 
-pub fn VoicePackId.lang(p: VoicePackId) -> str { p.code() }
-
 pub fn VoicePackId.title(p: VoicePackId) -> str {
     match p {
         .Fa => "فارسی"
@@ -99,10 +77,11 @@ pub fn VoicePackId.title(p: VoicePackId) -> str {
     }
 }
 
+/// The language in English, with the size of what a download fetches.
 pub fn VoicePackId.detail(p: VoicePackId) -> str {
     match p {
-        .Fa => "Persian dictation, 35.8 MB download"
-        .En => "English dictation, 33.4 MB download"
+        .Fa => "Persian, 35.8 MB download"
+        .En => "English, 33.4 MB download"
     }
 }
 
@@ -113,30 +92,10 @@ pub fn VoicePackId.parse(raw: str) -> Option<VoicePackId> {
     .None
 }
 
-pub fn VoicePackState.wire(s: VoicePackState) -> str {
-    match s {
-        .Absent => "absent"
-        .Partial => "partial"
-        .Ready => "ready"
-    }
-}
-
 pub fn VoicePackState.parse(value: str) -> VoicePackState {
     if value == "partial" { return .Partial }
     if value == "ready" { return .Ready }
     .Absent
-}
-
-pub fn VoicePhase.wire(p: VoicePhase) -> str {
-    match p {
-        .Idle => "idle"
-        .Loading => "loading"
-        .Listening => "listening"
-        .Paused => "paused"
-        .Finishing => "finishing"
-        .Error => "error"
-        .Disabled => "disabled"
-    }
 }
 
 pub fn VoicePhase.parse(value: str) -> VoicePhase {
@@ -163,59 +122,52 @@ pub fn VoiceMsg.command(msg: VoiceMsg) -> str {
         .Start => "start"
         .Stop => "stop"
         .Cancel => "cancel"
-        .Pause => "pause"
-        .Resume => "resume"
-        .Lang(p) => {
-            let code = p.code()
-            "lang:${code}"
-        }
-        .Download(p) => {
-            let code = p.code()
-            "download:${code}"
-        }
-        .Import(p) => {
-            let code = p.code()
-            "import:${code}"
-        }
-        .Delete(p) => {
-            let code = p.code()
-            "delete:${code}"
-        }
+        .Lang(p) => "lang:${p.code()}"
+        .Download(p) => "download:${p.code()}"
+        .Import(p) => "import:${p.code()}"
+        .Delete(p) => "delete:${p.code()}"
+        .CancelModel => "cancel-model"
         .Consent => "consent"
-        .Reuse(id) => "reuse:${id}"
-        .ClearHistory => "clear-history"
     }
 }
 
-/// Visible text for a notice code sent in the ON_VOICE state line.
+/// Visible text for a notice code of the ON_VOICE line, or an empty text when there is nothing to say.
 pub fn notice_text(code: str) -> str {
-    if code == "guard" { return "Voice dictation stopped unexpectedly last time and is disabled until the app restarts." }
-    if code == "permission-denied" { return "Microphone access is off. Turn it on in Android Settings → Apps → DSH Remote → Permissions." }
-    if code == "mic-busy" { return "The microphone is in use by another recording. Stop it and try again." }
-    if code == "no-sound" { return "No sound was detected. Check the microphone and try again." }
-    if code == "consent-required" { return "Review and accept the model download notice first." }
-    if code == "model-missing" { return "Download or import the selected voice model and Silero VAD first." }
-    if code == "model-invalid" { return "The voice model failed its integrity check. Delete it and download or import it again." }
-    if code == "download-failed" { return "The model download failed." }
-    if code == "hash-mismatch" { return "The file does not match the pinned model checksum." }
-    if code == "import-failed" { return "The file could not be imported as a voice model." }
-    if code == "download-ok" { return "Voice model downloaded and verified." }
-    if code == "import-ok" { return "Voice model imported and verified." }
-    if code == "deleted" { return "Voice model deleted." }
-    if code == "inserted" { return "Dictation inserted." }
-    if code == "clipboard" { return "Insertion was not possible; dictation copied to the clipboard." }
-    if code == "limit" { return "Five minute limit reached." }
-    if code == "error" { return "Voice dictation could not run." }
-    if code == "history-missing" { return "That history entry no longer exists." }
-    if code == "recording" { return "Finish or cancel the current dictation first." }
-    if code == "busy" { return "Finish or cancel the current dictation first." }
-    if code == "network" { return "The model download could not reach the server. Check the network or import from a file." }
-    if code == "io" { return "The model file could not be read or written." }
-    if code == "cancelled" { return "Cancelled." }
-    if code == "engine-unavailable" { return "This build has no native voice engine." }
-    if code == "no-space" { return "Not enough free storage for the voice model." }
-    if code == "wrong-pack" { return "That file belongs to the other language model." }
-    ""
+    match code {
+        "guard" => "Voice typing stopped unexpectedly last time. It stays off until the app is started again."
+        "permission-denied" => "Microphone access is off. Allow it in Android Settings → Apps → DSH Remote → Permissions."
+        "mic-busy" => "Another app uses the microphone. Stop it and try again."
+        "no-sound" => "No sound arrives. Check the microphone."
+        "no-speech" => "No speech was recognized."
+        "consent-required" => "Turn on voice typing first."
+        "model-missing" => "Voice typing needs a language model on this phone."
+        "model-invalid" => "The language model is damaged. Remove it, then download or import it again."
+        "download-failed" => "The download failed. Try again, or import the file."
+        "hash-mismatch" => "The file is not the expected model. Nothing was installed."
+        "import-failed" => "The file could not be imported."
+        "download-ok" => "The language model is ready."
+        "import-ok" => "The file was checked and installed."
+        "deleted" => "The language model was removed."
+        "limit" => "A dictation ends after five minutes."
+        "error" => "Voice typing could not run. Try again."
+        "busy" => "Something is still running. Wait for it, or cancel it."
+        "network" => "The server could not be reached. Check the network, or import the file."
+        "io" => "The model file could not be read or written."
+        "cancelled" => "Cancelled."
+        "engine-unavailable" => "This phone cannot run the speech engine. It needs a 64-bit ARM processor."
+        "no-space" => "There is not enough free storage for the model."
+        "wrong-pack" => "That file belongs to the other language."
+        _ => ""
+    }
+}
+
+/// The notice confirms something.
+fn notice_good(code: str) -> bool { code == "download-ok" || code == "import-ok" || code == "deleted" }
+
+/// The user has to change something on the sheet, or in the settings of Android, before a dictation can start.
+fn notice_needs_sheet(code: str) -> bool {
+    code == "consent-required" || code == "model-missing" || code == "model-invalid" || code == "permission-denied"
+        || code == "engine-unavailable" || code == "guard"
 }
 
 fn parse_u64_or(value: str, fallback: u64) -> u64 {
@@ -232,11 +184,12 @@ fn parse_progress(value: str) -> i32 {
     n.to_i32()
 }
 
-/// Parse one ON_VOICE state line into `s`. Unknown keys are ignored and history/partial/levels
-/// are left untouched. Returns false for a line that is not V1.
+/// Parse one ON_VOICE state line into `s`. Unknown keys are ignored; the text and the
+/// levels stay. Returns false for a line that is not V1.
 pub fn VoiceUi.apply_state(mut s: VoiceUi, line: str) -> bool {
     let parts = std.text.split(line, "\t")
     if parts.is_empty() || parts[0] != "V1" { return false }
+    s.known = true
     for i in 1..parts.len() {
         let pair = std.text.split_once(parts[i], "=") catch { std.NotFound {} => continue }
         let key = pair.before
@@ -256,8 +209,7 @@ pub fn VoiceUi.apply_state(mut s: VoiceUi, line: str) -> bool {
         else if key == "pack" { s.pack = VoicePackId.parse(value) }
         else if key == "progress" { s.progress = parse_progress(value) }
         else if key == "notice" { s.notice = value.clone() }
-        else if key == "delivered" { s.delivered = value.clone() }
-        else if key == "hist" { s.history = parse_u64_or(value, 0u64) }
+        else if key == "secs" { s.secs = parse_u64_or(value, 0u64) }
     }
     true
 }
@@ -271,21 +223,15 @@ pub fn VoiceUi.apply_levels(mut s: VoiceUi, bytes: [u8]) -> bool {
     true
 }
 
-/// Parse one ON_VOICE_TEXT payload (`partial|final\ntext`). Text keeps ZWNJ and line breaks.
-pub fn VoiceUi.apply_text(mut s: VoiceUi, payload: str) -> bool {
+/// Read an ON_VOICE_TEXT payload (`partial|final\ntext`): whether the text is final, and the text.
+pub fn voice_text(payload: str) -> Option<(bool, str)> {
     let parts = std.text.splitn(payload, "\n", 2)
-    if parts.len() < 2 { return false }
-    if parts[0] == "partial" {
-        s.partial = parts[1].clone()
-        true
-    } else if parts[0] == "final" {
-        s.last_final = parts[1].clone()
-        s.partial = ""
-        true
-    } else {
-        false
-    }
+    if parts.len() < 2 || !(parts[0] == "partial" || parts[0] == "final") { return .None }
+    .Some((parts[0] == "final", parts[1].clone()))
 }
+
+/// A dictation runs: Android records, prepares it, or recognizes the rest of it.
+pub fn VoiceUi.active(s: VoiceUi) -> bool { !s.dropped && s.phase is .Loading | .Listening | .Paused | .Finishing }
 
 /// Whether the selected language pack and the shared VAD model are ready to dictate.
 pub fn VoiceUi.ready(s: VoiceUi) -> bool {
@@ -296,21 +242,15 @@ pub fn VoiceUi.ready(s: VoiceUi) -> bool {
     }
 }
 
-/// Label for the current phase, used by the strip header.
-pub fn VoiceUi.status_label(s: VoiceUi) -> str {
+fn VoiceUi.status_label(s: VoiceUi) -> str {
     match s.phase {
-        .Idle => "Ready"
         .Loading => "Starting…"
         .Listening => "Listening…"
-        .Paused => "Paused"
         .Finishing => "Finishing…"
-        .Error => "Unavailable"
-        .Disabled => "Disabled"
+        .Paused => "Paused"
+        .Idle | .Error | .Disabled => ""
     }
 }
-
-/// Command string for reuse of one history row; useful for tests and host menus.
-pub fn history_reuse_command(id: u64) -> str { "reuse:${id}" }
 
 fn VoiceUi.pack_state(s: VoiceUi, p: VoicePackId) -> VoicePackState {
     match p {
@@ -319,339 +259,306 @@ fn VoiceUi.pack_state(s: VoiceUi, p: VoicePackId) -> VoicePackState {
     }
 }
 
-fn voice_ink<Msg>(s: Model, mut v: ui.View<Msg>, color: u32, size: f32, face: u8) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(rgb(color)), font: s.font(size, size + 6.0, face) })
+// The model
+
+/// The microphone button: start a dictation, or finish the running one.
+fn Model.tap_mic(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.chat.on { return }
+    if s.voice.active() {
+        if s.voice.phase is .Finishing { return }
+        s.voice.phase = .Finishing
+        s.voice_do(.Stop)
+        return
+    }
+    // The keyboard gives its room to the text that is recognized.
+    cmds.focus(ui.Id.none())
+    s.voice.phase = .Loading
+    s.voice.dropped = false
+    s.voice.notice = "none"
+    s.voice.secs = 0
+    s.voice.partial = ""
+    s.voice.levels = []
+    s.voice.server = s.remote.id
+    s.voice.session = s.chat.id.clone()
+    s.voice_do(.Start)
 }
 
-priv fn voice_paragraph<Msg>(
-    s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32, line: f32, color: u32, center: bool,
-) {
-    let st = v.style(ui.Style {
-        color: .Some(rgb(color))
-        font: s.font(size, line, ui.FACE_REGULAR)
-        text_align: .Some(if center { ui.TextAlign.Center } else { ui.TextAlign.Left })
-    })
-    v.text_box(key, text, .Fill, .Hug, st)
+fn Model.voice_do(mut s: Model, msg: VoiceMsg) { s.requests.push(.Voice { command: msg.command() }) }
+
+/// End the dictation and drop its text.
+fn Model.drop_dictation(mut s: Model) {
+    if !s.voice.active() { return }
+    s.voice.dropped = true
+    s.voice.partial = ""
+    s.voice_do(.Cancel)
 }
 
-priv fn voice_chip<Msg>(s: Model, mut v: ui.View<Msg>, key: str, label: str, live: bool) {
-    let st = v.style(ui.Style {
-        bg: .Some(if live { rgb(SUCCESS_TILE) } else { white(A_CHIP) })
-        radius: R_CHIP
-        pad: ui.Insets.xy(7.0, 2.0)
-    })
-    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center, style: st }) { mut v =>
-        if live {
-            let dot = v.style(ui.Style { bg: .Some(rgb(SUCCESS)), corners: .Circle })
-            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+/// A dictation belongs to the session on the screen. It ends without its text when the user leaves that session.
+fn Model.guard_dictation(mut s: Model) {
+    if !s.voice.active() { return }
+    let here = s.panel == 0 && s.screen is .Session && !s.remote.web && s.chat.on
+        && s.remote.id == s.voice.server && s.chat.id == s.voice.session
+    if !here { s.drop_dictation() }
+}
+
+fn Model.show_voice(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    cmds.focus(ui.Id.none())
+    s.sheet = .Voice
+    s.fx.enter_sheet()
+}
+
+fn Model.on_voice(mut s: Model, line: str, mut cmds: ui.Cmds<Msg>) {
+    let was = s.voice.active()
+    if !s.voice.apply_state(line) || !was || s.voice.active() { return }
+    // The dictation has ended. Its text is already in the message field.
+    s.voice.partial = ""
+    if notice_needs_sheet(s.voice.notice) { s.show_voice(mut cmds) }
+    else {
+        let text = notice_text(s.voice.notice)
+        if text != "" { s.notify(text, false, mut cmds) }
+    }
+}
+
+/// Text of the running dictation. The final text goes to the end of the message field, where the user reads,
+/// changes and sends it.
+fn Model.on_voice_text(mut s: Model, last: bool, text: str) {
+    if !s.voice.active() { return }
+    if !last {
+        s.voice.partial = text.clone()
+        return
+    }
+    s.voice.partial = ""
+    if std.text.trim(text) == "" { return }
+    s.append_message(std.text.trim(text))
+}
+
+/// Levels of the sound, which only a running dictation shows. Returns whether the screen must be drawn again.
+pub fn Model.voice_levels(mut s: Model, bytes: [u8]) -> bool {
+    // The clock and the text still show progress where the system asks for fewer animations.
+    if !(s.voice.active() && s.voice.phase is .Listening) || s.fx.reduce { return false }
+    s.voice.apply_levels(bytes)
+}
+
+// The strip over the message field
+
+/// Lines of recognized text that the window has room for.
+priv fn Model.voice_lines(s: Model) -> u64 {
+    let room = s.window_h - s.insets.top - s.insets.bottom
+    if room < 560.0 * std.num.max<f32>(s.font_scale(), 1.0) { 1 } else { 3 }
+}
+
+/// Height of the strip with the gap over the message field, or 0 without a dictation.
+fn Model.voice_strip_height(s: Model) -> f32 {
+    if !s.voice.active() { return 0.0 }
+    let scale = s.font_scale()
+    8.0 + 12.0 + std.num.max<f32>(TOUCH, 38.0 * scale) + 22.0 * scale * s.voice_lines().to_f32()
+}
+
+/// The end of a text, which the user has just said.
+priv fn tail(text: str, most: u64) -> str {
+    let count = std.text.char_count(text)
+    if count <= most { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..count - most { at += std.text.decode_char(text, at).len }
+    // Start at a whole word where one is near.
+    let cut = text[at..text.len()]
+    let rest = std.text.split_once(cut, " ") catch { std.NotFound {} => return "…$cut" }
+    if rest.before.len() < 40 && rest.after != "" { "…${rest.after}" } else { "…$cut" }
+}
+
+fn clock(secs: u64) -> str {
+    let rest = secs % 60
+    if rest < 10 { "${secs / 60}:0$rest" } else { "${secs / 60}:$rest" }
+}
+
+/// The running dictation: its state, the sound, the text so far, and what ends it.
+fn voice_strip(s: Model, mut v: ui.View<Msg>, w: f32) {
+    if !s.voice.active() { return }
+    let p = s.look()
+    let scale = s.font_scale()
+    v.row("voice", ui.Box { max_w: 720.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        let st = hub_card(mut v, p, ui.Insets { left: 16.0, top: 4.0, right: 4.0, bottom: 8.0 })
+        v.col("strip", ui.Box { style: st }) { mut v =>
+            let inner = std.num.min<f32>(w, 720.0) - 24.0 - 22.0
+            v.row("state", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                v.col("text", ui.Box { w: .Fill }) { mut v =>
+                    let name = v.style(ui.Style { color: .Some(rgb(p.label_1)), font: s.font(14.0, 20.0, ui.FACE_MEDIUM) })
+                    v.text_box("status", s.voice.status_label(), .Fill, .Hug, name)
+                    v.describe_live_polite()
+                    let time = v.style(ui.Style { color: .Some(rgb(p.label_3)), font: ui.Font { tabular_digits: true, ..s.font(13.0, 18.0, ui.FACE_REGULAR) } })
+                    v.text_box("time", clock(s.voice.secs), .Fill, .Hug, time)
+                }
+                let bars = std.num.min<f32>(inner - 2.0 * TOUCH - 100.0 * scale, 160.0)
+                if bars >= 64.0 && s.voice.phase is .Listening { level_bars(mut v, p, s.voice.levels, bars) }
+                s.icon_button(mut v, "cancel", "Cancel dictation", .Close, 18.0, p.label_2, .Voice(.Cancel))
+                if s.voice.phase is .Finishing { v.spacer("finish", .Fixed(TOUCH), .Fixed(TOUCH)) }
+                else { s.icon_button(mut v, "finish", "Stop and add the text", .Check, 20.0, p.accent, .MicTap) }
+            }
+            let lines = s.voice_lines()
+            let warning = s.voice.phase is .Listening && s.voice.notice == "no-sound"
+            let each = (inner - 12.0) / (8.2 * scale)
+            let most = std.num.max<u64>((each * lines.to_f32()).to_u64(), 16)
+            let text = if warning { notice_text("no-sound") } else if s.voice.partial != "" { tail(s.voice.partial, most) } else { "The text appears here." }
+            let color = if warning { p.warn } else if s.voice.partial != "" { p.label_1 } else { p.label_3 }
+            let align = if from_right(text) { ui.TextAlign.Right } else { ui.TextAlign.Left }
+            let words = v.style(ui.Style { color: .Some(rgb(color)), font: s.font(15.0, 22.0, ui.FACE_REGULAR), text_align: .Some(align) })
+            v.row("words", ui.Box { min_h: 22.0 * scale * lines.to_f32(), align: .Start, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("partial", text, .Fill, .Hug, words)
+            }
         }
-        let text = voice_ink(s, mut v, if live { SUCCESS_TEXT } else { LABEL_2 }, 12.0, ui.FACE_REGULAR)
-        v.text("label", label, text)
+    }
+}
+
+/// The last levels of the sound, with the newest one at the right.
+priv fn level_bars(mut v: ui.View<Msg>, p: Palette, levels: Vec<u8>, w: f32) {
+    let h: f32 = 28.0
+    let count = std.num.min<u64>((w / 5.0).to_u64(), VOICE_LEVEL_BARS)
+    let step = w / count.to_f32()
+    let ink = rgb(p.accent)
+    v.canvas_static("levels", ui.Size { w, h }) { mut c =>
+        for i in 0..count {
+            let at = i + VOICE_LEVEL_BARS - count
+            let level = if at < levels.len() { levels[at].to_f32() / 255.0 } else { 0.0 }
+            let half = 0.5 + level * (h * 0.5 - 2.5)
+            let x = step * (i.to_f32() + 0.5)
+            let stroke = ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt { x, y: h * 0.5 - half }, ui.canvas.Pt { x, y: h * 0.5 + half }, stroke)
+        }
     }
     v.decorative()
 }
 
-fn voice_button<Msg>(
-    s: Model, mut v: ui.View<Msg>, key: str, label: str, kind: VoiceButtonKind, move msg: Msg,
-) {
-    let (fill, pressed, edge, color) = match kind {
-        .Primary => (rgb(PRIMARY), rgb(PRIMARY_PRESSED), 0.0f32, ON_PRIMARY)
-        .Secondary => (rgb(RAISED), rgb(RAISED_PRESSED), A_EDGE, LABEL_1)
-        .Ghost => (ui.Color.clear(), white(A_PRESSED), 0.0f32, LABEL_2)
-        .Danger => (tint(DANGER, A_DANGER), tint(DANGER, A_DANGER_PRESSED), 0.0f32, DANGER)
-    }
-    let st = v.style(ui.Style {
-        bg: .Some(fill)
-        pressed_bg: .Some(pressed)
-        border_w: if edge > 0.0 { 1.0 } else { 0.0 }
-        border: .Some(white(edge))
-        radius: R_CONTROL
-        squircle: true
-        pad: ui.Insets.xy(14.0, 0.0)
-    })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, justify: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe_label(label)
-        v.text("label", label, voice_ink(s, mut v, color, 14.0, ui.FACE_MEDIUM))
-    }
-}
+// The sheet
 
-fn voice_lang_chip<Msg>(s: Model, mut v: ui.View<Msg>, p: VoicePackId, selected: bool, move msg: Msg) {
-    let st = v.style(ui.Style {
-        bg: .Some(if selected { white(A_CHIP) } else { white(A_PRESSED) })
-        pressed_bg: .Some(white(A_CHIP + 0.06))
-        border_w: if selected { 1.0 } else { 0.0 }
-        border: .Some(white(A_EDGE))
-        radius: R_CHIP
-        squircle: true
-        pad: ui.Insets.xy(10.0, 0.0)
-    })
-    v.row("lang-${p.code()}", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: st }) { mut v =>
-        v.on_click(move msg)
-        v.describe_label(p.title())
-        v.text("label", p.title(), voice_ink(s, mut v, if selected { LABEL_1 } else { LABEL_3 }, 13.0, ui.FACE_MEDIUM))
-    }
-}
-
-/// A 32-bar dot waveform from capture levels, mirrored around the vertical center line.
-pub fn voice_waveform<Msg>(mut v: ui.View<Msg>, key: str, levels: Vec<u8>, width: f32) {
-    let w = std.num.max<f32>(width, 80.0)
-    v.canvas_static(key, ui.Size { w, h: VOICE_WAVEFORM_H }) { mut c =>
-        let cell = w / VOICE_LEVEL_BARS.to_f32()
-        let center = VOICE_WAVEFORM_H * 0.5
-        for i in 0..VOICE_LEVEL_BARS {
-            let raw: f32 = if i < levels.len() { levels[i].to_u64().to_f32() } else { 0.0 }
-            let magnitude = std.num.max<f32>(std.num.min<f32>(raw / 255.0, 1.0), 0.06)
-            let half = 2.0 + 19.0 * magnitude
-            let x = (i.to_f32() + 0.5) * cell
-            let ink = if raw > 34.0 { rgb(LABEL_1) } else { rgb(LABEL_4) }
-            c.line(
-                ui.canvas.Pt { x, y: center - half },
-                ui.canvas.Pt { x, y: center + half },
-                ui.canvas.StrokeStyle { width: std.num.max<f32>(cell * 0.38, 1.5), ink, caps: ui.CAP_ROUND },
-            )
+/// Languages, their models on this phone, and the terms.
+fn voice_sheet(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    sheet(s, mut v, "voice-sheet") { mut v =>
+        v.row("heading", ui.Box { pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+            sheet_title(s, mut v, "Voice typing")
         }
+        let w = std.num.min<f32>(v.width(), 560.0) - s.insets.left - s.insets.right - 34.0
+        sheet_scroll(s, mut v) { mut v =>
+            v.col("content", ui.Box { gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                let note = if s.voice.library { s.voice.notice.clone() } else { "engine-unavailable" }
+                // The card below says the same as this one.
+                if notice_text(note) != "" && note != "consent-required" { voice_note(s, mut v, note) }
+                if !s.voice.known { s.paragraph(mut v, "wait", "Looking for language models…", 14.0, 22.0, p.label_3, false) }
+                else if s.voice.library {
+                    if s.voice.consent {
+                        voice_pack(s, mut v, .Fa, w)
+                        voice_pack(s, mut v, .En, w)
+                        s.paragraph(mut v, "offline", "A download uses the network once. Without a network, copy the model file to this phone and import it.", 13.0, 19.0, p.label_3, false)
+                    } else { voice_terms(s, mut v) }
+                }
+                s.paragraph(mut v, "license", "Speech engine and models: TinyASR, GPL-3.0-or-later, github.com/dkaraush/tinyasr", 12.0, 18.0, p.label_3, false)
+                v.spacer("end", .Fill, .Fixed(8.0))
+            }
+        }
+    }
+}
+
+priv fn voice_note(s: Model, mut v: ui.View<Msg>, code: str) {
+    let p = s.look()
+    let good = notice_good(code)
+    let st = v.style(ui.Style { bg: .Some(rgb(p.raised)), radius: R_HUB, squircle: true, pad: ui.Insets.all(14.0) })
+    v.row("note", ui.Box { gap: 12.0, style: st }) { mut v =>
+        icon(mut v, "icon", if good { .Check } else { .Warning }, 18.0, rgb(if good { p.success } else { p.warn }))
+        s.paragraph(mut v, "text", notice_text(code), 14.0, 20.0, p.label_1, false)
+        v.describe_live_polite()
+    }
+}
+
+/// What the user agrees to once, before the microphone or the network is used.
+priv fn voice_terms(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    let st = hub_card(mut v, p, ui.Insets.all(16.0))
+    v.col("terms", ui.Box { gap: 10.0, style: st }) { mut v =>
+        s.paragraph(mut v, "sound", "Speech becomes text on this phone. The app does not send or keep the sound.", 15.0, 22.0, p.label_1, false)
+        s.paragraph(mut v, "when", "The microphone is on only after you tap it, until you stop or leave the app.", 14.0, 21.0, p.label_2, false)
+        s.paragraph(mut v, "network", "Each language needs a model of about 36 MB. It is downloaded from GitHub or Hugging Face when you ask for it.", 14.0, 21.0, p.label_2, false)
+        s.button(mut v, "consent", s.fit_label("Turn on voice typing", "Turn on"), .Some(.Mic), .Primary, .Voice(.Consent))
+    }
+}
+
+/// One language: whether it is the chosen one, its model, and what can be done with the model.
+priv fn voice_pack(s: Model, mut v: ui.View<Msg>, pack: VoicePackId, w: f32) {
+    let p = s.look()
+    let chosen = s.voice.lang == pack
+    let busy = !(s.voice.op is .None) && s.voice.pack == .Some(pack)
+    let state = s.voice.pack_state(pack)
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(p.surface)), border_w: if chosen { 2.0 } else { 1.0 }, border: .Some(if chosen { rgb(p.strong) } else { p.veil(A_EDGE) })
+        radius: R_HUB, squircle: true, transition: .Snap, pad: ui.Insets.all(6.0)
+    })
+    v.col("pack-${pack.code()}", ui.Box { gap: 4.0, style: st }) { mut v =>
+        let head = v.style(ui.Style { pressed_bg: .Some(p.veil(A_PRESSED)), radius: R_HUB - 6.0, squircle: true, pad: ui.Insets.xy(10.0, 6.0) })
+        let (about, color) = voice_pack_line(s, p, pack, state, busy)
+        v.row("head", ui.Box { min_h: 56.0, gap: 12.0, align: .Center, style: head }) { mut v =>
+            v.on_click(.Voice(.Lang(pack)))
+            v.describe_label("${pack.title()}, $about")
+            v.describe_radio(chosen)
+            v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                s.paragraph(mut v, "name", pack.title(), 16.0, 24.0, p.label_1, false)
+                s.paragraph(mut v, "about", about, 13.0, 18.0, color, false)
+            }
+            if chosen { icon(mut v, "check", .Check, 16.0, rgb(p.accent)) }
+        }
+        v.col("actions", ui.Box { gap: 8.0, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+            if busy {
+                progress_bar(mut v, p, w - 32.0, s.voice.progress)
+                if s.voice.op is .Download | .Import { s.button(mut v, "stop", "Cancel", .None, .Secondary, .Voice(.CancelModel)) }
+            } else {
+                if !(state is .Ready) || !s.voice.vad {
+                    s.button(mut v, "download", "Download", .None, if chosen { .Primary } else { .Secondary }, .Voice(.Download(pack)))
+                    s.button(mut v, "import", s.fit_label("Import a model file", "Import file"), .Some(.Folder), .Secondary, .Voice(.Import(pack)))
+                }
+                if !(state is .Absent) { s.button(mut v, "remove", s.fit_label("Remove from this phone", "Remove"), .Some(.Trash), .Ghost, .Voice(.Delete(pack))) }
+            }
+        }
+    }
+}
+
+/// The state of a model in one line, with its color.
+priv fn voice_pack_line(s: Model, p: Palette, pack: VoicePackId, state: VoicePackState, busy: bool) -> (str, u32) {
+    if busy {
+        let verb = match s.voice.op { .Import => "Importing", .Delete => "Removing", .Download | .None => "Downloading" }
+        return (if s.voice.progress < 0 { "$verb…" } else { "$verb… ${s.voice.progress}%" }, p.label_2)
+    }
+    match state {
+        .Ready => if s.voice.vad { ("Ready, ${pack.installed()} on this phone", p.success) } else { ("The speech detector is missing, 1.9 MB download", p.warn) }
+        .Partial => ("Not complete, download or import it again", p.warn)
+        .Absent => (pack.detail(), p.label_3)
+    }
+}
+
+/// Storage that an installed model takes.
+priv fn VoicePackId.installed(p: VoicePackId) -> str {
+    match p {
+        .Fa => "40.1 MB"
+        .En => "38.3 MB"
+    }
+}
+
+priv fn progress_bar(mut v: ui.View<Msg>, p: Palette, w: f32, percent: i32) {
+    let track = v.style(ui.Style { bg: .Some(rgb(p.raised_pressed)), corners: .Capsule })
+    let fill = v.style(ui.Style { bg: .Some(rgb(p.accent)), corners: .Capsule })
+    v.stack("progress", ui.Box { w: .Fill, h: .Fixed(6.0), style: track }) { mut v =>
+        if percent > 0 { v.rect("done", ui.Box { w: .Fixed(std.num.max<f32>(w * percent.to_f32() / 100.0, 6.0)), h: .Fixed(6.0), style: fill }) }
     }
     v.decorative()
 }
 
-/// The voice dock strip: language chips, partial text, 32-bar waveform and stop/cancel controls.
-pub fn voice_strip<Msg>(
-    s: Model, mut v: ui.View<Msg>, voice: VoiceUi, on: fn(VoiceMsg) -> Msg,
-) {
-    let pad = ui.Insets {
-        left: 16.0 + s.insets.left
-        top: 10.0 + s.insets.top
-        right: 16.0 + s.insets.right
-        bottom: 10.0
-    }
-    let root = v.style(ui.Style {
-        bg: .Some(rgb(BG))
-        border_w: 1.0
-        border: .Some(white(A_HAIRLINE))
-        pad
-    })
-    let size = v.vp()
-    let width = size.w - s.insets.left - s.insets.right - 32.0
-    let listening = voice.phase is .Listening || voice.phase is .Paused
-    v.col("voice-strip", ui.Box { w: .Fill, style: root, gap: 8.0 }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("title", "Voice", voice_ink(s, mut v, LABEL_1, 15.0, ui.FACE_MEDIUM))
-            v.describe_heading()
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            voice_lang_chip(s, mut v, .Fa, voice.lang is .Fa, on(.Lang(.Fa)))
-            voice_lang_chip(s, mut v, .En, voice.lang is .En, on(.Lang(.En)))
-            let status = voice.status_label()
-            v.text("status", status, voice_ink(s, mut v, LABEL_3, 12.0, ui.FACE_REGULAR))
-        }
-        if voice.notice != "none" && notice_text(voice.notice) != "" {
-            let note = notice_text(voice.notice)
-            voice_paragraph(s, mut v, "notice", note, 12.0, 18.0, WARN, false)
-        }
-        let shown = if voice.partial != "" { voice.partial.clone() } else { voice.last_final.clone() }
-        if shown != "" {
-            let text_style = v.style(ui.Style {
-                color: .Some(rgb(LABEL_1))
-                font: s.font(15.0, 22.0, ui.FACE_REGULAR)
-            })
-            v.text_box("partial", shown, .Fill, .Hug, text_style)
-            v.describe_live_polite()
-        } else {
-            v.text("hint", voice_strip_hint(voice), voice_ink(s, mut v, LABEL_4, 12.0, ui.FACE_REGULAR))
-        }
-        voice_waveform(mut v, "levels", voice.levels, width)
-        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if voice.phase is .Listening {
-                voice_button(s, mut v, "pause", "Pause", .Secondary, on(.Pause))
-                voice_button(s, mut v, "stop", "Stop", .Primary, on(.Stop))
-                voice_button(s, mut v, "cancel", "Cancel", .Ghost, on(.Cancel))
-            } else if voice.phase is .Paused {
-                voice_button(s, mut v, "resume", "Resume", .Primary, on(.Resume))
-                voice_button(s, mut v, "stop", "Stop", .Secondary, on(.Stop))
-                voice_button(s, mut v, "cancel", "Cancel", .Ghost, on(.Cancel))
-            } else if voice.phase is .Loading || voice.phase is .Finishing {
-                voice_button(s, mut v, "cancel", "Cancel", .Ghost, on(.Cancel))
-            } else {
-                if !voice.guard && !(voice.phase is .Disabled) {
-                    voice_button(s, mut v, "start", "Start dictation", .Primary, on(.Start))
-                }
-                voice_button(s, mut v, "stop", "Stop", .Secondary, on(.Stop))
-                voice_button(s, mut v, "cancel", "Cancel", .Ghost, on(.Cancel))
-            }
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            if listening { voice_chip(s, mut v, "live-chip", "Live", true) }
-        }
-    }
-}
-
-fn voice_strip_hint(voice: VoiceUi) -> str {
-    if voice.phase is .Disabled { return "Voice dictation is disabled." }
-    if voice.phase is .Error { return "Voice is unavailable. Open models to check the pack." }
-    if !voice.consent { return "Open the voice models panel and accept the license to begin." }
-    if !voice.ready() { return "Download or import the selected language and Silero VAD." }
-    "Speak, then stop to insert the text into your message."
-}
-
-/// Consent and license notice shown before the first model download or import.
-pub fn voice_consent<Msg>(s: Model, mut v: ui.View<Msg>, voice: VoiceUi, on: fn(VoiceMsg) -> Msg) {
-    let card = v.style(ui.Style {
-        bg: .Some(rgb(SURFACE))
-        border_w: 1.0
-        border: .Some(white(A_HAIRLINE))
-        radius: R_CARD
-        squircle: true
-        pad: ui.Insets.xy(16.0, 14.0)
-    })
-    v.col("voice-consent", ui.Box { gap: 10.0, style: card }) { mut v =>
-        v.text("title", "Download voice models", voice_ink(s, mut v, LABEL_1, 17.0, ui.FACE_MEDIUM))
-        v.describe_heading()
-        voice_paragraph(s, mut v, "body", "Dictation downloads a TinyASR language model and the Silero VAD model to this phone. The models are licensed under GPL-3.0-or-later and are downloaded from GitHub or Hugging Face only when you ask.", 13.0, 20.0, LABEL_2, false)
-        voice_paragraph(s, mut v, "license", "TinyASR is licensed under GNU GPL v3.0 or later. DSH Remote is also GPL-3.0-or-later; the complete source is published with each release.", 12.0, 18.0, LABEL_3, false)
-        voice_paragraph(s, mut v, "source", "Source: github.com/dkaraush/tinyasr at the pinned commit, and huggingface.co/TelegramMessenger/TinyASR", 12.0, 18.0, LABEL_4, false)
-        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if voice.consent {
-                voice_chip(s, mut v, "accepted", "License accepted", true)
-            } else {
-                voice_button(s, mut v, "consent", "Agree and continue", .Primary, on(.Consent))
-            }
-        }
-    }
-}
-
-fn voice_model_row<Msg>(
-    s: Model, mut v: ui.View<Msg>, pack: VoicePackId, state: VoicePackState, voice: VoiceUi,
-    on: fn(VoiceMsg) -> Msg,
-) {
-    let card = v.style(ui.Style {
-        bg: .Some(rgb(SURFACE))
-        border_w: 1.0
-        border: .Some(white(A_HAIRLINE))
-        radius: R_CONTROL
-        squircle: true
-        pad: ui.Insets.xy(14.0, 12.0)
-    })
-    v.col("pack-${pack.code()}", ui.Box { gap: 8.0, style: card }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.col("labels", ui.Box { gap: 2.0 }) { mut v =>
-                v.text("name", pack.title(), voice_ink(s, mut v, LABEL_1, 15.0, ui.FACE_MEDIUM))
-                v.text("detail", pack.detail(), voice_ink(s, mut v, LABEL_4, 12.0, ui.FACE_REGULAR))
-            }
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            voice_chip(s, mut v, "state", state.wire(), state is .Ready)
-        }
-        let current_pack = match voice.pack {
-            .Some(p) => p.code() == pack.code()
-            .None => false
-        }
-        if voice.op is .Download && current_pack && voice.progress >= 0 {
-            voice_paragraph(s, mut v, "progress", "Downloading ${voice.progress}%", 12.0, 18.0, LABEL_3, false)
-        } else if voice.op is .Import && current_pack {
-            voice_paragraph(s, mut v, "progress", "Importing…", 12.0, 18.0, LABEL_3, false)
-        }
-        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if !(state is .Ready) {
-                voice_button(s, mut v, "download", "Download", .Primary, on(.Download(pack)))
-            }
-            voice_button(s, mut v, "import", "Import from file", .Secondary, on(.Import(pack)))
-            if !(state is .Absent) {
-                voice_button(s, mut v, "delete", "Delete", .Danger, on(.Delete(pack)))
-            }
-        }
-    }
-}
-
-/// Two language packs, the shared VAD row, consent and license/source links.
-pub fn voice_packs<Msg>(s: Model, mut v: ui.View<Msg>, voice: VoiceUi, on: fn(VoiceMsg) -> Msg) {
-    v.col("voice-packs", ui.Box { gap: 10.0 }) { mut v =>
-        v.text("title", "Voice models", voice_ink(s, mut v, LABEL_1, 17.0, ui.FACE_MEDIUM))
-        v.describe_heading()
-        if !voice.consent { voice_consent(s, mut v, voice, on) }
-        voice_paragraph(s, mut v, "storage", "Models are stored only in this app's private storage and are not included in the APK.", 12.0, 18.0, LABEL_4, false)
-        for pack in [VoicePackId.Fa, VoicePackId.En] {
-            let state = voice.pack_state(pack)
-            voice_model_row(s, mut v, pack, state, voice, on)
-        }
-        let vad = v.style(ui.Style {
-            bg: .Some(rgb(SURFACE))
-            border_w: 1.0
-            border: .Some(white(A_HAIRLINE))
-            radius: R_CONTROL
-            squircle: true
-            pad: ui.Insets.xy(14.0, 12.0)
-        })
-        v.col("vad", ui.Box { gap: 4.0, style: vad }) { mut v =>
-            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("name", "Silero VAD", voice_ink(s, mut v, LABEL_1, 14.0, ui.FACE_MEDIUM))
-                v.spacer("gap", .Fill, .Fixed(1.0))
-                voice_chip(s, mut v, "state", if voice.vad { "Ready" } else { "Not downloaded" }, voice.vad)
-            }
-            v.text("detail", "Voice activity detection, 1.9 MB download. Shared by both languages; when offline import silero_vad.onnx with Import from file.", voice_ink(s, mut v, LABEL_4, 12.0, ui.FACE_REGULAR))
-        }
-        voice_paragraph(s, mut v, "license", "TinyASR and the model files are licensed under GPL-3.0-or-later. Source: github.com/dkaraush/tinyasr (pinned commit) and huggingface.co/TelegramMessenger/TinyASR.", 12.0, 18.0, LABEL_4, false)
-        if voice.notice != "none" && notice_text(voice.notice) != "" {
-            let note = notice_text(voice.notice)
-            voice_paragraph(s, mut v, "notice", note, 12.0, 18.0, WARN, false)
-        }
-    }
-}
-
-/// Recent dictations (newest first, at most 50) with reuse and clear actions.
-pub fn voice_history<Msg>(
-    s: Model, mut v: ui.View<Msg>, entries: Vec<VoiceHistory>, on: fn(VoiceMsg) -> Msg,
-) {
-    v.col("voice-history", ui.Box { gap: 10.0 }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("title", "Dictation history", voice_ink(s, mut v, LABEL_1, 17.0, ui.FACE_MEDIUM))
-            v.describe_heading()
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            if !entries.is_empty() {
-                voice_button(s, mut v, "clear", "Clear history", .Ghost, on(.ClearHistory))
-            }
-        }
-        if entries.is_empty() {
-            voice_paragraph(s, mut v, "empty", "No dictation yet.", 13.0, 20.0, LABEL_4, false)
-        }
-        for entry in entries {
-            let card = v.style(ui.Style {
-                bg: .Some(rgb(SURFACE))
-                border_w: 1.0
-                border: .Some(white(A_HAIRLINE))
-                radius: R_CONTROL
-                squircle: true
-                pad: ui.Insets.xy(14.0, 10.0)
-            })
-            v.col_ix(entry.id, ui.Box { gap: 6.0, style: card }) { mut v =>
-                let text_style = v.style(ui.Style {
-                    color: .Some(rgb(LABEL_1))
-                    font: s.font(14.0, 21.0, ui.FACE_REGULAR)
-                })
-                v.text_box("text", entry.text, .Fill, .Hug, text_style)
-                let secs = entry.duration_ms / 1000u64
-                let delivered = if entry.delivered == "inserted" { "Inserted" }
-                    else if entry.delivered == "clipboard" { "Copied" } else { "Not delivered" }
-                v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("meta", "${entry.lang.title()} · ${secs}s · ${delivered}", voice_ink(s, mut v, LABEL_4, 12.0, ui.FACE_REGULAR))
-                    v.spacer("gap", .Fill, .Fixed(1.0))
-                    voice_button(s, mut v, "reuse", "Insert again", .Secondary, on(.Reuse(entry.id)))
-                }
-            }
-        }
-    }
-}
-
-fn same_voice(a: VoiceMsg) -> VoiceMsg { a }
-
-test "voice state line parses every field and keeps text fields" {
+test "voice state line parses every field and keeps the text" {
     let voice = VoiceUi {}
     voice.partial = "hello"
-    let line = "V1\tstate=listening\tlang=en\tloaded=1\tconsent=1\tlib=1\tfa=ready\ten=partial\tvad=1\tguard=0\top=download\tpack=fa\tprogress=42\tnotice=no-sound\tdelivered=clipboard\thist=7"
+    let line = "V1\tstate=listening\tlang=en\tloaded=1\tconsent=1\tlib=1\tfa=ready\ten=partial\tvad=1\tguard=0\top=download\tpack=fa\tprogress=42\tnotice=no-sound\tsecs=65"
     assert voice.apply_state(line)
-    assert voice.phase is .Listening && voice.lang is .En
+    assert voice.known && voice.phase is .Listening && voice.lang is .En
     assert voice.loaded && voice.consent && voice.library && voice.vad && !voice.guard
     assert voice.fa is .Ready && voice.en is .Partial
     assert voice.op is .Download && voice.pack is .Some(.Fa)
-    assert voice.progress == 42 && voice.notice == "no-sound" && voice.delivered == "clipboard"
-    assert voice.history == 7 && voice.partial == "hello"
+    assert voice.progress == 42 && voice.notice == "no-sound" && voice.secs == 65 && voice.partial == "hello"
     assert !voice.apply_state("V2\tstate=idle")
     assert voice.apply_state("V1\tstate=disabled\tprogress=-1\tpack=\tunknown=1")
     assert voice.phase is .Disabled && voice.progress == -1 && voice.pack is .None
@@ -662,14 +569,12 @@ test "voice commands match the OP_VOICE payloads" {
     assert VoiceMsg.command(.Start) == "start"
     assert VoiceMsg.command(.Stop) == "stop"
     assert VoiceMsg.command(.Cancel) == "cancel"
-    assert VoiceMsg.command(.Lang(.Fa)) == "lang:fa"
+    assert VoiceMsg.command(.CancelModel) == "cancel-model"
     assert VoiceMsg.command(.Lang(.En)) == "lang:en"
     assert VoiceMsg.command(.Download(.Fa)) == "download:fa"
     assert VoiceMsg.command(.Import(.En)) == "import:en"
     assert VoiceMsg.command(.Delete(.Fa)) == "delete:fa"
     assert VoiceMsg.command(.Consent) == "consent"
-    assert VoiceMsg.command(.Reuse(42)) == "reuse:42"
-    assert VoiceMsg.command(.ClearHistory) == "clear-history"
     assert VoicePackId.parse("en-ru-uk") == .Some(.En)
     assert VoicePackId.parse("فارسی") == .Some(.Fa)
     assert VoicePackId.parse("de") is .None
@@ -677,46 +582,41 @@ test "voice commands match the OP_VOICE payloads" {
 
 test "levels require 32 bytes and text keeps ZWNJ and newlines" {
     let voice = VoiceUi {}
-    let bytes: [u8] = std.bytes.of_str("01234567890123456789012345678901")
-    assert bytes.len() == 32 && voice.apply_levels(bytes)
+    assert voice.apply_levels(std.bytes.of_str("01234567890123456789012345678901"))
     assert voice.levels.len() == 32 && voice.levels[31] == 49u8
-    let short: [u8] = std.bytes.of_str("short")
-    assert !voice.apply_levels(short) && voice.levels.len() == 32
-    assert voice.apply_text("partial\nسلام دنیا")
-    assert voice.partial == "سلام دنیا"
-    let final = "final\nمی‌شود\nخط دوم"
-    assert voice.apply_text(final)
-    assert voice.partial == "" && voice.last_final == "می‌شود\nخط دوم"
-    assert !voice.apply_text("other\ntext")
+    assert !voice.apply_levels(std.bytes.of_str("short")) && voice.levels.len() == 32
+    assert voice_text("partial\nسلام دنیا") == .Some((false, "سلام دنیا"))
+    assert voice_text("final\nمی‌شود\nخط دوم") == .Some((true, "می‌شود\nخط دوم"))
+    assert voice_text("other\ntext") is .None && voice_text("final") is .None
 }
 
 test "ready requires consent, VAD, library and the selected pack" {
-    let voice = VoiceUi { consent: true, vad: true, fa: .Ready, en: .Ready }
+    let voice = VoiceUi { consent: true, vad: true, fa: .Ready, en: .Partial }
     assert voice.ready()
     voice.lang = .En
+    assert !voice.ready()
+    voice.en = .Ready
     assert voice.ready()
     voice.guard = true
     assert !voice.ready()
     voice.guard = false
     voice.vad = false
     assert !voice.ready()
-    voice.vad = true
-    voice.en = .Partial
-    assert !voice.ready()
-    voice.lang = .Fa
-    assert voice.ready()
 }
 
-test "notice codes have readable text for every wire value" {
+test "every notice of Android has a text" {
     for code in [
-        "guard", "permission-denied", "mic-busy", "no-sound", "consent-required", "model-missing",
-        "model-invalid", "download-failed", "hash-mismatch", "import-failed", "download-ok",
-        "import-ok", "deleted", "inserted", "clipboard", "limit", "error", "history-missing",
-        "recording", "busy", "network", "io", "cancelled", "engine-unavailable", "no-space",
-        "wrong-pack",
-    ] {
-        assert notice_text(code) != ""
-    }
-    assert notice_text("none") == ""
-    assert notice_text("unknown-code") == ""
+        "guard", "permission-denied", "mic-busy", "no-sound", "no-speech", "consent-required", "model-missing", "model-invalid", "download-failed"
+        "hash-mismatch", "import-failed", "download-ok", "import-ok", "deleted", "limit", "error", "busy", "network", "io", "cancelled"
+        "engine-unavailable", "no-space", "wrong-pack"
+    ] { assert notice_text(code) != "" }
+    assert notice_text("none") == "" && notice_text("unknown-code") == ""
+}
+
+test "a long dictation shows its last words" {
+    assert tail("short text", 20) == "short text"
+    assert tail("one two three four", 10) == "…four"
+    assert tail("سلام دنیا، می‌شود", 8) == "…می‌شود"
+    assert tail("abcdefghij", 4) == "…ghij"
+    assert clock(0) == "0:00" && clock(65) == "1:05" && clock(299) == "4:59"
 }

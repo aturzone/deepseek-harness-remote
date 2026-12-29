@@ -33,10 +33,15 @@ permissions="$(sed -n "s/^uses-permission: name='android.permission.\([A-Z_]*\)'
   || die "unexpected permissions: $permissions"
 
 files="$(unzip -Z1 "$APK")"
-for expected in AndroidManifest.xml resources.arsc classes.dex lib/arm64-v8a/libdshremote.so assets/NOTICE.md; do
+for expected in AndroidManifest.xml resources.arsc classes.dex lib/arm64-v8a/libdshremote.so \
+  lib/arm64-v8a/libdshasr.so assets/NOTICE.md assets/licenses/{GPL-3.0,tinyasr,Silero-VAD}.txt; do
   grep -qxF "$expected" <<< "$files" || die "missing in the APK: $expected"
 done
-[[ "$(grep -c '^lib/' <<< "$files")" == 1 ]] || die "unexpected native libraries"
+[[ "$(grep -c '^lib/' <<< "$files")" == 2 ]] || die "unexpected native libraries"
+# The library must be the one in the repository, which NOTICE.md and licenses/tinyasr.txt describe.
+cmp <(unzip -p "$APK" lib/arm64-v8a/libdshasr.so) "$ROOT/voice/native/prebuilt/arm64-v8a/libdshasr.so" \
+  || die "libdshasr.so differs from voice/native/prebuilt"
+if grep -E '\.(tzf|onnx)(\.gz)?$' <<< "$files"; then die "a speech model inside the APK"; fi
 if grep -iE 'keystore|\.properties$|\.jks$|\.p12$|\.env$' <<< "$files"; then die "key material inside the APK"; fi
 manifest="$("$TOOLS/aapt2" dump xmltree --file AndroidManifest.xml "$APK")"
 if grep -E 'debuggable.*true|testOnly.*true' <<< "$manifest"; then die "the APK is debuggable"; fi

@@ -39,6 +39,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     private FilePicker filePicker;
     private MicrophoneGate microphone;
     private HarnessHost harness;
+    /** Null until the first voice request, so an app launch does nothing for voice typing. */
+    private VoiceController voice;
     private boolean started;
 
     @Override
@@ -126,6 +128,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         super.onStart();
         started = true;
         showHarness();
+        if (voice != null) voice.setVisible(true);
     }
 
     @Override
@@ -137,6 +140,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onPause() {
         pages.onPause();
+        if (voice != null) voice.onPause();
         super.onPause();
     }
 
@@ -144,6 +148,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     protected void onStop() {
         started = false;
         showHarness();
+        if (voice != null) voice.setVisible(false);
         pages.onStop();
         super.onStop();
     }
@@ -157,9 +162,16 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onDestroy() {
         NativeBridge.detach(this);
+        if (voice != null) voice.destroy();
         harness.destroy();
         pages.destroy();
         super.onDestroy();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (voice != null) voice.onTrim(level);
     }
 
     @Override
@@ -191,7 +203,9 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
-        if (requestCode == MicrophoneGate.REQUEST_CODE) microphone.onResult();
+        if (requestCode == MicrophoneGate.REQUEST_CODE || requestCode == MicrophoneGate.VOICE_REQUEST_CODE) {
+            microphone.onResult();
+        }
     }
 
     // Requests from Blood
@@ -303,9 +317,45 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             case Contract.OP_BARS:
                 setLightBars(id == 1);
                 break;
+            case Contract.OP_VOICE:
+                voice().handle(a);
+                break;
             default:
                 throw new IllegalArgumentException("Unknown request " + op);
         }
+    }
+
+    private VoiceController voice() {
+        if (voice != null) return voice;
+        voice = new VoiceController(this, microphone, new VoiceController.Listener() {
+            @Override
+            public void onState(String line) {
+                // The screen would turn off while the user speaks, which ends the recording.
+                blood.setKeepScreenOn(VoiceEvents.PHASE_LISTENING.equals(VoiceEvents.State.parse(line).phase));
+                post(Contract.ON_VOICE, line);
+            }
+
+            @Override
+            public void onLevel(byte[] levels) {
+                // The next one follows at once, so a lost one needs no second try.
+                blood.postEvent(Contract.ON_VOICE_LEVEL, levels);
+            }
+
+            @Override
+            public void onText(boolean finalText, String text) {
+                post(Contract.ON_VOICE_TEXT, VoiceEvents.formatText(finalText, text));
+            }
+
+            @Override
+            public void onImportRequested(String pack) {
+                filePicker.openOne(chosen -> {
+                    Uri file = chosen == null || chosen.length == 0 ? null : chosen[0];
+                    if (voice != null) voice.importFile(pack, file);
+                });
+            }
+        });
+        voice.setVisible(started);
+        return voice;
     }
 
     /** Dark icons on both system bars over a light page, light icons over a dark one. */
@@ -354,6 +404,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     public void onFrontChanged(boolean web) {
         // Null while the first page is prepared and after onDestroy.
         if (harness != null) harness.foreground(started && !web);
+        // A web page has its own microphone button.
+        if (web && voice != null) voice.handle("cancel");
         // The Blood surface is docked by translation; it is never hidden, so pages stay visible beside
         // panels and the one surface survives every Home <-> page transition.
         if (dock != null) {

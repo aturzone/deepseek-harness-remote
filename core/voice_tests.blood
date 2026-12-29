@@ -1,0 +1,313 @@
+namespace remote
+
+const VOICE_READY: str = "V1\tstate=idle\tlang=fa\tloaded=0\tconsent=1\tlib=1\tfa=ready\ten=absent\tvad=1\tguard=0\top=none\tpack=\tprogress=-1\tnotice=none\tsecs=0"
+
+/// The state line of a dictation in a phase.
+priv fn voice_line(phase: str, notice: str, secs: u64) -> str {
+    "V1\tstate=$phase\tlang=fa\tconsent=1\tlib=1\tfa=ready\ten=absent\tvad=1\tguard=0\top=none\tpack=\tprogress=-1\tnotice=$notice\tsecs=$secs"
+}
+
+priv fn voice(command: str) -> Vec<Request> { [Request.Voice { command: command.clone() }] }
+
+priv fn draft(text: str) -> Request { .Draft { id: 1, session: "s1", text: text.clone() } }
+
+/// A dictation that listens in session s1.
+priv fn dictating(mut w: ui.Scene<Msg>, mut m: Model) {
+    opened(mut w, mut m)
+    assert send(mut w, mut m, .MicTap) == voice("start")
+    assert post(mut w, mut m, ON_VOICE, voice_line("loading", "none", 0)).is_empty()
+    assert post(mut w, mut m, ON_VOICE, voice_line("listening", "none", 0)).is_empty()
+    assert m.voice.active()
+}
+
+priv fn levels(value: u8) -> Vec<u8> { Vec.filled(VOICE_LEVEL_BARS, value) }
+
+priv fn strip_id() -> ui.Id { page_id().child("voice").child("strip") }
+priv fn field_id() -> ui.Id { page_id().child("dock").child("box") }
+
+test "voice typing stays off until the user taps the microphone" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    draw(mut w, mut m, 32_000_000)
+    assert !m.voice.known && !m.voice.active() && m.voice_strip_height() == 0.0
+    assert w.rect_of(strip_id()) is .None
+    // What Android says without a dictation starts nothing and writes nothing.
+    assert post(mut w, mut m, ON_VOICE, VOICE_READY).is_empty()
+    assert post(mut w, mut m, ON_VOICE_TEXT, "partial\nhello").is_empty() && m.voice.partial == ""
+    assert post(mut w, mut m, ON_VOICE_TEXT, "final\nhello").is_empty() && m.composer.value == ""
+    assert !m.voice_levels(levels(9)) && m.voice.levels.is_empty()
+    assert m.sheet is .None && m.toast == ""
+}
+
+test "the microphone needs an open session" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    assert send(mut w, mut m, .MicTap).is_empty()
+    assert !m.voice.active()
+}
+
+test "a tap on the microphone starts a dictation, and a second one finishes it" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    draw(mut w, mut m, 32_000_000)
+    if w.rect_of(field_id().child("mic")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "start" }
+    m.requests.clear()
+    let _ = post(mut w, mut m, ON_VOICE, voice_line("listening", "none", 3))
+    draw(mut w, mut m, 48_000_000)
+    assert w.rect_of(strip_id()) is .Some(_) && m.voice.secs == 3
+    if w.rect_of(field_id().child("mic")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "stop" }
+    m.requests.clear()
+    // The rest of the sound is recognized now, and another tap changes nothing.
+    assert m.voice.phase is .Finishing && send(mut w, mut m, .MicTap).is_empty()
+}
+
+test "the final text goes to the message field and is not sent" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    dictating(mut w, mut m)
+    type_text(mut m, "Please")
+    assert post(mut w, mut m, ON_VOICE_TEXT, "partial\nfix the").is_empty()
+    assert m.voice.partial == "fix the" && m.composer.value == "Please"
+    assert send(mut w, mut m, .MicTap) == voice("stop")
+    let out = post(mut w, mut m, ON_VOICE_TEXT, "final\n fix the build ")
+    assert out.len() == 1 && out[0] == draft("Please fix the build")
+    assert m.composer.value == "Please fix the build" && m.voice.partial == ""
+    assert post(mut w, mut m, ON_VOICE, voice_line("idle", "none", 4)).is_empty()
+    assert !m.voice.active() && m.toast == "" && m.sheet is .None
+    // The user sends it.
+    let _ = post(mut w, mut m, ON_CHAT, page_of(LIVE, 0, FIRST))
+    let sent = send(mut w, mut m, .SendNow)
+    assert sent.len() > 0 && sent[0] == Request.Prompt { id: 1, session: "s1", text: "Please fix the build" }
+}
+
+test "dictated text follows the spaces that the message has" {
+    for (old, all) in [("", "می‌شود"), ("a ", "a می‌شود"), ("a\n", "a\nمی‌شود"), ("سلام", "سلام می‌شود")] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        dictating(mut w, mut m)
+        type_text(mut m, old)
+        let out = post(mut w, mut m, ON_VOICE_TEXT, "final\nمی‌شود")
+        assert out.len() == 1 && out[0] == draft(all) && m.composer.value == all
+    }
+    let m = flagged()
+    let w = scene_of(mut m)
+    dictating(mut w, mut m)
+    assert post(mut w, mut m, ON_VOICE_TEXT, "final\n  ").is_empty() && m.composer.value == ""
+}
+
+test "a cancelled dictation leaves the message alone" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    dictating(mut w, mut m)
+    type_text(mut m, "Keep this")
+    let _ = post(mut w, mut m, ON_VOICE_TEXT, "partial\ndrop this")
+    draw(mut w, mut m, 48_000_000)
+    if w.rect_of(strip_id().child("state").child("cancel")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "cancel" }
+    m.requests.clear()
+    assert !m.voice.active() && m.voice.partial == ""
+    // Events that were on their way do not bring it back.
+    assert post(mut w, mut m, ON_VOICE, voice_line("listening", "none", 5)).is_empty()
+    assert post(mut w, mut m, ON_VOICE_TEXT, "final\ndrop this").is_empty()
+    assert !m.voice.active() && m.composer.value == "Keep this"
+    assert send(mut w, mut m, .Voice(.Cancel)).is_empty()
+    // The next tap starts a new one.
+    assert send(mut w, mut m, .MicTap) == voice("start") && m.voice.active()
+}
+
+test "a dictation ends with its session" {
+    let cancel = Request.Voice { command: "cancel" }
+    for i in 0..3 {
+        let m = flagged()
+        let w = scene_of(mut m)
+        dictating(mut w, mut m)
+        let msg: Msg = if i == 0 { .Back } else if i == 1 { .OpenSession("s2") } else { .OpenWeb }
+        let out = send(mut w, mut m, msg)
+        let n: u64 = 0
+        for r in out { if r == cancel { n += 1 } }
+        assert n == 1 && !m.voice.active()
+        let _ = post(mut w, mut m, ON_VOICE_TEXT, "final\nlate")
+        assert m.composer.value == ""
+    }
+}
+
+test "a sheet over the session does not end the dictation" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    dictating(mut w, mut m)
+    assert send(mut w, mut m, .ShowChat).is_empty() && m.voice.active()
+    assert send(mut w, mut m, .CloseSheet).is_empty() && m.voice.active()
+}
+
+test "what keeps voice typing off opens its sheet, and other failures are a short message" {
+    for code in ["consent-required", "model-missing", "model-invalid", "permission-denied", "engine-unavailable", "guard"] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        opened(mut w, mut m)
+        let _ = send(mut w, mut m, .MicTap)
+        assert post(mut w, mut m, ON_VOICE, voice_line("idle", code, 0)).is_empty()
+        assert m.sheet is .Voice && m.toast == "" && !m.voice.active()
+        draw(mut w, mut m, 48_000_000)
+    }
+    for code in ["mic-busy", "no-speech", "limit", "error", "busy"] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        dictating(mut w, mut m)
+        assert post(mut w, mut m, ON_VOICE, voice_line("idle", code, 9)).is_empty()
+        assert m.sheet is .None && m.toast == notice_text(code) && !m.voice.active()
+    }
+}
+
+test "levels draw only while Android listens" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    dictating(mut w, mut m)
+    assert m.voice_levels(levels(200)) && m.voice.levels.len() == VOICE_LEVEL_BARS
+    assert !m.voice_levels([1u8, 2u8])
+    m.fx.reduce = true
+    assert !m.voice_levels(levels(10)) && m.voice.levels[0] == 200
+    m.fx.reduce = false
+    let _ = send(mut w, mut m, .MicTap)
+    assert !m.voice_levels(levels(10))
+}
+
+test "a dictation asks for no frames of its own" {
+    let m = shown("live\t99\t", FIRST)
+    m.voice.phase = .Listening
+    m.voice.levels = levels(90)
+    let w = scene_of(mut m)
+    for i in 1..200 { draw(mut w, mut m, 16_000_000 + i * 16_000_000) }
+    assert !m.advance(16_000_000 * 400)
+}
+
+test "the voice sheet asks for the state and sends each choice" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    assert send(mut w, mut m, .ShowVoice) == voice("open")
+    assert m.sheet is .Voice
+    let content = ui.key("app").child("voice-sheet").child("place").child("panel").child("list").child("content")
+    draw(mut w, mut m, 1_000_000_000)
+    assert w.rect_of(content.child("wait")) is .Some(_)
+    // The terms come before any model.
+    let _ = post(mut w, mut m, ON_VOICE, "V1\tstate=idle\tlib=1\tconsent=0")
+    draw(mut w, mut m, 2_000_000_000)
+    assert w.rect_of(content.child("pack-fa")) is .None
+    if w.rect_of(content.child("terms").child("consent")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "consent" }
+    m.requests.clear()
+    let _ = post(mut w, mut m, ON_VOICE, "V1\tstate=idle\tlib=1\tconsent=1\tlang=fa\tfa=absent\ten=ready\tvad=1")
+    draw(mut w, mut m, 3_000_000_000)
+    let fa = content.child("pack-fa").child("actions")
+    let en = content.child("pack-en").child("actions")
+    assert w.rect_of(fa.child("download")) is .Some(_) && w.rect_of(fa.child("import")) is .Some(_) && w.rect_of(fa.child("remove")) is .None
+    assert w.rect_of(en.child("download")) is .None && w.rect_of(en.child("remove")) is .Some(_)
+    if w.rect_of(fa.child("download")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "download:fa" }
+    m.requests.clear()
+    let _ = post(mut w, mut m, ON_VOICE, "V1\tstate=idle\tlib=1\tconsent=1\tlang=fa\tfa=absent\ten=ready\tvad=1\top=download\tpack=fa\tprogress=40")
+    draw(mut w, mut m, 4_000_000_000)
+    assert w.rect_of(fa.child("download")) is .None && w.rect_of(fa.child("progress")) is .Some(_)
+    if w.rect_of(fa.child("stop")) is .Some(r) { tap(mut w, mut m, r) } else { assert false }
+    assert m.requests.len() == 1 && m.requests[0] == Request.Voice { command: "cancel-model" }
+    m.requests.clear()
+    // A model without the speech detector is not ready yet.
+    let _ = post(mut w, mut m, ON_VOICE, "V1\tstate=idle\tlib=1\tconsent=1\tlang=en\tfa=absent\ten=ready\tvad=0\top=none\tpack=\tprogress=-1")
+    draw(mut w, mut m, 5_000_000_000)
+    assert !m.voice.ready() && w.rect_of(en.child("download")) is .Some(_)
+    assert send(mut w, mut m, .Voice(.Lang(.Fa))) == voice("lang:fa")
+    assert send(mut w, mut m, .Back).is_empty() && m.sheet is .None
+}
+
+priv const SPOKEN: str = "I would like you to look at the build and to tell me why the second test fails on the small machine, and then to fix it"
+priv const SPOKEN_FA: str = "لطفاً ساخت برنامه را بررسی کن و بگو چرا آزمون دوم روی دستگاه کوچک شکست می‌خورد، و بعد آن را درست کن و نتیجه را برایم بنویس"
+
+test "the strip keeps the message field and its buttons in the window" {
+    for size in SIZES {
+        for scale in [1.0f32, 1.3, 2.0] {
+            for text in ["", SPOKEN, SPOKEN_FA] {
+                for typed in [false, true] {
+                    let m = shown(RUNNING, FIRST)
+                    m.set_text_scale(font_table(scale))
+                    m.window_h = size.1
+                    if typed { type_text(mut m, "Hello") }
+                    m.voice.phase = .Listening
+                    m.voice.partial = text.clone()
+                    let w = draw_at(mut m, size.0, size.1)
+                    let strip = strip_id()
+                    assert inside(w, strip, size, 60.0)
+                    for key in ["cancel", "finish"] { assert inside(w, strip.child("state").child(key), size, 48.0) }
+                    assert inside(w, field_id().child("composer"), size, 40.0)
+                    assert inside(w, field_id().child("stop"), size, 48.0)
+                    assert inside(w, field_id().child(if typed { "send" } else { "mic" }), size, 48.0)
+                    let .Some(area) = w.rect_of(page_id().child("area")) else { return }
+                    assert area.h >= 60.0
+                    let .Some(box) = w.rect_of(page_id().child("voice")) else { return }
+                    assert std.f32.abs(box.h - m.voice_strip_height()) <= 24.0 * scale
+                }
+            }
+        }
+    }
+}
+
+priv fn strip_findings(look: u8, size: (f32, f32), scale: f32) -> str {
+    let out = ""
+    for phase in [VoicePhase.Loading, .Listening, .Finishing] {
+        for text in ["", SPOKEN, SPOKEN_FA] {
+            let m = shown("live\t99\t", FIRST)
+            in_look(mut m, look)
+            m.window_h = size.1
+            m.voice.phase = phase
+            m.voice.secs = 299
+            m.voice.partial = text.clone()
+            m.voice.levels = levels(120)
+            out.push(findings("strip $look", mut m, size, scale))
+            m.voice.notice = "no-sound"
+            out.push(findings("strip without sound $look", mut m, size, scale))
+        }
+    }
+    out
+}
+
+test "the strip has no cut text and no weak color" {
+    for look in 0..LOOKS.to_u64() {
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] { assert strip_findings(look.to_u8(), size, scale) == "" }
+        }
+    }
+}
+
+priv fn sheet_findings(look: u8, size: (f32, f32), scale: f32) -> str {
+    let out = ""
+    let lines = [
+        "V2"
+        "V1\tstate=idle\tlib=0\tconsent=0"
+        "V1\tstate=idle\tlib=1\tconsent=0"
+        "V1\tstate=idle\tlib=1\tconsent=1\tfa=absent\ten=partial\tnotice=model-missing"
+        "V1\tstate=idle\tlib=1\tconsent=1\tfa=ready\ten=ready\tvad=1\tnotice=download-ok"
+        "V1\tstate=idle\tlib=1\tconsent=1\tfa=ready\ten=absent\tvad=0\tnotice=permission-denied"
+        "V1\tstate=idle\tlib=1\tconsent=1\tlang=en\tfa=ready\ten=absent\tvad=1\top=download\tpack=en\tprogress=7"
+        "V1\tstate=idle\tlib=1\tconsent=1\tfa=absent\ten=ready\tvad=1\top=import\tpack=fa\tprogress=100"
+        "V1\tstate=disabled\tlib=1\tconsent=1\tfa=ready\ten=ready\tvad=1\tguard=1\tnotice=guard"
+    ]
+    for line in lines {
+        let m = shown("live\t99\t", FIRST)
+        in_look(mut m, look)
+        m.sheet = .Voice
+        let _ = m.voice.apply_state(line)
+        out.push(findings("voice sheet $look", mut m, size, scale))
+    }
+    out
+}
+
+test "the voice sheet has no cut text and no weak color" {
+    for look in 0..LOOKS.to_u64() {
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] { assert sheet_findings(look.to_u8(), size, scale) == "" }
+        }
+    }
+}

@@ -72,4 +72,4 @@ A   id  text
 - The app returns to the session list when Android ended the process.
 - Older messages than the window of the snapshot are only in the web view.
 - Markdown is shown in blocks. Links, inline styles and images are plain text, and tables are text in one width.
-- Not included: attachments, model choice, rename, search, and voice in the message field.
+- Not included: attachments, model choice, rename and search. Voice in the message field is described in [VOICE.md](VOICE.md).

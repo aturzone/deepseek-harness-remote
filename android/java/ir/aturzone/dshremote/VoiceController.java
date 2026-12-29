@@ -1,7 +1,5 @@
 package ir.aturzone.dshremote;
 
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -13,34 +11,36 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 
 /**
  * Voice dictation state machine between the Blood contract (op 23 VOICE and events 17..19) and the
- * native engine, model manager, capture and insertion hooks.
+ * native engine, model manager and capture. The host creates it for the first voice command, so an app
+ * launch loads no library and opens no file of this feature. The microphone opens only for {@code start}.
  *
- * <p>{@link #handle(String)} accepts {@code open}, {@code start}, {@code stop}, {@code cancel},
- * {@code lang:<code>}, {@code download:<pack>}, {@code import:<pack>}, {@code delete:<pack>},
- * {@code consent}, {@code reuse:<historyId>} and {@code clear-history}; {@code pause}/{@code resume}
- * are optional capture controls. State mutations run on one control executor and event callbacks
+ * <p>{@link #handle(String)} accepts {@code open} (report the state), {@code start}, {@code stop}, {@code cancel},
+ * {@code lang:<code>}, {@code download:<pack>}, {@code import:<pack>}, {@code cancel-model} (the running download or
+ * import), {@code delete:<pack>} and {@code consent}; {@code pause}/{@code resume} are optional capture controls.
+ * Recorded sound and recognized text stay in memory. State mutations run on one control executor and event callbacks
  * are delivered on the main thread through {@link Listener}. The crash guard {@code voice.guard}
  * is set synchronously before loading models and for the lifetime of a native session, and cleared
- * after the native call returns cleanly; a guard found at construction disables voice for the
- * process and clears the flag.
+ * after the native call returns cleanly; a guard left by an earlier process disables voice for this
+ * process and is cleared.
  */
 final class VoiceController implements AutoCloseable {
     static final long IDLE_FREE_MS = 3L * 60L * 1000L;
     private static final String PREFERENCES = "voice";
     private static final String KEY_GUARD = "voice.guard";
     private static final String KEY_LANG = "voice.lang";
-    private static final String KEY_HISTORY = "voice.history";
-    private static final Object STOP_SIGNAL = new Object();
-    private static final Object CANCEL_SIGNAL = new Object();
+    /** Shortest time between two level events. */
+    private static final long LEVEL_MS = 95L;
+    /** A level byte above this one is sound. */
+    private static final int QUIET_LEVEL = 3;
+    /** What {@link #KEY_GUARD} said when this process first used voice. Later values belong to this process. */
+    private static Boolean guardAtLaunch;
 
     /** Host callbacks; state, level and text run on the main thread. */
     interface Listener {
@@ -56,33 +56,6 @@ final class VoiceController implements AutoCloseable {
         /** Ask the host to open a document picker, then call {@link #importFile(String, Uri)}. */
         default void onImportRequested(String pack) {}
 
-        /** Encoded history rows (VoiceEvents.History format) when the history changes. */
-        default void onHistory(String encoded) {}
-
-        /** Try to insert into the DSH composer; return true only when confirmed inserted. */
-        default boolean insertText(String text) {
-            return false;
-        }
-
-        /**
-         * Deliver final text. The default delegates to {@link #insertText(String)}; a host with an
-         * asynchronous PageBridge composer.insert overrides this and calls the callback once with
-         * whether insertion was confirmed. A false result copies the text to the clipboard.
-         */
-        default void requestInsert(String text, InsertCallback callback) {
-            boolean inserted;
-            try {
-                inserted = insertText(text);
-            } catch (RuntimeException ignored) {
-                inserted = false;
-            }
-            callback.onInserted(inserted);
-        }
-    }
-
-    /** Completion for one insertion attempt; call exactly once. */
-    interface InsertCallback {
-        void onInserted(boolean inserted);
     }
 
     private final Context context;
@@ -92,17 +65,22 @@ final class VoiceController implements AutoCloseable {
     private final VoiceModels models;
     private final Handler main;
     private final ExecutorService control;
-    private final VoiceEvents.History history;
     private final Runnable idleFreeTask = () -> postControl(this::idleFreeIfPossible);
 
     private volatile boolean closed;
+    /** The host is gone or going; it gets no more events. */
+    private volatile boolean closing;
+    /** The activity is visible. Recording never starts without it. */
+    private volatile boolean visible = true;
     private volatile RecognitionJob activeJob;
     private TinyAsr engine;
     private VoiceCapture capture;
     private RecognitionJob currentJob;
     private String phase;
     private String notice;
-    private String delivered = VoiceEvents.DELIVERED_NONE;
+    private int seconds;
+    /** Start again when the cancelled recognition has ended. */
+    private boolean startNext;
     private String lang;
     private String loadedPackId = "";
     private String op = VoiceEvents.OP_NONE;
@@ -128,24 +106,25 @@ final class VoiceController implements AutoCloseable {
             return thread;
         };
         this.control = Executors.newSingleThreadExecutor(factory);
-        this.guardTripped = this.preferences.getBoolean(KEY_GUARD, false);
-        if (this.guardTripped) this.preferences.edit().putBoolean(KEY_GUARD, false).commit();
+        this.guardTripped = guardAtLaunch(this.preferences);
         String savedLang = this.preferences.getString(KEY_LANG, "fa");
         VoiceModels.Pack savedPack = VoiceModels.Pack.forLang(savedLang);
         this.lang = savedPack == null ? VoiceModels.Pack.FA.lang : savedPack.lang;
-        if (savedPack == null) savedLang = this.lang;
-        this.history = VoiceEvents.History.decode(this.preferences.getString(KEY_HISTORY, ""));
         this.phase = this.guardTripped ? VoiceEvents.PHASE_DISABLED : VoiceEvents.PHASE_IDLE;
         this.notice = this.guardTripped ? VoiceEvents.NOTICE_GUARD : VoiceEvents.NOTICE_NONE;
-        postControl(() -> {
-            emitState();
-            emitHistory();
-        });
+    }
+
+    private static synchronized boolean guardAtLaunch(SharedPreferences preferences) {
+        if (guardAtLaunch == null) {
+            guardAtLaunch = preferences.getBoolean(KEY_GUARD, false);
+            if (guardAtLaunch) preferences.edit().putBoolean(KEY_GUARD, false).commit();
+        }
+        return guardAtLaunch;
     }
 
     /** Handle one OP_VOICE command from Blood. Safe from the main thread. */
     void handle(String command) {
-        if (closed || command == null) return;
+        if (closing || command == null) return;
         String text = command.trim();
         if (text.isEmpty()) return;
         postControl(() -> process(text));
@@ -163,14 +142,30 @@ final class VoiceController implements AutoCloseable {
         });
     }
 
-    /** Release models on critical memory trim; cancel an active capture first. */
+    /**
+     * The activity is visible or not. A hidden one records nothing: a start that still waits for the permission or the
+     * model ends. A dictation that {@link #onPause} stopped keeps finishing its text.
+     */
+    void setVisible(boolean now) {
+        visible = now;
+        if (now) return;
+        postControl(() -> {
+            if (closed || visible) return;
+            startNext = false;
+            if (awaitingPermission || VoiceEvents.PHASE_LISTENING.equals(phase)
+                    || VoiceEvents.PHASE_PAUSED.equals(phase)) {
+                initiateStop();
+            }
+        });
+    }
+
+    /** Release models on critical memory trim, and after a running dictation, whose text the user still wants. */
     void onTrim(int level) {
         if (level < ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) return;
         postControl(() -> {
             if (closed) return;
             if (currentJob != null) {
                 trimFreePending = true;
-                initiateCancel("");
             } else {
                 freeModelsNow();
                 emitState();
@@ -199,7 +194,8 @@ final class VoiceController implements AutoCloseable {
 
     /** Stop capture, cancel work, release the model and shut down. Call on the main thread. */
     void destroy() {
-        if (closed) return;
+        if (closing) return;
+        closing = true;
         main.removeCallbacks(idleFreeTask);
         if (microphone != null) {
             microphone.cancelVoice();
@@ -229,6 +225,13 @@ final class VoiceController implements AutoCloseable {
             case "cancel":
                 initiateCancel("");
                 break;
+            case "cancel-model":
+                if (op != VoiceEvents.OP_NONE) {
+                    models.cancel();
+                    notice = VoiceEvents.NOTICE_CANCELLED;
+                    emitState();
+                }
+                break;
             case "pause":
                 pauseCommand();
                 break;
@@ -252,15 +255,6 @@ final class VoiceController implements AutoCloseable {
                 if (!guardTripped) notice = VoiceEvents.NOTICE_NONE;
                 emitState();
                 break;
-            case "reuse":
-                reuseCommand(arg);
-                break;
-            case "clear-history":
-                history.clear();
-                saveHistory();
-                emitState();
-                emitHistory();
-                break;
             default:
                 break;
         }
@@ -273,12 +267,20 @@ final class VoiceController implements AutoCloseable {
             emitState();
             return;
         }
-        if (awaitingPermission || currentJob != null || VoiceEvents.PHASE_LOADING.equals(phase)
-                || VoiceEvents.PHASE_FINISHING.equals(phase)) {
-            notice = VoiceEvents.NOTICE_BUSY_RECORDING;
+        if (currentJob != null && currentJob.queue.isCancelled()) {
+            // The cancelled recognition needs a moment to leave the engine.
+            startNext = true;
+            phase = VoiceEvents.PHASE_LOADING;
+            notice = VoiceEvents.NOTICE_NONE;
             emitState();
             return;
         }
+        if (awaitingPermission || currentJob != null) {
+            notice = VoiceEvents.NOTICE_BUSY;
+            emitState();
+            return;
+        }
+        seconds = 0;
         if (!models.hasConsent()) {
             notice = VoiceEvents.NOTICE_CONSENT;
             emitState();
@@ -302,10 +304,9 @@ final class VoiceController implements AutoCloseable {
             emitState();
             return;
         }
-        String modelError = modelProblem(pack);
-        if (modelError != null) {
+        if (!VoiceEvents.PACK_READY.equals(models.packState(pack)) || !models.vadReady()) {
             phase = VoiceEvents.PHASE_ERROR;
-            notice = modelError;
+            notice = VoiceEvents.NOTICE_MODEL_MISSING;
             emitState();
             return;
         }
@@ -321,7 +322,7 @@ final class VoiceController implements AutoCloseable {
         notice = VoiceEvents.NOTICE_NONE;
         emitState();
         main.post(() -> {
-            if (closed) return;
+            if (closing) return;
             microphone.requestVoice(granted -> postControl(() -> onPermission(token, pack, granted)));
         });
     }
@@ -341,10 +342,13 @@ final class VoiceController implements AutoCloseable {
 
     private void beginRecognition(VoiceModels.Pack pack) {
         if (closed || guardTripped || currentJob != null) return;
+        if (!canRecord()) return;
         phase = VoiceEvents.PHASE_LOADING;
         notice = VoiceEvents.NOTICE_NONE;
         emitState();
-        String modelError = modelProblem(pack);
+        // The hash is checked before the native code reads a file, which takes a moment for a pack.
+        boolean ready = engine != null && engine.isModelLoaded() && pack.id.equals(loadedPackId);
+        String modelError = ready ? null : modelProblem(pack);
         if (modelError != null) {
             phase = VoiceEvents.PHASE_ERROR;
             notice = modelError;
@@ -387,6 +391,11 @@ final class VoiceController implements AutoCloseable {
             scheduleIdleFree();
             return;
         }
+        // Loading took a while; the user may have left the app.
+        if (!canRecord()) {
+            scheduleIdleFree();
+            return;
+        }
         if (!setGuard(true)) {
             phase = VoiceEvents.PHASE_ERROR;
             notice = VoiceEvents.NOTICE_ERROR;
@@ -405,7 +414,7 @@ final class VoiceController implements AutoCloseable {
             scheduleIdleFree();
             return;
         }
-        RecognitionJob job = new RecognitionJob(session, lang, pack.modelFile);
+        RecognitionJob job = new RecognitionJob(session, lang);
         currentJob = job;
         activeJob = job;
         try {
@@ -435,7 +444,7 @@ final class VoiceController implements AutoCloseable {
             if (microphone != null) microphone.setNativeCaptureActive(false);
             started.release();
             String code = "permission".equals(failed.code) ? VoiceEvents.NOTICE_PERMISSION
-                    : "busy".equals(failed.code) ? VoiceEvents.NOTICE_BUSY : VoiceEvents.NOTICE_ERROR;
+                    : "busy".equals(failed.code) ? VoiceEvents.NOTICE_MIC_BUSY : VoiceEvents.NOTICE_ERROR;
             job.cancel(code);
             return;
         }
@@ -443,8 +452,16 @@ final class VoiceController implements AutoCloseable {
         main.removeCallbacks(idleFreeTask);
         phase = VoiceEvents.PHASE_LISTENING;
         notice = VoiceEvents.NOTICE_NONE;
-        delivered = VoiceEvents.DELIVERED_NONE;
         emitState();
+    }
+
+    /** Whether the activity is still there to show that it records. */
+    private boolean canRecord() {
+        if (visible && !closing) return true;
+        phase = VoiceEvents.PHASE_IDLE;
+        notice = VoiceEvents.NOTICE_NONE;
+        emitState();
+        return false;
     }
 
     private void pauseCommand() {
@@ -473,7 +490,7 @@ final class VoiceController implements AutoCloseable {
             return;
         }
         if (currentJob != null || awaitingPermission) {
-            notice = VoiceEvents.NOTICE_BUSY_RECORDING;
+            notice = VoiceEvents.NOTICE_BUSY;
             emitState();
             return;
         }
@@ -622,31 +639,11 @@ final class VoiceController implements AutoCloseable {
         emitState();
     }
 
-    private void reuseCommand(String arg) {
-        long id;
-        try {
-            id = Long.parseLong(arg.trim());
-        } catch (NumberFormatException bad) {
-            notice = VoiceEvents.NOTICE_HISTORY_MISSING;
-            emitState();
-            return;
-        }
-        VoiceEvents.HistoryEntry entry = history.find(id);
-        if (entry == null) {
-            notice = VoiceEvents.NOTICE_HISTORY_MISSING;
-            emitState();
-            return;
-        }
-        if (currentJob != null || awaitingPermission || op != VoiceEvents.OP_NONE) {
-            notice = VoiceEvents.NOTICE_BUSY;
-            emitState();
-            return;
-        }
-        emitText(true, entry.text);
-        requestDelivery(0L, entry.text);
-    }
-
     private void initiateStop() {
+        if (startNext) {
+            initiateCancel("");
+            return;
+        }
         if (awaitingPermission) {
             awaitingPermission = false;
             startToken++;
@@ -663,8 +660,8 @@ final class VoiceController implements AutoCloseable {
         }
         RecognitionJob job = currentJob;
         stopCapture();
-        if (!job.cancelRequested) {
-            job.requestStop();
+        if (!job.queue.isCancelled()) {
+            job.queue.finish();
             phase = VoiceEvents.PHASE_FINISHING;
             notice = VoiceEvents.NOTICE_NONE;
             emitState();
@@ -672,6 +669,7 @@ final class VoiceController implements AutoCloseable {
     }
 
     private void initiateCancel(String abortNotice) {
+        startNext = false;
         if (awaitingPermission) {
             awaitingPermission = false;
             startToken++;
@@ -681,11 +679,7 @@ final class VoiceController implements AutoCloseable {
             return;
         }
         if (currentJob == null) {
-            if (op != VoiceEvents.OP_NONE) {
-                models.cancel();
-                notice = VoiceEvents.NOTICE_CANCELLED;
-                emitState();
-            } else if (!guardTripped) {
+            if (!guardTripped) {
                 phase = VoiceEvents.PHASE_IDLE;
                 notice = abortNotice == null || abortNotice.isEmpty() ? VoiceEvents.NOTICE_NONE : abortNotice;
                 emitState();
@@ -724,6 +718,11 @@ final class VoiceController implements AutoCloseable {
                 trimFreePending = false;
                 freeModelsNow();
             }
+            if (startNext) {
+                startNext = false;
+                startCommand();
+                return;
+            }
             emitState();
             scheduleIdleFree();
             return;
@@ -741,8 +740,9 @@ final class VoiceController implements AutoCloseable {
         }
         phase = guardTripped ? VoiceEvents.PHASE_DISABLED : VoiceEvents.PHASE_IDLE;
         notice = VoiceEvents.NOTICE_NONE;
-        delivered = VoiceEvents.DELIVERED_NONE;
+        if (job.limited) notice = VoiceEvents.NOTICE_LIMIT;
         if (text == null || text.isEmpty()) {
+            notice = VoiceEvents.NOTICE_NO_SPEECH;
             if (trimFreePending) {
                 trimFreePending = false;
                 freeModelsNow();
@@ -751,11 +751,6 @@ final class VoiceController implements AutoCloseable {
             scheduleIdleFree();
             return;
         }
-        long durationMs = Math.max(0L, job.samples * 1000L / VoiceCapture.SAMPLE_RATE);
-        VoiceEvents.HistoryEntry entry = history.record(System.currentTimeMillis(), 0L, "", job.lang,
-                job.modelFile, durationMs, text, VoiceEvents.DELIVERED_NONE);
-        saveHistory();
-        emitHistory();
         emitText(true, text);
         if (trimFreePending) {
             trimFreePending = false;
@@ -763,61 +758,6 @@ final class VoiceController implements AutoCloseable {
         }
         emitState();
         scheduleIdleFree();
-        requestDelivery(entry.id, text);
-    }
-
-    private void onDelivered(long entryId, String deliveredNow) {
-        if (entryId > 0L) {
-            history.updateDelivered(entryId, deliveredNow);
-            saveHistory();
-            emitHistory();
-        }
-        if (currentJob != null || VoiceEvents.PHASE_FINISHING.equals(phase) || closed) return;
-        delivered = deliveredNow;
-        if (VoiceEvents.DELIVERED_INSERTED.equals(deliveredNow)) notice = VoiceEvents.NOTICE_INSERTED;
-        else if (VoiceEvents.DELIVERED_CLIPBOARD.equals(deliveredNow)) notice = VoiceEvents.NOTICE_CLIPBOARD;
-        else notice = VoiceEvents.NOTICE_NONE;
-        emitState();
-    }
-
-    private void requestDelivery(long entryId, String text) {
-        postMain(() -> {
-            if (closed) return;
-            boolean[] finished = {false};
-            InsertCallback callback = inserted -> {
-                synchronized (finished) {
-                    if (finished[0]) return;
-                    finished[0] = true;
-                }
-                if (inserted) {
-                    postControl(() -> onDelivered(entryId, VoiceEvents.DELIVERED_INSERTED));
-                } else {
-                    postMain(() -> {
-                        String deliveredNow = copyToClipboard(text);
-                        postControl(() -> onDelivered(entryId, deliveredNow));
-                    });
-                }
-            };
-            try {
-                listener.requestInsert(text, callback);
-            } catch (RuntimeException ignored) {
-                callback.onInserted(false);
-            }
-        });
-    }
-
-    private String copyToClipboard(String text) {
-        try {
-            ClipboardManager clipboard = context.getSystemService(ClipboardManager.class);
-            if (clipboard != null) {
-                String label = context.getString(R.string.voice_clipboard_label);
-                clipboard.setPrimaryClip(ClipData.newPlainText(label, text));
-                return VoiceEvents.DELIVERED_CLIPBOARD;
-            }
-        } catch (RuntimeException ignored) {
-            // No clipboard service on this device.
-        }
-        return VoiceEvents.DELIVERED_NONE;
     }
 
     private String modelProblem(VoiceModels.Pack pack) {
@@ -882,6 +822,8 @@ final class VoiceController implements AutoCloseable {
             activeJob = null;
             if (!alive) freeModelsNow();
             if (microphone != null) microphone.setNativeCaptureActive(false);
+        } else {
+            freeModelsNow();
         }
         if (engine != null) {
             try {
@@ -908,10 +850,6 @@ final class VoiceController implements AutoCloseable {
         preferences.edit().putBoolean(KEY_GUARD, false).commit();
     }
 
-    private void saveHistory() {
-        preferences.edit().putString(KEY_HISTORY, history.encode()).commit();
-    }
-
     private String noticeForModelError(VoiceModels.Error error, String operation) {
         switch (error) {
             case CONSENT_REQUIRED:
@@ -919,7 +857,6 @@ final class VoiceController implements AutoCloseable {
             case SPACE:
                 return VoiceEvents.NOTICE_NO_SPACE;
             case NETWORK:
-            case HTTP:
                 return VoiceEvents.NOTICE_NETWORK;
             case HASH_MISMATCH:
                 return VoiceEvents.NOTICE_HASH_MISMATCH;
@@ -927,6 +864,7 @@ final class VoiceController implements AutoCloseable {
                 return VoiceEvents.NOTICE_WRONG_PACK;
             case CANCELLED:
                 return VoiceEvents.NOTICE_CANCELLED;
+            case HTTP:
             case IO:
             case BUSY:
             case INVALID_PACK:
@@ -953,35 +891,17 @@ final class VoiceController implements AutoCloseable {
         state.pack = opPack;
         state.progress = progress;
         state.notice = notice;
-        state.delivered = delivered == null ? VoiceEvents.DELIVERED_NONE : delivered;
-        state.history = history.size();
+        state.seconds = seconds;
         String line = state.format();
         postMain(() -> notifyState(line));
-    }
-
-    private void emitLevel(byte[] levels) {
-        postMain(() -> notifyLevel(levels));
     }
 
     private void emitText(boolean finalText, String text) {
         postMain(() -> notifyText(finalText, text));
     }
 
-    private void emitHistory() {
-        if (closed) return;
-        String encoded = history.encode();
-        postMain(() -> {
-            if (closed) return;
-            try {
-                listener.onHistory(encoded);
-            } catch (RuntimeException ignored) {
-                // A host callback failure must not stop voice history updates.
-            }
-        });
-    }
-
     private void notifyState(String line) {
-        if (closed) return;
+        if (closing) return;
         try {
             listener.onState(line);
         } catch (RuntimeException ignored) {
@@ -990,7 +910,7 @@ final class VoiceController implements AutoCloseable {
     }
 
     private void notifyLevel(byte[] levels) {
-        if (closed) return;
+        if (closing) return;
         try {
             listener.onLevel(levels);
         } catch (RuntimeException ignored) {
@@ -999,7 +919,7 @@ final class VoiceController implements AutoCloseable {
     }
 
     private void notifyText(boolean finalText, String text) {
-        if (closed) return;
+        if (closing) return;
         try {
             listener.onText(finalText, text);
         } catch (RuntimeException ignored) {
@@ -1037,6 +957,10 @@ final class VoiceController implements AutoCloseable {
 
     private final class CaptureCallbacks implements VoiceCapture.Listener {
         private final RecognitionJob job;
+        // Used on the capture thread only.
+        private long samples;
+        private long levelAt;
+        private boolean silent;
 
         CaptureCallbacks(RecognitionJob job) {
             this.job = job;
@@ -1046,12 +970,36 @@ final class VoiceController implements AutoCloseable {
         public void onPcm(short[] pcm, int length) {
             if (length <= 0) return;
             short[] chunk = pcm.length == length ? pcm : Arrays.copyOf(pcm, length);
-            job.enqueuePcm(chunk);
+            if (!job.queue.offer(chunk)) {
+                // This phone recognizes far too slowly. What was recorded so far still becomes text.
+                onLimitReached();
+                return;
+            }
+            int before = (int) (samples / VoiceCapture.SAMPLE_RATE);
+            samples += length;
+            int now = (int) (samples / VoiceCapture.SAMPLE_RATE);
+            if (now == before) return;
+            postControl(() -> {
+                if (activeJob != job || job.queue.isCancelled() || closed) return;
+                seconds = now;
+                emitState();
+            });
         }
 
         @Override
         public void onLevel(byte[] levels) {
-            if (job.cancelRequested || activeJob != job) return;
+            if (job.queue.isCancelled() || activeJob != job) return;
+            if (silent && levels.length > 0 && (levels[levels.length - 1] & 0xff) > QUIET_LEVEL) {
+                silent = false;
+                postControl(() -> {
+                    if (activeJob != job || !VoiceEvents.NOTICE_NO_SOUND.equals(notice)) return;
+                    notice = VoiceEvents.NOTICE_NONE;
+                    emitState();
+                });
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - levelAt < LEVEL_MS) return;
+            levelAt = now;
             byte[] copy;
             try {
                 copy = VoiceEvents.copyLevels(levels);
@@ -1059,14 +1007,15 @@ final class VoiceController implements AutoCloseable {
                 return;
             }
             postMain(() -> {
-                if (activeJob == job && !job.cancelRequested && !closed) notifyLevel(copy);
+                if (activeJob == job && !job.queue.isCancelled()) notifyLevel(copy);
             });
         }
 
         @Override
         public void onSilence() {
+            silent = true;
             postControl(() -> {
-                if (activeJob == job && !job.cancelRequested && !closed) {
+                if (activeJob == job && !job.queue.isCancelled() && !closed) {
                     notice = VoiceEvents.NOTICE_NO_SOUND;
                     emitState();
                 }
@@ -1076,14 +1025,13 @@ final class VoiceController implements AutoCloseable {
         @Override
         public void onLimitReached() {
             postControl(() -> {
-                if (activeJob != job || job.cancelRequested || closed) return;
+                if (activeJob != job || job.queue.isCancelled() || job.limited || closed) return;
+                job.limited = true;
                 stopCapture();
-                if (!job.cancelRequested) {
-                    job.requestStop();
-                    phase = VoiceEvents.PHASE_FINISHING;
-                    notice = VoiceEvents.NOTICE_LIMIT;
-                    emitState();
-                }
+                job.queue.finish();
+                phase = VoiceEvents.PHASE_FINISHING;
+                notice = VoiceEvents.NOTICE_LIMIT;
+                emitState();
             });
         }
 
@@ -1102,12 +1050,13 @@ final class VoiceController implements AutoCloseable {
 
     private final class RecognitionJob implements Runnable {
         final String lang;
-        final String modelFile;
         final TinyAsr.Session liveSession;
-        final BlockingQueue<Object> queue = new LinkedBlockingQueue<>();
+        final VoiceQueue queue = new VoiceQueue(VoiceQueue.CAPACITY);
+        /** The whole recording, at most five minutes, for {@link #finishRecognition}. */
         final List<short[]> chunks = new ArrayList<>();
         final Thread thread;
-        volatile boolean cancelRequested;
+        /** The recording ended at its longest length. Control thread only. */
+        boolean limited;
         volatile String abortNotice = "";
         long samples;
         private long pushNanos;
@@ -1115,28 +1064,16 @@ final class VoiceController implements AutoCloseable {
         private String lastPartial = "";
         private final VoiceEvents.Transcript transcript = new VoiceEvents.Transcript();
 
-        RecognitionJob(TinyAsr.Session liveSession, String lang, String modelFile) {
+        RecognitionJob(TinyAsr.Session liveSession, String lang) {
             this.liveSession = liveSession;
             this.lang = lang;
-            this.modelFile = modelFile;
             this.thread = new Thread(this, "DshVoiceAsr");
             this.thread.setDaemon(true);
         }
 
-        void enqueuePcm(short[] pcm) {
-            if (cancelRequested) return;
-            queue.offer(pcm);
-        }
-
-        void requestStop() {
-            queue.offer(STOP_SIGNAL);
-        }
-
         void cancel(String noticeCode) {
-            cancelRequested = true;
             if (noticeCode != null && !noticeCode.isEmpty()) abortNotice = noticeCode;
-            queue.clear();
-            queue.offer(CANCEL_SIGNAL);
+            queue.cancel();
         }
 
         @Override
@@ -1145,25 +1082,20 @@ final class VoiceController implements AutoCloseable {
             String failure = null;
             boolean cancelled = false;
             try {
-                while (true) {
-                    Object item = queue.take();
-                    if (cancelRequested || item == CANCEL_SIGNAL) {
-                        cancelled = true;
-                        break;
-                    }
-                    if (item == STOP_SIGNAL) break;
-                    short[] pcm = (short[]) item;
+                short[] pcm;
+                while ((pcm = queue.take()) != null) {
                     chunks.add(pcm);
                     samples += pcm.length;
                     processLive(pcm);
                 }
-                if (cancelRequested) cancelled = true;
+                cancelled = queue.isCancelled();
                 if (!cancelled) {
                     try {
                         text = finishRecognition();
                     } catch (IOException | RuntimeException finishFailed) {
                         failure = VoiceEvents.NOTICE_ERROR;
                     }
+                    cancelled = queue.isCancelled();
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
@@ -1196,10 +1128,10 @@ final class VoiceController implements AutoCloseable {
             String preview = transcript.preview();
             if (preview.equals(lastPartial)) return;
             lastPartial = preview;
-            if (cancelRequested) return;
+            if (queue.isCancelled()) return;
             final String shown = preview;
             postMain(() -> {
-                if (activeJob == this && !cancelRequested && !closed) notifyText(false, shown);
+                if (activeJob == this && !queue.isCancelled()) notifyText(false, shown);
             });
         }
 
@@ -1227,6 +1159,7 @@ final class VoiceController implements AutoCloseable {
                 short[] batch = new short[80_000];
                 int fill = 0;
                 for (short[] chunk : chunks) {
+                    if (queue.isCancelled()) return "";
                     int offset = 0;
                     while (offset < chunk.length) {
                         int copy = Math.min(chunk.length - offset, batch.length - fill);
@@ -1250,7 +1183,7 @@ final class VoiceController implements AutoCloseable {
         }
 
         private void drainFile(TinyAsr.FileSession file, VoiceEvents.Transcript target) throws IOException {
-            while (true) {
+            while (!queue.isCancelled()) {
                 String piece = file.next();
                 if (piece == null) return;
                 if (piece.trim().isEmpty()) continue;

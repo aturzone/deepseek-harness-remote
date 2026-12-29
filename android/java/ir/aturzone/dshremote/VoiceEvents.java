@@ -1,14 +1,13 @@
 package ir.aturzone.dshremote;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
  * Pure formatting and parsing for the voice events and state of {@link VoiceController}.
  *
- * <p>No Android classes are used, so the state line, level bytes, transcript events and history
- * record rules run on a plain host JVM. Event payloads follow Contract.java: ON_VOICE carries one
+ * <p>No Android classes are used, so the state line, level bytes and transcript events
+ * run on a plain host JVM. Event payloads follow Contract.java: ON_VOICE carries one
  * tab-separated key=value state line, ON_VOICE_LEVEL carries exactly 32 level bytes, and
  * ON_VOICE_TEXT carries {@code partial|final\ntext}.
  */
@@ -16,7 +15,6 @@ final class VoiceEvents {
     private VoiceEvents() {}
 
     static final int LEVEL_BARS = 32;
-    static final int HISTORY_LIMIT = 50;
     static final String STATE_VERSION = "V1";
 
     static final String PHASE_IDLE = "idle";
@@ -36,14 +34,12 @@ final class VoiceEvents {
     static final String OP_IMPORT = "import";
     static final String OP_DELETE = "delete";
 
-    static final String DELIVERED_NONE = "none";
-    static final String DELIVERED_INSERTED = "inserted";
-    static final String DELIVERED_CLIPBOARD = "clipboard";
-
     static final String NOTICE_NONE = "none";
     static final String NOTICE_GUARD = "guard";
     static final String NOTICE_PERMISSION = "permission-denied";
-    static final String NOTICE_BUSY = "mic-busy";
+    static final String NOTICE_MIC_BUSY = "mic-busy";
+    /** A download, an import or a dictation is running. */
+    static final String NOTICE_BUSY = "busy";
     static final String NOTICE_NO_SOUND = "no-sound";
     static final String NOTICE_CONSENT = "consent-required";
     static final String NOTICE_MODEL_MISSING = "model-missing";
@@ -54,12 +50,9 @@ final class VoiceEvents {
     static final String NOTICE_DOWNLOAD_DONE = "download-ok";
     static final String NOTICE_IMPORT_DONE = "import-ok";
     static final String NOTICE_DELETED = "deleted";
-    static final String NOTICE_INSERTED = "inserted";
-    static final String NOTICE_CLIPBOARD = "clipboard";
+    static final String NOTICE_NO_SPEECH = "no-speech";
     static final String NOTICE_LIMIT = "limit";
     static final String NOTICE_ERROR = "error";
-    static final String NOTICE_HISTORY_MISSING = "history-missing";
-    static final String NOTICE_BUSY_RECORDING = "recording";
     static final String NOTICE_NETWORK = "network";
     static final String NOTICE_IO = "io";
     static final String NOTICE_CANCELLED = "cancelled";
@@ -82,8 +75,8 @@ final class VoiceEvents {
         String pack = "";
         int progress = -1;
         String notice = NOTICE_NONE;
-        String delivered = DELIVERED_NONE;
-        int history;
+        /** Seconds of sound that the current dictation has recorded. */
+        int seconds;
 
         String format() {
             return STATE_VERSION
@@ -100,8 +93,7 @@ final class VoiceEvents {
                     + "\tpack=" + clean(pack)
                     + "\tprogress=" + progress
                     + "\tnotice=" + clean(notice)
-                    + "\tdelivered=" + clean(delivered)
-                    + "\thist=" + history;
+                    + "\tsecs=" + seconds;
         }
 
         static State parse(String line) {
@@ -159,14 +151,11 @@ final class VoiceEvents {
                     case "notice":
                         state.notice = value;
                         break;
-                    case "delivered":
-                        state.delivered = value;
-                        break;
-                    case "hist":
+                    case "secs":
                         try {
-                            state.history = Math.max(0, Integer.parseInt(value));
+                            state.seconds = Math.max(0, Integer.parseInt(value));
                         } catch (NumberFormatException ignored) {
-                            state.history = 0;
+                            state.seconds = 0;
                         }
                         break;
                     default:
@@ -191,8 +180,7 @@ final class VoiceEvents {
             copy.pack = pack;
             copy.progress = progress;
             copy.notice = notice;
-            copy.delivered = delivered;
-            copy.history = history;
+            copy.seconds = seconds;
             return copy;
         }
 
@@ -619,178 +607,6 @@ final class VoiceEvents {
                 if (c == ' ' || c == '\t' || c == '\n' || c == '\r') at++;
                 else break;
             }
-        }
-    }
-
-    /** One dictation history record; mirrors the voice_history columns of schema v1. */
-    static final class HistoryEntry {
-        final long id;
-        final long createdAt;
-        final long serverId;
-        final String sessionId;
-        final String lang;
-        final String model;
-        final long durationMs;
-        final String text;
-        final String delivered;
-
-        HistoryEntry(long id, long createdAt, long serverId, String sessionId, String lang, String model,
-                long durationMs, String text, String delivered) {
-            this.id = id;
-            this.createdAt = createdAt;
-            this.serverId = serverId;
-            this.sessionId = sessionId == null ? "" : sessionId;
-            this.lang = lang == null ? "" : lang;
-            this.model = model == null ? "" : model;
-            this.durationMs = Math.max(0L, durationMs);
-            this.text = text == null ? "" : text;
-            this.delivered = delivered(delivered);
-        }
-
-        private static String delivered(String value) {
-            if (DELIVERED_INSERTED.equals(value) || DELIVERED_CLIPBOARD.equals(value)) return value;
-            return DELIVERED_NONE;
-        }
-    }
-
-    /** Newest-first history capped at {@link #HISTORY_LIMIT}, with injective line encoding. */
-    static final class History {
-        private final ArrayList<HistoryEntry> entries = new ArrayList<>();
-        private long nextId = 1;
-
-        int size() {
-            return entries.size();
-        }
-
-        List<HistoryEntry> entries() {
-            return Collections.unmodifiableList(new ArrayList<>(entries));
-        }
-
-        HistoryEntry find(long id) {
-            for (HistoryEntry entry : entries) {
-                if (entry.id == id) return entry;
-            }
-            return null;
-        }
-
-        HistoryEntry record(long createdAt, long serverId, String sessionId, String lang, String model,
-                long durationMs, String text, String delivered) {
-            HistoryEntry entry = new HistoryEntry(nextId++, createdAt, serverId, sessionId, lang, model,
-                    durationMs, text, delivered);
-            entries.add(0, entry);
-            while (entries.size() > HISTORY_LIMIT) entries.remove(entries.size() - 1);
-            return entry;
-        }
-
-        void updateDelivered(long id, String delivered) {
-            for (int i = 0; i < entries.size(); i++) {
-                HistoryEntry entry = entries.get(i);
-                if (entry.id == id) {
-                    entries.set(i, new HistoryEntry(entry.id, entry.createdAt, entry.serverId, entry.sessionId,
-                            entry.lang, entry.model, entry.durationMs, entry.text, delivered));
-                    return;
-                }
-            }
-        }
-
-        void clear() {
-            entries.clear();
-        }
-
-        String encode() {
-            StringBuilder out = new StringBuilder();
-            for (HistoryEntry entry : entries) {
-                if (out.length() > 0) out.append('\n');
-                out.append(entry.id).append('\t')
-                        .append(entry.createdAt).append('\t')
-                        .append(entry.serverId).append('\t')
-                        .append(escape(entry.sessionId)).append('\t')
-                        .append(escape(entry.lang)).append('\t')
-                        .append(escape(entry.model)).append('\t')
-                        .append(entry.durationMs).append('\t')
-                        .append(entry.delivered).append('\t')
-                        .append(escape(entry.text));
-            }
-            return out.toString();
-        }
-
-        static History decode(String encoded) {
-            History history = new History();
-            if (encoded == null || encoded.isEmpty()) return history;
-            String[] lines = encoded.split("\n", -1);
-            for (String line : lines) {
-                if (line.isEmpty()) continue;
-                String[] parts = line.split("\t", -1);
-                if (parts.length < 9) continue;
-                try {
-                    long id = Long.parseLong(parts[0]);
-                    long createdAt = Long.parseLong(parts[1]);
-                    long serverId = Long.parseLong(parts[2]);
-                    long duration = Long.parseLong(parts[6]);
-                    HistoryEntry entry = new HistoryEntry(id, createdAt, serverId, unescape(parts[3]),
-                            unescape(parts[4]), unescape(parts[5]), duration, unescape(parts[8]), parts[7]);
-                    if (history.find(id) != null) continue;
-                    if (history.entries.size() >= HISTORY_LIMIT) break;
-                    history.entries.add(entry);
-                    if (id >= history.nextId) history.nextId = id + 1;
-                } catch (NumberFormatException ignored) {
-                    // A damaged line is skipped; dictation history is not essential state.
-                }
-            }
-            return history;
-        }
-
-        private static String escape(String value) {
-            StringBuilder out = new StringBuilder(value.length());
-            for (int i = 0; i < value.length(); i++) {
-                char c = value.charAt(i);
-                switch (c) {
-                    case '\\':
-                        out.append("\\\\");
-                        break;
-                    case '\t':
-                        out.append("\\t");
-                        break;
-                    case '\n':
-                        out.append("\\n");
-                        break;
-                    case '\r':
-                        out.append("\\r");
-                        break;
-                    default:
-                        out.append(c);
-                        break;
-                }
-            }
-            return out.toString();
-        }
-
-        private static String unescape(String value) {
-            if (value.indexOf('\\') < 0) return value;
-            StringBuilder out = new StringBuilder(value.length());
-            for (int i = 0; i < value.length(); i++) {
-                char c = value.charAt(i);
-                if (c != '\\' || i + 1 >= value.length()) {
-                    out.append(c);
-                    continue;
-                }
-                char next = value.charAt(++i);
-                switch (next) {
-                    case 't':
-                        out.append('\t');
-                        break;
-                    case 'n':
-                        out.append('\n');
-                        break;
-                    case 'r':
-                        out.append('\r');
-                        break;
-                    default:
-                        out.append(next);
-                        break;
-                }
-            }
-            return out.toString();
         }
     }
 }

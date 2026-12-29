@@ -27,6 +27,8 @@ pub enum Sheet {
     Chat
     /// The appearance of the native screens, and the identity of their server.
     Style
+    /// Voice typing and its language models.
+    Voice
 }
 
 /// Why a page could not be shown, or a request of the native client failed. The numbers are shared
@@ -144,6 +146,8 @@ pub enum Request {
     StopRun { id: u64, session: str }
     /// Draw the icons of the system bars for a light page, or for a dark one.
     Bars { light: bool }
+    /// Voice typing, with a command of `VoiceMsg`.
+    Voice { command: str }
 }
 
 /// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
@@ -166,6 +170,12 @@ pub const ON_ROWS: i32 = 11
 pub const ON_SYNC: i32 = 12
 /// Server id, failure code and the id of the created session.
 pub const ON_NAV_RESULT: i32 = 15
+/// The state of voice typing, which `VoiceUi.apply_state` reads.
+pub const ON_VOICE: i32 = 17
+/// One byte for each of the last levels of the sound. The host gives it to `Model.voice_levels`.
+pub const ON_VOICE_LEVEL: i32 = 18
+/// `partial` or `final`, and the text of a dictation.
+pub const ON_VOICE_TEXT: i32 = 19
 /// Where a home-screen widget points: an action, a server id or 0 for the active one, a session and a workspace.
 pub const ON_LINK: i32 = 20
 /// Server id, `Step`, failure code and a detail.
@@ -242,6 +252,12 @@ pub enum Msg {
     /// Cycle the native identity profile of the active server and save it.
     CycleTheme
     ShowStyle
+    ShowVoice
+    /// Start a dictation for the message field, or finish it.
+    MicTap
+    Voice(VoiceMsg)
+    VoiceState(str)
+    VoiceText { last: bool, text: str }
     SetAppearance(u8)
     /// Choose the identity profile of the server that is open.
     SetTheme(u8)
@@ -321,6 +337,7 @@ pub struct Model {
     pub version: str = ""
     pub web_version: str = ""
     pub requests: Vec<Request> = []
+    pub voice: VoiceUi = VoiceUi {}
     /// 0 while Blood shows a screen; 1 while the left server drawer is drawn; 2 for the right quick panel.
     pub panel: u8 = 0
     /// Whether Android was told that the page is light.
@@ -643,6 +660,7 @@ impl ui.App<Msg> for Model {
 
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         s.handle(msg, mut cmds)
+        s.guard_dictation()
         s.match_bars()
     }
 }
@@ -887,6 +905,14 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.sheet = .Style
             s.fx.enter_sheet()
         }
+        .ShowVoice => {
+            s.show_voice(mut cmds)
+            s.voice_do(.Open)
+        }
+        .MicTap => s.tap_mic(mut cmds)
+        .Voice(what) => { if what is .Cancel { s.drop_dictation() } else { s.voice_do(what) } }
+        .VoiceState(line) => s.on_voice(line, mut cmds)
+        .VoiceText { last, text } => s.on_voice_text(last, text)
         .SetAppearance(look) => {
             if s.book.set_appearance(look) {
                 s.save()
@@ -944,6 +970,11 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
             if f.len() < 4 { return .None }
             let id = std.text.parse_u64(f[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
             return .Some(.Link { action: f[0].clone(), id, session: f[2].clone() })
+        }
+        ON_VOICE => return .Some(.VoiceState(text.clone()))
+        ON_VOICE_TEXT => {
+            let .Some((last, said)) = voice_text(text) else { return .None }
+            return .Some(.VoiceText { last, text: said })
         }
         ON_SYNC | ON_NAV_RESULT | ON_AUTH => return native_msg(code, std.text.splitn(text, "\n", 4))
         _ => ()

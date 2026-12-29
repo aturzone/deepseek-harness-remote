@@ -72,7 +72,7 @@ Every tap target has a content description that says name, state and time in wor
 | Open | Any server | Opens the server |
 | Scan | Always | Opens the QR code scanner |
 
-At most two buttons fit below 150 dp, three below 210 dp, otherwise four. Search and Dictate have no button: the native client has no search screen and no voice input yet, and a button that does nothing would be wrong.
+At most two buttons fit below 150 dp, three below 210 dp, otherwise four. Search and Dictate have no button: the native client has no search screen, and [voice typing](VOICE.md) starts only with a tap in an open session.
 
 ## Links
 

@@ -41,6 +41,8 @@ WORK="$BUILD/apk"
 
 step "Native library (in the background)"
 LIBRARY="$BUILD/lib/arm64-v8a/libdshremote.so"
+VOICE_LIBRARY="$ROOT/voice/native/prebuilt/arm64-v8a/libdshasr.so"
+[[ -f "$VOICE_LIBRARY" ]] || die "libdshasr.so is missing; scripts/build-voice.sh builds it"
 rm -f "$LIBRARY"
 "$BLOOD" build dshremote.host --release --emit cdylib --target android-arm64 -o "$LIBRARY" > "$WORK/native.log" 2>&1 &
 NATIVE=$!
@@ -71,7 +73,7 @@ javac -encoding UTF-8 -classpath "$WORK/classes:$ZXING" -d "$WORK/tests" android
 java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.PolicyTest"
 for test in CookieJarTest DshHttpTest DshSocketTest DshLoginTest DshClientTest DshTlsTest DshSessionStreamTest ChatDecodeTest ChatRoomTest ChatCacheTest AskRoomTest JsonTest \
     SessionMergeTest RowsCodecTest HomePageTest HarnessSessionTest DshAdapterTest \
-    WidgetSnapshotTest WidgetRendererTest WidgetSyncTest WidgetFetchTest MarkBitmapTest LinksTest; do
+    WidgetSnapshotTest WidgetRendererTest WidgetSyncTest WidgetFetchTest MarkBitmapTest LinksTest VoiceEventsTest VoiceModelsTest VoiceQueueTest; do
   java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.$test"
 done
 java -classpath "$WORK/classes:$WORK/tests" "$PACKAGE.StoreSchemaSql" > "$WORK/schema.json"
@@ -91,13 +93,14 @@ trap - EXIT
 cat "$WORK/native.log"
 
 step "Package and sign"
-python3 - "$WORK/unsigned.apk" "$WORK/dex/classes.dex" "$LIBRARY" <<'PY'
+python3 - "$WORK/unsigned.apk" "$WORK/dex/classes.dex" "$LIBRARY" "$VOICE_LIBRARY" <<'PY'
 import sys, zipfile
-apk, dex, library = sys.argv[1:]
+apk, dex, library, voice = sys.argv[1:]
 with zipfile.ZipFile(apk, "a") as archive:
     # Fixed dates keep repeated builds comparable. Android maps an uncompressed library from the APK.
     for name, path, method in (("classes.dex", dex, zipfile.ZIP_DEFLATED),
-                               ("lib/arm64-v8a/libdshremote.so", library, zipfile.ZIP_STORED)):
+                               ("lib/arm64-v8a/libdshremote.so", library, zipfile.ZIP_STORED),
+                               ("lib/arm64-v8a/libdshasr.so", voice, zipfile.ZIP_STORED)):
         entry = zipfile.ZipInfo(name, (1981, 1, 1, 1, 1, 2))
         entry.external_attr = 0o644 << 16
         with open(path, "rb") as data:
