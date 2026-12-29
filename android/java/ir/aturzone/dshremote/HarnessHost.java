@@ -6,7 +6,9 @@ import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
@@ -31,6 +33,9 @@ final class HarnessHost {
     private static final long ROWS_DELAY_MS = 50;
     /** The shortest time between two pages of a transcript, so that a fast answer does not draw for every word. */
     private static final long CHAT_GAP_MS = 60;
+    /** How long a change of a transcript or of the composer can wait for its place in the Store. */
+    private static final long SAVE_CHAT_MS = 3_000;
+    private static final long SAVE_DRAFT_MS = 400;
 
     private final Context app;
     private final Events events;
@@ -78,7 +83,10 @@ final class HarnessHost {
         Connection next = new Connection(id, base);
         current = next;
         // The answer comes after the Book that was saved before this request.
-        store.requestAddress(id, base, address -> next.start(address, link));
+        store.requestAddress(id, base, address -> store.requestPrompts(id, base, prompts -> {
+            next.chat.restore(prompts, System.currentTimeMillis());
+            next.start(address, link);
+        }));
     }
 
     void signIn(long id, String user, String password) { call(id, session -> session.signIn(user, password)); }
@@ -88,18 +96,55 @@ final class HarnessHost {
     void create(long id, String workspaceId) { call(id, session -> session.create(workspaceId)); }
 
     void openChat(long id, String session) {
-        if (SessionMerge.validId(session)) call(id, active -> active.openChat(session));
+        if (current != null && current.id == id && SessionMerge.validId(session)) current.openChat(session);
     }
 
-    void closeChat(long id, String session) { call(id, active -> active.closeChat(session)); }
+    void closeChat(long id, String session) {
+        if (current != null && current.id == id) current.closeChat(session);
+    }
 
     /** Send a message. Its id is made here, before the first try. */
     void prompt(long id, String session, String text) {
+        if (current == null || current.id != id || !SessionMerge.validId(session)) return;
         String request = UUID.randomUUID().toString();
-        if (SessionMerge.validId(session)) call(id, active -> active.prompt(session, text, request));
+        // The message is in the Store before its draft is gone, so the text is always in one of them.
+        current.act(chat -> chat.add(session, text, request, System.currentTimeMillis()),
+                active -> active.prompt(session, text, request));
+        current.draft(session, "");
+        current.saveDrafts();
     }
 
-    void promptAgain(long id, String request) { call(id, active -> active.promptAgain(request)); }
+    void promptAgain(long id, String request) {
+        if (current != null && current.id == id) {
+            current.act(chat -> chat.again(request), active -> active.promptAgain(request));
+        }
+    }
+
+    void removePrompt(long id, String request) {
+        if (current != null && current.id == id && current.chat.remove(request)) current.chatChanged();
+    }
+
+    /** Give a message back to the composer. */
+    void editPrompt(long id, String request) {
+        if (current == null || current.id != id) return;
+        ChatRoom.Prompt prompt = current.chat.edit(request);
+        if (prompt != null) {
+            current.draft(prompt.session, prompt.text);
+            current.post(Contract.ON_DRAFT, id + "\n" + prompt.session + "\ne\n" + prompt.text);
+        }
+        current.chatChanged();
+    }
+
+    /** Keep the text of the composer. */
+    void draft(long id, String session, String text) {
+        if (current != null && current.id == id && SessionMerge.validId(session)) current.draft(session, text);
+    }
+
+    /** {@code place} is the session id and the id of the request, one on each line. */
+    void answer(long id, String place, String text) {
+        int line = place.indexOf('\n');
+        if (line > 0) call(id, active -> active.answer(place.substring(0, line), place.substring(line + 1), text));
+    }
 
     void stop(long id, String session) { call(id, active -> active.stop(session)); }
 
@@ -127,7 +172,7 @@ final class HarnessHost {
     void foreground(boolean shown) {
         if (foreground == shown) return;
         foreground = shown;
-        if (current != null) current.call(session -> session.foreground(shown));
+        if (current != null) current.show(shown);
         if (shown && rowsId != 0) updateRows();
     }
 
@@ -166,15 +211,31 @@ final class HarnessHost {
         private String stored = "";
         private String secured = "";
         private volatile HarnessAdapter.Step step = HarnessAdapter.Step.CHECKING;
-        private final ChatRoom chat;
+        final ChatRoom chat;
+        private final AskRoom asks;
         private final AtomicBoolean chatPlanned = new AtomicBoolean();
-        /** Only on the main thread. */
+        // Only on the main thread.
         private long chatAt;
+        private boolean savePlanned;
+        /** The text of the composer by session, until it is in the Store. */
+        private final Map<String, String> drafts = new LinkedHashMap<>();
+        private boolean draftsPlanned;
+        private volatile boolean shown = foreground;
 
         Connection(long id, String base) {
             this.id = id;
             this.base = base;
-            chat = new ChatRoom(id);
+            chat = new ChatRoom(id, new ChatRoom.Outbox() {
+                @Override public void save(ChatRoom.Saved prompt) {
+                    // The next connection has read the messages already, and tries again with the same id.
+                    if (!closed) store.savePrompt(id, base, prompt);
+                }
+
+                @Override public void remove(String request) {
+                    if (!closed) store.removePrompt(id, request);
+                }
+            });
+            asks = new AskRoom(id);
             worker = new ScheduledThreadPoolExecutor(1, task -> {
                 Thread thread = new Thread(task, "DshHarness");
                 thread.setDaemon(true);
@@ -183,7 +244,6 @@ final class HarnessHost {
         }
 
         void start(String address, String link) {
-            boolean shown = foreground;
             run(() -> {
                 if (closed) return;
                 try {
@@ -195,8 +255,8 @@ final class HarnessHost {
                     return;
                 }
                 if (http.cookieHeader().isEmpty()) borrow();
-                HarnessSession next = new HarnessSession(new DshAdapter(id, http, System::currentTimeMillis), chat, this,
-                        this, System::currentTimeMillis);
+                HarnessSession next = new HarnessSession(new DshAdapter(id, http, System::currentTimeMillis), chat, asks,
+                        this, this, System::currentTimeMillis);
                 session = next;
                 if (closed) return;
                 next.foreground(shown);
@@ -210,7 +270,75 @@ final class HarnessHost {
             });
         }
 
+        /**
+         * Do something at once, also while the worker waits for the network or the first connection is not made yet. The
+         * new {@link HarnessSession} reads both rooms after it is known here, so nothing is lost between the two calls.
+         */
+        void act(Consumer<ChatRoom> before, Consumer<HarnessSession> then) {
+            if (session == null) {
+                before.accept(chat);
+                chatChanged();
+            }
+            HarnessSession active = session;
+            if (active != null) then.accept(active);
+        }
+
+        void openChat(String sessionId) {
+            saveChats();
+            saveDrafts();
+            act(room -> {
+                room.open(sessionId);
+                asks.open(sessionId);
+            }, active -> active.openChat(sessionId));
+            store.requestTranscript(id, base, sessionId, view -> {
+                if (chat.saved(sessionId, view)) chatChanged();
+            });
+            store.requestDraft(id, base, sessionId, text -> {
+                if (!text.isEmpty()) post(Contract.ON_DRAFT, id + "\n" + sessionId + "\nr\n" + text);
+            });
+        }
+
+        void closeChat(String sessionId) {
+            act(room -> {
+                asks.close(sessionId);
+                room.close(sessionId);
+            }, active -> active.closeChat(sessionId));
+            saveChats();
+            saveDrafts();
+        }
+
+        void show(boolean visible) {
+            shown = visible;
+            HarnessSession active = session;
+            if (active != null) active.foreground(visible);
+            if (visible) return;
+            saveChats();
+            saveDrafts();
+        }
+
+        void draft(String sessionId, String text) {
+            drafts.put(sessionId, text);
+            if (draftsPlanned) return;
+            draftsPlanned = true;
+            main.postDelayed(this::saveDrafts, SAVE_DRAFT_MS);
+        }
+
+        void saveDrafts() {
+            draftsPlanned = false;
+            for (Map.Entry<String, String> draft : drafts.entrySet()) store.saveDraft(id, base, draft.getKey(), draft.getValue());
+            drafts.clear();
+        }
+
+        private void saveChats() {
+            savePlanned = false;
+            for (Map.Entry<String, ChatDecode.View> view : chat.unsaved().entrySet()) {
+                store.saveTranscript(id, base, view.getKey(), view.getValue());
+            }
+        }
+
         void close(boolean forget) {
+            saveChats();
+            saveDrafts();
             closed = true;
             HarnessSession old = session;
             if (old != null) old.close();
@@ -228,7 +356,7 @@ final class HarnessHost {
             if (accepted) CookieBridge.exportToWebView(app, http.baseUri().toString(), http);
         }
 
-        private void post(int code, String text) {
+        void post(int code, String text) {
             main.post(() -> {
                 if (!closed) events.post(code, text);
             });
@@ -239,9 +367,15 @@ final class HarnessHost {
             chatPlanned.set(false);
             if (closed) return;
             String page = chat.take();
-            if (page == null) return;
+            // The inputs of the approvals come from the transcript, so its page goes first.
+            String requests = asks.take(chat::input);
+            if (page == null && requests == null) return;
             chatAt = SystemClock.uptimeMillis();
-            events.post(Contract.ON_CHAT, page);
+            if (page != null) events.post(Contract.ON_CHAT, page);
+            if (requests != null) events.post(Contract.ON_ASKS, requests);
+            if (page == null || savePlanned) return;
+            savePlanned = true;
+            main.postDelayed(this::saveChats, SAVE_CHAT_MS);
         }
 
         // Timer

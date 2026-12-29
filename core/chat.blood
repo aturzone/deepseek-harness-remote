@@ -31,23 +31,25 @@ pub enum EntryState {
     /// Text still arrives, or the tool still runs.
     Live
     Failed
-    /// A message of the user that the server has not confirmed.
+    /// A message of the user that is on its way.
     Waiting
+    /// A message that goes out when the server is back.
+    Parked
+    /// A message that the server may have, although it did not say so.
+    Unsure
     /// A message that the server holds until the work of now is done.
     Held
     /// The row leaves out a part of its text.
     Cut
 }
 
+/// Read the letters of a state. `ChatRoom.java` lists them.
 pub fn EntryState.from_code(code: str) -> EntryState {
-    match code {
-        "l" => .Live
-        "x" => .Failed
-        "p" => .Waiting
-        "q" => .Held
-        "c" => .Cut
-        _ => .Done
-    }
+    if std.text.contains(code, "x") { return if std.text.contains(code, "u") { .Unsure } else { .Failed } }
+    if std.text.contains(code, "p") { return if std.text.contains(code, "w") { .Parked } else { .Waiting } }
+    if std.text.contains(code, "q") { return .Held }
+    if std.text.contains(code, "l") { return .Live }
+    if std.text.contains(code, "c") { .Cut } else { .Done }
 }
 
 /// One row of the transcript.
@@ -56,6 +58,8 @@ pub struct Entry {
     pub id: str
     pub kind: EntryKind
     pub state: EntryState = .Done
+    /// The server never got this message, so its text can still change.
+    pub fresh: bool = false
     /// The name of a tool, or the failure number of a refused message.
     pub name: str = ""
     /// The text, or one line about the arguments of a tool.
@@ -92,6 +96,8 @@ pub struct ChatPage {
     pub stopping: bool = false
     /// Older messages are left out.
     pub more: bool = false
+    /// The rows are from the last time, and the server has not sent its own yet.
+    pub saved: bool = false
     /// Rows from the page before that stay. The lines stand for all rows after them.
     pub keep: u64 = 0
     pub lines: Vec<ChatLine> = []
@@ -100,7 +106,7 @@ pub struct ChatPage {
 priv const CHAT_VERSION: str = "C1"
 
 /// Read `\\`, `\n` and `\t`, which keep text inside of one line and one column.
-priv fn unescape(text: str) -> str {
+fn unescape(text: str) -> str {
     if !std.text.contains(text, "\\") { return text.clone() }
     let parts = std.text.split(text, "\\")
     let out = parts[0].clone()
@@ -122,6 +128,11 @@ priv fn unescape(text: str) -> str {
     out
 }
 
+/// Write text so that it has no line break and no tab.
+fn escape(text: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "\n", "\\n"), "\t", "\\t")
+}
+
 /// Read a page. A text with another first line gives none, and so does a damaged row: the place of the
 /// rows after it would be wrong.
 pub fn ChatPage.parse(text: str) -> Option<ChatPage> {
@@ -136,6 +147,7 @@ pub fn ChatPage.parse(text: str) -> Option<ChatPage> {
         running: std.text.contains(head[5], "r")
         stopping: std.text.contains(head[5], "s")
         more: std.text.contains(head[5], "m")
+        saved: std.text.contains(head[5], "k")
         keep: std.text.parse_u64(head[6]) ?? 0
     }
     if page.server == 0 { return .None }
@@ -148,6 +160,7 @@ pub fn ChatPage.parse(text: str) -> Option<ChatPage> {
                 let .Some(kind) = EntryKind.from_code(f[2]) else { return .None }
                 page.lines.push(.Put(Entry {
                     id: unescape(f[1]), kind, state: EntryState.from_code(f[3])
+                    fresh: kind is .User && (f[3] == "x" || f[3] == "xc" || std.text.contains(f[3], "n"))
                     name: unescape(f[4]), text: unescape(f[5]), result: unescape(f[6])
                 }))
             }
@@ -161,7 +174,7 @@ pub fn ChatPage.parse(text: str) -> Option<ChatPage> {
     .Some(page)
 }
 
-/// The session on the screen. Its text is in memory only.
+/// The session on the screen. Android saves its last rows and gives them back when the session opens.
 pub struct Chat {
     /// The session is open and followed. The rows of a closed one stay for the next time.
     pub on: bool = false
@@ -171,6 +184,9 @@ pub struct Chat {
     pub running: bool = false
     pub stopping: bool = false
     pub more: bool = false
+    pub saved: bool = false
+    /// The user typed since the session opened, so a saved text must not replace what is in the field.
+    pub typed: bool = false
     pub rows: Vec<Entry> = []
     /// Rows that the user unfolded.
     pub open: Vec<str> = []
@@ -223,6 +239,7 @@ pub fn Chat.apply(mut c: Chat, page: ChatPage) -> bool {
     c.running = page.running
     c.stopping = page.stopping
     c.more = page.more
+    c.saved = page.saved
     true
 }
 
@@ -241,7 +258,7 @@ pub fn Chat.last_answer(c: Chat) -> str {
     ""
 }
 
-/// Text that was typed in a session and not sent. It is never saved.
+/// Text that was typed in a session and not sent. Android has it too, and gives it back after a restart.
 pub struct Draft {
     pub session: str
     pub text: str
@@ -287,6 +304,7 @@ fn Model.open_chat(mut s: Model, id: str) {
         s.chat.phase = .Wait
         s.chat.failure = .None
         s.chat.stopping = false
+        s.chat.typed = false
         let text = ""
         for d in s.drafts { if d.session == id { text = d.text.clone() } }
         s.write_message(text)
@@ -313,6 +331,7 @@ fn Model.close_chat(mut s: Model) {
     }
     s.write_message("")
     s.chat.on = false
+    s.clear_asks()
 }
 
 /// Forget everything about the sessions of a server whose connection has ended.
@@ -320,6 +339,29 @@ fn Model.drop_chat(mut s: Model) {
     s.chat = Chat { rev: s.chat.rev }
     s.drafts = []
     s.write_message("")
+    s.asks = Asks { moves: s.asks.moves + 1 }
+    s.load_reply()
+}
+
+/// Keep what the user typed. The host calls this after each change of the message field.
+pub fn Model.message_typed(mut s: Model) {
+    if !s.chat.on { return }
+    s.chat.typed = true
+    s.requests.push(.Draft { id: s.remote.id, session: s.chat.id.clone(), text: s.composer.value.clone() })
+}
+
+/// Text from Android for the message field: the draft of the last time, or a message that the user wants to change.
+fn Model.on_draft(mut s: Model, id: u64, session: str, edit: bool, text: str, mut cmds: ui.Cmds<Msg>) {
+    if !s.chat.on || !s.remote.on || id != s.remote.id || session != s.chat.id { return }
+    if !edit {
+        if !s.chat.typed && s.composer.value == "" { s.write_message(text) }
+        s.chat.typed = true
+        return
+    }
+    let old = std.text.trim(s.composer.value)
+    s.write_message(if old == "" { text.clone() } else { "$text\n\n$old" })
+    s.message_typed()
+    cmds.focus(composer_field())
 }
 
 fn Model.on_chat(mut s: Model, page: ChatPage) {
@@ -348,6 +390,7 @@ fn Model.send_message(mut s: Model) {
     if !s.can_send() { return }
     s.requests.push(.Prompt { id: s.remote.id, session: s.chat.id.clone(), text: std.text.trim(s.composer.value) })
     s.write_message("")
+    s.chat.typed = true
     s.follow_chat()
 }
 

@@ -12,18 +12,20 @@ import java.util.Set;
  * The session that is open on the screen, and the messages that the server has not confirmed yet. It turns every
  * change into a small text for the native screen.
  *
- * <p>Pure Java. Every method can be called from any thread and returns at once. Messages are only in memory: this
- * class never writes a transcript to a file or to a log.
+ * <p>Pure Java. Every method can be called from any thread and returns at once. Nothing is logged. An {@link Outbox}
+ * keeps the messages when the app ends, and {@link #unsaved} gives the transcripts to keep.
  *
  * <p>{@link #take} gives lines whose fields are separated by tabs, with {@code \\n}, {@code \\t} and {@code \\\\}
  * escaped:
  * <pre>
- * C1 server session phase failure flags keep     flags: r running, s stopping, m older messages are left out
+ * C1 server session phase failure flags keep     flags: r running, s stopping, m older messages are left out,
+ *                                                k rows from an earlier start of the app
  * R  id kind state name text result              kind: u a t c e n; state: empty, or some of the letters below
  * A  id text                                     more text for the end of a row
  * </pre>
  * The first {@code keep} rows of the page before stay, and the lines give every row after them. Row states: {@code l}
- * live, {@code x} failed, {@code p} not sent yet, {@code q} held by the server, {@code c} cut.
+ * live, {@code x} failed, {@code p} not sent yet, {@code q} held by the server, {@code c} cut. With {@code p}: {@code w}
+ * waits for the connection, {@code n} was never tried. With {@code x}: {@code u} the server may have the message.
  */
 final class ChatRoom {
     static final String VERSION = "C1";
@@ -34,22 +36,62 @@ final class ChatRoom {
     /** Sessions whose last transcript stays in memory. */
     static final int KEPT = 6;
 
-    private static final int SENDING = 0;
-    private static final int HELD = 1;
-    private static final int REFUSED = 2;
+    /** After this time a message of an earlier start waits for the user, who may not want it any more. */
+    static final long OLD_MS = 60 * 60_000L;
+
+    /** States of a message. The numbers are in the Store. */
+    static final int SENDING = 0;
+    static final int HELD = 1;
+    static final int REFUSED = 2;
+    /** Refused, but an earlier try got no answer, so the server may have it. */
+    static final int UNSURE = 3;
+
+    /** A message as the Store keeps it. */
+    static final class Saved {
+        final String request;
+        final String session;
+        final String text;
+        final int state;
+        final int failure;
+        final int tries;
+        /** When the user sent it. */
+        final long at;
+
+        Saved(String request, String session, String text, int state, int failure, int tries, long at) {
+            this.request = request;
+            this.session = session;
+            this.text = text;
+            this.state = state;
+            this.failure = failure;
+            this.tries = tries;
+            this.at = at;
+        }
+    }
+
+    /** Keeps the messages. Called while this object is locked, so both methods have to return at once. */
+    interface Outbox {
+        void save(Saved prompt);
+
+        void remove(String request);
+    }
 
     /** A message of the user. The request id is set before the first try and never changes. */
     static final class Prompt {
         final String session;
         final String request;
         final String text;
-        /** Used by the worker that sends. */
-        int tries;
+        private final long at;
+        private int tries;
+        /** A try got no answer, so the server may have the message. Then only the same id is safe. */
+        private boolean doubt;
+        /** The worker is sending it now. */
+        private boolean going;
         private int state = SENDING;
         private int failure = HarnessFailure.NONE;
         private int heldAt;
 
-        private Prompt(String session, String request, String text) {
+        private Prompt(String session, String request, String text, long at) {
+            this.at = at;
             this.session = session;
             this.request = request;
             this.text = text;
@@ -95,7 +137,14 @@ final class ChatRoom {
     private List<Row> sent = new ArrayList<>();
     private String sentHead = "";
 
-    ChatRoom(long serverId) { this.serverId = serverId; }
+    private final Outbox outbox;
+    private final Map<String, ChatDecode.View> unsaved = new LinkedHashMap<>();
+    private boolean old;
+
+    ChatRoom(long serverId, Outbox outbox) {
+        this.serverId = serverId;
+        this.outbox = outbox;
+    }
 
     /** The open session, or null. */
     synchronized String session() { return session; }
@@ -111,6 +160,7 @@ final class ChatRoom {
             view = kept.getOrDefault(id, ChatDecode.View.EMPTY);
             from = "";
             stopping = false;
+            old = false;
         }
         reset();
         return true;
@@ -122,6 +172,24 @@ final class ChatRoom {
         view = ChatDecode.View.EMPTY;
         reset();
         return true;
+    }
+
+    /** Show a transcript of an earlier start, unless the session has something newer. */
+    synchronized boolean saved(String id, ChatDecode.View last) {
+        if (last == null || !id.equals(session) || live || !view.entries.isEmpty()) return false;
+        view = last;
+        old = true;
+        return true;
+    }
+
+    /** What a tool call of the open session is going to do, or null. */
+    synchronized ChatDecode.Input input(String callId) { return view.inputs.get(callId); }
+
+    /** The transcripts that changed since the last call, by session. */
+    synchronized Map<String, ChatDecode.View> unsaved() {
+        Map<String, ChatDecode.View> changed = new LinkedHashMap<>(unsaved);
+        unsaved.clear();
+        return changed;
     }
 
     /** The connection ended. The rows stay. */
@@ -155,6 +223,8 @@ final class ChatRoom {
         live = true;
         failure = HarnessFailure.NONE;
         view = next;
+        old = false;
+        if (!next.entries.isEmpty()) unsaved.put(session, next);
         if (!next.running) stopping = false;
         kept.remove(session);
         kept.put(session, next);
@@ -166,7 +236,9 @@ final class ChatRoom {
             if (!prompt.session.equals(session)) continue;
             // The server had this one before the subscription. If it does not hold it now, the message is history.
             boolean past = first && prompt.state == HELD && prompt.heldAt < number && !next.queued.contains(prompt.request);
-            if (shown.contains(prompt.request) || past) all.remove();
+            if (!shown.contains(prompt.request) && !past) continue;
+            all.remove();
+            outbox.remove(prompt.request);
         }
         return true;
     }
@@ -179,38 +251,103 @@ final class ChatRoom {
     }
 
     /** Keep a message until the server confirms it. False when the id is known. */
-    synchronized boolean add(String id, String text, String request) {
-        for (Prompt prompt : prompts) if (prompt.request.equals(request)) return false;
-        prompts.add(new Prompt(id, request, text));
+    synchronized boolean add(String id, String text, String request, long now) {
+        if (find(request) != null) return false;
+        Prompt prompt = new Prompt(id, request, text, now);
+        prompts.add(prompt);
+        save(prompt);
         return true;
+    }
+
+    /** Take over the messages of an earlier start, before any message goes out. */
+    synchronized void restore(List<Saved> saved, long now) {
+        int place = 0;
+        for (Saved row : saved) {
+            if (find(row.request) != null) continue;
+            Prompt prompt = new Prompt(row.session, row.request, row.text, row.at);
+            prompt.tries = row.tries;
+            prompt.failure = row.failure;
+            prompt.state = row.state == UNSURE ? REFUSED : row.state;
+            // The app can end between a try and its answer.
+            prompt.doubt = row.state != REFUSED;
+            if (prompt.state == SENDING && (now - row.at > OLD_MS || now < row.at)) {
+                prompt.state = REFUSED;
+                prompt.failure = HarnessFailure.TIMEOUT;
+                save(prompt);
+            }
+            prompts.add(place++, prompt);
+        }
+    }
+
+    private Prompt find(String request) {
+        for (Prompt prompt : prompts) if (prompt.request.equals(request)) return prompt;
+        return null;
+    }
+
+    /** A message that left the list stays away. */
+    private void save(Prompt prompt) {
+        if (!prompts.contains(prompt)) return;
+        int state = prompt.state == REFUSED && prompt.doubt ? UNSURE : prompt.state;
+        outbox.save(new Saved(prompt.request, prompt.session, prompt.text, state, prompt.failure, prompt.tries, prompt.at));
     }
 
     /** The oldest message that has to go out, or null. */
     synchronized Prompt next() {
-        for (Prompt prompt : prompts) if (prompt.state == SENDING) return prompt;
+        for (Prompt prompt : prompts) if (prompt.state == SENDING) {
+            prompt.going = true;
+            return prompt;
+        }
         return null;
     }
 
     synchronized void held(Prompt prompt) {
+        prompt.going = false;
         prompt.state = HELD;
         prompt.heldAt = ticket;
+        save(prompt);
+    }
+
+    /** A try failed, but another one can work. Returns the number of tries. */
+    synchronized int tried(Prompt prompt, int why) {
+        prompt.going = false;
+        prompt.tries++;
+        prompt.doubt |= HarnessFailure.passes(why);
+        save(prompt);
+        return prompt.tries;
     }
 
     synchronized void refused(Prompt prompt, int why) {
+        prompt.going = false;
         prompt.state = REFUSED;
         prompt.failure = why;
+        prompt.doubt |= HarnessFailure.passes(why);
+        save(prompt);
     }
 
     /** Send a refused message again with the same id. */
     synchronized boolean again(String request) {
-        for (Prompt prompt : prompts) {
-            if (prompt.state != REFUSED || !prompt.request.equals(request)) continue;
-            prompt.state = SENDING;
-            prompt.failure = HarnessFailure.NONE;
-            prompt.tries = 0;
-            return true;
-        }
-        return false;
+        Prompt prompt = find(request);
+        if (prompt == null || prompt.state != REFUSED) return false;
+        prompt.state = SENDING;
+        prompt.failure = HarnessFailure.NONE;
+        prompt.tries = 0;
+        save(prompt);
+        return true;
+    }
+
+    /** Forget a message that the server has not accepted. It is not taken back if the server has it after all. */
+    synchronized boolean remove(String request) {
+        Prompt prompt = find(request);
+        if (prompt == null || prompt.going || prompt.state == HELD) return false;
+        prompts.remove(prompt);
+        outbox.remove(request);
+        return true;
+    }
+
+    /** Take a message back into the composer, only if the server certainly does not have it. Null when it can't be. */
+    synchronized Prompt edit(String request) {
+        Prompt prompt = find(request);
+        return prompt != null && !prompt.doubt && remove(request) ? prompt : null;
     }
 
     synchronized boolean stopping(String id, boolean value) {
@@ -226,7 +363,7 @@ final class ChatRoom {
         boolean cut = view.more || !from.isEmpty();
         String head = live ? "live" : failure == HarnessFailure.NONE ? "wait" : "failed";
         head = VERSION + "\t" + serverId + "\t" + session + "\t" + head + "\t" + failure + "\t"
-                + (view.running ? "r" : "") + (stopping ? "s" : "") + (cut ? "m" : "") + "\t";
+                + (view.running ? "r" : "") + (stopping ? "s" : "") + (cut ? "m" : "") + (old ? "k" : "") + "\t";
         int keep = 0;
         int most = Math.min(rows.size(), sent.size());
         while (keep < most && rows.get(keep).same(sent.get(keep))) keep++;
@@ -237,10 +374,10 @@ final class ChatRoom {
             Row old = i < sent.size() ? sent.get(i) : null;
             if (old != null && extend(old, row)) {
                 out.append("A\t").append(row.id).append('\t');
-                escape(out, row.text.substring(old.text.length()));
+                PageText.escape(out, row.text.substring(old.text.length()));
             } else {
                 out.append("R\t").append(row.id).append('\t').append(row.kind).append('\t').append(row.state);
-                for (String field : new String[] {row.name, row.text, row.result}) escape(out.append('\t'), field);
+                for (String field : new String[] {row.name, row.text, row.result}) PageText.escape(out.append('\t'), field);
             }
             out.append('\n');
         }
@@ -273,7 +410,8 @@ final class ChatRoom {
         rows = new ArrayList<>(rows.subList(start, rows.size()));
         for (Prompt prompt : prompts) {
             if (!prompt.session.equals(session)) continue;
-            String state = prompt.state == SENDING ? "p" : prompt.state == HELD ? "q" : "x";
+            String state = prompt.state == HELD ? "q" : prompt.state == REFUSED ? prompt.doubt ? "xu" : "x"
+                    : live || prompt.going ? "p" : prompt.tries == 0 && !prompt.doubt ? "pwn" : "pw";
             String text = ChatDecode.cut(prompt.text, MAX_ROW_TEXT);
             if (prompt.text.length() > MAX_ROW_TEXT) state += "c";
             rows.add(new Row(prompt.request, 'u', state,
@@ -297,16 +435,6 @@ final class ChatRoom {
             case ChatDecode.ERROR: return 'e';
             case ChatDecode.NOTE: return 'n';
             default: return 'a';
-        }
-    }
-
-    private static void escape(StringBuilder out, String text) {
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c == '\\') out.append("\\\\");
-            else if (c == '\n') out.append("\\n");
-            else if (c == '\t') out.append("\\t");
-            else if (c >= ' ' && c != 0x7F) out.append(c);
         }
     }
 }

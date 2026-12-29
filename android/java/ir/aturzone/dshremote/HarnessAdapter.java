@@ -59,6 +59,21 @@ interface HarnessAdapter {
         void onChatLost(int failure);
     }
 
+    /** Events of one {@link #openAsks}. */
+    interface AskEvents {
+        /** The server accepted the subscription. Every request that waits comes right after this. */
+        void onAsksReady();
+
+        /** A request that waits for the user. After a new subscription it comes again with the same id. */
+        void onAsk(Ask ask);
+
+        /** The server does not wait for this request any more. The client that answered does not get this event. */
+        void onAskEnded(String id);
+
+        /** Updates stopped, while the connection goes on. This is the last event. */
+        void onAsksLost(int failure);
+    }
+
     /** Find out what sign-in needs. A login link is single-use: it is redeemed here at most once. */
     SignIn open(String link) throws HarnessFailure.HarnessException;
 
@@ -85,6 +100,21 @@ interface HarnessAdapter {
 
     /** Stop following the open session. Its work goes on. */
     void closeChat();
+
+    /**
+     * Get the approvals and questions of one session on the connection of {@link #follow}, in place of an earlier
+     * call. The server counts this client as one that can answer, so keep it open only while a user sees the session.
+     */
+    void openAsks(String sessionId, AskEvents events) throws HarnessFailure.HarnessException;
+
+    /** The user does not see the session any more. A request that waits goes on waiting. */
+    void closeAsks();
+
+    /**
+     * Answer a request of the current {@link #openAsks}. Only its next subscription tells whether an answer counted
+     * when this fails.
+     */
+    void answer(Ask ask, Ask.Reply reply) throws HarnessFailure.HarnessException;
 
     /**
      * Send a message. The server accepts each {@code requestId} once, so a call whose answer was lost can be repeated.

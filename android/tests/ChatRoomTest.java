@@ -5,6 +5,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import ir.aturzone.dshremote.TestCases.Kept;
 
 /** Host-JVM tests for the pages that the native session screen gets. */
 public final class ChatRoomTest {
@@ -18,6 +19,12 @@ public final class ChatRoomTest {
         t.run("an earlier subscription", ChatRoomTest::stale);
         t.run("a transcript in memory", ChatRoomTest::kept);
         t.run("a long transcript", ChatRoomTest::bounded);
+        t.run("messages over a restart", ChatRoomTest::restart);
+        t.run("a message that may have arrived", ChatRoomTest::doubt);
+        t.run("messages without a connection", ChatRoomTest::offline);
+        t.run("edit and remove", ChatRoomTest::edit);
+        t.run("a saved transcript", ChatRoomTest::saved);
+        t.run("transcripts to save", ChatRoomTest::unsaved);
         t.finish();
     }
 
@@ -28,14 +35,14 @@ public final class ChatRoomTest {
     }
 
     private static ChatRoom opened(ChatDecode.View first) {
-        ChatRoom room = new ChatRoom(3);
+        ChatRoom room = new ChatRoom(3, new Kept());
         room.open("s1");
         room.update(room.subscribe(), first);
         return room;
     }
 
     private static void changes() {
-        ChatRoom room = new ChatRoom(3);
+        ChatRoom room = new ChatRoom(3, new Kept());
         t.equal(room.take(), null, "no session");
         t.check(room.open("s1"), "new");
         t.equal(room.take(), "C1\t3\ts1\twait\t99\t\t0\n", "loading");
@@ -63,7 +70,7 @@ public final class ChatRoomTest {
     private static void prompts() {
         ChatRoom room = opened(view(false));
         room.take();
-        t.check(room.add("s1", "Do it", "r1") && !room.add("s1", "Do it", "r1"), "an id counts once");
+        t.check(room.add("s1", "Do it", "r1", 0) && !room.add("s1", "Do it", "r1", 0), "an id counts once");
         t.equal(room.take(), "C1\t3\ts1\tlive\t99\t\t0\nR\tr1\tu\tp\t\tDo it\t\n", "on the screen at once");
         ChatRoom.Prompt prompt = room.next();
         room.refused(prompt, HarnessFailure.REJECTED);
@@ -84,7 +91,7 @@ public final class ChatRoomTest {
 
     private static void settled() {
         ChatRoom room = opened(view(false));
-        for (String id : new String[] {"r1", "r2", "r3"}) room.add("s1", id, id);
+        for (String id : new String[] {"r1", "r2", "r3"}) room.add("s1", id, id, 0);
         room.held(room.next());
         room.held(room.next());
         room.update(room.subscribe(), new ChatDecode.View(new ArrayList<>(), false, false,
@@ -95,7 +102,7 @@ public final class ChatRoomTest {
     }
 
     private static void stale() {
-        ChatRoom room = new ChatRoom(3);
+        ChatRoom room = new ChatRoom(3, new Kept());
         room.open("s1");
         int old = room.subscribe();
         room.open("s2");
@@ -130,5 +137,129 @@ public final class ChatRoomTest {
         room = opened(view(false, row("1", ChatDecode.ASSISTANT, String.join("", Collections.nCopies(20_000, "x")))));
         page = room.take();
         t.check(page.contains("R\t1\ta\tc\t") && page.length() < ChatRoom.MAX_ROW_TEXT + 100, "one long row is cut");
+    }
+
+    private static final long NOW = 10 * ChatRoom.OLD_MS;
+
+    /** A server that shows the message with this id in the transcript. */
+    private static ChatDecode.View shows(String request) {
+        ChatDecode.State state = new ChatDecode.State();
+        ChatDecode.apply(state, Json.parse("{\"type\":\"event\",\"event\":{\"type\":\"user/message\",\"seq\":4,\"data\":"
+                + "{\"content\":\"Do it\",\"source\":{\"kind\":\"user\",\"rpcId\":\"" + request + "\"}}}}"));
+        return state.view();
+    }
+
+    private static void restart() {
+        Kept kept = new Kept();
+        ChatRoom room = new ChatRoom(3, kept);
+        for (String id : new String[] {"r1", "r2", "r3", "r4"}) room.add("s1", "Text " + id, id, NOW);
+        room.held(room.next());
+        room.refused(room.next(), HarnessFailure.REJECTED);
+        room.next();
+        t.equal(kept.states(), "[r1:1, r2:2, r3:0, r4:0]", "every change is saved");
+
+        // The process ends here, and the next one starts with what was saved.
+        room = new ChatRoom(3, kept);
+        room.add("s1", "New", "r5", NOW);
+        room.restore(new ArrayList<>(kept.rows.values()), NOW + 1);
+        room.open("s1");
+        String page = room.take();
+        t.check(page.contains("R\tr1\tu\tq\t\tText r1") && page.contains("R\tr2\tu\tx\t20\tText r2")
+                && page.contains("R\tr3\tu\tpw\t") && page.contains("R\tr4\tu\tpw\t") && page.contains("R\tr5\tu\tpwn\t"), "all are back");
+        ChatRoom.Prompt next = room.next();
+        t.equal(next.request + next.text, "r3Text r3", "the same id goes out again, the oldest first");
+        room.held(next);
+        t.equal(room.next().request, "r4", "then the next one");
+        room.update(room.subscribe(), shows("r4"));
+        t.equal(kept.states(), "[r2:2, r5:0]", "what the transcript has, or the server had, is not kept");
+        room.held(next);
+        room.refused(next, HarnessFailure.SERVER);
+        t.equal(kept.states(), "[r2:2, r5:0]", "a late answer brings nothing back");
+
+        room = new ChatRoom(3, kept);
+        room.restore(new ArrayList<>(kept.rows.values()), NOW + ChatRoom.OLD_MS + 1);
+        t.equal(room.next(), null, "an old message waits for the user");
+        room.open("s1");
+        t.check(room.take().contains("R\tr5\tu\txu\t4\tNew"), "and is not confirmed");
+        t.check(room.again("r5"), "again");
+        t.equal(room.next().request, "r5", "with the same id");
+    }
+
+    private static void doubt() {
+        Kept kept = new Kept();
+        ChatRoom room = new ChatRoom(3, kept);
+        room.open("s1");
+        room.add("s1", "Go", "r1", NOW);
+        ChatRoom.Prompt prompt = room.next();
+        t.check(!room.remove("r1") && room.edit("r1") == null, "not while it goes out");
+        t.equal(room.tried(prompt, HarnessFailure.TIMEOUT), 1, "tries are counted");
+        t.equal(kept.rows.get("r1").tries, 1, "and saved");
+        t.equal(room.edit("r1"), null, "no second message with a new id");
+        room.refused(room.next(), HarnessFailure.REJECTED);
+        t.check(room.take().contains("R\tr1\tu\txu\t20\tGo"), "an earlier try may have arrived");
+        t.equal(kept.states(), "[r1:3]", "also after a restart");
+        t.equal(room.edit("r1"), null, "still not");
+        t.check(room.remove("r1") && !room.remove("r1"), "but it can be removed");
+        t.equal(kept.states(), "[]", "also from the Store");
+    }
+
+    private static void offline() {
+        ChatRoom room = new ChatRoom(3, new Kept());
+        room.open("s1");
+        room.add("s1", "Go", "r1", NOW);
+        t.check(room.take().contains("R\tr1\tu\tpwn\t\tGo"), "waits for the connection");
+        ChatRoom.Prompt prompt = room.next();
+        t.check(room.take().contains("R\tr1\tu\tp\t\tGo"), "on its way");
+        room.tried(prompt, HarnessFailure.CONNECT);
+        t.check(room.take().contains("R\tr1\tu\tpw\t\tGo"), "waits again, after a try");
+    }
+
+    private static void edit() {
+        Kept kept = new Kept();
+        ChatRoom room = new ChatRoom(3, kept);
+        room.open("s1");
+        String text = String.join("", Collections.nCopies(ChatRoom.MAX_ROW_TEXT + 5, "x"));
+        room.add("s1", text, "r1", NOW);
+        room.add("s1", "Two", "r2", NOW);
+        ChatRoom.Prompt taken = room.edit("r1");
+        t.check(taken != null && taken.text.equals(text) && taken.session.equals("s1"), "the whole text, never tried");
+        t.equal(kept.states(), "[r2:0]", "it is a draft now");
+        room.refused(room.next(), HarnessFailure.REJECTED);
+        t.equal(room.edit("r2").text, "Two", "after a clear refusal");
+        t.check(room.next() == null && !room.again("r2"), "it can't go out any more");
+        room.add("s1", "Three", "r3", NOW);
+        room.held(room.next());
+        t.check(!room.remove("r3") && room.edit("r3") == null, "the server has it");
+    }
+
+    private static void saved() {
+        ChatDecode.View last = view(false, row("1", ChatDecode.USER, "Hi"));
+        ChatRoom room = new ChatRoom(3, new Kept());
+        t.check(!room.saved("s1", last), "no session");
+        room.open("s1");
+        t.check(!room.saved("s2", last) && !room.saved("s1", null), "another session, or none");
+        t.check(room.saved("s1", last), "shown at once");
+        t.equal(room.take(), "C1\t3\ts1\twait\t99\tk\t0\nR\t1\tu\t\t\tHi\t\n", "marked");
+        int ticket = room.subscribe();
+        room.fail(ticket, HarnessFailure.SERVER);
+        t.equal(room.take(), "C1\t3\ts1\tfailed\t19\tk\t1\n", "still there after a failure");
+        room.update(room.subscribe(), view(false, row("9", ChatDecode.USER, "New")));
+        t.equal(room.take(), "C1\t3\ts1\tlive\t99\t\t0\nR\t9\tu\t\t\tNew\t\n", "the server replaces it");
+        t.check(!room.saved("s1", last), "too late");
+        room.pause();
+        t.check(!room.saved("s1", last), "older than what is shown");
+        room.open("s2");
+        t.equal(room.take(), "C1\t3\ts2\twait\t99\t\t0\n", "nothing of it in the next session");
+    }
+
+    private static void unsaved() {
+        ChatRoom room = opened(view(false, row("1", ChatDecode.USER, "Hi")));
+        room.open("s2");
+        room.update(room.subscribe(), view(false));
+        t.equal(room.unsaved().keySet().toString(), "[s1]", "also after leaving, but not an empty one");
+        t.check(room.unsaved().isEmpty(), "once");
+        room.open("s3");
+        room.saved("s3", view(false, row("1", ChatDecode.USER, "Hi")));
+        t.check(room.unsaved().isEmpty(), "what came from the Store does not go back");
     }
 }

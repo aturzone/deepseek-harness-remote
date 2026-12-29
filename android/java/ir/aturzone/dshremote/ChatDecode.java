@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,10 @@ final class ChatDecode {
     static final int MAX_ENTRIES = 300;
     static final int MAX_TEXT = 64 * 1024;
     static final int TOOL_PREVIEW = 400;
+    /** Limits of {@link Input}, and how many tools can wait at a time. */
+    static final int MAX_COMMAND = 8_000;
+    static final int MAX_REST = 4_000;
+    static final int MAX_INPUTS = 40;
 
     /** The argument of a tool that says most about the call, in this order. */
     private static final String[] TOOL_KEYS = {"command", "cmd", "file_path", "filePath", "path", "pattern", "query",
@@ -64,12 +69,49 @@ final class ChatDecode {
             return new Entry(id, kind, seq, text, "", "", false, false, "");
         }
 
+        static Entry saved(String id, int kind, long seq, String text, String name, String result, boolean failed,
+                String request) {
+            return new Entry(id, kind, seq, text, name, result, false, failed, request);
+        }
+
         private Entry with(String next, boolean live) {
             return new Entry(id, kind, seq, next, name, result, live, failed, request);
         }
 
         private Entry answered(String output, boolean bad) {
             return new Entry(id, kind, seq, text, name, output, false, bad, request);
+        }
+    }
+
+    /** What a tool call that has no result yet is going to do, for the user who has to approve it. */
+    static final class Input {
+        /** The shell command as it is, or empty. */
+        final String command;
+        /** Every other argument: a name and a JSON value on each line, so that no value can look like another one. */
+        final String rest;
+        final boolean cut;
+
+        private Input(String command, String rest) {
+            String line = PageText.visible(command);
+            String more = PageText.visible(rest);
+            this.command = ChatDecode.cut(line, MAX_COMMAND);
+            this.rest = ChatDecode.cut(more, MAX_REST);
+            this.cut = line.length() > MAX_COMMAND || more.length() > MAX_REST;
+        }
+
+        static Input of(Object arguments) {
+            Object value = parsed(arguments);
+            Map<?, ?> map = Json.map(value);
+            if (map == null) return new Input(value instanceof String ? (String) value : "", value == null || value instanceof String
+                    ? "" : Json.write(value));
+            String main = map.get("command") instanceof String ? "command" : map.get("cmd") instanceof String ? "cmd" : "";
+            StringBuilder rest = new StringBuilder();
+            for (Map.Entry<?, ?> field : map.entrySet()) {
+                if (main.equals(field.getKey())) continue;
+                if (rest.length() > 0) rest.append('\n');
+                rest.append(String.valueOf(field.getKey()).replace('\n', ' ')).append(": ").append(Json.write(field.getValue()));
+            }
+            return new Input(main.isEmpty() ? "" : (String) map.get(main), rest.toString());
         }
     }
 
@@ -83,12 +125,19 @@ final class ChatDecode {
         final boolean more;
         /** Prompts that the server holds and has not shown to the model yet. */
         final Set<String> queued;
+        /** The input of each tool call that has no result yet. */
+        final Map<String, Input> inputs;
 
         View(List<Entry> entries, boolean running, boolean more, Set<String> queued) {
+            this(entries, running, more, queued, Collections.emptyMap());
+        }
+
+        View(List<Entry> entries, boolean running, boolean more, Set<String> queued, Map<String, Input> inputs) {
             this.entries = entries;
             this.running = running;
             this.more = more;
             this.queued = queued;
+            this.inputs = inputs;
         }
     }
 
@@ -97,6 +146,7 @@ final class ChatDecode {
         private final Set<Long> seenSeqs = new HashSet<>();
         /** The entry id of each tool call. */
         private final Map<String, String> tools = new HashMap<>();
+        private final Map<String, Input> inputs = new LinkedHashMap<>();
         private Set<String> queued = Collections.emptySet();
         private boolean more;
         /** The answer that is being written, or null. */
@@ -110,7 +160,7 @@ final class ChatDecode {
 
         List<Entry> entries() { return entries; }
 
-        View view() { return new View(new ArrayList<>(entries), running, more, queued); }
+        View view() { return new View(new ArrayList<>(entries), running, more, queued, new HashMap<>(inputs)); }
 
         private int find(String id) {
             if (id == null) return -1;
@@ -136,6 +186,7 @@ final class ChatDecode {
             entries.clear();
             seenSeqs.clear();
             tools.clear();
+            inputs.clear();
             queued = Collections.emptySet();
             more = false;
             attempt = null;
@@ -328,7 +379,11 @@ final class ChatDecode {
         if (callId != null && state.tools.containsKey(callId)) return false;
         state.add(new Entry(id, TOOL, seq, summary(arguments), name == null || name.isEmpty() ? "tool" : name, "", true,
                 false, ""));
-        if (callId != null) state.tools.put(callId, id);
+        if (callId != null) {
+            state.tools.put(callId, id);
+            state.inputs.put(callId, Input.of(arguments));
+            if (state.inputs.size() > MAX_INPUTS) state.inputs.remove(state.inputs.keySet().iterator().next());
+        }
         return true;
     }
 
@@ -338,6 +393,7 @@ final class ChatDecode {
         String callId = Json.string(message.get("toolCallId"));
         String output = cut(contentText(message.get("content"), "text").trim(), TOOL_PREVIEW);
         boolean failed = data.get("error") != null || Boolean.TRUE.equals(message.get("isError"));
+        if (callId != null) state.inputs.remove(callId);
         int at = state.find(callId == null ? null : state.tools.get(callId));
         if (at < 0) {
             state.add(new Entry(id, TOOL, seq, "", "tool", output, false, failed, ""));
@@ -469,16 +525,19 @@ final class ChatDecode {
         return out.toString();
     }
 
+    /** Arguments can be JSON, or JSON in a text. */
+    private static Object parsed(Object arguments) {
+        if (!(arguments instanceof String)) return arguments;
+        try {
+            return Json.parse((String) arguments);
+        } catch (Json.ParseException text) {
+            return arguments;
+        }
+    }
+
     /** One line that says what a tool call does. */
     private static String summary(Object arguments) {
-        Object value = arguments;
-        if (arguments instanceof String) {
-            try {
-                value = Json.parse((String) arguments);
-            } catch (Json.ParseException text) {
-                value = arguments;
-            }
-        }
+        Object value = parsed(arguments);
         Map<?, ?> map = Json.map(value);
         if (map != null) {
             if (map.isEmpty()) return "";

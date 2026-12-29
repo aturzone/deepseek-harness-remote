@@ -258,6 +258,18 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
             case Contract.OP_PROMPT_AGAIN:
                 harness.promptAgain(id, b);
                 break;
+            case Contract.OP_PROMPT_EDIT:
+                harness.editPrompt(id, b);
+                break;
+            case Contract.OP_PROMPT_REMOVE:
+                harness.removePrompt(id, b);
+                break;
+            case Contract.OP_DRAFT:
+                harness.draft(id, a, b);
+                break;
+            case Contract.OP_ANSWER:
+                harness.answer(id, a, b);
+                break;
             case Contract.OP_STOP:
                 harness.stop(id, a);
                 break;

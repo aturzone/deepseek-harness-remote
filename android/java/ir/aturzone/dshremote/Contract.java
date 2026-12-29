@@ -13,11 +13,15 @@ package ir.aturzone.dshremote;
  *
  * <p>Session requests have a = session id: {@link #OP_OPEN_SESSION} (follow it, or send its whole page again),
  * {@link #OP_CLOSE_SESSION}, {@link #OP_PROMPT} (b = text), {@link #OP_PROMPT_AGAIN} (b = id of a refused message) and
- * {@link #OP_STOP}.
+ * {@link #OP_STOP}. {@link #OP_ANSWER} has a = {@code session id\nrequest id} and b = the text for {@link Ask#read}.
+ * {@link #OP_DRAFT} has b = the text of the composer. {@link #OP_PROMPT_EDIT} and {@link #OP_PROMPT_REMOVE} have
+ * b = id of a message that the server does not have.
  *
  * <p>Events: {@link #ON_AUTH} is {@code id\nstep\nfailure\ndetail}, {@link #ON_SYNC} is
  * {@code id\nstate\nfailure\ntime of the last update}, {@link #ON_ROWS} is a {@link HomePage} page and {@link #ON_NAV_RESULT} is
- * {@code id\nfailure\nsession id}. {@link #ON_CHAT} is a page of {@link ChatRoom}. Failures are {@link HarnessFailure} numbers.
+ * {@code id\nfailure\nsession id}. {@link #ON_CHAT} is a page of {@link ChatRoom} and
+ * {@link #ON_ASKS} one of {@link AskRoom}. {@link #ON_DRAFT} is {@code id\nsession id\nkind\ntext} for the composer; kind is
+ * {@code r} for the text of an earlier start and {@code e} for a message to edit. Failures are {@link HarnessFailure} numbers.
  */
 final class Contract {
     private Contract() {}
@@ -48,6 +52,10 @@ final class Contract {
     static final int OP_STOP = 34;
     /** The page behind the system bars is light (id 1) or dark (id 0). */
     static final int OP_BARS = 35;
+    static final int OP_ANSWER = 36;
+    static final int OP_PROMPT_EDIT = 37;
+    static final int OP_PROMPT_REMOVE = 38;
+    static final int OP_DRAFT = 39;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;
@@ -66,6 +74,8 @@ final class Contract {
     static final int ON_TRIM = 24;
     static final int ON_AUTH = 25;
     static final int ON_CHAT = 26;
+    static final int ON_ASKS = 27;
+    static final int ON_DRAFT = 28;
 
     // Reads 1 to 3 belong to NativeBridge: book, version and web version.
     static final int Q_ROWS_CACHED = 4;

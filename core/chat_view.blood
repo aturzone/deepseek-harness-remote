@@ -23,7 +23,7 @@ fn session_page(s: Model, mut v: ui.View<Msg>) {
         v.stack("area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let inner = std.num.min<f32>(w, CHAT_W) - 2.0 * MARGIN
             scroll_column(mut v, ui.Box { max_w: CHAT_W, pad: ui.Insets.xy(MARGIN, 0.0) }) { mut v => transcript(s, mut v, inner) }
-            if !s.chat.follow && !s.chat.rows.is_empty() { latest_button(s, mut v) }
+            if !s.chat.follow && !(s.chat.rows.is_empty() && s.asks.items.is_empty()) { latest_button(s, mut v) }
         }
         composer(s, mut v)
     }
@@ -42,16 +42,16 @@ priv fn chat_status(s: Model) -> (str, Light) {
     }
     if s.remote.step is .Checking || s.remote.sync is .Connecting { return ("Connecting…", .Off) }
     if s.chat.phase is .Failed { return ("Not available", .Warning) }
-    if s.chat.phase is .Wait { return ("Loading…", .Off) }
+    if s.chat.phase is .Wait { return (if s.chat.rows.is_empty() { "Loading…" } else { "Updating…" }, .Off) }
     if s.chat.stopping && s.chat.running { return ("Stopping…", .Busy) }
-    if waits_for_user(s) { return ("Needs input", .Input) }
+    if waits_for_user(s) || s.asks.waiting() > 0 { return ("Needs input", .Input) }
     if s.chat.running { return ("Working…", .Busy) }
     let place = if s.remote.session is .Some(row) { s.remote.page.workspace_name(row.workspace) } else { "" }
     (if place == "" { "Ready" } else { "Ready · ${clip(place, 24)}" }, .Ready)
 }
 
-/// The agent asked something that this screen can’t answer yet.
-priv fn waits_for_user(s: Model) -> bool {
+/// The list of sessions says that this one waits for the user.
+fn waits_for_user(s: Model) -> bool {
     if s.remote.session is .Some(row) { row.state is .Input } else { false }
 }
 
@@ -109,7 +109,12 @@ priv fn transcript(s: Model, mut v: ui.View<Msg>, w: f32) {
         return
     }
     if s.chat.rows.is_empty() {
-        no_rows(s, mut v)
+        if s.asks.items.is_empty() {
+            no_rows(s, mut v)
+            return
+        }
+        asks_cards(s, mut v, w)
+        v.spacer("end", .Fill, .Fixed(20.0))
         return
     }
     if s.chat.more { s.paragraph(mut v, "older", "Older messages are in the web view.", 12.0, 18.0, p.label_3, true) }
@@ -117,10 +122,21 @@ priv fn transcript(s: Model, mut v: ui.View<Msg>, w: f32) {
         let before: Option<EntryKind> = if i > 0 { .Some(s.chat.rows[i - 1].kind) } else { .None }
         entry_row(s, mut v, s.chat.rows[i], space_above(before, s.chat.rows[i].kind), w)
     }
+    // The header says it too, so a quick refresh does not move the rows for this line.
+    if s.chat.saved && !s.chat_updates() {
+        v.spacer("saved-gap", .Fill, .Fixed(14.0))
+        s.paragraph(mut v, "saved", "Saved copy. Newer messages appear when the server is back.", 12.0, 18.0, p.label_3, true)
+    }
     if s.chat.phase is .Failed { chat_failed(s, mut v, true) }
-    else if waits_for_user(s) { asks_card(s, mut v) }
+    if waits_for_user(s) || !s.asks.items.is_empty() { asks_cards(s, mut v, w) }
+    else if s.chat.phase is .Failed {}
     else if s.chat.running && s.remote.sync is .Live { working(s, mut v) }
     v.spacer("end", .Fill, .Fixed(20.0))
+}
+
+/// The first page of the server is on its way.
+priv fn Model.chat_updates(s: Model) -> bool {
+    s.chat.phase is .Wait && s.remote.step is .Checking | .Ready && (s.remote.quiet || s.remote.sync is .Live | .Connecting)
 }
 
 /// Steps of the agent stand close together, and each message of the user starts a new part.
@@ -132,12 +148,14 @@ priv fn space_above(before: Option<EntryKind>, kind: EntryKind) -> f32 {
     if step && last is .Tool | .Thinking { 6.0 } else { 14.0 }
 }
 
+/// A number below 4194304 for what changes the layout or the colors of every memoized part.
+fn Model.look_rev(s: Model, w: f32) -> u64 { s.book.appearance.to_u64() * 1048576 + (s.font_scale() * 64.0).to_u64() * 4096 + w.to_u64() }
+
 /// One row. It is built again only when something in it changes, because an answer grows many times a second.
 priv fn entry_row(s: Model, mut v: ui.View<Msg>, e: Entry, above: f32, w: f32) {
     let p = s.look()
     let open = s.chat.is_open(e.id)
-    let look = s.book.appearance.to_u64() * 1048576 + (s.font_scale() * 64.0).to_u64() * 4096 + w.to_u64()
-    let rev = ((e.rev * 2 + if open { 1 } else { 0 }) * 64 + above.to_u64()) * 4194304 + look
+    let rev = ((e.rev * 2 + if open { 1 } else { 0 }) * 64 + above.to_u64()) * 4194304 + s.look_rev(w)
     v.col_rev("row-${e.id}", rev, ui.Box { pad: ui.Insets { left: 0.0, top: above, right: 0.0, bottom: 0.0 } }) { mut v =>
         match e.kind {
             .User => user_entry(s, mut v, e, w)
@@ -151,7 +169,7 @@ priv fn entry_row(s: Model, mut v: ui.View<Msg>, e: Entry, above: f32, w: f32) {
 }
 
 /// Text that wraps and starts on the side of its language.
-priv fn body_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32, line: f32, face: u8, color: u32) {
+fn body_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32, line: f32, face: u8, color: u32) {
     let st = v.style(ui.Style {
         color: .Some(rgb(color)), font: s.font(size, line, face)
         text_align: .Some(if from_right(text) { ui.TextAlign.Right } else { ui.TextAlign.Left })
@@ -161,7 +179,7 @@ priv fn body_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32,
 
 priv fn user_entry(s: Model, mut v: ui.View<Msg>, e: Entry, w: f32) {
     let p = s.look()
-    let refused = e.state is .Failed
+    let refused = e.state is .Failed | .Unsure
     let bubble = v.style(ui.Style {
         bg: .Some(rgb(p.bubble)), radius: R_BUBBLE, squircle: true, pad: ui.Insets.xy(14.0, 10.0)
         border_w: 1.0, border: .Some(if refused { tint(p.danger, 0.6) } else { p.veil(A_HAIRLINE) })
@@ -176,26 +194,37 @@ priv fn user_entry(s: Model, mut v: ui.View<Msg>, e: Entry, w: f32) {
             v.describe_label("You: ${e.text}")
         }
     }
-    if refused {
-        let failure = Failure.from_code(std.text.parse_u64(e.name) ?? 0)
-        v.col("refused", ui.Box { align: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-            let st = v.style(ui.Style { color: .Some(rgb(p.label_2)), font: s.font(12.0, 18.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
-            v.text_box("why", "Not sent. ${failure.message("")}", .Fill, .Hug, st)
-            v.describe_live_polite()
-            small_action(s, mut v, "again", "Send again", .Refresh, .SendAgain(e.id.clone()))
-        }
-        return
-    }
     let note = match e.state {
+        .Failed => "Not sent. ${Failure.from_code(std.text.parse_u64(e.name) ?? 0).message("")}"
+        .Unsure => "Not confirmed. The server may have this message. Sending it again does not repeat it."
+        .Parked => "Not sent yet. It goes out when the server is back."
         .Waiting => "Sending…"
         .Held => "Queued. It starts after the current work."
         .Cut => "Shortened here"
         _ => ""
     }
     if note == "" { return }
-    let st = v.style(ui.Style { color: .Some(rgb(p.label_3)), font: s.font(12.0, 18.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
+    let stopped = e.state is .Failed | .Unsure
+    let st = v.style(ui.Style { color: .Some(rgb(if stopped { p.label_2 } else { p.label_3 })), font: s.font(12.0, 18.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
     v.spacer("note-gap", .Fill, .Fixed(4.0))
     v.text_box("note", note, .Fill, .Hug, st)
+    if stopped { v.describe_live_polite() }
+    if stopped || e.state is .Parked { message_actions(s, mut v, e, stopped, w) }
+}
+
+/// What can be done with a message that the server did not confirm.
+priv fn message_actions(s: Model, mut v: ui.View<Msg>, e: Entry, again: bool, w: f32) {
+    small_actions(mut v, w < 312.0 * s.font_scale(), |mut v| {
+        if again { small_action(s, mut v, "again", "Send again", .Refresh, .SendAgain(e.id.clone())) }
+        if e.fresh { small_action(s, mut v, "edit", "Edit", .Edit, .EditMessage(e.id.clone())) }
+        small_action(s, mut v, "remove", "Remove", .Trash, .RemoveMessage(e.id.clone()))
+    })
+}
+
+/// Quiet buttons at the right side, in a row or below each other.
+priv fn small_actions(mut v: ui.View<Msg>, stacked: bool, body: |mut ui.View<Msg>| -> ()) {
+    if stacked { v.col("actions", ui.Box { align: .End }) { mut v => body(mut v) } }
+    else { v.row("actions", ui.Box { justify: .End }) { mut v => body(mut v) } }
 }
 
 /// A quiet button with an icon, as wide as its label.
@@ -212,28 +241,33 @@ priv fn small_action(s: Model, mut v: ui.View<Msg>, key: str, label: str, glyph:
 }
 
 priv fn answer_entry(s: Model, mut v: ui.View<Msg>, e: Entry) {
-    let p = s.look()
     v.col("answer", ui.Box { gap: 10.0 }) { mut v =>
-        let parts = blocks(e.text)
-        for i in 0..parts.len() {
-            let b = parts[i]
-            match b.kind {
-                .Text => body_text(s, mut v, "p$i", b.text, 16.0, 25.0, ui.FACE_REGULAR, p.label_1)
-                .Head => body_text(s, mut v, "h$i", b.text, 17.0, 25.0, ui.FACE_SEMIBOLD, p.label_1)
-                .Item => {
-                    let left = 2.0 + 16.0 * b.depth.to_f32()
-                    v.row("i$i", ui.Box { gap: 10.0, align: .Start, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-                        let mark = ink(mut v, p.label_3, s.font(16.0, 25.0, ui.FACE_REGULAR))
-                        v.text("mark", b.mark, mark)
-                        v.decorative()
-                        body_text(s, mut v, "text", b.text, 16.0, 25.0, ui.FACE_REGULAR, p.label_1)
-                    }
+        prose(s, mut v, e.text)
+        if e.state is .Cut { body_text(s, mut v, "cut", "The rest of this answer is in the web view.", 12.0, 18.0, ui.FACE_REGULAR, s.look().label_3) }
+    }
+}
+
+/// The blocks of a text of the agent, below each other in the column of `v`.
+fn prose(s: Model, mut v: ui.View<Msg>, text: str) {
+    let p = s.look()
+    let parts = blocks(text)
+    for i in 0..parts.len() {
+        let b = parts[i]
+        match b.kind {
+            .Text => body_text(s, mut v, "p$i", b.text, 16.0, 25.0, ui.FACE_REGULAR, p.label_1)
+            .Head => body_text(s, mut v, "h$i", b.text, 17.0, 25.0, ui.FACE_SEMIBOLD, p.label_1)
+            .Item => {
+                let left = 2.0 + 16.0 * b.depth.to_f32()
+                v.row("i$i", ui.Box { gap: 10.0, align: .Start, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let mark = ink(mut v, p.label_3, s.font(16.0, 25.0, ui.FACE_REGULAR))
+                    v.text("mark", b.mark, mark)
+                    v.decorative()
+                    body_text(s, mut v, "text", b.text, 16.0, 25.0, ui.FACE_REGULAR, p.label_1)
                 }
-                .Quote => side_text(s, mut v, "q$i", b.text, 15.0, 23.0)
-                .Code => code_box(s, mut v, "c$i", b.text)
             }
+            .Quote => side_text(s, mut v, "q$i", b.text, 15.0, 23.0)
+            .Code => code_box(s, mut v, "c$i", b.text)
         }
-        if e.state is .Cut { body_text(s, mut v, "cut", "The rest of this answer is in the web view.", 12.0, 18.0, ui.FACE_REGULAR, p.label_3) }
     }
 }
 
@@ -247,7 +281,7 @@ priv fn side_text(s: Model, mut v: ui.View<Msg>, key: str, text: str, size: f32,
     }
 }
 
-priv fn code_box(s: Model, mut v: ui.View<Msg>, key: str, text: str) {
+fn code_box(s: Model, mut v: ui.View<Msg>, key: str, text: str) {
     let p = s.look()
     let box = v.style(ui.Style {
         bg: .Some(rgb(if p.light { p.raised } else { p.field })), border_w: 1.0, border: .Some(p.veil(A_HAIRLINE)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 10.0)
@@ -351,23 +385,6 @@ priv fn working(s: Model, mut v: ui.View<Msg>) {
     }
 }
 
-/// The agent asked for an approval or an answer, which the web view can give.
-priv fn asks_card(s: Model, mut v: ui.View<Msg>) {
-    let p = s.look()
-    v.col("asks-box", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
-        let st = hub_card(mut v, s.look(), ui.Insets.all(16.0))
-        v.col("asks", ui.Box { gap: 6.0, style: st }) { mut v =>
-            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                state_mark(mut v, s.look(), "state", .Input)
-                body_text(s, mut v, "title", "This session waits for you", 15.0, 21.0, ui.FACE_MEDIUM, p.label_1)
-            }
-            s.paragraph(mut v, "text", "It needs an approval or an answer. You can give it in the web view.", 14.0, 21.0, p.label_2, false)
-            v.spacer("gap", .Fill, .Fixed(6.0))
-            s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
-        }
-    }
-}
-
 priv fn chat_failed(s: Model, mut v: ui.View<Msg>, under: bool) {
     let p = s.look()
     let title = "The session can’t be shown"
@@ -444,7 +461,7 @@ priv fn latest_button(s: Model, mut v: ui.View<Msg>) {
             v.row("pill", ui.Box { w: .Hug, gap: 7.0, align: .Center, style: pill }) { mut v =>
                 icon(mut v, "icon", .ChevronDown, 13.0, rgb(p.label_2))
                 let text = ink(mut v, p.label_1, s.font(13.0, 18.0, ui.FACE_MEDIUM))
-                v.text("label", if s.chat.running { "Latest · working" } else { "Latest" }, text)
+                v.text("label", if s.asks.waiting() > 0 { "Needs input" } else if s.chat.running { "Latest · working" } else { "Latest" }, text)
             }
         }
     }

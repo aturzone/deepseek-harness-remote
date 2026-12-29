@@ -20,6 +20,8 @@ final class DshClient {
     static final String STREAM_STATUS = "sessionStatus/follow";
     static final String STREAM_CONTROL = "session/control";
     static final String STREAM_SESSION = "session/follow";
+    /** Requests to the user. DSH takes a client with this stream for one that can answer them. */
+    static final String STREAM_EVENTS = "$events";
     private static final String[] BASELINES = {STREAM_WORKSPACES, STREAM_STATUS, STREAM_CONTROL};
 
     /**
@@ -352,6 +354,15 @@ final class DshClient {
         Object value = http.rpc("session/cancel", args);
         Map<?, ?> map = Json.map(value);
         return map != null && Json.booleanValue(map.get("accepted"), false);
+    }
+
+    /** Answer a request that {@link #STREAM_EVENTS} delivered to this client. DSH ignores a late or second answer. */
+    void answer(String clientId, String eventId, Map<String, Object> outcome) throws DshHttp.DshException {
+        Map<String, Object> args = new LinkedHashMap<>();
+        args.put("clientId", clientId);
+        args.put("eventId", eventId);
+        args.put("outcome", outcome);
+        http.rpc(STREAM_EVENTS + "/result", args);
     }
 
     boolean isOpen() { return open; }

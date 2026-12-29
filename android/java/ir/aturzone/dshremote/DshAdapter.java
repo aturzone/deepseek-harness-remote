@@ -108,6 +108,29 @@ final class DshAdapter implements HarnessAdapter {
         if (open != null) open.closeChat();
     }
 
+    @Override public void openAsks(String sessionId, AskEvents events) throws HarnessFailure.HarnessException {
+        Follower open = follower;
+        if (open == null || !open.openAsks(sessionId, events)) {
+            throw new HarnessFailure.HarnessException(HarnessFailure.CONNECT, "");
+        }
+    }
+
+    @Override public void closeAsks() {
+        Follower open = follower;
+        if (open != null) open.closeAsks();
+    }
+
+    @Override public void answer(Ask ask, Ask.Reply reply) throws HarnessFailure.HarnessException {
+        Follower open = follower;
+        String client = open == null ? null : open.asking(ask.session);
+        if (client == null) throw new HarnessFailure.HarnessException(HarnessFailure.CONNECT, "");
+        try {
+            calls.answer(client, ask.id, DshAsks.outcome(ask, reply));
+        } catch (DshHttp.DshException failed) {
+            throw failure(failed);
+        }
+    }
+
     @Override public void prompt(String sessionId, String text, String requestId)
             throws HarnessFailure.HarnessException {
         try {
@@ -137,17 +160,33 @@ final class DshAdapter implements HarnessAdapter {
         Chat(ChatEvents events) { this.events = events; }
     }
 
+    /** The requests of one session. Used only with the lock of its {@link Follower}. */
+    private static final class Asks {
+        final String session;
+        final AskEvents events;
+        String stream;
+        /** The name that DSH gave this client, which an answer has to carry. */
+        String client;
+
+        Asks(String session, AskEvents events) {
+            this.session = session;
+            this.events = events;
+        }
+    }
+
     private final class Follower implements DshClient.Listener {
         final DshClient client = new DshClient(http, this);
         private final Events events;
         private boolean stopped;
         private Chat chat;
+        private Asks asks;
 
         Follower(Events events) { this.events = events; }
 
         synchronized void stop() {
             stopped = true;
             chat = null;
+            asks = null;
         }
 
         /** The lock is held while the request goes out, so that a fast answer finds the id of its stream. */
@@ -167,7 +206,56 @@ final class DshAdapter implements HarnessAdapter {
             if (old != null) client.closeSession(old.stream);
         }
 
+        synchronized boolean openAsks(String sessionId, AskEvents listener) {
+            closeAsks();
+            if (stopped) return false;
+            Asks next = new Asks(sessionId, listener);
+            asks = next;
+            next.stream = client.openStream(DshClient.STREAM_EVENTS, null);
+            if (next.stream == null) asks = null;
+            return next.stream != null;
+        }
+
+        synchronized void closeAsks() {
+            Asks old = asks;
+            asks = null;
+            if (old != null) client.cancelStream(old.stream);
+        }
+
+        /** The name of this client if it can answer for the session, or null. */
+        synchronized String asking(String sessionId) {
+            return stopped || asks == null || !asks.session.equals(sessionId) ? null : asks.client;
+        }
+
+        private synchronized void onEvent(String streamId, Object value) {
+            Map<?, ?> frame = Json.map(value);
+            if (stopped || asks == null || !streamId.equals(asks.stream) || frame == null) return;
+            String type = Json.string(frame.get("type"));
+            if ("ready".equals(type)) {
+                String name = Json.string(frame.get("clientId"));
+                if (name == null || name.isEmpty()) {
+                    AskEvents ended = asks.events;
+                    closeAsks();
+                    ended.onAsksLost(HarnessFailure.VERSION);
+                } else if (asks.client == null) {
+                    asks.client = name;
+                    asks.events.onAsksReady();
+                }
+            } else if ("cancel".equals(type)) {
+                String id = Json.string(frame.get("eventId"));
+                if (id != null) asks.events.onAskEnded(id);
+            } else if ("waterfall".equals(type)) {
+                // Requests of other sessions come too. They are left alone, so that another client can answer them.
+                Ask ask = DshAsks.ask(frame);
+                if (ask != null && ask.session.equals(asks.session)) asks.events.onAsk(ask);
+            }
+        }
+
         @Override public void onStreamItem(String streamId, String endpoint, Object value) {
+            if (endpoint.equals(DshClient.STREAM_EVENTS)) {
+                onEvent(streamId, value);
+                return;
+            }
             if (!endpoint.equals(DshClient.STREAM_SESSION)) {
                 onStreamItem(endpoint, value);
                 return;
@@ -188,6 +276,13 @@ final class DshAdapter implements HarnessAdapter {
                     ChatEvents ended = chat.events;
                     chat = null;
                     ended.onChatLost(code == null ? HarnessFailure.SERVER : DshAdapter.failure(code));
+                }
+            } else if (endpoint.equals(DshClient.STREAM_EVENTS)) {
+                synchronized (this) {
+                    if (stopped || asks == null || !streamId.equals(asks.stream)) return;
+                    AskEvents ended = asks.events;
+                    asks = null;
+                    ended.onAsksLost(code == null ? HarnessFailure.SERVER : DshAdapter.failure(code));
                 }
             }
         }

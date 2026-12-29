@@ -263,18 +263,12 @@ final class Store {
 
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-            if (oldVersion == 1 && newVersion >= 2) {
-                db.beginTransaction();
-                try {
-                    for (String statement : StoreSchema.migrate1To2()) db.execSQL(statement);
-                    db.setTransactionSuccessful();
-                } finally {
-                    db.endTransaction();
-                }
-                if (newVersion > 2) throw new SQLiteException("unsupported store schema version");
-                return;
+            // SQLiteOpenHelper already runs this in one transaction, so a failed step leaves the old version.
+            for (int version = oldVersion; version < newVersion; version++) {
+                List<String> step = StoreSchema.migrate(version);
+                if (step == null) throw new SQLiteException("unsupported store schema version");
+                for (String statement : step) db.execSQL(statement);
             }
-            throw new SQLiteException("unsupported store schema version");
         }
     }
 
@@ -546,10 +540,7 @@ final class Store {
 
     private static void clearServerChildren(SQLiteDatabase db, long serverId) {
         String[] arg = {Long.toString(serverId)};
-        db.delete("workspaces", "server_id=?", arg);
-        db.delete("sessions", "server_id=?", arg);
-        db.delete("sync", "server_id=?", arg);
-        db.delete("recents", "server_id=?", arg);
+        for (String table : StoreSchema.SESSION_TABLES) db.delete(table, "server_id=?", arg);
     }
 
     /** The state of an earlier address says nothing about the next one. */
@@ -1037,6 +1028,93 @@ final class Store {
         try (Cursor cursor = db.rawQuery("SELECT " + column + " FROM servers WHERE id=?",
                 new String[] {Long.toString(serverId)})) {
             return cursor.moveToFirst() ? cursor.getString(0) : "";
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Transcripts, unsent messages and drafts. Nothing here is logged, and callbacks run on the main thread.
+
+    void saveTranscript(long serverId, String base, String sessionId, ChatDecode.View view) {
+        submit(() -> save(serverId, StoreSchema.SAVE_TRANSCRIPT, StoreSchema.TRIM_TRANSCRIPTS, StoreSchema.MAX_TRANSCRIPTS,
+                sessionId, System.currentTimeMillis(), ChatCache.encode(view), serverId, base));
+    }
+
+    /** Deliver the saved transcript of a session, or null when there is none. */
+    void requestTranscript(long serverId, String base, String sessionId, Consumer<ChatDecode.View> callback) {
+        submit(() -> {
+            ChatDecode.View view = ChatCache.decode(savedText(StoreSchema.LOAD_TRANSCRIPT, serverId, base, sessionId));
+            main.post(() -> callback.accept(view));
+        });
+    }
+
+    void savePrompt(long serverId, String base, ChatRoom.Saved prompt) {
+        if (prompt.text.length() > StoreSchema.MAX_TEXT) return;
+        submit(() -> save(serverId, StoreSchema.SAVE_PROMPT, StoreSchema.TRIM_OUTBOX, StoreSchema.MAX_OUTBOX,
+                prompt.request, prompt.session, prompt.text, prompt.state, prompt.failure, prompt.tries, prompt.at,
+                System.currentTimeMillis(), serverId, base));
+    }
+
+    void removePrompt(long serverId, String request) {
+        submit(() -> helper.getWritableDatabase().delete("outbox", "server_id=? AND request=?",
+                new String[] {Long.toString(serverId), request}));
+    }
+
+    /** Deliver every message that was not in a transcript when the app ended, the oldest first. */
+    void requestPrompts(long serverId, String base, Consumer<List<ChatRoom.Saved>> callback) {
+        submit(() -> {
+            List<ChatRoom.Saved> prompts = new ArrayList<>();
+            try (Cursor row = helper.getWritableDatabase().rawQuery(StoreSchema.LOAD_OUTBOX,
+                    new String[] {Long.toString(serverId), base})) {
+                while (row.moveToNext()) {
+                    prompts.add(new ChatRoom.Saved(row.getString(0), row.getString(1), row.getString(2), row.getInt(3),
+                            row.getInt(4), row.getInt(5), row.getLong(6)));
+                }
+            } catch (RuntimeException unavailable) {
+                // The connection must work without the messages of an earlier start.
+            }
+            main.post(() -> callback.accept(prompts));
+        });
+    }
+
+    /** Keep the text of the composer. An empty text deletes it. */
+    void saveDraft(long serverId, String base, String sessionId, String text) {
+        submit(() -> {
+            if (!text.trim().isEmpty() && text.length() <= StoreSchema.MAX_TEXT) {
+                save(serverId, StoreSchema.SAVE_DRAFT, StoreSchema.TRIM_DRAFTS, StoreSchema.MAX_DRAFTS,
+                        sessionId, text, System.currentTimeMillis(), serverId, base);
+                return;
+            }
+            helper.getWritableDatabase().delete("drafts", "server_id=? AND session_id=?",
+                    new String[] {Long.toString(serverId), sessionId});
+        });
+    }
+
+    /** Deliver the saved text of the composer, or an empty text. */
+    void requestDraft(long serverId, String base, String sessionId, Consumer<String> callback) {
+        submit(() -> {
+            String text = savedText(StoreSchema.LOAD_DRAFT, serverId, base, sessionId);
+            main.post(() -> callback.accept(text));
+        });
+    }
+
+    private void save(long serverId, String statement, String trim, int most, Object... values) {
+        SQLiteDatabase db = helper.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.execSQL(statement, values);
+            db.execSQL(trim, new Object[] {serverId, serverId, most});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private String savedText(String query, long serverId, String base, String sessionId) {
+        try (Cursor row = helper.getWritableDatabase().rawQuery(query,
+                new String[] {Long.toString(serverId), base, sessionId})) {
+            return row.moveToFirst() ? row.getString(0) : "";
+        } catch (RuntimeException unavailable) {
+            return "";
         }
     }
 

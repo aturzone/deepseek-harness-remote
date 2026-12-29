@@ -20,7 +20,7 @@ done
 step "Native client classes"
 # The native client knows nothing of the web view, and its protocol classes run without Android.
 SOURCES=android/java/ir/aturzone/dshremote
-PURE=("$SOURCES"/{ChatDecode,ChatRoom,Json,CookieJar,HarnessAdapter,HarnessSession,HarnessFailure,SessionMerge,RowsCodec,HomePage,SessionSync,StoreSchema}.java
+PURE=("$SOURCES"/{Ask,AskRoom,ChatCache,ChatDecode,ChatRoom,PageText,Json,CookieJar,HarnessAdapter,HarnessSession,HarnessFailure,SessionMerge,RowsCodec,HomePage,SessionSync,StoreSchema}.java
   "$SOURCES"/Dsh*.java)
 if grep -nE 'android\.webkit|R\.raw\.|evaluateJavascript' "${PURE[@]}" "$SOURCES"/{HarnessHost,CookieFiles,Store}.java; then
   die "the native client must not use the web view; CookieBridge.java is its only connection to it"

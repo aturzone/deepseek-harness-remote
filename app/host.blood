@@ -36,6 +36,10 @@ const OP_PROMPT: u32 = 32
 const OP_PROMPT_AGAIN: u32 = 33
 const OP_STOP: u32 = 34
 const OP_BARS: u32 = 35
+const OP_ANSWER: u32 = 36
+const OP_PROMPT_EDIT: u32 = 37
+const OP_PROMPT_REMOVE: u32 = 38
+const OP_DRAFT: u32 = 39
 const READ_SERVERS: u32 = 1
 const READ_VERSION: u32 = 2
 const READ_WEB_VERSION: u32 = 3
@@ -149,7 +153,22 @@ priv fn State.tick(mut s: State, handle: u64) -> bool needs { ui.WindowHost } {
 priv fn State.has_editor(s: State) -> bool {
     let id = s.surface.inner.window.focused()
     id == remote.address_field() || id == remote.name_field() || id == remote.user_field() || id == remote.password_field()
-        || id == remote.composer_field()
+        || id == remote.composer_field() || s.is_reply(id)
+}
+
+/// Whether `id` is the field for own words in the card of a question. It moves with the questions.
+priv fn State.is_reply(s: State, id: ui.Id) -> bool { !id.is_none() && id == s.model.reply_field() }
+
+/// Give a change of Android's editor to the field that has it. False when it is neither of the two in a session.
+priv fn State.edit_session(mut s: State, ev: ui.engine.HostEvent, text: [u8], typed: bool) -> bool {
+    if s.model.composer.receive(remote.composer_field(), ev, text) {
+        if typed { s.model.message_typed() }
+        return true
+    }
+    let reply = s.model.reply_field()
+    if reply.is_none() || !s.model.reply.receive(reply, ev, text) { return false }
+    if typed { s.model.reply_typed() }
+    true
 }
 
 priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
@@ -199,7 +218,15 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             } else if s.model.screen is .SignIn {
                 if id == remote.user_field() { s.model.user.set(move value, end, end) }
                 else if id == remote.password_field() { s.model.password.set(move value, end, end) }
-            } else if s.model.screen is .Session && id == remote.composer_field() { s.model.composer.set(move value, end, end) }
+            } else if s.model.screen is .Session {
+                if id == remote.composer_field() {
+                    s.model.composer.set(move value, end, end)
+                    s.model.message_typed()
+                } else if s.is_reply(id) {
+                    s.model.reply.set(move value, end, end)
+                    s.model.reply_typed()
+                }
+            }
             s.surface.inner.window.invalidate()
         }
         ui.android.EV_EDIT => {
@@ -211,10 +238,10 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             } else if s.model.user.receive(remote.user_field(), ev, text) || s.model.password.receive(remote.password_field(), ev, text) {
                 s.model.remote.problem = ""
                 s.surface.inner.window.invalidate()
-            } else if s.model.composer.receive(remote.composer_field(), ev, text) { s.surface.inner.window.invalidate() }
+            } else if s.edit_session(ev, text, true) { s.surface.inner.window.invalidate() }
         }
         ui.android.EV_EDITOR_HEIGHT => {
-            if s.model.composer.receive(remote.composer_field(), ev, text) { s.surface.inner.window.invalidate() }
+            if s.edit_session(ev, text, false) { s.surface.inner.window.invalidate() }
         }
         _ => {
             if ev.kind == ui.engine.EV_RESIZE {
@@ -313,6 +340,10 @@ priv fn send(r: remote.Request) needs { Bridge } {
         .CloseChat { id, session } => Bridge.request(OP_CLOSE_SESSION, id, std.bytes.of_str(session), none)
         .Prompt { id, session, text } => Bridge.request(OP_PROMPT, id, std.bytes.of_str(session), std.bytes.of_str(text))
         .PromptAgain { id, session, request } => Bridge.request(OP_PROMPT_AGAIN, id, std.bytes.of_str(session), std.bytes.of_str(request))
+        .PromptEdit { id, session, request } => Bridge.request(OP_PROMPT_EDIT, id, std.bytes.of_str(session), std.bytes.of_str(request))
+        .PromptRemove { id, session, request } => Bridge.request(OP_PROMPT_REMOVE, id, std.bytes.of_str(session), std.bytes.of_str(request))
+        .Draft { id, session, text } => Bridge.request(OP_DRAFT, id, std.bytes.of_str(session), std.bytes.of_str(text))
+        .Answer { id, session, request, text } => Bridge.request(OP_ANSWER, id, std.bytes.of_str("$session\n$request"), std.bytes.of_str(text))
         .StopRun { id, session } => Bridge.request(OP_STOP, id, std.bytes.of_str(session), none)
         .Disconnect { id } => Bridge.request(OP_DISCONNECT, id, none, none)
         .OpenWeb { id, base } => Bridge.request(OP_OPEN_WEB, id, std.bytes.of_str(base), none)
@@ -338,6 +369,7 @@ pub fn editor(handle: u64, mut out: [u8]) -> u64 {
     if id == remote.user_field() { return s.model.user.write(s.surface, id, mut out[0..len]) }
     if id == remote.password_field() { return s.model.password.write(s.surface, id, mut out[0..len]) }
     if id == remote.composer_field() { return s.model.composer.write(s.surface, id, mut out[0..len]) }
+    if s.is_reply(id) { return s.model.reply.write(s.surface, id, mut out[0..len]) }
     0u64
 }
 

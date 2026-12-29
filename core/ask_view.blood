@@ -1,0 +1,260 @@
+/// The cards for the approvals and questions of the open session. They stand at the end of its transcript.
+namespace remote
+
+/// Everything that needs the user, below the last row.
+fn asks_cards(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let ours = s.asks.waiting()
+    v.col("asks", ui.Box {}) { mut v =>
+        let active = s.asks.active()
+        for item in s.asks.items {
+            v.col("ask-${item.id}", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let st = hub_card(mut v, s.look(), ui.Insets.all(16.0))
+                v.col("card", ui.Box { gap: 12.0, style: st }) { mut v => ask_card(s, mut v, item, item.id == active, w - 32.0) }
+            }
+        }
+        if s.asks.link is .Failed && (ours > 0 || waits_for_user(s)) { link_card(s, mut v) }
+        else if s.asks.link is .Wait && s.asks.items.is_empty() && waits_for_user(s) { s.quiet_line(mut v, "looking", "Checking what the session waits for…") }
+        else if s.asks.more { web_card(s, mut v, "More requests wait", "This screen has no room for all of them. Answer some here, or open the web view.") }
+        else if s.asks.items.is_empty() && waits_for_user(s) {
+            web_card(s, mut v, "This session waits for you", "It needs an approval or an answer. You can give it in the web view.")
+        }
+    }
+}
+
+priv fn Model.quiet_line(s: Model, mut v: ui.View<Msg>, key: str, text: str) {
+    v.col(key, ui.Box { pad: ui.Insets { left: 4.0, top: 16.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+        s.paragraph(mut v, "text", text, 13.0, 19.0, s.look().label_3, false)
+        v.describe_live_polite()
+    }
+}
+
+/// A request that only the web view can answer.
+priv fn web_card(s: Model, mut v: ui.View<Msg>, title: str, text: str) {
+    v.col("web-box", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = hub_card(mut v, s.look(), ui.Insets.all(16.0))
+        v.col("card", ui.Box { gap: 12.0, style: st }) { mut v =>
+            card_head(s, mut v, .Input, title)
+            s.paragraph(mut v, "text", text, 14.0, 21.0, s.look().label_2, false)
+            s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
+        }
+    }
+}
+
+/// The server does not say what waits, so nothing can be answered here.
+priv fn link_card(s: Model, mut v: ui.View<Msg>) {
+    v.col("link-box", ui.Box { pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = hub_card(mut v, s.look(), ui.Insets.all(16.0))
+        v.col("card", ui.Box { gap: 12.0, style: st }) { mut v =>
+            card_head(s, mut v, .Failed, "Requests can’t be loaded")
+            let why = s.asks.failure.message("")
+            s.paragraph(mut v, "text", if why == "" { "The session waits for you, but this app can’t answer now." } else { why }, 14.0, 21.0, s.look().label_2, false)
+            s.button(mut v, "retry", "Try again", .Some(.Refresh), .Primary, .ReloadChat)
+            s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
+        }
+    }
+}
+
+priv fn card_head(s: Model, mut v: ui.View<Msg>, state: SessionState, title: str) {
+    v.row("head", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+        state_mark(mut v, s.look(), "state", state)
+        body_text(s, mut v, "title", title, 15.0, 21.0, ui.FACE_MEDIUM, s.look().label_1)
+        v.describe_label(title)
+        v.describe_heading()
+    }
+}
+
+priv fn ask_card(s: Model, mut v: ui.View<Msg>, item: AskItem, open: bool, w: f32) {
+    let approval = item.kind is .Approval
+    let mark: SessionState = if item.waits() || item.state is .Sending { .Input } else { .Idle }
+    let title = if approval { "Approval needed" } else if item.title != "" { item.title.clone() } else { "The agent has a question" }
+    card_head(s, mut v, mark, title)
+    if item.state is .Answered | .Ended {
+        // It stays for a moment, so that a card never goes away without a word.
+        if approval && item.title != "" { body_text(s, mut v, "tool", item.title, 13.0, 19.0, ui.FACE_MONO, s.look().label_3) }
+        state_line(s, mut v, item)
+        return
+    }
+    if approval { approval_text(s, mut v, item, w) } else { question_text(s, mut v, item, open, w) }
+    if item.blocked {
+        s.paragraph(mut v, "blocked", "This app can’t show all of this request. Answer it in the web view.", 14.0, 21.0, s.look().label_2, false)
+        s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Secondary, .OpenWeb)
+        return
+    }
+    if item.timed { s.paragraph(mut v, "timed", "This request has a time limit. The agent goes on without you when it is over.", 12.0, 18.0, s.look().label_3, false) }
+    state_line(s, mut v, item)
+    if !approval && !open && item.waits() {
+        s.button(mut v, "choose", "Answer", .Some(.Question), .Secondary, .ChooseAsk(item.id.clone()))
+        return
+    }
+    if item.state is .Sending { return }
+    if approval { approval_actions(s, mut v, item, w) } else { question_actions(s, mut v, item, w) }
+}
+
+/// Where the request stands, when that is not plain from the card.
+priv fn state_line(s: Model, mut v: ui.View<Msg>, item: AskItem) {
+    let text = match item.state {
+        .Open => if item.failure is .None { "" } else { "Your last answer did not arrive, and the agent still waits. ${item.failure.message("")}" }
+        .Sending => "Sending your answer…"
+        .Checking => if s.chat_ready() && !(s.asks.link is .Failed) { "Checking if the agent still waits…" }
+            else if item.failure is .None { "Not connected. You can answer when the server confirms that the agent still waits." }
+            else { "It is not known if your answer arrived. The server will tell when it is connected again." }
+        .Answered => "Answer sent"
+        .Ended => "This request has ended. It was answered elsewhere, stopped, or its time ran out."
+    }
+    if text == "" { return }
+    let quiet = item.state is .Sending | .Answered | .Ended
+    s.paragraph(mut v, "state", text, 13.0, 19.0, if quiet { s.look().label_3 } else { s.look().label_2 }, false)
+    v.describe_live_polite()
+}
+
+/// Whether the buttons of a request work now.
+priv fn Model.answers(s: Model, item: AskItem) -> bool { item.state is .Open && s.asks.link is .On }
+
+/// A button that does nothing now, in the place of one that will.
+priv fn Model.dim_button(s: Model, mut v: ui.View<Msg>, key: str, label: str) {
+    let p = s.look()
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(p.veil(A_HAIRLINE)), radius: R_CONTROL, squircle: true, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(BUTTON_H), gap: 8.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_label("$label, not available")
+        let text = ink(mut v, p.label_3, s.font(15.0, 22.0, ui.FACE_MEDIUM))
+        v.text("label", label, text)
+    }
+}
+
+/// Buttons beside each other, or below each other where they do not fit.
+priv fn pair(s: Model, mut v: ui.View<Msg>, key: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    if s.stacks_actions(w + 72.0) { v.col(key, ui.Box { gap: 8.0 }) { mut v => body(mut v) } }
+    else { v.row(key, ui.Box { gap: 10.0 }) { mut v => body(mut v) } }
+}
+
+// Approvals
+
+priv fn approval_text(s: Model, mut v: ui.View<Msg>, item: AskItem, w: f32) {
+    let p = s.look()
+    let server = if s.server(s.remote.id) is .Some(one) { one.name } else { "" }
+    let place = if s.remote.session is .Some(row) { s.remote.page.workspace_name(row.workspace) } else { "" }
+    v.col("about", ui.Box { gap: 2.0 }) { mut v =>
+        if item.title != "" { body_text(s, mut v, "tool", item.title, 14.0, 20.0, ui.FACE_MONO, p.label_1) }
+        let where_at = if server != "" && place != "" { "$server · $place" } else if server != "" { server.clone() } else { place.clone() }
+        if where_at != "" { body_text(s, mut v, "where", where_at, 12.0, 18.0, ui.FACE_REGULAR, p.label_3) }
+    }
+    if item.reason != "" { body_text(s, mut v, "reason", item.reason, 14.0, 21.0, ui.FACE_REGULAR, p.label_2) }
+    if item.known {
+        let look = s.look_rev(w) + (item.input.len() + item.rest.len()) * 4194304
+        v.col_rev("exact", look, ui.Box { gap: 8.0 }) { mut v =>
+            if item.input != "" { code_box(s, mut v, "input", item.input) }
+            if item.rest != "" { code_box(s, mut v, "rest", item.rest) }
+        }
+    }
+    let missing = if item.cut { "This is not all of it. Read the rest in the web view before you allow it." }
+        else if !item.known && !item.blocked { "The server did not send the exact input of this action. The web view may show more." }
+        else { "" }
+    if missing != "" {
+        v.row("missing", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+            v.row("mark", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center }) { mut v => icon(mut v, "icon", .Warning, 16.0, rgb(p.warn)) }
+            v.decorative()
+            body_text(s, mut v, "text", missing, 13.0, 19.0, ui.FACE_REGULAR, p.label_2)
+        }
+    }
+    body_text(s, mut v, "request", "Request ${clip(item.id, 40)}", 11.0, 16.0, ui.FACE_REGULAR, p.label_3)
+}
+
+priv fn approval_actions(s: Model, mut v: ui.View<Msg>, item: AskItem, w: f32) {
+    // Allow stands out only when the user can see everything that it allows.
+    let plain = item.known && !item.cut
+    let on = s.answers(item)
+    pair(s, mut v, "once", w, |mut v| {
+        if item.offers("n") { decision(s, mut v, item, "deny", "n", "Deny", .Close, .Secondary, on) }
+        if item.offers("y") { decision(s, mut v, item, "allow", "y", "Allow once", .Check, if plain { .Primary } else { .Secondary }, on) }
+    })
+    if item.offers("N") || item.offers("Y") {
+        pair(s, mut v, "always", w, |mut v| {
+            if item.offers("N") { decision(s, mut v, item, "never", "N", s.fit_label("Always deny", "Never"), .Shield, .Ghost, on) }
+            if item.offers("Y") { decision(s, mut v, item, "every", "Y", s.fit_label("Always allow", "Always"), .Shield, .Ghost, on) }
+        })
+    }
+    if !plain { s.button(mut v, "web", s.fit_label("Open web view", "Web view"), .Some(.Globe), .Ghost, .OpenWeb) }
+}
+
+priv fn decision(s: Model, mut v: ui.View<Msg>, item: AskItem, key: str, code: str, label: str, glyph: Icon, kind: Kind, on: bool) {
+    if on { s.button(mut v, key, label, .Some(glyph), kind, .Decide { ask: item.id.clone(), code: code.clone() }) }
+    else { s.dim_button(mut v, key, label) }
+}
+
+// Questions
+
+priv fn question_text(s: Model, mut v: ui.View<Msg>, item: AskItem, open: bool, w: f32) {
+    let p = s.look()
+    if item.questions.is_empty() { return }
+    let form = if s.asks.form(item.id) is .Some(f) { s.asks.forms[f].clone() } else { AskForm { ask: "" } }
+    let at = std.num.min<u64>(form.at, item.questions.len() - 1)
+    let q = item.questions[at]
+    let count = item.questions.len()
+    let head = if count == 1 { q.header.clone() } else if q.header == "" { "Question ${at + 1} of $count" } else { "Question ${at + 1} of $count · ${q.header}" }
+    v.col("question", ui.Box { gap: 6.0 }) { mut v =>
+        if head != "" { body_text(s, mut v, "header", head, 12.0, 18.0, ui.FACE_MEDIUM, p.label_3) }
+        body_text(s, mut v, "text", q.text, 16.0, 24.0, ui.FACE_REGULAR, p.label_1)
+    }
+    if !open { return }
+    if q.detail != "" {
+        v.col_rev("detail-$at", s.look_rev(w) + q.detail.len() * 4194304, ui.Box { gap: 10.0 }) { mut v => prose(s, mut v, q.detail) }
+    }
+    if !q.options.is_empty() {
+        if q.many { body_text(s, mut v, "many", "Choose one or more", 12.0, 18.0, ui.FACE_REGULAR, p.label_3) }
+        v.col("options-$at", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..q.options.len() { option_row(s, mut v, item, q.many, q.options[i], i, form.has(at, i)) }
+            let own = q.options.len()
+            if q.free { option_row(s, mut v, item, q.many, AskOption { label: "Something else", about: "Write your own answer" }, own, form.has(at, own)) }
+        }
+    }
+    if q.free && form.has(at, q.options.len()) {
+        let box = field_box(mut v, p, false)
+        v.row("own-box", ui.Box { style: box, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            s.reply.declare(mut v, "own", "Your answer", ui.Style { bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(14.0, 4.0) })
+        }
+    }
+}
+
+priv fn option_row(s: Model, mut v: ui.View<Msg>, item: AskItem, many: bool, one: AskOption, place: u64, on: bool) {
+    let p = s.look()
+    let st = v.style(ui.Style {
+        bg: .Some(if on { rgb(p.surface_pressed) } else { ui.Color.clear() }), pressed_bg: .Some(p.veil(A_PRESSED))
+        border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { rgb(p.strong) } else { p.veil(A_EDGE) })
+        radius: R_CONTROL, squircle: true, transition: .Snap, pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.row("option-$place", ui.Box { min_h: TOUCH, gap: 12.0, align: .Center, style: st }) { mut v =>
+        if item.waits() { v.on_click(.Pick { ask: item.id.clone(), place }) }
+        v.describe_label("${one.label}${if one.advised { ", recommended" } else { "" }}${if one.about == "" { "" } else { ", ${one.about}" }}")
+        if many { v.describe_switch(on) } else { v.describe_radio(on) }
+        let mark = v.style(ui.Style {
+            bg: .Some(if on { rgb(p.primary) } else { ui.Color.clear() }), border_w: if on { 0.0 } else { 1.5 }, border: .Some(rgb(p.label_3))
+            radius: if many { 6.0 } else { 10.0 }, transition: .Snap
+        })
+        v.row("mark", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: mark }) { mut v =>
+            if on { icon(mut v, "check", .Check, 12.0, rgb(p.on_primary)) }
+        }
+        v.decorative()
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            body_text(s, mut v, "label", one.label, 15.0, 21.0, ui.FACE_REGULAR, p.label_1)
+            if one.about != "" { body_text(s, mut v, "about", one.about, 13.0, 18.0, ui.FACE_REGULAR, p.label_3) }
+            if one.advised { body_text(s, mut v, "advised", "Recommended", 12.0, 18.0, ui.FACE_MEDIUM, p.label_2) }
+        }
+    }
+}
+
+priv fn question_actions(s: Model, mut v: ui.View<Msg>, item: AskItem, w: f32) {
+    let .Some(f) = s.asks.form(item.id) else { return }
+    let form = s.asks.forms[f].clone()
+    let last = form.at + 1 >= item.questions.len()
+    pair(s, mut v, "steps", w, |mut v| {
+        if form.at > 0 { s.button(mut v, "previous", "Back", .Some(.Back), .Secondary, .ShowQuestion { ask: item.id.clone(), at: form.at - 1 }) }
+        if !last {
+            if form.answered(item.questions[form.at], form.at) { s.button(mut v, "next", "Next", .Some(.Forward), .Primary, .ShowQuestion { ask: item.id.clone(), at: form.at + 1 }) }
+            else { s.dim_button(mut v, "next", "Next") }
+        } else if s.can_submit(item.id) { s.button(mut v, "submit", s.fit_label("Submit answer", "Submit"), .Some(.Send), .Primary, .SubmitAnswers(item.id.clone())) }
+        else { s.dim_button(mut v, "submit", s.fit_label("Submit answer", "Submit")) }
+    })
+    if item.declinable && s.answers(item) {
+        s.button(mut v, "decline", "Don’t answer", .None, .Ghost, .Decide { ask: item.id.clone(), code: "d" })
+    }
+}

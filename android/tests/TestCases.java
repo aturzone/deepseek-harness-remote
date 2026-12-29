@@ -71,6 +71,21 @@ final class TestCases {
         return new String(out);
     }
 
+    /** The messages that the Store would have. */
+    static final class Kept implements ChatRoom.Outbox {
+        final Map<String, ChatRoom.Saved> rows = new java.util.LinkedHashMap<>();
+
+        @Override public void save(ChatRoom.Saved prompt) { rows.put(prompt.request, prompt); }
+
+        @Override public void remove(String request) { rows.remove(request); }
+
+        String states() {
+            List<String> out = new ArrayList<>();
+            for (ChatRoom.Saved row : rows.values()) out.add(row.request + ":" + row.state);
+            return out.toString();
+        }
+    }
+
     /** Events recorded by a listener, with a limited wait. */
     static final class Events {
         private final List<String> list = new ArrayList<>();

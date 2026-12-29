@@ -37,6 +37,12 @@ public final class HarnessSessionTest {
         t.run("a message over a loss", HarnessSessionTest::promptLoss);
         t.run("a refused message", HarnessSessionTest::promptRefused);
         t.run("stops a turn", HarnessSessionTest::stop);
+        t.run("requests of the open session", HarnessSessionTest::asks);
+        t.run("requests over a loss", HarnessSessionTest::asksLoss);
+        t.run("requests in the background", HarnessSessionTest::asksHidden);
+        t.run("an answer that may be lost", HarnessSessionTest::answerLost);
+        t.run("no permission for requests", HarnessSessionTest::asksRefused);
+        t.run("messages of an earlier start", HarnessSessionTest::restored);
         t.run("closing is silent", HarnessSessionTest::close);
         t.finish();
     }
@@ -91,8 +97,13 @@ public final class HarnessSessionTest {
         final Deque<Integer> chats = new ArrayDeque<>();
         final Deque<Integer> prompts = new ArrayDeque<>();
         final Deque<Integer> cancels = new ArrayDeque<>();
+        /** The calls for approvals and questions. */
+        final List<String> requests = new ArrayList<>();
+        final Deque<Integer> asks = new ArrayDeque<>();
+        final Deque<Integer> answers = new ArrayDeque<>();
         Events events;
         ChatEvents chat;
+        AskEvents ask;
 
         private SignIn answer() throws HarnessException {
             Object next = opens.isEmpty() ? new SignIn(Step.READY, HarnessFailure.NONE, "") : opens.remove();
@@ -144,6 +155,19 @@ public final class HarnessSessionTest {
         }
 
         @Override public void closeChat() { calls.add("closeChat"); }
+
+        @Override public void openAsks(String sessionId, AskEvents next) throws HarnessException {
+            requests.add("open " + sessionId);
+            fail(asks);
+            ask = next;
+        }
+
+        @Override public void closeAsks() { requests.add("close"); }
+
+        @Override public void answer(Ask ask, Ask.Reply reply) throws HarnessException {
+            requests.add("answer " + ask.id + " " + reply.code);
+            fail(answers);
+        }
 
         @Override public void prompt(String sessionId, String text, String requestId) throws HarnessException {
             calls.add("prompt " + sessionId + " " + text + " " + requestId);
@@ -197,8 +221,9 @@ public final class HarnessSessionTest {
         final Clock clock = new Clock();
         final Server server = new Server();
         final Screen screen = new Screen();
-        final ChatRoom room = new ChatRoom(3);
-        final HarnessSession session = new HarnessSession(server, room, clock, screen, () -> clock.now);
+        final ChatRoom room = new ChatRoom(3, new TestCases.Kept());
+        final AskRoom asks = new AskRoom(3);
+        final HarnessSession session = new HarnessSession(server, room, asks, clock, screen, () -> clock.now);
 
         Rig connected() {
             session.start("");
@@ -296,7 +321,7 @@ public final class HarnessSessionTest {
         rig.server.prompts.add(HarnessFailure.TIMEOUT);
         rig.server.prompts.add(HarnessFailure.SERVER);
         rig.session.prompt("s1", "Go", "r1");
-        t.check(rig.room.take().contains("R\tr1\tu\tp\t\tGo"), "still waiting");
+        t.check(rig.room.take().contains("R\tr1\tu\tpw\t\tGo"), "still waiting");
         rig.session.closeChat("s1");
         rig.clock.pass(10_000);
         t.equal(rig.server.count("prompt s1 Go r1"), 3, "the same id until it is accepted, also after leaving");
@@ -324,7 +349,7 @@ public final class HarnessSessionTest {
         for (int i = 0; i < HarnessSession.CHAT_TRIES; i++) rig.server.prompts.add(HarnessFailure.SERVER);
         rig.session.prompt("s1", "Two", "r2");
         rig.clock.pass(100_000);
-        t.check(rig.room.take().contains("R\tr2\tu\tx\t19\tTwo"), "gives up in the end");
+        t.check(rig.room.take().contains("R\tr2\tu\txu\t19\tTwo"), "gives up in the end");
     }
 
     private static void stop() {
@@ -580,5 +605,148 @@ public final class HarnessSessionTest {
         rig.clock.pass(3_600_000);
         rig.screen.expect();
         t.equal(rig.server.calls, Arrays.asList(), "no more calls");
+    }
+
+    private static Ask approval(String id) { return DshAsks.ask(AskRoomTest.approval(id, "s1", "c1")); }
+
+    /** A connection whose session s1 is open and names one approval. */
+    private static Rig asked() {
+        Rig rig = new Rig().connected();
+        rig.session.openChat("s1");
+        rig.server.ask.onAsksReady();
+        rig.server.ask.onAsk(approval("e1"));
+        rig.server.requests.clear();
+        return rig;
+    }
+
+    private static String page(Rig rig) { return rig.asks.take(callId -> null); }
+
+    private static void asks() {
+        Rig rig = new Rig().connected();
+        t.equal(rig.server.requests, Arrays.asList(), "not without a session");
+        rig.session.openChat("s1");
+        rig.session.openChat("s1");
+        t.equal(rig.server.requests, Arrays.asList("open s1"), "one subscription");
+        rig.server.ask.onAsksReady();
+        rig.server.ask.onAsk(approval("e1"));
+        rig.server.ask.onAsk(approval("e2"));
+        rig.session.answer("s1", "e1", "y");
+        rig.session.answer("s1", "e1", "y");
+        rig.session.answer("s1", "e1", "n");
+        t.equal(rig.server.requests, Arrays.asList("open s1", "answer e1 y"), "one answer");
+        t.check(page(rig).contains("\te1\ta\td\t"), "answered");
+        rig.server.ask.onAskEnded("e2");
+        t.check(page(rig).contains("\te2\ta\te\t"), "ended");
+        rig.session.answer("s1", "e2", "y");
+        t.equal(rig.server.requests.size(), 2, "no answer to a request that ended");
+        rig.clock.pass(HarnessSession.ANSWERED_MS);
+        t.check(!page(rig).contains("\te1\t"), "gone after a while");
+        rig.clock.pass(HarnessSession.ENDED_MS);
+        t.equal(page(rig), "Q1\t3\ts1\ton\t99\t\n", "both");
+        HarnessAdapter.AskEvents old = rig.server.ask;
+        rig.session.openChat("s2");
+        t.equal(rig.server.requests.get(2), "open s2", "follows the open session");
+        old.onAsk(approval("e3"));
+        t.check(!page(rig).contains("e3"), "an earlier session is ignored");
+        rig.session.closeChat("s2");
+        t.equal(rig.server.requests.get(3), "close", "closed with the session");
+        t.equal(rig.server.requests.size(), 4, "once");
+        t.equal(page(rig), null, "silent");
+    }
+
+    private static void asksLoss() {
+        Rig rig = asked();
+        rig.server.ask.onAsk(approval("e2"));
+        HarnessAdapter.AskEvents old = rig.server.ask;
+        rig.server.events.onDropped(HarnessFailure.CONNECT);
+        t.check(page(rig).startsWith("Q1\t3\ts1\toff") , "off");
+        rig.session.answer("s1", "e1", "y");
+        t.equal(rig.server.requests, Arrays.asList(), "no answer without a connection");
+        rig.clock.pass(1_000);
+        t.equal(rig.server.requests, Arrays.asList("open s1"), "again with the connection");
+        old.onAskEnded("e1");
+        rig.server.ask.onAsksReady();
+        rig.server.ask.onAsk(approval("e1"));
+        rig.clock.pass(HarnessSession.SETTLE_MS);
+        String page = page(rig);
+        t.check(page.contains("\te1\ta\to\t") && page.contains("\te2\ta\te\t"), "one still waits: " + page);
+        rig.session.answer("s1", "e1", "n");
+        t.equal(rig.server.requests, Arrays.asList("open s1", "answer e1 n"), "and gets one answer");
+        rig.server.requests.clear();
+        for (int i = 0; i < 10; i++) {
+            rig.server.ask.onAsksLost(HarnessFailure.SERVER);
+            rig.clock.pass(31_000);
+        }
+        t.equal(rig.server.requests.size(), HarnessSession.CHAT_TRIES, "a stream of its own can fail");
+        t.check(page(rig).startsWith("Q1\t3\ts1\tfailed\t19"), "and it says so");
+        t.equal(rig.server.count("chat s1"), 2, "the transcript goes on");
+    }
+
+    private static void asksHidden() {
+        Rig rig = asked();
+        rig.session.foreground(false);
+        t.equal(rig.server.requests, Arrays.asList("close"), "closed at once");
+        rig.session.answer("s1", "e1", "y");
+        rig.session.openChat("s1");
+        t.equal(rig.server.requests, Arrays.asList("close"), "nothing while nobody sees it");
+        rig.session.foreground(true);
+        t.equal(rig.server.requests, Arrays.asList("close", "open s1"), "back");
+        rig.session.foreground(false);
+        rig.clock.pass(HarnessSession.BACKGROUND_MS);
+        rig.server.requests.clear();
+        rig.session.foreground(true);
+        t.equal(rig.server.requests, Arrays.asList("open s1"), "with a new connection");
+    }
+
+    private static void answerLost() {
+        Rig rig = asked();
+        rig.server.answers.add(HarnessFailure.TIMEOUT);
+        rig.session.answer("s1", "e1", "y");
+        t.check(page(rig).contains("\te1\ta\tc\t4\t"), "not known");
+        rig.clock.pass(1_000);
+        t.equal(rig.server.requests, Arrays.asList("answer e1 y", "open s1"), "never sent again by itself");
+        rig.server.ask.onAsksReady();
+        rig.clock.pass(HarnessSession.SETTLE_MS);
+        t.check(page(rig).contains("\te1\ta\te\t"), "it arrived");
+
+        rig = asked();
+        rig.server.answers.add(HarnessFailure.REJECTED);
+        rig.session.answer("s1", "e1", "y");
+        t.equal(rig.server.requests, Arrays.asList("answer e1 y", "open s1"), "the server has the last word");
+        rig.server.ask.onAsksReady();
+        rig.server.ask.onAsk(approval("e1"));
+        t.check(page(rig).contains("\te1\ta\to\t20\t"), "open again, with the reason");
+        rig.server.answers.add(HarnessFailure.SIGN_IN);
+        rig.server.opens.add(ask(Step.PASSWORD, HarnessFailure.NONE));
+        rig.session.answer("s1", "e1", "y");
+        rig.screen.expect("connecting", "step password", "unauthorized 11");
+    }
+
+    private static void asksRefused() {
+        Rig rig = new Rig().connected();
+        rig.server.asks.add(HarnessFailure.REJECTED);
+        rig.session.openChat("s1");
+        t.check(page(rig).startsWith("Q1\t3\ts1\tfailed\t20"), "the screen shows the way to the web view");
+        rig.clock.pass(100_000);
+        t.equal(rig.server.requests, Arrays.asList("open s1"), "waits for the user");
+        rig.server.chat.onChat(says(false, "Hi"));
+        rig.session.openChat("s1");
+        t.equal(rig.server.requests, Arrays.asList("open s1", "open s1"), "opening again tries again");
+    }
+
+    private static void restored() {
+        Rig rig = new Rig();
+        rig.server.lists.add(HarnessFailure.CONNECT);
+        rig.room.restore(Arrays.asList(new ChatRoom.Saved("r1", "s1", "Go", ChatRoom.SENDING, HarnessFailure.NONE, 3, rig.clock.now),
+                new ChatRoom.Saved("r2", "s2", "No", ChatRoom.REFUSED, HarnessFailure.REJECTED, 0, rig.clock.now)), rig.clock.now);
+        rig.session.start("");
+        t.equal(rig.server.count("prompt s1 Go r1"), 0, "no connection yet");
+        for (int i = 0; i < 9; i++) rig.server.prompts.add(HarnessFailure.SERVER);
+        rig.clock.pass(100_000);
+        t.equal(rig.server.count("prompt s1 Go r1"), 2, "the same id, and the tries of before count");
+        t.equal(rig.server.count("prompt s2 No r2"), 0, "a refused one waits for the user");
+        rig.server.prompts.clear();
+        rig.session.promptAgain("r1");
+        t.equal(rig.server.count("prompt s1 Go r1"), 3, "again");
     }
 }

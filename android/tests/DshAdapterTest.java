@@ -33,6 +33,7 @@ public final class DshAdapterTest {
         t.run("refused updates", DshAdapterTest::refused);
         t.run("an open session", DshAdapterTest::chat);
         t.run("messages and stop", DshAdapterTest::prompt);
+        t.run("approvals and questions", DshAdapterTest::requests);
         t.finish();
     }
 
@@ -329,6 +330,73 @@ public final class DshAdapterTest {
             rows.events.await("dropped " + HarnessFailure.CONNECT);
             t.equal(last.events.count("lost"), 0, "one report for a lost connection");
             t.equal(failureOf(() -> adapter.openChat("s1", last)), HarnessFailure.CONNECT, "until it is back");
+        }
+    }
+
+    private static final class AskLog implements HarnessAdapter.AskEvents {
+        final TestCases.Events events = new TestCases.Events();
+        final List<Ask> asks = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @Override public void onAsksReady() { events.add("ready"); }
+
+        @Override public void onAsk(Ask ask) {
+            asks.add(ask);
+            events.add("ask " + ask.id);
+        }
+
+        @Override public void onAskEnded(String id) { events.add("ended " + id); }
+
+        @Override public void onAsksLost(int failure) { events.add("lost " + failure); }
+    }
+
+    private static void requests() throws Exception {
+        try (FakeDshServer server = FakeDshServer.builder().start()) {
+            server.baseline(DshClient.STREAM_EVENTS, object("type", "ready", "clientId", "client-7", "host", object("home", "/h")),
+                    AskRoomTest.approval("e1", "s1", "c1"), AskRoomTest.approval("e2", "s2", "c2"));
+            List<Object> answers = new java.util.concurrent.CopyOnWriteArrayList<>();
+            server.onRpc("$events/result", args -> {
+                answers.add(Json.write(args));
+                return null;
+            });
+            DshAdapter adapter = adapter(server);
+            Recorder rows = new Recorder();
+            AskLog log = new AskLog();
+            t.equal(failureOf(() -> adapter.openAsks("s1", log)), HarnessFailure.CONNECT, "needs a connection");
+            adapter.follow(rows);
+            adapter.openAsks("s1", log);
+            log.events.await("ask e1");
+            server.awaitPeer(0).awaitText("\"endpoint\":\"$events\",\"payload\":{\"args\":{}}");
+            server.emit(DshClient.STREAM_EVENTS, object("type", "emit", "event", "x", "args", object()));
+            server.emit(DshClient.STREAM_EVENTS, object("type", "cancel", "eventId", "e2"));
+            log.events.await("ended e2");
+            t.equal(log.events.all(), Arrays.asList("ready", "ask e1", "ended e2"), "requests of other sessions are left alone");
+            Ask ask = log.asks.get(0);
+            adapter.answer(ask, ask.read("y"));
+            t.equal(answers, Arrays.asList("{\"clientId\":\"client-7\",\"eventId\":\"e1\",\"outcome\":"
+                    + "{\"kind\":\"result\",\"value\":\"allowed-once\"}}"), "the exact answer, once");
+            t.check(server.await("POST /api/$events/result").text().contains("\"method\":\"$events/result\""), "route");
+            server.fault("POST /api/$events/result", Fault.status(503));
+            t.equal(failureOf(() -> adapter.answer(ask, ask.read("n"))), HarnessFailure.SERVER, "503");
+            t.equal(answers.size(), 1, "it does not try again by itself");
+            t.equal(server.openPeers(), 1, "one connection for everything");
+
+            String stream = server.awaitPeer(0).awaitStream(DshClient.STREAM_EVENTS);
+            adapter.closeAsks();
+            server.awaitPeer(0).awaitText("{\"type\":\"cancel\",\"streamId\":\"" + stream + "\"}");
+            t.equal(failureOf(() -> adapter.answer(ask, ask.read("y"))), HarnessFailure.CONNECT, "no answer after closing");
+            t.equal(answers.size(), 1, "nothing was sent");
+
+            AskLog next = new AskLog();
+            adapter.openAsks("s2", next);
+            next.events.await("ask e2");
+            t.equal(failureOf(() -> adapter.answer(ask, ask.read("y"))), HarnessFailure.CONNECT, "a request of another session");
+            server.failStream(DshClient.STREAM_EVENTS, "gateway/interactions-forbidden");
+            next.events.await("lost " + HarnessFailure.REJECTED);
+            t.equal(rows.events.count("dropped"), 0, "the list goes on");
+            server.baseline(DshClient.STREAM_EVENTS, object("type", "ready"));
+            AskLog old = new AskLog();
+            adapter.openAsks("s1", old);
+            old.events.await("lost " + HarnessFailure.VERSION);
         }
     }
 

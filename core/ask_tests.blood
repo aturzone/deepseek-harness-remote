@@ -1,0 +1,373 @@
+/// Approvals and questions, driven by the pages that `AskRoom.java` writes and drawn at the sizes of real windows.
+namespace remote
+
+priv fn asks_of(link: str, rows: str) -> str { "Q1\t1\ts1\t$link\t99\t\n$rows" }
+
+priv const ALLOW: str = "K\te1\ta\to\t99\ti\tbash\tIt writes outside of the workspace.\trm -rf /tmp/build\t\nC\ty\nC\tn\n"
+priv const LASTING: str = "K\te2\ta\to\t99\ttic\tweb_fetch\tRead a page?\\nIt is outside.\thttps://example.com/a/very/long/path/without/any/space/that/does/not/fit/in/a/line\tdepth: 3\nC\ty\nC\tn\nC\tY\nC\tN\n"
+priv const ONE: str = "K\te3\tq\to\t99\td\t\t\t\t\nU\tf\tStore\tWhich database?\t\nO\ta\tSQLite\tOne file\nO\t\tPostgres\t\n"
+priv const TWO: str = "K\te4\tq\to\t99\tt\t\t\t\t\nU\tmf\tParts\tWhich parts?\t## Plan\\n- one\\n- two\nO\t\tHome\tThe list\nO\t\tChat\t\nO\t\tVoice\t\nU\tf\t\tWhat is the name?\t\n"
+
+/// The session with these requests, without the way that leads to it.
+priv fn asked(link: str, rows: str) -> Model {
+    let m = shown(RUNNING, FIRST)
+    if AskPage.parse(asks_of(link, rows)) is .Some(page) {
+        let cmds = ui.Cmds.new<Msg>()
+        m.on_asks(page, mut cmds)
+        m.asks.still = false
+    } else { assert false }
+    m
+}
+
+/// The session as Android opens it, with these requests and nothing that holds taps back.
+priv fn waiting(mut w: ui.Scene<Msg>, mut m: Model, rows: str) {
+    opened(mut w, mut m)
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, FIRST))
+    assert post(mut w, mut m, ON_ASKS, asks_of("on", rows)).is_empty()
+    calm(mut w, mut m)
+}
+
+priv fn calm(mut w: ui.Scene<Msg>, mut m: Model) { assert send(mut w, mut m, .AsksCalm(m.asks.moves)).is_empty() && !m.asks.still }
+
+priv fn answer_of(request: str, text: str) -> Vec<Request> { [Request.Answer { id: 1, session: "s1", request: request.clone(), text: text.clone() }] }
+
+priv fn ask_card_id(id: str) -> ui.Id { rows_id().child("asks").child("ask-$id").child("card") }
+
+priv fn has(w: ui.Scene<Msg>, id: ui.Id) -> bool { w.rect_of(id) is .Some(_) }
+
+priv fn press(mut w: ui.Scene<Msg>, mut m: Model, id: ui.Id) { tap(mut w, mut m, w.rect_of(id) ?? ui.Rect.zero()) }
+
+priv fn redraw(mut w: ui.Scene<Msg>, mut m: Model, now_ns: u64) {
+    w.invalidate()
+    frame(mut w, mut m, now_ns)
+}
+
+/// The same, in a session that the list shows as waiting for the user.
+priv fn listed_asks(link: str, rows: str) -> Model {
+    let m = asked(link, rows)
+    m.remote.session = m.remote.page.session("s1")
+    m
+}
+
+priv fn write_reply(mut m: Model, text: str) {
+    let end = text.len()
+    m.reply.set(text.clone(), end, end)
+    m.reply_typed()
+}
+
+test "a page of requests is read whole or not at all" {
+    let .Some(p) = AskPage.parse("Q1\t1\ts1\ton\t99\tm\n$LASTING$TWO") else {
+        assert false
+        return
+    }
+    assert p.server == 1 && p.session == "s1" && p.link == .On && p.more && p.items.len() == 2
+    let a = p.items[0]
+    assert a.id == "e2" && a.kind == .Approval && a.state == .Open && a.failure == .None && a.timed && a.known && a.cut && !a.declinable && !a.blocked
+    assert a.title == "web_fetch" && a.reason == "Read a page?\nIt is outside." && a.rest == "depth: 3" && a.choices == ["y", "n", "Y", "N"]
+    let q = p.items[1]
+    assert q.kind == .Questions && q.questions.len() == 2 && q.questions[0].many && q.questions[0].free && q.questions[0].options.len() == 3
+    assert q.questions[0].options[0] == AskOption { label: "Home", about: "The list" } && !q.questions[1].many && q.questions[1].options.is_empty()
+    for (code, state) in [("o", AskState.Open), ("s", .Sending), ("c", .Checking), ("d", .Answered), ("e", .Ended)] {
+        let .Some(one) = AskPage.parse(asks_of("wait", "K\te1\ta\t$code\t4\tb\t\t\t\t\n")) else {
+            assert false
+            return
+        }
+        assert one.items[0].state == state && one.items[0].blocked && !(one.items[0].failure is .None)
+    }
+    for bad in ["", "Q2\t1\ts1\ton\t99\t\n", "Q1\t0\ts1\ton\t99\t\n", "Q1\t1\t\ton\t99\t\n", "Q1\t1\ts1\ton\t99\n", asks_of("on", "C\ty\n"), asks_of("on", "O\t\ta\tb\n"),
+        asks_of("on", "K\te1\ta\n"), asks_of("on", "K\te1\tz\to\t99\t\t\t\t\t\n"), asks_of("on", "K\te1\ta\tz\t99\t\t\t\t\t\n"),
+        asks_of("on", "K\te1\ta\to\t99\t\t\t\t\t\nC\tz\n"), asks_of("on", "K\te1\tq\to\t99\t\t\t\t\t\nO\t\ta\tb\n"), asks_of("on", "X\n")] {
+        assert AskPage.parse(bad) is .None
+    }
+}
+
+test "an approval is answered once" {
+    for code in ["y", "n"] {
+        let m = flagged()
+        let w = scene_of(mut m)
+        waiting(mut w, mut m, ALLOW)
+        // Nothing but a choice that was offered goes out.
+        for wrong in ["Y", "N", "d", "r", ""] { assert send(mut w, mut m, .Decide { ask: "e1", code: wrong.clone() }).is_empty() }
+        assert send(mut w, mut m, .Decide { ask: "e9", code: code.clone() }).is_empty()
+        assert send(mut w, mut m, .Decide { ask: "e1", code: code.clone() }) == answer_of("e1", code)
+        assert m.asks.items[0].state == .Sending && m.asks.waiting() == 0
+        for again in ["y", "n"] { assert send(mut w, mut m, .Decide { ask: "e1", code: again.clone() }).is_empty() }
+        calm(mut w, mut m)
+        for again in ["y", "n"] { assert send(mut w, mut m, .Decide { ask: "e1", code: again.clone() }).is_empty() }
+        for state in ["s", "d", "e", "c"] {
+            let _ = post(mut w, mut m, ON_ASKS, asks_of("on", std.text.replace(ALLOW, "\ta\to\t", "\ta\t$state\t")))
+            m.asks.still = false
+            assert send(mut w, mut m, .Decide { ask: "e1", code: code.clone() }).is_empty()
+        }
+        // The server names it again: it did not take the answer, and the user can give it again.
+        let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ALLOW))
+        assert send(mut w, mut m, .Decide { ask: "e1", code: code.clone() }).is_empty()
+        calm(mut w, mut m)
+        assert send(mut w, mut m, .Decide { ask: "e1", code: code.clone() }) == answer_of("e1", code)
+    }
+}
+
+test "a second tap does not reach the request that took the place" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, "$ALLOW$LASTING")
+    assert send(mut w, mut m, .Decide { ask: "e1", code: "y" }) == answer_of("e1", "y")
+    assert send(mut w, mut m, .Decide { ask: "e2", code: "y" }).is_empty()
+    let old = m.asks.moves
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", LASTING))
+    assert m.asks.moves > old
+    // The timer of the change before does not release the taps.
+    let _ = send(mut w, mut m, .AsksCalm(old))
+    assert m.asks.still && send(mut w, mut m, .Decide { ask: "e2", code: "y" }).is_empty()
+    calm(mut w, mut m)
+    // The same page again moves nothing.
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", LASTING))
+    assert !m.asks.still && send(mut w, mut m, .Decide { ask: "e2", code: "Y" }) == answer_of("e2", "Y")
+}
+
+test "nothing is answered without a connection" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, "$ALLOW$ONE")
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 1 })
+    for link in ["off", "wait", "failed"] {
+        let _ = post(mut w, mut m, ON_ASKS, asks_of(link, std.text.replace("$ALLOW$ONE", "\to\t99", "\tc\t99")))
+        m.asks.still = false
+        assert m.asks.items.len() == 2 && m.asks.waiting() == 2 && !m.can_submit("e3")
+        for no in [Msg.Decide { ask: "e1", code: "y" }, .Decide { ask: "e3", code: "d" }, .SubmitAnswers("e3")] { assert send(mut w, mut m, no.clone()).is_empty() }
+    }
+    // What was picked is still there when the server confirms the questions.
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ONE))
+    calm(mut w, mut m)
+    assert m.can_submit("e3") && send(mut w, mut m, .SubmitAnswers("e3")) == answer_of("e3", "r\n1\t")
+}
+
+test "a question takes one option, or own words" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, ONE)
+    // The advised option is not picked for the user.
+    assert !m.can_submit("e3") && send(mut w, mut m, .SubmitAnswers("e3")).is_empty()
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 0 })
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 1 })
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 3 })
+    assert m.asks.forms[0].picks[0] == [1u64] && m.can_submit("e3")
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 2 })
+    assert m.asks.forms[0].picks[0] == [2u64] && !m.can_submit("e3")
+    write_reply(mut m, " \n")
+    assert !m.can_submit("e3")
+    write_reply(mut m, " Both\\one,\n\ttwo ")
+    assert m.can_submit("e3") && send(mut w, mut m, .SubmitAnswers("e3")) == answer_of("e3", "r\n\tBoth\\\\one,\\n\\ttwo")
+    calm(mut w, mut m)
+    assert send(mut w, mut m, .SubmitAnswers("e3")).is_empty()
+    // Words that were written and then not chosen stay here.
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ONE))
+    calm(mut w, mut m)
+    let _ = send(mut w, mut m, .Pick { ask: "e3", place: 0 })
+    assert send(mut w, mut m, .SubmitAnswers("e3")) == answer_of("e3", "r\n0\t")
+}
+
+test "several questions are answered together" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, TWO)
+    for place in [2u64, 0, 3, 1, 1] { let _ = send(mut w, mut m, .Pick { ask: "e4", place }) }
+    write_reply(mut m, "Docs")
+    assert !m.can_submit("e4")
+    let _ = send(mut w, mut m, .ShowQuestion { ask: "e4", at: 1 })
+    assert m.asks.forms[0].at == 1 && m.reply.value == ""
+    write_reply(mut m, "Nova")
+    let _ = send(mut w, mut m, .ShowQuestion { ask: "e4", at: 2 })
+    let _ = send(mut w, mut m, .ShowQuestion { ask: "e4", at: 0 })
+    assert m.asks.forms[0].at == 0 && m.reply.value == "Docs"
+    assert m.can_submit("e4") && send(mut w, mut m, .Decide { ask: "e4", code: "d" }).is_empty()
+    assert send(mut w, mut m, .SubmitAnswers("e4")) == answer_of("e4", "r\n0,2\tDocs\n\tNova")
+    assert m.reply.value == ""
+}
+
+test "a question can go back without an answer only where the server allows it" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, ONE)
+    assert send(mut w, mut m, .Decide { ask: "e3", code: "y" }).is_empty()
+    assert send(mut w, mut m, .Decide { ask: "e3", code: "d" }) == answer_of("e3", "d")
+}
+
+test "own words follow the questions that are unfolded" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, "$ONE$TWO")
+    assert m.asks.active() == "e3"
+    write_reply(mut m, "MySQL")
+    let _ = send(mut w, mut m, .ChooseAsk("e4"))
+    assert m.asks.active() == "e4" && m.reply.value == ""
+    write_reply(mut m, "Docs")
+    let _ = send(mut w, mut m, .ChooseAsk("e3"))
+    assert m.reply.value == "MySQL" && m.can_submit("e3")
+    // Another client answered the first one.
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", "${std.text.replace(ONE, "\to\t", "\te\t")}$TWO"))
+    assert m.asks.active() == "e4" && m.reply.value == "Docs" && m.asks.forms.len() == 1
+    // A request with the same id and other questions starts again.
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", std.text.replace(TWO, "Voice", "Sound")))
+    assert m.reply.value == "" && !m.can_submit("e4")
+}
+
+test "requests belong to the open session" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    waiting(mut w, mut m, ONE)
+    write_reply(mut m, "MySQL")
+    for late in ["Q1\t1\ts2\ton\t99\t\n$ALLOW", "Q1\t2\ts1\ton\t99\t\n$ALLOW"] {
+        let _ = post(mut w, mut m, ON_ASKS, late)
+        assert m.asks.items.len() == 1 && m.asks.items[0].id == "e3"
+    }
+    assert send(mut w, mut m, .Back) == [Request.CloseChat { id: 1, session: "s1" }]
+    assert m.asks.items.is_empty() && m.asks.link == .Off && m.reply.value == "" && m.reply_field().is_none()
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ALLOW))
+    assert m.asks.items.is_empty()
+    // The answer that was begun is there again.
+    let _ = send(mut w, mut m, .OpenSession("s1"))
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ONE))
+    assert m.reply.value == "MySQL" && !std.text.contains(m.snapshot(), "MySQL")
+    let _ = send(mut w, mut m, .Back)
+    let _ = send(mut w, mut m, .Native(2))
+    assert m.asks.forms.is_empty()
+}
+
+test "the buttons of an approval answer it" {
+    let m = asked("on", LASTING)
+    let w = draw_at(mut m, 400.0, 2000.0)
+    for (row, name, code) in [("once", "allow", "y"), ("once", "deny", "n"), ("always", "every", "Y"), ("always", "never", "N")] {
+        m.asks.items[0].state = .Open
+        m.asks.still = false
+        w.invalidate()
+        frame(mut w, mut m, 32_000_000)
+        press(mut w, mut m, ask_card_id("e2").child(row).child(name))
+        assert m.requests == answer_of("e2", code)
+        m.requests.clear()
+        w.invalidate()
+        frame(mut w, mut m, 48_000_000)
+        assert !has(w, ask_card_id("e2").child(row)) && has(w, ask_card_id("e2").child("state"))
+    }
+    // Only the choices of the server have a button.
+    let two = asked("on", ALLOW)
+    let v = draw_at(mut two, 400.0, 2000.0)
+    assert has(v, ask_card_id("e1").child("once").child("allow")) && !has(v, ask_card_id("e1").child("always")) && !has(v, ask_card_id("e1").child("missing"))
+    assert has(v, ask_card_id("e1").child("exact").child("input")) && has(v, ask_card_id("e1").child("request")) && has(v, ask_card_id("e1").child("about").child("where"))
+    // Without a connection the buttons are dim and do nothing.
+    let off = asked("wait", std.text.replace(ALLOW, "\to\t", "\tc\t"))
+    let u = draw_at(mut off, 400.0, 2000.0)
+    press(mut u, mut off, ask_card_id("e1").child("once").child("allow"))
+    assert off.requests.is_empty() && has(u, ask_card_id("e1").child("state"))
+}
+
+test "Submit works when every question has an answer" {
+    let m = asked("on", TWO)
+    let w = draw_at(mut m, 400.0, 3000.0)
+    let steps = ask_card_id("e4").child("steps")
+    let options = ask_card_id("e4").child("options-0")
+    let now: u64 = 32_000_000
+    press(mut w, mut m, steps.child("next"))
+    assert m.asks.forms[0].at == 0 && !has(w, ask_card_id("e4").child("own-box"))
+    press(mut w, mut m, options.child("option-1"))
+    redraw(mut w, mut m, now)
+    assert m.asks.forms[0].picks[0] == [1u64]
+    press(mut w, mut m, steps.child("next"))
+    redraw(mut w, mut m, now + 16_000_000)
+    assert m.asks.forms[0].at == 1 && has(w, m.reply_field()) && m.reply_field() == ask_card_id("e4").child("own-box").child("own")
+    press(mut w, mut m, steps.child("submit"))
+    assert m.requests.is_empty()
+    write_reply(mut m, "Nova")
+    redraw(mut w, mut m, now + 32_000_000)
+    press(mut w, mut m, steps.child("submit"))
+    assert m.requests == answer_of("e4", "r\n1\t\n\tNova")
+}
+
+test "the web view is offered for what this screen can’t answer" {
+    let web = rows_id().child("asks").child("web-box")
+    let none = listed_asks("on", "")
+    let w = draw_at(mut none, 400.0, 2000.0)
+    assert has(w, web)
+    let some = listed_asks("on", ALLOW)
+    let v = draw_at(mut some, 400.0, 2000.0)
+    assert !has(v, web) && has(v, ask_card_id("e1"))
+    let failed = listed_asks("failed", "")
+    let u = draw_at(mut failed, 400.0, 2000.0)
+    assert !has(u, web) && has(u, rows_id().child("asks").child("link-box").child("card").child("web"))
+    let blocked = asked("on", "K\te5\tq\to\t99\tb\t\t\t\t\n")
+    let t = draw_at(mut blocked, 400.0, 2000.0)
+    assert has(t, ask_card_id("e5").child("web")) && blocked.asks.active() == "" && !has(t, ask_card_id("e5").child("steps"))
+}
+
+test "requests show without rows too" {
+    let m = asked("on", ALLOW)
+    m.chat.rows = []
+    let w = draw_at(mut m, 400.0, 860.0)
+    assert has(w, ask_card_id("e1")) && !has(w, rows_id().child("empty"))
+}
+
+test "a new request comes into view at the end" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    let rows = ""
+    for i in 0..30 { rows.push("R\t$i\ta\t\t\tParagraph $i of an answer that is long enough for two lines on a phone.\t\n") }
+    let _ = post(mut w, mut m, ON_CHAT, page_of(RUNNING, 0, rows))
+    let now: u64 = 1_000_000_000
+    for _ in 0..4 {
+        now += 16_000_000
+        draw(mut w, mut m, now)
+    }
+    let _ = post(mut w, mut m, ON_ASKS, asks_of("on", ALLOW))
+    for _ in 0..4 {
+        now += 16_000_000
+        draw(mut w, mut m, now)
+    }
+    let area = w.rect_of(chat_scroll()) ?? ui.Rect.zero()
+    let allow = w.rect_of(ask_card_id("e1").child("once").child("allow")) ?? ui.Rect.zero()
+    assert m.chat.follow && allow.h >= 48.0 && allow.y >= area.y && allow.y + allow.h <= area.y + area.h
+}
+
+test "the cards have no cut text, lost target or weak color" {
+    let every = "$ALLOW$LASTING$ONE$TWO"
+    let shut = std.text.replace(every, "\to\t99", "\tc\t4")
+    let states = "${std.text.replace(ALLOW, "\to\t99", "\ts\t99")}${std.text.replace(LASTING, "\to\t99", "\td\t99")}${std.text.replace(ONE, "\to\t99", "\te\t99")}${std.text.replace(TWO, "\to\t99", "\to\t4")}K\te5\ta\to\t99\tb\t\t\t\t\nK\te6\tq\to\t99\tb\t\t\t\t\n"
+    for look in 0..LOOKS {
+        let out = ""
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] {
+                for (link, rows) in [("on", every.clone()), ("on", states.clone()), ("wait", shut.clone()), ("failed", shut.clone()), ("on", ""), ("wait", ""), ("failed", "")] {
+                    let m = listed_asks(link, rows)
+                    m.window_h = size.1
+                    m.chat.follow = false
+                    in_look(mut m, look)
+                    out.push(findings("requests $link", mut m, size, scale))
+                }
+                // The end of the list, with own words and a filled form.
+                for rows in [ONE, TWO, LASTING] {
+                    let m = asked("on", rows)
+                    m.window_h = size.1
+                    in_look(mut m, look)
+                    write_reply(mut m, "Some words of my own")
+                    m.chat.rows = []
+                    out.push(findings("request alone", mut m, size, scale))
+                    if rows != TWO { continue }
+                    let last = asked("on", rows)
+                    last.window_h = size.1
+                    in_look(mut last, look)
+                    last.asks.forms[0].at = 1
+                    last.chat.rows = []
+                    out.push(findings("last question", mut last, size, scale))
+                }
+            }
+        }
+        assert out == ""
+    }
+}
+
+test "a card that waits asks for no frames" {
+    let m = asked("on", "$ALLOW$ONE")
+    m.chat.running = false
+    for i in 0..200 { let _ = m.advance(1_000_000_000 + i * 16_000_000) }
+    assert !m.fx.moving()
+}

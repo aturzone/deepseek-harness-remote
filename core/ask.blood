@@ -1,0 +1,409 @@
+/// The approvals and questions of the open session, as `AskRoom.java` writes them. Nothing here depends on the
+/// kind of server. A request is answered only by a tap of the user, and only while the server waits for it.
+namespace remote
+
+@derive(Copy, Eq, Show)
+pub enum AskKind { Approval, Questions }
+
+@derive(Copy, Eq, Show)
+pub enum AskState {
+    Open
+    /// The answer is on its way.
+    Sending
+    /// The connection was lost, so nobody knows yet whether the server still waits.
+    Checking
+    Answered
+    /// The server does not wait any more, and the answer of this phone was not the reason.
+    Ended
+}
+
+@derive(Copy, Eq, Show)
+pub enum AskLink {
+    Off
+    Wait
+    On
+    Failed
+}
+
+@derive(Eq)
+pub struct AskOption {
+    pub label: str
+    pub about: str = ""
+    /// The agent recommends it. It is not picked for the user.
+    pub advised: bool = false
+}
+
+@derive(Eq)
+pub struct AskQuestion {
+    pub header: str = ""
+    pub text: str = ""
+    pub detail: str = ""
+    pub many: bool = false
+    /// The user can write an answer of their own.
+    pub free: bool = false
+    pub options: Vec<AskOption> = []
+}
+
+@derive(Eq)
+pub struct AskItem {
+    pub id: str
+    pub kind: AskKind
+    pub state: AskState
+    /// Why the last answer may not have arrived.
+    pub failure: Failure = .None
+    pub timed: bool = false
+    pub declinable: bool = false
+    /// This app can't show all of it, so only the web view can answer it.
+    pub blocked: bool = false
+    /// What the tool will get is known, and whether a part of it is left out.
+    pub known: bool = false
+    pub cut: bool = false
+    pub title: str = ""
+    pub reason: str = ""
+    pub input: str = ""
+    pub rest: str = ""
+    /// Codes of the decisions that an approval offers: y and n for once, Y and N for always.
+    pub choices: Vec<str> = []
+    pub questions: Vec<AskQuestion> = []
+}
+
+pub struct AskPage {
+    pub server: u64 = 0
+    pub session: str = ""
+    pub link: AskLink = .Off
+    pub failure: Failure = .None
+    /// More requests wait than the page has.
+    pub more: bool = false
+    pub items: Vec<AskItem> = []
+}
+
+priv const ASK_VERSION: str = "Q1"
+
+/// Read a page. A damaged one gives none: a request must not be answered when a part of it is missing.
+pub fn AskPage.parse(text: str) -> Option<AskPage> {
+    let lines = std.text.split(text, "\n")
+    let head = std.text.split(lines[0], "\t")
+    if head.len() < 6 || head[0] != ASK_VERSION || head[2] == "" { return .None }
+    let page = AskPage {
+        server: std.text.parse_u64(head[1]) ?? 0
+        session: unescape(head[2])
+        link: match head[3] { "wait" => .Wait, "on" => .On, "failed" => .Failed, _ => .Off }
+        failure: Failure.from_code(std.text.parse_u64(head[4]) ?? 0)
+        more: std.text.contains(head[5], "m")
+    }
+    if page.server == 0 { return .None }
+    for i in 1..lines.len() {
+        if lines[i] == "" { continue }
+        let f = std.text.split(lines[i], "\t")
+        if f[0] == "K" {
+            let .Some(item) = read_item(f) else { return .None }
+            page.items.push(item)
+            continue
+        }
+        if page.items.is_empty() { return .None }
+        let at = page.items.len() - 1
+        match f[0] {
+            "C" => {
+                if f.len() < 2 || !(f[1] == "y" || f[1] == "n" || f[1] == "Y" || f[1] == "N") { return .None }
+                page.items[at].choices.push(f[1].clone())
+            }
+            "U" => {
+                if f.len() < 5 { return .None }
+                page.items[at].questions.push(AskQuestion {
+                    many: std.text.contains(f[1], "m"), free: std.text.contains(f[1], "f")
+                    header: unescape(f[2]), text: unescape(f[3]), detail: unescape(f[4])
+                })
+            }
+            "O" => {
+                let count = page.items[at].questions.len()
+                if f.len() < 4 || count == 0 { return .None }
+                page.items[at].questions[count - 1].options.push(AskOption {
+                    advised: std.text.contains(f[1], "a"), label: unescape(f[2]), about: unescape(f[3])
+                })
+            }
+            _ => return .None
+        }
+    }
+    .Some(page)
+}
+
+priv fn read_item(f: [str]) -> Option<AskItem> {
+    if f.len() < 10 || f[1] == "" { return .None }
+    let kind: AskKind = match f[2] { "a" => .Approval, "q" => .Questions, _ => return .None }
+    let state: AskState = match f[3] { "o" => .Open, "s" => .Sending, "c" => .Checking, "d" => .Answered, "e" => .Ended, _ => return .None }
+    .Some(AskItem {
+        id: unescape(f[1]), kind, state, failure: Failure.from_code(std.text.parse_u64(f[4]) ?? 0)
+        timed: std.text.contains(f[5], "t"), declinable: std.text.contains(f[5], "d"), blocked: std.text.contains(f[5], "b")
+        known: std.text.contains(f[5], "i"), cut: std.text.contains(f[5], "c")
+        title: unescape(f[6]), reason: unescape(f[7]), input: unescape(f[8]), rest: unescape(f[9])
+    })
+}
+
+pub fn AskItem.offers(a: AskItem, code: str) -> bool {
+    for one in a.choices { if one == code { return true } }
+    false
+}
+
+/// The server waits for an answer, as far as this phone knows.
+pub fn AskItem.waits(a: AskItem) -> bool { a.state is .Open | .Checking }
+
+/// What the user has filled in for one request.
+@derive(Eq)
+pub struct AskForm {
+    pub ask: str
+    /// The question that is shown.
+    pub at: u64 = 0
+    /// The places of the picked options for each question. The place after the last option stands for own words.
+    pub picks: Vec<Vec<u64>> = []
+    pub words: Vec<str> = []
+}
+
+/// Whether the question at `at` has an answer that can be sent.
+pub fn AskForm.answered(f: AskForm, q: AskQuestion, at: u64) -> bool {
+    if at >= f.picks.len() || f.picks[at].is_empty() { return false }
+    !f.has(at, q.options.len()) || std.text.trim(f.words[at]) != ""
+}
+
+pub fn AskForm.has(f: AskForm, at: u64, place: u64) -> bool {
+    if at >= f.picks.len() { return false }
+    for one in f.picks[at] { if one == place { return true } }
+    false
+}
+
+/// The text of a complete answer, for `Ask.read`.
+pub fn AskForm.write(f: AskForm, questions: [AskQuestion]) -> str {
+    let out = "r"
+    for i in 0..questions.len() {
+        out.push("\n")
+        let first = true
+        for place in 0..questions[i].options.len() {
+            if !f.has(i, place) { continue }
+            out.push(if first { "$place" } else { ",$place" })
+            first = false
+        }
+        out.push("\t")
+        if f.has(i, questions[i].options.len()) { out.push(escape(std.text.trim(f.words[i]))) }
+    }
+    out
+}
+
+priv const MAX_FORMS: u64 = 10
+
+/// The requests of the open session, and the answers that are being written. None of it is saved.
+pub struct Asks {
+    pub link: AskLink = .Off
+    pub failure: Failure = .None
+    pub more: bool = false
+    pub items: Vec<AskItem> = []
+    pub forms: Vec<AskForm> = []
+    /// Questions that the user chose to answer before others.
+    pub chosen: str = ""
+    /// The cards have just moved, so a tap may have been meant for another one. Taps do nothing until the timer
+    /// with the number `moves` has passed.
+    pub still: bool = false
+    pub moves: u64 = 0
+}
+
+pub fn Asks.find(a: Asks, id: str) -> Option<u64> {
+    for i in 0..a.items.len() { if a.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Asks.form(a: Asks, id: str) -> Option<u64> {
+    for i in 0..a.forms.len() { if a.forms[i].ask == id { return .Some(i) } }
+    .None
+}
+
+/// How many requests need the user.
+pub fn Asks.waiting(a: Asks) -> u64 {
+    let n: u64 = 0
+    for item in a.items { if item.waits() { n += 1 } }
+    n
+}
+
+/// The questions that are unfolded: the chosen ones, or else the first that wait.
+pub fn Asks.active(a: Asks) -> str {
+    let first = ""
+    for item in a.items {
+        if !(item.kind is .Questions) || !item.waits() || item.blocked || item.questions.is_empty() { continue }
+        if item.id == a.chosen { return item.id.clone() }
+        if first == "" { first = item.id.clone() }
+    }
+    first
+}
+
+/// The place of each card and whether it can be answered. A change of it holds taps back for a moment.
+priv fn Asks.places(a: Asks) -> str {
+    let out = ""
+    for item in a.items { out.push("${escape(item.id)}\t${item.state is .Open}\n") }
+    out
+}
+
+/// The field for the own words of the user. Only the questions that are unfolded have it.
+pub fn reply_editor() -> ui.android.Editor {
+    ui.android.Editor { keyboard: .Message, action: .Newline, follow_caret: true, height: REPLY_LEAST, max_height: REPLY_MOST, ..field_editor() }
+}
+
+priv const REPLY_LEAST: f32 = 48.0
+priv const REPLY_MOST: f32 = 132.0
+
+fn asks_id() -> ui.Id { chat_scroll().child("center").child("column").child("asks") }
+
+/// Where the field for own words is now, or none.
+pub fn Model.reply_field(s: Model) -> ui.Id {
+    let active = s.asks.active()
+    if active == "" || !(s.screen is .Session) { return ui.Id.none() }
+    asks_id().child("ask-$active").child("card").child("own-box").child("own")
+}
+
+/// The question that is shown in the unfolded card, as the places of its request and its form.
+priv fn Model.asked(s: Model) -> Option<(u64, u64)> {
+    let active = s.asks.active()
+    let .Some(i) = s.asks.find(active) else { return .None }
+    let .Some(f) = s.asks.form(active) else { return .None }
+    .Some((i, f))
+}
+
+/// Give the field the words for the question that is shown now.
+fn Model.load_reply(mut s: Model) {
+    let text = if s.asked() is .Some((_, f)) { s.asks.forms[f].words[s.asks.forms[f].at].clone() } else { "" }
+    if text == s.reply.value { return }
+    let end = text.len()
+    s.reply.set(text, end, end)
+    s.reply.height = s.reply_rest()
+}
+
+fn Model.reply_rest(s: Model) -> f32 { std.num.max<f32>(REPLY_LEAST, s.reply.line_height + 16.0) }
+
+/// Keep what the user typed. The host calls this after each change of the field.
+pub fn Model.reply_typed(mut s: Model) {
+    let .Some((i, f)) = s.asked() else { return }
+    let at = s.asks.forms[f].at
+    s.asks.forms[f].words[at] = s.reply.value.clone()
+    let own = s.asks.items[i].questions[at].options.len()
+    if std.text.trim(s.reply.value) != "" && !s.asks.forms[f].has(at, own) { s.pick(s.asks.items[i].id.clone(), own) }
+}
+
+/// Every open request has a form, and one whose questions have changed starts again.
+priv fn Model.fit_forms(mut s: Model, old: [AskItem]) {
+    for item in s.asks.items {
+        if !(item.kind is .Questions) || item.questions.is_empty() { continue }
+        let same = true
+        for o in old { if o.id == item.id && !(o.questions == item.questions) { same = false } }
+        if !same || !item.waits() && !(item.state is .Sending) {
+            let id = item.id.clone()
+            s.asks.forms.retain { f => f.ask != id }
+        }
+        if !item.waits() || s.asks.form(item.id) is .Some(_) { continue }
+        if s.asks.forms.len() >= MAX_FORMS { s.asks.forms = s.asks.forms[1..].to_vec() }
+        let form = AskForm { ask: item.id.clone() }
+        for q in item.questions {
+            // A question without options has only one way to answer it.
+            let own: Vec<u64> = if q.options.is_empty() && q.free { [0] } else { [] }
+            form.picks.push(own)
+            form.words.push("")
+        }
+        s.asks.forms.push(form)
+    }
+}
+
+fn Model.on_asks(mut s: Model, page: AskPage, mut cmds: ui.Cmds<Msg>) {
+    if !s.chat.on || !s.remote.on || page.server != s.remote.id || page.session != s.chat.id { return }
+    let places = s.asks.places()
+    let active = s.asks.active()
+    let old = s.asks.items.clone()
+    s.asks.link = page.link
+    s.asks.failure = page.failure
+    s.asks.more = page.more
+    s.asks.items = page.items.clone()
+    s.fit_forms(old)
+    s.load_reply()
+    if s.asks.active() != active { cmds.focus(ui.Id.none()) }
+    if s.asks.places() == places { return }
+    s.hold_asks(mut cmds)
+    if s.chat.follow { s.chat.pin = true }
+}
+
+/// Let the user see where the cards are now before a tap counts.
+priv fn Model.hold_asks(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.asks.still = true
+    s.asks.moves += 1
+    cmds.after(std.time.millis(600), .AsksCalm(s.asks.moves))
+}
+
+/// Forget the requests of a session. Answers that were begun stay for the next time.
+fn Model.clear_asks(mut s: Model) {
+    s.asks = Asks { forms: s.asks.forms.clone(), moves: s.asks.moves + 1 }
+    s.load_reply()
+}
+
+/// The request with this id, if it can be answered now.
+priv fn Model.open_ask(s: Model, id: str) -> Option<u64> {
+    if s.asks.still || !s.chat.on || !(s.asks.link is .On) { return .None }
+    let .Some(i) = s.asks.find(id) else { return .None }
+    if s.asks.items[i].state is .Open && !s.asks.items[i].blocked { .Some(i) } else { .None }
+}
+
+priv fn Model.answer(mut s: Model, i: u64, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.asks.items[i].state = .Sending
+    s.asks.items[i].failure = .None
+    s.requests.push(.Answer { id: s.remote.id, session: s.chat.id.clone(), request: s.asks.items[i].id.clone(), text: text.clone() })
+    cmds.focus(ui.Id.none())
+    s.load_reply()
+    s.hold_asks(mut cmds)
+}
+
+/// Decide an approval, or give questions back without an answer.
+fn Model.decide(mut s: Model, id: str, code: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.open_ask(id) else { return }
+    let item = s.asks.items[i].clone()
+    let known = if item.kind is .Approval { item.offers(code) } else { code == "d" && item.declinable }
+    if known { s.answer(i, code, mut cmds) }
+}
+
+fn Model.submit_answers(mut s: Model, id: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.open_ask(id) else { return }
+    if !s.can_submit(id) { return }
+    let .Some(f) = s.asks.form(id) else { return }
+    s.answer(i, s.asks.forms[f].write(s.asks.items[i].questions), mut cmds)
+}
+
+/// Every question has an answer.
+pub fn Model.can_submit(s: Model, id: str) -> bool {
+    let .Some(i) = s.asks.find(id) else { return false }
+    let .Some(f) = s.asks.form(id) else { return false }
+    if !(s.asks.items[i].state is .Open) || !(s.asks.link is .On) { return false }
+    for at in 0..s.asks.items[i].questions.len() { if !s.asks.forms[f].answered(s.asks.items[i].questions[at], at) { return false } }
+    true
+}
+
+/// Pick an option of the question that is shown, or take it back where several can be picked.
+fn Model.pick(mut s: Model, id: str, place: u64) {
+    let .Some(i) = s.asks.find(id) else { return }
+    let .Some(f) = s.asks.form(id) else { return }
+    if !s.asks.items[i].waits() { return }
+    let at = s.asks.forms[f].at
+    let many = s.asks.items[i].questions[at].many
+    if place > s.asks.items[i].questions[at].options.len() { return }
+    if !many { s.asks.forms[f].picks[at] = [place] }
+    else if s.asks.forms[f].has(at, place) { s.asks.forms[f].picks[at].retain { x => x != place } }
+    else { s.asks.forms[f].picks[at].push(place) }
+}
+
+/// Show another question of a request.
+fn Model.show_question(mut s: Model, id: str, at: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(i) = s.asks.find(id) else { return }
+    let .Some(f) = s.asks.form(id) else { return }
+    if at >= s.asks.items[i].questions.len() { return }
+    s.asks.forms[f].at = at
+    cmds.focus(ui.Id.none())
+    s.load_reply()
+    if s.chat.follow { s.chat.pin = true }
+}
+
+/// Unfold the questions of a request, and fold those of the others.
+fn Model.choose_ask(mut s: Model, id: str, mut cmds: ui.Cmds<Msg>) {
+    s.asks.chosen = id.clone()
+    cmds.focus(ui.Id.none())
+    s.load_reply()
+}

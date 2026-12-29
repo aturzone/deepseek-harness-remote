@@ -134,6 +134,13 @@ pub enum Request {
     Prompt { id: u64, session: str, text: str }
     /// Send a refused message again under its id.
     PromptAgain { id: u64, session: str, request: str }
+    /// Take back a message that the server does not have. Android posts its text for the message field.
+    PromptEdit { id: u64, session: str, request: str }
+    PromptRemove { id: u64, session: str, request: str }
+    /// Save the text of the message field.
+    Draft { id: u64, session: str, text: str }
+    /// Answer an approval or questions once. `text` is what `Ask.read` takes.
+    Answer { id: u64, session: str, request: str, text: str }
     StopRun { id: u64, session: str }
     /// Draw the icons of the system bars for a light page, or for a dark one.
     Bars { light: bool }
@@ -163,6 +170,10 @@ pub const ON_NAV_RESULT: i32 = 15
 pub const ON_AUTH: i32 = 25
 /// The text of a `ChatPage`.
 pub const ON_CHAT: i32 = 26
+/// The text of an `AskPage`.
+pub const ON_ASKS: i32 = 27
+/// Server id, session id, `r` for a saved draft or `e` for a message to change, and the text.
+pub const ON_DRAFT: i32 = 28
 
 pub enum Msg {
     Open(u64)
@@ -236,6 +247,19 @@ pub enum Msg {
     StopNow
     /// Send a refused message again.
     SendAgain(str)
+    /// Take back a message that was not sent, to change it or to delete it.
+    EditMessage(str)
+    RemoveMessage(str)
+    DraftText { id: u64, session: str, edit: bool, text: str }
+    Asks(AskPage)
+    /// The cards of the requests have stood still long enough.
+    AsksCalm(u64)
+    /// Decide an approval with one of its codes, or give questions back with `d`.
+    Decide { ask: str, code: str }
+    Pick { ask: str, place: u64 }
+    ShowQuestion { ask: str, at: u64 }
+    ChooseAsk(str)
+    SubmitAnswers(str)
     /// Fold or unfold a row of the transcript.
     ToggleEntry(str)
     /// Go to the end of the transcript and stay there.
@@ -264,10 +288,13 @@ pub struct Model {
     pub user: ui.android.Editor = user_editor()
     pub password: ui.android.Editor = password_editor()
     pub remote: Remote = Remote {}
-    /// The open session, and what was typed in it and in others. None of it is saved.
+    /// The open session, and what was typed in it and in others. `Model.snapshot` leaves all of it out.
     pub chat: Chat = Chat {}
     pub composer: ui.android.Editor = message_editor()
     pub drafts: Vec<Draft> = []
+    pub asks: Asks = Asks {}
+    /// Own words for the question that is shown.
+    pub reply: ui.android.Editor = reply_editor()
     pub problem: Option<Problem> = .None
     /// Server whose page is loading or has failed.
     pub target: u64 = 0
@@ -347,6 +374,9 @@ pub fn Model.set_text_scale(mut s: Model, table: [u8]) {
     s.password.line_height = line
     s.composer.size = size
     s.composer.line_height = line
+    s.reply.size = size
+    s.reply.line_height = line
+    s.reply.height = std.num.max<f32>(s.reply.height, s.reply_rest())
     s.fit_composer()
 }
 
@@ -373,6 +403,7 @@ fn Model.paint_fields(mut s: Model) {
     s.user = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.user }
     s.password = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.password }
     s.composer = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.composer }
+    s.reply = ui.android.Editor { rgb: p.label_1, hint_rgb: p.label_4, caret_rgb: .Some(p.label_1), ..s.reply }
 }
 
 /// Tell Android when the page behind the system bars turns light or dark. The web pages are dark.
@@ -784,6 +815,20 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .SendAgain(request) => {
             if s.chat.on { s.requests.push(.PromptAgain { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
         }
+        .EditMessage(request) => {
+            if s.chat.on { s.requests.push(.PromptEdit { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
+        }
+        .RemoveMessage(request) => {
+            if s.chat.on { s.requests.push(.PromptRemove { id: s.remote.id, session: s.chat.id.clone(), request: request.clone() }) }
+        }
+        .DraftText { id, session, edit, text } => s.on_draft(id, session, edit, text, mut cmds)
+        .Asks(page) => s.on_asks(page, mut cmds)
+        .AsksCalm(no) => { if no == s.asks.moves { s.asks.still = false } }
+        .Decide { ask, code } => s.decide(ask, code, mut cmds)
+        .Pick { ask, place } => s.pick(ask, place)
+        .ShowQuestion { ask, at } => s.show_question(ask, at, mut cmds)
+        .ChooseAsk(ask) => s.choose_ask(ask, mut cmds)
+        .SubmitAnswers(ask) => s.submit_answers(ask, mut cmds)
         .ToggleEntry(id) => s.toggle_entry(id)
         .Latest => s.follow_chat()
         .ShowChat => {
@@ -851,6 +896,15 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
         ON_CHAT => {
             let .Some(page) = ChatPage.parse(text) else { return .None }
             return .Some(.Chat(page))
+        }
+        ON_ASKS => {
+            let .Some(page) = AskPage.parse(text) else { return .None }
+            return .Some(.Asks(page))
+        }
+        ON_DRAFT => {
+            let f = std.text.splitn(text, "\n", 4)
+            if f.len() < 4 || !(f[2] == "r" || f[2] == "e") { return .None }
+            return .Some(.DraftText { id: std.text.parse_u64(f[0]) ?? 0, session: f[1].clone(), edit: f[2] == "e", text: f[3].clone() })
         }
         ON_SYNC | ON_NAV_RESULT | ON_AUTH => return native_msg(code, std.text.splitn(text, "\n", 4))
         _ => ()
