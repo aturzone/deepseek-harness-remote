@@ -2,7 +2,7 @@
 /// keeps, and never from the scene's own motion engine. A transition at rest returns its end value
 /// without reading a clock, so nothing can stay hidden when frames or times go wrong: every screen is
 /// drawn at an opacity above zero from its first frame, and a transition ends after a fixed number of
-/// frames even if the frame times do not advance.
+/// frames even if the frame times do not advance. motion.blood holds the motions that repeat.
 namespace remote
 
 pub const SCREEN_MS: u64 = 160
@@ -10,8 +10,8 @@ pub const SHEET_MS: u64 = 220
 pub const TOAST_MS: u64 = 180
 /// How long a server stays highlighted after it changed or was left.
 pub const MARK_MS: u64 = 640
-/// Frames in one slow breath of the current server's dot mark (about 3.6 s at 60 Hz).
-pub const ICON_FRAMES: u64 = 216
+/// `Motion.faced` when every server's picture dissolves in, not one.
+pub const ALL_FACES: u64 = std.u64.MAX
 
 /// Opacity of an entering screen and of an entering toast on their first frame.
 pub const SCREEN_FLOOR: f32 = 0.4
@@ -92,36 +92,71 @@ pub struct Motion {
     pub mark: Fx = Fx {}
     /// Server that `mark` highlights.
     pub marked: u64 = 0
-    /// The home screen has a current server whose dot mark is breathing.
+    /// A mark dissolves into the picture of its server.
+    pub face: Fx = Fx {}
+    /// Server whose picture `face` brings in, or `ALL_FACES`.
+    pub faced: u64 = 0
+    /// Before `advance`, the model sets this when a current server's mark is on screen and may
+    /// breathe. After `advance`, it tells whether the mark breathes on this frame: the breath rests
+    /// by itself, and `icon_phase` and `icon_level` are then 0.
     pub icon_on: bool = false
-    /// Frames drawn while the mark breathes; the phase uses frames so a stalled clock cannot stop it.
-    pub icon_frames: u64 = 0
+    /// What the model asked for on the frame before.
+    pub icon_asked: bool = false
     /// Position in the dot-mark breath, 0..1.
     pub icon_phase: f32 = 0.0
+    /// Strength of the breath, 0..1: it grows from the resting pattern and sinks back into it.
+    pub icon_level: f32 = 0.0
+    pub breath: Breath = Breath {}
 }
 
-pub fn Motion.moving(m: Motion) -> bool {
-    m.screen.moving() || m.sheet.moving() || m.toast.moving() || m.mark.moving()
-        || m.icon_on
+/// Whether a transition runs. The breath counts while it is awake, not for as long as its mark is
+/// on screen.
+pub fn Motion.moving(m: Motion) -> bool { m.shifting() || m.breath.moving() }
+
+/// Whether a transition runs that needs every frame of the screen.
+priv fn Motion.shifting(m: Motion) -> bool {
+    m.screen.moving() || m.sheet.moving() || m.toast.moving() || m.mark.moving() || m.face.moving()
 }
+
+/// Frames a second that the motion of now needs: `BREATH_HZ` while nothing but the breath moves,
+/// and 0, which leaves the choice to the screen, otherwise. For `Scene.set_frame_rate`.
+pub fn Motion.frame_hz(m: Motion) -> f32 { if m.breath.moving() && !m.shifting() { BREATH_HZ } else { 0.0 } }
 
 /// Move every transition to the frame at `now_ns`. Returns whether the screen has to be drawn again,
 /// which includes the frame that brings the last transition to rest.
 pub fn Motion.advance(mut m: Motion, now_ns: u64) -> bool {
-    let moving = m.moving()
+    let shifting = m.shifting()
     m.screen.step(now_ns, SCREEN_MS)
     m.sheet.step(now_ns, SHEET_MS)
     m.toast.step(now_ns, TOAST_MS)
     m.mark.step(now_ns, MARK_MS)
-    if m.icon_on {
-        m.icon_frames += 1
-        m.icon_phase = (m.icon_frames % ICON_FRAMES).to_f32() / ICON_FRAMES.to_f32()
-    } else {
-        m.icon_frames = 0
-        m.icon_phase = 0.0
-    }
-    moving
+    m.face.step(now_ns, DISSOLVE_MS)
+    let breathing = m.breathe(now_ns)
+    shifting || breathing
 }
+
+/// Move the breath of the current server's mark. It wakes when the mark comes on screen, and
+/// stops at once when the mark is covered or left. Returns whether the mark has to be drawn again.
+priv fn Motion.breathe(mut m: Motion, now_ns: u64) -> bool {
+    let asked = m.icon_on && !m.reduce
+    let was = m.breath.moving()
+    if !asked {
+        m.breath.stop()
+    } else if !m.icon_asked {
+        m.breath.wake(false)
+    }
+    m.icon_asked = asked
+    let drawn = m.breath.step(now_ns)
+    m.icon_on = m.breath.moving()
+    m.icon_phase = m.breath.phase
+    m.icon_level = m.breath.level
+    // The frame that takes the mark back to rest is drawn too.
+    drawn || (was && !m.icon_on)
+}
+
+/// The screen was touched: a breath that rests wakes, and one that is awake stays so for another
+/// `BREATH_AWAKE_MS`. Nothing happens while no current server's mark is on screen.
+pub fn Motion.wake(mut m: Motion) { if m.icon_asked { m.breath.wake(m.reduce) } }
 
 priv fn Motion.begin(m: Motion, mut f: Fx) { if m.reduce { f.stop() } else { f.start() } }
 
@@ -149,6 +184,22 @@ pub fn Motion.mark_server(mut m: Motion, id: u64) {
     let f = m.mark
     m.begin(mut f)
     m.mark = f
+}
+
+/// Let the mark of server `id` dissolve into its picture: the picture was set.
+pub fn Motion.reveal_face(mut m: Motion, id: u64) {
+    m.faced = id
+    let f = m.face
+    m.begin(mut f)
+    m.face = f
+}
+
+/// Let every mark that has a picture dissolve into it: a list of servers came on screen.
+pub fn Motion.reveal_faces(mut m: Motion) { m.reveal_face(ALL_FACES) }
+
+/// How far the mark of server `id` is into its picture, from 0 to 1 at rest. For `FaceState.reveal`.
+pub fn Motion.face_reveal(m: Motion, id: u64) -> f32 {
+    if m.faced == ALL_FACES || (id != 0 && id == m.faced) { m.face.value() } else { 1.0 }
 }
 
 /// Opacity of the current screen: 1 at rest, never below `SCREEN_FLOOR`.
@@ -256,4 +307,102 @@ test "the highlight of a server fades and belongs to one server" {
     assert m.glow(2) > 0.0 && m.glow(2) < 1.0
     frames(mut m, 40, 16, 1_160_000_000)
     assert m.glow(2) == 0.0 && !m.moving()
+}
+
+/// One frame of a model that shows the current server's mark: it asks for the breath, as
+/// `Model.advance` does on every frame.
+priv fn home_frame(mut m: Motion, now_ns: u64) -> bool {
+    m.icon_on = true
+    m.advance(now_ns)
+}
+
+/// One frame of a model whose mark is covered or gone.
+priv fn covered_frame(mut m: Motion, now_ns: u64) -> bool {
+    m.icon_on = false
+    m.advance(now_ns)
+}
+
+test "the mark breathes for ten seconds, then the home screen draws no frames" {
+    let m = Motion {}
+    assert !m.moving() && m.frame_hz() == 0.0
+    let start = 20_000_000_000u64
+    assert home_frame(mut m, start)
+    assert m.icon_on && m.moving() && m.frame_hz() == BREATH_HZ && m.icon_level == 0.0
+    let drawn: u64 = 0
+    let t = start
+    while m.moving() {
+        t += 8_333_333
+        if home_frame(mut m, t) { drawn += 1 }
+        assert t < start + 11_000_000_000
+    }
+    // 30 frames a second on a 120 Hz screen, and none after the rest.
+    assert drawn >= 316 && drawn <= 320 && t - start >= 10_600_000_000
+    assert !m.icon_on && m.icon_phase == 0.0 && m.icon_level == 0.0 && m.frame_hz() == 0.0
+    for i in 0..600 { assert !home_frame(mut m, t + (i + 1) * 16_000_000) && !m.moving() }
+    // A touch wakes it, and it rests again.
+    m.wake()
+    assert m.moving() && home_frame(mut m, t + 20_000_000_000) && m.icon_on
+    let _ = home_frame(mut m, t + 20_900_000_000)
+    assert m.icon_level == 1.0 && m.icon_phase > 0.0
+    assert home_frame(mut m, t + 31_000_000_000) && !m.moving() && !m.icon_on
+}
+
+test "the breath stops at once when its mark is covered, and comes back with it" {
+    let m = Motion {}
+    let _ = home_frame(mut m, 1_000_000_000)
+    let _ = home_frame(mut m, 2_000_000_000)
+    assert m.icon_on && m.icon_level == 1.0
+    // The model stops asking: a sheet covers the mark. That frame draws the resting pattern.
+    assert covered_frame(mut m, 2_016_000_000)
+    assert !m.icon_on && !m.moving() && m.icon_phase == 0.0 && m.icon_level == 0.0
+    assert !covered_frame(mut m, 2_032_000_000)
+    // A touch elsewhere does not start a breath that nobody sees.
+    m.wake()
+    assert !m.moving()
+    assert home_frame(mut m, 3_000_000_000) && m.icon_on && m.moving()
+    // Another transition takes the frame rate back from the breath.
+    m.enter_toast()
+    assert m.frame_hz() == 0.0
+}
+
+test "with reduced motion the mark does not breathe and a picture is there at once" {
+    let m = Motion { reduce: true }
+    assert !home_frame(mut m, 1_000_000_000) && !m.icon_on && !m.moving()
+    m.wake()
+    m.reveal_face(3)
+    assert !m.moving() && m.face_reveal(3) == 1.0
+    // Turning it on stops a breath that runs.
+    let n = Motion {}
+    let _ = home_frame(mut n, 1_000_000_000)
+    n.reduce = true
+    assert home_frame(mut n, 1_016_000_000) && !n.moving() && !n.icon_on
+}
+
+test "a mark dissolves into the picture of one server, or of all" {
+    let m = Motion {}
+    assert m.face_reveal(1) == 1.0 && m.face_reveal(0) == 1.0
+    m.reveal_face(2)
+    assert m.moving() && m.face_reveal(2) == 0.0 && m.face_reveal(1) == 1.0 && m.face_reveal(0) == 1.0
+    let start = 4_000_000_000u64
+    let _ = m.advance(start)
+    let last: f32 = 0.0
+    for i in 0..17 {
+        assert m.advance(start + (i + 1) * 16_000_000)
+        assert m.face_reveal(2) >= last
+        last = m.face_reveal(2)
+    }
+    assert m.face.moving() && last > 0.9
+    // 280 ms have passed on the next frame.
+    assert m.advance(start + 280_000_000)
+    assert !m.moving() && m.face_reveal(2) == 1.0
+    m.reveal_faces()
+    assert m.face_reveal(1) == 0.0 && m.face_reveal(7) == 0.0
+    // It ends without a clock, like the other transitions.
+    let count: u64 = 0
+    while m.moving() {
+        let _ = m.advance(9_000_000_000)
+        count += 1
+        assert count <= frame_limit(DISSOLVE_MS) + 2
+    }
+    assert m.face_reveal(1) == 1.0
 }

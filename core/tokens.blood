@@ -10,6 +10,8 @@ pub const SURFACE_PRESSED: u32 = 0x292929u32
 pub const RAISED: u32 = 0x2C2C2Eu32
 pub const RAISED_PRESSED: u32 = 0x353638u32
 pub const FIELD: u32 = 0x1B1B1Cu32
+/// The drawer and the quick panel: DSH's sidebar fill.
+pub const DRAWER: u32 = 0x1B1B1Cu32
 pub const TOAST: u32 = 0x43454Au32
 
 pub const LABEL_1: u32 = 0xF9FAFBu32
@@ -34,6 +36,17 @@ pub const DANGER: u32 = 0xF25A5Au32
 pub const WARN: u32 = 0xF7AD31u32
 pub const WARN_TILE: u32 = 0x27241Fu32
 
+// State marks of a session, as DSH's status dots. A mark is never the only sign of a state: every
+// one comes with a label, because `STATE_IDLE` is too faint to read on its own.
+/// A turn finished and has not been read.
+pub const STATE_DONE: u32 = 0x22C55Eu32
+/// The agent waits for an approval or an answer.
+pub const STATE_INPUT: u32 = 0xF59E0Bu32
+pub const STATE_IDLE: u32 = 0x545557u32
+/// The ring of a running turn.
+pub const STATE_RUNNING: u32 = LABEL_3
+pub const STATE_FAILED: u32 = DANGER
+
 // White over a surface, by opacity.
 /// Hairlines: card edges and separators.
 pub const A_HAIRLINE: f32 = 0.06
@@ -46,6 +59,8 @@ pub const A_TILE: f32 = 0.05
 /// Fill of a pressed row or icon button, and of neutral chips.
 pub const A_PRESSED: f32 = 0.08
 pub const A_CHIP: f32 = 0.14
+/// Bars that stand in for content that is still loading.
+pub const A_SKELETON: f32 = 0.08
 /// Red over a surface: the remove button, and pressed.
 pub const A_DANGER: f32 = 0.15
 pub const A_DANGER_PRESSED: f32 = 0.24
@@ -65,6 +80,19 @@ pub const TOUCH: f32 = 48.0
 pub const COLUMN: f32 = 480.0
 /// Side margin of the screen.
 pub const MARGIN: f32 = 20.0
+/// Widest drawer and quick panel, and from which window width they get wider.
+pub const PANEL_W: f32 = 320.0
+pub const PANEL_W_WIDE: f32 = 360.0
+pub const PANEL_WIDE_FROM: f32 = 600.0
+/// Strip of the page that stays visible next to an open panel.
+pub const PANEL_PEEK: f32 = 56.0
+
+/// Width of the drawer and of the quick panel in a window `w` points wide. ShellDock.java docks the
+/// surface by the same rule.
+pub fn panel_width(w: f32) -> f32 {
+    let widest = if w >= PANEL_WIDE_FROM { PANEL_W_WIDE } else { PANEL_W }
+    std.num.max<f32>(std.num.min<f32>(w - PANEL_PEEK, widest), 0.0)
+}
 
 pub fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
 pub fn white(alpha: f32) -> ui.Color { ui.Color.from_rgb(0xFFFFFFu32, alpha) }
@@ -98,6 +126,17 @@ pub fn contrast(a: u32, b: u32) -> f32 {
     (std.num.max<f32>(la, lb) + 0.05) / (std.num.min<f32>(la, lb) + 0.05)
 }
 
+/// The opaque color of white at `alpha` over `surface`: a selected or pressed row, as a backdrop.
+pub fn white_over(surface: u32, alpha: f32) -> u32 {
+    let a = ui.clamp01(alpha)
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let mixed = std.f32.round(channel(surface, shift) * (1.0 - a) + 255.0 * a)
+        out = out | (mixed.to_u32() << shift)
+    }
+    out
+}
+
 /// Whether a color has a blue cast: blue clearly above both red and green.
 pub fn is_bluish(value: u32) -> bool {
     let r = channel(value, 16)
@@ -107,13 +146,13 @@ pub fn is_bluish(value: u32) -> bool {
 }
 
 test "text colors are readable on every surface they are used on" {
-    for surface in [BG, SURFACE, SURFACE_PRESSED, RAISED, FIELD] {
+    for surface in [BG, SURFACE, SURFACE_PRESSED, RAISED, FIELD, DRAWER] {
         assert contrast(LABEL_1, surface) >= 12.0
         assert contrast(LABEL_2, surface) >= 8.0
         assert contrast(LABEL_3, surface) >= 6.0
     }
-    // Captions and hints are set only on the screen background and in text fields.
-    for surface in [BG, FIELD] { assert contrast(LABEL_4, surface) >= 4.5 }
+    // Captions and hints are set only on the screen background, in text fields and in the panels.
+    for surface in [BG, FIELD, DRAWER] { assert contrast(LABEL_4, surface) >= 4.5 }
     assert contrast(ON_PRIMARY, PRIMARY) >= 15.0
     assert contrast(ON_PRIMARY, PRIMARY_PRESSED) >= 10.0
     assert contrast(LABEL_1, TOAST) >= 7.0
@@ -124,12 +163,62 @@ test "text colors are readable on every surface they are used on" {
     assert contrast(RING, SURFACE) >= 6.0
 }
 
+test "rows of a panel stay readable while selected and pressed" {
+    // The time and the second line of a row use `LABEL_3`: `LABEL_4` is too faint on a selected row.
+    for alpha in [A_PRESSED, A_CHIP] {
+        let row = white_over(DRAWER, alpha)
+        assert contrast(LABEL_1, row) >= 10.0
+        assert contrast(LABEL_3, row) >= 5.0
+    }
+    assert white_over(DRAWER, 0.0) == DRAWER && white_over(DRAWER, 1.0) == 0xFFFFFFu32
+    assert white_over(0x000000u32, 0.5) == 0x808080u32
+}
+
+test "state marks stand out wherever a session row is drawn" {
+    for surface in [DRAWER, SURFACE, BG] {
+        assert contrast(STATE_DONE, surface) >= 7.0
+        assert contrast(STATE_INPUT, surface) >= 7.0
+        assert contrast(STATE_RUNNING, surface) >= 7.0
+        assert contrast(STATE_FAILED, surface) >= 4.5
+        // The idle mark stays below the 3:1 of graphics, as in DSH, so its label must be there.
+        assert contrast(STATE_IDLE, surface) >= 2.0 && contrast(STATE_IDLE, surface) < 3.0
+    }
+    // A selected row, and one under the finger: every mark but the idle one stays a clear graphic.
+    for alpha in [A_PRESSED, A_CHIP] {
+        let row = white_over(DRAWER, alpha)
+        for mark in [STATE_DONE, STATE_INPUT, STATE_RUNNING, STATE_FAILED] { assert contrast(mark, row) >= 3.0 }
+    }
+    assert contrast(STATE_DONE, white_over(DRAWER, A_PRESSED)) >= 6.0
+    // The colored marks differ from the idle one by brightness too, not by hue alone.
+    assert contrast(STATE_DONE, STATE_IDLE) >= 3.0 && contrast(STATE_INPUT, STATE_IDLE) >= 3.0
+}
+
+test "skeleton bars are visible but quieter than text" {
+    for surface in [BG, DRAWER, SURFACE] {
+        let bar = white_over(surface, A_SKELETON)
+        assert contrast(bar, surface) >= 1.15 && contrast(bar, surface) < contrast(LABEL_4, surface)
+        assert contrast(white_over(surface, A_CHIP), bar) > 1.1
+    }
+}
+
+test "a panel leaves a strip of the page and is never wider than its limit" {
+    assert panel_width(360.0) == 304.0 && panel_width(412.0) == 320.0 && panel_width(599.0) == 320.0
+    assert panel_width(600.0) == 360.0 && panel_width(1280.0) == 360.0
+    assert panel_width(320.0) == 264.0 && panel_width(40.0) == 0.0
+}
+
 test "the palette has no blue" {
     let all = [
-        BG, SURFACE, SURFACE_PRESSED, RAISED, RAISED_PRESSED, FIELD, TOAST, LABEL_1, LABEL_2, LABEL_3, LABEL_4,
-        LABEL_DIM, PRIMARY, PRIMARY_PRESSED, ON_PRIMARY, RING, SUCCESS, SUCCESS_TEXT, SUCCESS_TILE, DANGER, WARN,
-        WARN_TILE,
+        BG, SURFACE, SURFACE_PRESSED, RAISED, RAISED_PRESSED, FIELD, DRAWER, TOAST, LABEL_1, LABEL_2, LABEL_3,
+        LABEL_4, LABEL_DIM, PRIMARY, PRIMARY_PRESSED, ON_PRIMARY, RING, SUCCESS, SUCCESS_TEXT, SUCCESS_TILE, DANGER,
+        WARN, WARN_TILE, STATE_DONE, STATE_INPUT, STATE_IDLE, STATE_RUNNING, STATE_FAILED,
     ]
     for color in all { assert !is_bluish(color) }
+    // What the white fills turn a surface into must stay neutral as well.
+    for surface in [BG, SURFACE, DRAWER] {
+        for alpha in [A_HAIRLINE, A_EDGE, A_FIELD, A_TILE, A_PRESSED, A_CHIP, A_SKELETON] {
+            assert !is_bluish(white_over(surface, alpha))
+        }
+    }
     assert is_bluish(0x7AAAFFu32) && is_bluish(0x283142u32)
 }

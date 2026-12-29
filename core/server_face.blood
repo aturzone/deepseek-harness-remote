@@ -1,0 +1,197 @@
+/// The face of a server: its picture when it has one, otherwise the dot mark that its address
+/// decides. Both sit on the same rounded tile with a thin edge, so a list may mix them.
+///
+/// The picture. Java keeps one square JPEG for a server (plan B.4). The host asks for it in the
+/// pixel size of the tile, uploads the pixels with `ui.WindowHost.image` (straight-alpha sRGB RGBA,
+/// as `Picture`) and passes the `ui.ImageId` in `FaceState.image`. An id that is none, because the
+/// server has no picture or its upload failed or was released, draws the mark.
+///
+/// The corners. Blood 0.0.25 clips an image to a rectangle with circular corners (`clip_children`
+/// with `radius`; `clip_coverage` in the Android shader), while a `squircle` tile has fuller
+/// corners, and no clip follows that outline. The face therefore clips the picture with a circular
+/// radius of `FACE_CLIP` times the tile's. That keeps the picture inside the outline by at most
+/// 0.03 of the radius, and it leaves the outline by less than 0.004 of it. The edge is drawn
+/// above the picture and covers the difference while 0.03 of the radius is less than its width:
+/// up to a tile of about 120 points. For a larger face, or when the corners must match exactly,
+/// Java bakes the outline into the alpha of the pixels and the caller sets `FaceState.baked`; the
+/// picture is then drawn unclipped.
+namespace remote
+
+/// Radius of the picture's clip as a share of the tile's radius.
+pub const FACE_CLIP: f32 = 0.85
+/// Largest face whose edge still hides the gap between the picture and the outline.
+pub const FACE_CLIP_LIMIT: f32 = 120.0
+/// Side of the live dot.
+priv const FACE_DOT: f32 = 11.0
+
+/// What a server face shows, and where its motion is.
+@derive(Copy)
+pub struct FaceState {
+    /// The uploaded picture of the server; none draws the mark.
+    pub image: ui.ImageId = ui.ImageId.none()
+    /// The pixels of `image` are already transparent outside the outline of the tile.
+    pub baked: bool = false
+    /// The server that was opened last: a light ring.
+    pub current: bool = false
+    /// Its page is open: a green dot, with a ring in the color behind the tile.
+    pub live: bool = false
+    /// Highlight from 0 to 1, after the server changed or was left. `Motion.glow`.
+    pub glow: f32 = 0.0
+    /// Position of the breath, 0..1. `Motion.icon_phase`.
+    pub phase: f32 = 0.0
+    /// Strength of the breath, 0..1; 0 is the resting pattern. `Motion.icon_level`.
+    pub level: f32 = 0.0
+    /// How far the mark is into the picture, 0..1; 1 shows the picture alone.
+    /// `Motion.face_reveal(server.id)`.
+    pub reveal: f32 = 1.0
+}
+
+/// Corner radius of a face `size` points large.
+pub fn face_radius(size: f32) -> f32 { std.f32.round(size * 0.25) }
+
+/// Side of the dot mark on a face `size` points large.
+pub fn face_mark_size(size: f32) -> f32 { std.f32.round(size * 0.62) }
+
+/// Whether the face draws its mark on this frame: without a picture, and while it dissolves into one.
+pub fn FaceState.shows_mark(state: FaceState) -> bool {
+    state.image.is_none() || dissolve_mark(state.reveal) > 0.0
+}
+
+/// Declare the face of `server`, `size` points large. `backdrop` is the opaque color around it,
+/// which rings the live dot; over a selected row that is `white_over(DRAWER, A_PRESSED)`.
+/// The face is decorative: the row around it names the server.
+pub fn server_face<Msg>(mut v: ui.View<Msg>, key: str, server: Server, size: f32, state: FaceState, backdrop: u32) {
+    let pictured = !state.image.is_none()
+    let radius = face_radius(size)
+    let fill = v.style(ui.Style {
+        bg: .Some(white(A_TILE + 0.12 * state.glow)), radius, squircle: true, transition: .Snap
+    })
+    let rest: f32 = if pictured { A_EDGE } else { A_HAIRLINE }
+    let edge = v.style(ui.Style {
+        border_w: if state.current { 1.5 } else { 1.0 }
+        border: .Some(if state.current { rgb(RING) } else { white(rest + 0.2 * state.glow) })
+        radius
+        squircle: true
+        transition: .Snap
+    })
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.row("tile", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: fill }) { mut v =>
+            if state.shows_mark() {
+                let pose = if pictured {
+                    MarkPose { scale: dissolve_scale(state.reveal), alpha: dissolve_mark(state.reveal) }
+                } else {
+                    MarkPose { phase: state.phase, level: state.level }
+                }
+                mark(mut v, "mark", mark_dots(server.url), face_mark_size(size), pose)
+            }
+        }
+        if pictured {
+            let clip = v.style(ui.Style {
+                radius: if state.baked { 0.0 } else { radius * FACE_CLIP }
+                clip_children: !state.baked
+                transition: .Snap
+            })
+            v.row("picture", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+                let shown = v.style(ui.Style { opacity: dissolve_picture(state.reveal), transition: .Snap })
+                v.image_styled("image", ui.Size { w: size, h: size }, state.image, shown)
+            }
+        }
+        v.rect("edge", ui.Box { w: .Fill, h: .Fill, style: edge })
+        if state.live {
+            v.row("state", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                let wave = breath_lift((state.phase + 0.25) % 1.0, 0.0, 0.0)
+                let dot = v.style(ui.Style {
+                    bg: .Some(rgb(SUCCESS).with_alpha(1.0 - 0.38 * ui.clamp01(state.level) * (1.0 - wave)))
+                    border_w: 2.0
+                    border: .Some(rgb(backdrop))
+                    corners: .Circle
+                    transition: .Snap
+                })
+                v.rect("dot", ui.Box { w: .Fixed(FACE_DOT), h: .Fixed(FACE_DOT), style: dot })
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv const TEST_SIZE: f32 = 48.0
+
+priv fn face_case(state: FaceState, mut v: ui.View<u64>) {
+    let server = Server { id: 1, name: "Home", url: "http://192.168.1.20:3000/" }
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        server_face(mut v, "face", server, TEST_SIZE, state, SURFACE)
+    }
+}
+
+/// The instances that one frame of a face sends to the screen.
+priv fn face_frame(state: FaceState) -> ui.Window {
+    let w = ui.Scene.open<u64>(64, 200.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, face_case)
+    sh
+}
+
+test "a face without a picture is its mark, and the breath changes the dots only" {
+    let rest = face_frame(FaceState {})
+    assert rest.core.fb.images.is_empty() && rest.core.fb.strokes.len() == 25
+    // The tile and its edge; the live dot adds one.
+    assert rest.core.fb.quads.len() == 2
+    let live = face_frame(FaceState { live: true, current: true, phase: 0.4, level: 1.0 })
+    assert live.core.fb.images.is_empty() && live.core.fb.strokes.len() == 25 && live.core.fb.quads.len() == 3
+    // The wave lifts some dots: none shrinks, and those on the diagonal at its top grow.
+    let grown: u64 = 0
+    for i in 0..25 {
+        let before = std.simd.f32x4.to_array(rest.core.fb.strokes[i].end_w)[2]
+        let after = std.simd.f32x4.to_array(live.core.fb.strokes[i].end_w)[2]
+        assert after >= before
+        if after > before * 1.2 { grown += 1 }
+    }
+    assert grown >= 3 && grown < 25
+    // A reveal means nothing without a picture.
+    assert face_frame(FaceState { reveal: 0.0 }).core.fb.strokes.len() == 25
+    assert FaceState {}.shows_mark() && !FaceState { image: ui.ImageId { raw: 7 } }.shows_mark()
+}
+
+test "a picture is clipped to round corners inside the outline of its tile" {
+    let sh = face_frame(FaceState { image: ui.ImageId { raw: 7 } })
+    // At rest the picture is alone: no dot of the mark is drawn under it.
+    assert sh.core.fb.images.len() == 1 && sh.core.fb.strokes.is_empty()
+    let picture = sh.core.fb.images[0]
+    let at = std.simd.f32x4.to_array(picture.rect)
+    assert picture.image == 7 && at[2] == TEST_SIZE && at[3] == TEST_SIZE
+    assert std.simd.f16x4.to_array(picture.tint)[3].to_f32() == 1.0
+    // The clip is a slot with radii, which the Android shader rounds.
+    assert (picture.flags & ui.engine.IMAGE_CLIP_INDEX) != 0
+    let slot = sh.core.fb.clips[(picture.flags >> 16).to_u64()]
+    let bounds = std.simd.f32x4.to_array(slot.rect)
+    let radii = std.simd.f32x4.to_array(slot.radii)
+    assert bounds[0] == at[0] && bounds[1] == at[1] && bounds[2] == TEST_SIZE && bounds[3] == TEST_SIZE
+    for r in radii { assert r == face_radius(TEST_SIZE) * FACE_CLIP }
+    assert face_radius(TEST_SIZE) == 12.0 && face_radius(40.0) == 10.0 && face_mark_size(TEST_SIZE) == 30.0
+    // The gap to the outline stays under the edge up to the size that the module names.
+    assert 0.03 * face_radius(FACE_CLIP_LIMIT) < 1.0
+}
+
+test "a baked picture is drawn without a clip" {
+    let sh = face_frame(FaceState { image: ui.ImageId { raw: 7 }, baked: true })
+    assert sh.core.fb.images.len() == 1
+    assert (sh.core.fb.images[0].flags & ui.engine.IMAGE_CLIP_INDEX) == 0
+}
+
+test "a mark dissolves into its picture: both are drawn on the way, the picture alone at the end" {
+    let image = ui.ImageId { raw: 7 }
+    let first = face_frame(FaceState { image, reveal: 0.0 })
+    // The picture is declared but still clear, so only the dots show.
+    assert first.core.fb.strokes.len() == 25
+    for im in first.core.fb.images { assert std.simd.f16x4.to_array(im.tint)[3].to_f32() == 0.0 }
+    let half = face_frame(FaceState { image, reveal: 0.5 })
+    assert half.core.fb.strokes.len() == 25 && half.core.fb.images.len() == 1
+    let tint = std.simd.f16x4.to_array(half.core.fb.images[0].tint)[3].to_f32()
+    assert tint > 0.45 && tint < 0.55
+    let done = face_frame(FaceState { image, reveal: 1.0 })
+    assert done.core.fb.strokes.is_empty() && done.core.fb.images.len() == 1
+    // A breath does not reach a face that shows a picture.
+    let calm = face_frame(FaceState { image, phase: 0.5, level: 1.0 })
+    assert calm.core.fb.strokes.is_empty()
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate core/art_data.blood from assets/art (needs Pillow).
 
-SVG strokes become canvas calls. The whale outline becomes a polyline, and the leaping whale becomes one
+SVG strokes become canvas calls; an icon file may use the absolute path commands M L H V C Z, circles and
+rectangles with rounded corners. The whale outline becomes a polyline, and the leaping whale becomes one
 character per dot: '.' is empty, otherwise chr(48 + alpha * 7 + radius) with alpha 0..7 and radius 0..6.
 """
 import math
@@ -63,44 +64,69 @@ def attributes(tag):
     return dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
 
 
-def icon(name):
+def shapes(name):
+    """Return the parts of an icon in the 16 by 16 grid, in drawing order.
+
+    Strokes are ('line', x0, y0, x1, y1), ('curve', x0, y0, ..., x3, y3) and ('ring', x, y, r). Fills are
+    ('dot', x, y, r) and ('block', x, y, w, h, r), a rectangle with rounded corners. scripts/make_icons.py
+    draws the Android vectors from the same parts.
+    """
     svg = (ART / f"{name}.svg").read_text("utf-8")
     ox, oy, side, _ = (float(v) for v in re.search(r'viewBox="([^"]+)"', svg).group(1).split())
-    calls = []
+    unit = 16 / side
+    parts = []
 
     def points(*values):
-        return ", ".join(f"{number((x - ox) * 16 / side)}, {number((y - oy) * 16 / side)}" for x, y in values)
+        return tuple(v for x, y in values for v in ((x - ox) * unit, (y - oy) * unit))
 
     for tag in re.findall(r"<(?:path|circle|rect)[^>]*>", svg):
         a = attributes(tag)
+        filled = "stroke" not in a
         if tag.startswith("<circle"):
-            calls.append(f"p.ring({points((float(a['cx']), float(a['cy'])))}, {number(float(a['r']) * 16 / side)})")
+            parts.append(("dot" if filled else "ring", *points((float(a["cx"]), float(a["cy"]))), float(a["r"]) * unit))
+            continue
+        if tag.startswith("<rect") and filled:
+            x, y, w, h, r = (float(a[k]) for k in ("x", "y", "width", "height", "rx"))
+            parts.append(("block", *points((x, y)), w * unit, h * unit, r * unit))
             continue
         path = a["d"] if tag.startswith("<path") else rounded(*(float(a[k]) for k in ("x", "y", "width", "height", "rx")))
-        if "stroke" not in a:
-            # The only filled parts are the dots of the overflow icon.
+        if filled:
+            # The only filled paths are the dots of the overflow icon.
             xs, ys = zip(*(s[1] for s in segments(path) if s[0] in "LC"))
-            calls.append(f"p.dot({points(((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2))}, "
-                         f"{number((max(xs) - min(xs)) / 2 * 16 / side)})")
+            parts.append(("dot", *points(((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)), (max(xs) - min(xs)) / 2 * unit))
             continue
-        parts = [s for s in segments(path) if s[0] in "LC"]
-        if len(parts) == 1 and parts[0][0] == "L" and "stroke-linecap" not in a:
+        drawn = [s for s in segments(path) if s[0] in "LC"]
+        if len(drawn) == 1 and drawn[0][0] == "L" and "stroke-linecap" not in a:
             # The original has flat ends. The app draws round ones, which reach half a line width further.
-            (x0, y0), (x1, y1) = parts[0][1:]
+            (x0, y0), (x1, y1) = drawn[0][1:]
             length = math.hypot(x1 - x0, y1 - y0)
             half = float(re.search(r'stroke-width="([^"]+)"', svg).group(1)) / 2
             if length <= 2 * half:
-                calls.append(f"p.dot({points(((x0 + x1) / 2, (y0 + y1) / 2))}, {number(half * 16 / side)})")
+                parts.append(("dot", *points(((x0 + x1) / 2, (y0 + y1) / 2)), half * unit))
             else:
                 dx, dy = (x1 - x0) * half / length, (y1 - y0) * half / length
-                calls.append(f"p.line({points((x0 + dx, y0 + dy), (x1 - dx, y1 - dy))})")
+                parts.append(("line", *points((x0 + dx, y0 + dy), (x1 - dx, y1 - dy))))
             continue
-        for s in segments(path):
-            if s[0] == "L":
-                calls.append(f"p.line({points(*s[1:])})")
-            elif s[0] == "C":
-                calls.append(f"p.curve({points(*s[1:])})")
-    return calls
+        for s in drawn:
+            # A rectangle whose corners meet has sides without length.
+            if s[0] == "L" and math.dist(s[1], s[2]) < 1e-6:
+                continue
+            parts.append(("line" if s[0] == "L" else "curve", *points(*s[1:])))
+    return parts
+
+
+def icon(name):
+    """Return the Blood calls that draw an icon with a `Pen`."""
+    return [f"p.{kind}({', '.join(number(v) for v in values)})" for kind, *values in shapes(name)]
+
+
+def icon_names():
+    return sorted(p.stem for p in ART.glob("*.svg") if p.stem != "whale")
+
+
+def variant(name):
+    """Name of the `Icon` variant for assets/art/<name>.svg: new-chat becomes NewChat."""
+    return "".join(word.capitalize() for word in name.split("-"))
 
 
 def flatten(path, tolerance=0.004):
@@ -140,8 +166,8 @@ def leap():
 
 def main():
     out = ["/// Generated by scripts/gen_art.py from assets/art. Do not edit.", "namespace remote", ""]
-    names = sorted(p.stem for p in ART.glob("*.svg") if p.stem != "whale")
-    variants = {name: name.capitalize() for name in names}
+    names = icon_names()
+    variants = {name: variant(name) for name in names}
     out += ["/// Icons on a 16 by 16 grid.", "@derive(Copy, Eq)", "pub enum Icon { " + ", ".join(variants.values()) + " }", ""]
     out += ["/// Draw an icon with strokes.", "pub fn Icon.paint(icon: Icon, mut p: Pen) {", "    match icon {"]
     for name in names:
@@ -149,6 +175,9 @@ def main():
         out += [f"            {call}" for call in icon(name)]
         out.append("        }")
     out += ["    }", "}", ""]
+    out += ["/// Every icon once.", f"pub const ICONS: [Icon; {len(names)}] = ["]
+    out += ["    " + ", ".join(f"Icon.{variants[name]}" for name in names[i:i + 8]) + "," for i in range(0, len(names), 8)]
+    out += ["]", ""]
 
     svg = (ART / "whale.svg").read_text("utf-8")
     edges = flatten(re.search(r' d="([^"]+)"', svg).group(1))

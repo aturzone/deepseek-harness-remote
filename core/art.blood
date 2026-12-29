@@ -29,6 +29,24 @@ pub fn Pen.dot(mut p: Pen, x: f32, y: f32, r: f32) {
     p.c.line(p.at(x, y), p.at(x + 0.01, y), round)
 }
 
+/// Fill the rectangle at `x`, `y` with corners of radius `r`: a band with flat ends between two with
+/// round ends, which overlap, so the ink has to be opaque.
+pub fn Pen.block(mut p: Pen, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let turn = std.num.max<f32>(std.num.min<f32>(r, std.num.min<f32>(w, h) * 0.5), 0.0)
+    let middle = h - 2.0 * turn
+    if middle > 0.0 {
+        let flat = ui.canvas.StrokeStyle { width: middle * p.unit, ink: p.stroke.ink }
+        p.c.line(p.at(x, y + h * 0.5), p.at(x + w, y + h * 0.5), flat)
+    }
+    if turn <= 0.0 { return }
+    let round = ui.canvas.StrokeStyle { width: turn * 2.0 * p.unit, ink: p.stroke.ink, caps: ui.CAP_ROUND }
+    for edge in [y + turn, y + h - turn] {
+        // A square corner block has round ends that meet: a point needs some length to be drawn.
+        let end = if w - 2.0 * turn > 0.01 { x + w - turn } else { x + turn + 0.01 }
+        p.c.line(p.at(x + turn, edge), p.at(end, edge), round)
+    }
+}
+
 /// Declare an icon `size` points large in an opaque ink. Overlapping strokes would show in a
 /// translucent one.
 pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, icon: Icon, size: f32, ink: ui.Color) {
@@ -95,29 +113,44 @@ pub fn mark_dots(address: str) -> [u8; 25] {
     out
 }
 
-/// Declare the mark of the server at `address`, `size` points large. `phase` (0..1) breathes the
-/// dots in a diagonal wave while `animate` is true; at rest the mark keeps its exact pattern.
-pub fn server_mark<Msg>(mut v: ui.View<Msg>, key: str, address: str, size: f32, phase: f32, animate: bool) {
-    let dots = mark_dots(address)
+/// How the dots of a server mark are drawn on one frame. The default is the resting pattern.
+@derive(Copy)
+pub struct MarkPose {
+    /// Position of the breath, 0..1.
+    pub phase: f32 = 0.0
+    /// Strength of the breath, 0..1.
+    pub level: f32 = 0.0
+    /// Scale of the dots: above 1 while they swell into a picture.
+    pub scale: f32 = 1.0
+    /// Opacity of the whole mark.
+    pub alpha: f32 = 1.0
+}
+
+/// Radius of a dot in cells of the mark, and its color, by its brightness (0, 1 or 2).
+/// MarkBitmap.java draws the widgets' marks with the same values.
+pub fn mark_dot(level: u8) -> (f32, u32) {
+    match level {
+        0 => (0.12f32, LABEL_DIM)
+        1 => (0.24f32, LABEL_3)
+        _ => (0.37f32, LABEL_1)
+    }
+}
+
+/// Declare a mark of 5 by 5 `dots`, `size` points large, as `pose` has it. The breath lifts the
+/// dots in a diagonal wave: each grows by up to a third and the others dim.
+pub fn mark<Msg>(mut v: ui.View<Msg>, key: str, dots: [u8; 25], size: f32, pose: MarkPose) {
+    let level = ui.clamp01(pose.level)
     v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
         let cell = size / MARK_SIDE.to_f32()
+        c.set_alpha(pose.alpha)
         for i in 0..25 {
-            let (radius, ink) = match dots[i] {
-                0 => (0.12f32, LABEL_DIM)
-                1 => (0.24f32, LABEL_3)
-                _ => (0.37f32, LABEL_1)
-            }
+            let (radius, ink) = mark_dot(dots[i])
             let row = (i / MARK_SIDE).to_f32()
             let col = (i % MARK_SIDE).to_f32()
-            let wave = if animate {
-                let t = (phase + (row + col) * 0.086) % 1.0
-                1.0 - std.f32.abs(2.0 * t - 1.0)
-            } else {
-                0.0
-            }
-            let pulse = wave * wave
-            let radius = radius * (1.0 + 0.34 * pulse)
-            let ink = rgb(ink).with_alpha(if animate { 0.55 + 0.45 * pulse } else { 1.0 })
+            let pulse = if level > 0.0 { breath_lift(pose.phase, row, col) } else { 0.0 }
+            // Swollen dots touch but never overlap, so a translucent mark has no darker seams.
+            let radius = std.num.min<f32>(radius * (1.0 + 0.34 * pulse * level) * pose.scale, 0.5)
+            let ink = rgb(ink).with_alpha(1.0 - 0.45 * level * (1.0 - pulse))
             let x = (col + 0.5) * cell
             let y = (row + 0.5) * cell
             // A point needs some length before its round caps are drawn.
@@ -127,6 +160,13 @@ pub fn server_mark<Msg>(mut v: ui.View<Msg>, key: str, address: str, size: f32, 
         }
     }
     v.decorative()
+}
+
+/// Declare the mark of the server at `address`, `size` points large. `phase` (0..1) breathes the
+/// dots at full strength while `animate` is true; at rest the mark keeps its exact pattern.
+/// `server_face` draws the same mark with a breath that grows and sinks.
+pub fn server_mark<Msg>(mut v: ui.View<Msg>, key: str, address: str, size: f32, phase: f32, animate: bool) {
+    mark(mut v, key, mark_dots(address), size, MarkPose { phase, level: if animate { 1.0 } else { 0.0 } })
 }
 
 /// Straight-alpha sRGB pixels.
@@ -240,6 +280,34 @@ pub fn leap(cell: f32, rgb: u32) -> Picture {
         }
     }
     Picture.of(w, h, rgb, alpha)
+}
+
+test "every icon draws strokes that fit one canvas" {
+    for i in 0..ICONS.len() {
+        let pen = Pen {
+            c: ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 24.0, 24.0), 0)
+            unit: 1.5
+            stroke: ui.canvas.StrokeStyle { width: 1.5 * 1.35, ink: rgb(LABEL_1), caps: ui.CAP_ROUND }
+        }
+        ICONS[i].paint(mut pen)
+        assert pen.c.len() > 0 && pen.c.dropped() == 0
+        for j in 0..i { assert ICONS[j] != ICONS[i] }
+    }
+}
+
+test "a block is covered by at most three bands" {
+    let pen = Pen {
+        c: ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 16.0, 16.0), 0)
+        unit: 1.0
+        stroke: ui.canvas.StrokeStyle { width: 1.35, ink: rgb(LABEL_1), caps: ui.CAP_ROUND }
+    }
+    pen.block(2.5, 2.5, 11.0, 11.0, 1.0)
+    assert pen.c.len() == 3
+    // Without corners one flat band is the whole block; a radius of half the height leaves no flat band.
+    pen.block(2.0, 2.0, 12.0, 4.0, 0.0)
+    assert pen.c.len() == 4
+    pen.block(2.0, 8.0, 12.0, 4.0, 9.0)
+    assert pen.c.len() == 6 && pen.c.dropped() == 0
 }
 
 test "a filled square covers partial pixels exactly" {

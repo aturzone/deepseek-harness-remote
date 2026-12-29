@@ -29,6 +29,8 @@ GUARDED = {
     "android/view/WindowInsets$Type.ime()I",
     "android/view/WindowInsets$Type.systemBars()I",
     "android/view/WindowInsets.getInsets(I)Landroid/graphics/Insets;",
+    # ShellDock.exclude sets the drawer's gesture exclusion band only on Android 10 (API 29) and later.
+    "android/view/View.setSystemGestureExclusionRects(Ljava/util/List;)V",
 }
 CHECKED = "ir/aturzone/dshremote/"
 LIBRARIES = ("com/google/zxing/",)
