@@ -29,7 +29,7 @@ Which surface arrives when is fixed row by row in [ECOSYSTEM.md](ECOSYSTEM.md) Â
 
 ## 3. M0 â€” Design on the phone
 
-**Scope.** Scaffold, design system, and Hub, Connect, Session with approval, Settings and one widget, all driven by the `demo` adapter. Settings includes the full customiser for the user's colour (D-30). No network connection to a real harness.
+**Scope.** Scaffold, design system, and Hub, Connect, Session with approval, Settings and one widget, all driven by the `demo` adapter. Settings includes the full customiser for the user's colour (D-30) and the mode, dark by default (D-31). No network connection to a real harness.
 
 ### Spikes, first
 
@@ -87,7 +87,8 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 - [ ] The APK contains no WebView use, JavaScript, DSH identity or third-party Java library.
 - [ ] Hub, Connect, Session with approval, Settings and the Attention widget are visible on the owner's phone, clearly labelled as sample data.
 - [ ] The owner has seen light, dark, English and Persian, and approves shape, colour, type and motion.
-- [ ] The accent is Anomaly's blue by default (`#3B5CF6` light, `#6B8FFF` dark). A custom colour set by the owner for each mode appears at once on every M0 screen and the widget, survives an app restart, and resets to the default.
+- [ ] A new install opens in dark while the phone is set to light. Light and System can be chosen in Settings, apply at once and survive an app restart (D-31).
+- [ ] The accent is neutral by default (`#161616` light, `#FAFAFA` dark). A custom colour set by the owner for each mode appears at once on every M0 screen and the widget, survives an app restart, and resets to the default.
 - [ ] A cut approval keeps Allow disabled until its full text is shown.
 - [ ] Harness marks move in all states; the owner confirms Q-5.
 - [ ] P-3, P-5, P-7 and P-9 are measured and within target.

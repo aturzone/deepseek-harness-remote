@@ -33,7 +33,7 @@ P-12 is the least certain number and may need a decision after the first measure
 ## 3. Start
 
 1. Create the surface and load fonts from the APK without copying.
-2. One query returns the look settings (mode, language, accent pair), sources, open requests and the newest session rows. The first frame never shows a default colour that the user has replaced.
+2. One query returns the look settings (mode, language, accent pair), sources, open requests and the newest session rows. The first frame never shows a default mode or colour that the user has replaced; with no stored mode it is dark (D-31).
 3. Draw Hub. Everything else, including the vault, speech, other settings and adapters, starts after the first frame.
 4. Connect sources in parallel. Transcript pages load when a session opens.
 

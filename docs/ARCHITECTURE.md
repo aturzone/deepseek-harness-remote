@@ -153,7 +153,7 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 
 | Table | Content | Sealed |
 | --- | --- | --- |
-| `meta` | Schema version, settings, including the user's accent for light and dark when set (D-30) | – |
+| `meta` | Schema version, settings, including the appearance mode (dark when not set, D-31) and the user's accent for light and dark when set (D-30) | – |
 | `sources` | Name, adapter id, capabilities, alert mode, last contact | Credential column |
 | `addresses` | Candidate URLs per source, last good one, encrypted-transport flag | – |
 | `projects`, `sessions` | Neutral rows: title, state, unread, last activity | – |

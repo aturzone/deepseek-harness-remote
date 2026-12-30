@@ -10,7 +10,10 @@ import ir.aturzone.openhub.bridge.Frame;
 import ir.aturzone.openhub.bridge.Ops;
 import org.bloodlang.ui.BloodView;
 
-/** Hosts the view that Blood draws, and reports the system appearance to it. */
+/**
+ * Hosts the view that Blood draws, and reports the system appearance to it. The report is a fact, not
+ * a choice: Blood decides whether to follow it, and answers with the bar icons that fit what it draws.
+ */
 public final class HubActivity extends Activity implements Bridge.Receiver {
     static {
         System.loadLibrary("openhub");

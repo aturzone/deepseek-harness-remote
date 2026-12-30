@@ -51,7 +51,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Design
 
-Curved, notched squircle islands on cool grey; actions dock into the notch; components morph instead of cutting. Light-first, with dark and system modes. The accent colour is yours: any colour, set separately for light and dark, with Anomaly's blue as the default. Persian and English with full RTL, set in Vazirmatn. Motion is precise and a little playful, and never costs a frame. See [docs/DESIGN.md](docs/DESIGN.md).
+Curved, notched squircle islands on cool grey; actions dock into the notch; components morph instead of cutting. Dark by default, with light and system modes to choose. The accent colour is yours: any colour, set separately for light and dark, with a neutral near-black and near-white pair as the default. Persian and English with full RTL, set in Vazirmatn. Motion is precise and a little playful, and never costs a frame. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Documentation
 

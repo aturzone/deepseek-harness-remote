@@ -60,9 +60,11 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 
 ### D-05 Visual direction
 
-**Decision.** Docked islands: notched squircle islands on cool grey; light, dark and system modes; designed light-first; Persian and English with full RTL; Vazirmatn.
+**Decision.** Docked islands: notched squircle islands on cool grey; light, dark and system modes; Persian and English with full RTL; Vazirmatn.
 
 **Why.** It is the owner's stated direction (O-5), matches the "curved square" and island quality the owner asked for, and stays calm for both lists and long transcripts.
+
+**Revised, 2026-12-30.** This record first made light the leading mode. D-31 makes dark the default; the rest stands.
 
 ### D-06 Background alerts
 
@@ -254,11 +256,13 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 
 **Why.** The owner is not satisfied with the engineering, structure, UI/UX, scope and plan yet and wants the `0.0.x` line to stay clearly pre-release until they are. Reserving `0.1.0` as an explicit satisfaction gate prevents a silent semantic jump.
 
-### D-30 The third colour is the user's, with Anomaly's blue as default
+### D-30 The third colour is the user's (default revised by D-31)
+
+**Revised, 2026-12-30.** D-31 replaces the default pair, its source, the two `on_accent` candidates and the launcher icon colour below. They stay here as a record of the first choice and are not used. Ownership, customisation, warnings, persistence and the separation from state still stand.
 
 **Decision.** 2026-12-30, from the owner directly. Beside the neutral surfaces and the text colours, the interface has one third colour, `accent`, and the user owns it. Recorded as invariant I-16.
 
-| | Light | Dark |
+| First default, replaced by D-31 | Light | Dark |
 | --- | --- | --- |
 | Default `accent` | `#3B5CF6` | `#6B8FFF` |
 | `on_accent` for the default | `#FFFFFF`, 5.19:1 | `#121416`, 6.15:1 |
@@ -281,6 +285,38 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 **Limit.** Android draws the launcher icon from fixed resources, so it keeps the default blue.
 
 **Why.** On seeing the green button of the first build, the owner asked for full control of this colour, with a default from the Anomaly design team. One accent with derived companions gives that freedom without letting a choice hide a label or change the meaning of a state.
+
+### D-31 Neutral default accent, dark by default
+
+**Decision.** 2026-12-30, from the owner directly, after seeing the B0 build. Revises the default colour of D-30 and the leading mode of D-05.
+
+**1. The default accent is neutral.** No default is blue.
+
+| | Light | Dark |
+| --- | --- | --- |
+| Default `accent` | `#161616` | `#FAFAFA` |
+| `on_accent` for the default | `#FBFBFB`, 17.49:1 | `#0C0C0C`, 18.74:1 |
+| Default `accent` on `ground` | 16.44:1 | 17.73:1 |
+| Default `accent` on `island` | 18.10:1 | 14.86:1 |
+| Default `accent` on `well` | 15.84:1 | 12.50:1 |
+
+Ratios follow the WCAG 2 formula, worked out by hand for this record; the golden suite computes them again (TESTING §4).
+
+**Source.** OpenCode's official neutral pair from `opencode.ai/brand`: its primary button (step 11) on its page background (step 1), checked 2026-12-30. Only the colour values are used: no logo, no asset and no suggestion of affiliation (I-7).
+
+**Derivation.** The rule of D-30 is unchanged, but its two candidates for `on_accent` are now `#FBFBFB` and `#0C0C0C`. One rule therefore gives the exact default pair and serves custom colours, with no special case. For the least favourable middle tones the better candidate reaches about 4.35:1, and the warning below 4.5:1 still says so. `accent_text` equals `accent` for both defaults.
+
+**Reset** removes the stored value and returns to this pair.
+
+**2. The default appearance is dark.** A new install starts in dark, whatever the phone's own setting is. Light and System are explicit choices in Settings → Look; only System follows the phone. The choice is stored in `meta`, and a missing value means dark. Widgets use the same mode.
+
+**B0.** The build is always dark. Java still reports the system appearance; Blood does not act on it until the choice exists in B6.
+
+**Consequence.** A neutral accent is close to `ink`, so colour alone no longer marks a link, a selection or a switched-on toggle. Each also has a shape: an underline, a filled ground, a position (DESIGN §3.1).
+
+**Limit.** Android draws the launch window and the launcher icon from fixed resources before any setting is read. The launch window is dark for everyone, including a user who chose Light, and the icon uses the dark default accent.
+
+**Why.** The owner did not want a blue default or a light first impression. A neutral default leaves colour to the user and to state.
 
 ## 3. Open items for the owner
 

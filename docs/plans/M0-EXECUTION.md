@@ -21,7 +21,7 @@ B6 screens ─► B7 widget ─► B8 measure, repair ─► owner acceptance
 1. One batch at a time. A batch ends when its "Proves" column is shown and `tools/check` passes.
 2. Spike order follows cost of failure: S-6 blocks M0; S-4 can change scope; S-3 fixes the thread model; S-1 and S-5 shape every component; S-2 affects only the widget now.
 3. No component is written before S-1, S-4 and S-5 have results, and no app loop before S-3.
-4. Put the first complete screen (Hub, light, English) on the phone as soon as B6 has it. Shape, colour or type feedback then costs one screen, not four.
+4. Put the first complete screen (Hub, dark, English) on the phone as soon as B6 has it. Shape, colour or type feedback then costs one screen, not four.
 
 ## 2. Settle first
 
@@ -72,7 +72,7 @@ Everything below is pinned in `tools/toolchain.toml`. `tools/build` compares ins
 
 | Batch | Files | Proves |
 | --- | --- | --- |
-| **B0** Toolchain | `tools/toolchain.toml`, `tools/build`, `vendor/blood/`, `assets/fonts/`; first minimal versions of `AndroidManifest.xml`, `HubActivity.java`, `bridge/Bridge.java`, `bridge.c`, `bridge.h`, `res/`, `core/app/main.blood` | Clean checkout → signed APK without Gradle (D-21). One Blood-drawn island and a tap counter on the phone. Surface survives rotation, background and return |
+| **B0** Toolchain | `tools/toolchain.toml`, `tools/build`, `vendor/blood/`, `assets/fonts/`; first minimal versions of `AndroidManifest.xml`, `HubActivity.java`, `bridge/Bridge.java`, `bridge.c`, `bridge.h`, `res/`, `core/app/main.blood` | Clean checkout → signed APK without Gradle (D-21). One Blood-drawn island and a tap counter on the phone, dark even when the phone is set to light (D-31). Surface survives rotation, background and return |
 | **B1** Guards | `tools/check`, `tools/guard/*`, `.github/workflows/check.yml` | Each guard passes its allowed example and fails its forbidden one. CI runs the same command with the same pins |
 
 `tools/build <debug|sample|release>` steps: verify pins → Blood to native library → bridge through NDK clang → `aapt2` compile and link → `javac` → `d8` → package → `zipalign` → sign → print size and SHA-256. If a step cannot be done reasonably without Gradle, stop and replace D-21 by a record.
@@ -140,9 +140,9 @@ Together with §4 this covers every file in ROADMAP §3.
 | --- | --- | --- |
 | **B2** Bridge, ports, store | `core/port/{frame,net,db,vault,widget,clock,system}.blood`; `bridge/{Bridge,Ops,Frame}.java`; `store/Db.java`; `bridge.c`, `bridge.h`; `core/store/{schema,migrate,queries}.blood` | The same frame codec in both languages, tested from shared byte vectors; chunking, cancel, exactly one `done` or `fail`; rejected and counted bad frames; `db.exec`, `db.query`, `db.tx` on the `db` thread; `net` and `vault` as interfaces only, with no Java side |
 | **B3** Model, contract, demo | `core/model/{source,project,session,block,request,capability,failure,mark}.blood`; `core/adapter/{contract,registry}.blood`; `core/adapter/demo/`; `core/text/{en,fa,format,markdown}.blood`; `fixtures/demo/` | Contract commands and events (ADAPTERS §2) settled as real Blood signatures; `demo` passes the shared contract suite; fixture → neutral events; equal `en` and `fa` keys; Persian digits, dates and plurals |
-| **B4** Design system | `core/ui/{tokens,type,motion,shape,icon}.blood`; `core/ui/components/`; `assets/icons/`; `fixtures/golden/` | Components take plain values and a label; no import of `state`, `adapter` or `port`; contrast computed for each used pair; the look is built from the tokens and a plain accent pair, with `on_accent`, `accent_text` and the warnings derived in `tokens.blood` (DESIGN §3.1); goldens stable across two runs |
-| **B5** State and app | `core/state/{hub,source,session,approval,compose,connect,settings}.blood`; `core/app/{main,route,headless}.blood`; `core/test/` | Reducer shape of AGENTS §5; same messages give the same state; snapshots with revisions; Back is one level up; process restart returns to a valid screen; the accent pair is set, reset, stored in `meta` and read before the first frame |
-| **B6** Screens | `core/screen/{hub,connect,session,settings}.blood`; final `HubActivity.java`, manifest and `res/` | Screens read state and capabilities only; insets, theme, locale and font scale arrive as `system` ops; Settings has the full accent customiser of DESIGN §3.1, applied live on every screen; approval rules below |
+| **B4** Design system | `core/ui/{tokens,type,motion,shape,icon}.blood`; `core/ui/components/`; `assets/icons/`; `fixtures/golden/` | Components take plain values and a label; no import of `state`, `adapter` or `port`; contrast computed for each used pair; the look is built from the tokens and a plain accent pair, neutral by default (D-31), with `on_accent`, `accent_text` and the warnings derived in `tokens.blood` (DESIGN §3.1); goldens stable across two runs |
+| **B5** State and app | `core/state/{hub,source,session,approval,compose,connect,settings}.blood`; `core/app/{main,route,headless}.blood`; `core/test/` | Reducer shape of AGENTS §5; same messages give the same state; snapshots with revisions; Back is one level up; process restart returns to a valid screen; the mode and the accent pair are set, reset, stored in `meta` and read before the first frame; with nothing stored, the mode is dark and the accent is the neutral pair |
+| **B6** Screens | `core/screen/{hub,connect,session,settings}.blood`; final `HubActivity.java`, manifest and `res/` | Screens read state and capabilities only; insets, theme, locale and font scale arrive as `system` ops; Settings has the full accent customiser of DESIGN §3.1 and the mode choice of §3.2, applied live on every screen; the system theme changes the look only in System mode; bar icons fit the drawn mode; approval rules below |
 | **B7** Widget | `core/surface/{displaylist,attention}.blood`; `surface/{WidgetHost,WidgetPainter}.java` | Display list of shapes, text runs, images and hit regions; Java paints without a design value of its own; tap opens the app, never approves; data time shown; a changed accent repaints it |
 | **B8** Measure | `tools/measure/{start,frames}`; `docs/acceptance/M0.md` | P-3, P-5, P-7 and P-9 from the phone; one command per measurement; build id in every report |
 
@@ -165,12 +165,12 @@ Examples are written to a temporary folder by each guard's own test, because a c
 | --- | --- | --- |
 | `webview` | `import android.webkit.WebView;` | `Intent.ACTION_VIEW` with an https address |
 | `javascript` | `tools/x.mjs`; `package.json` | `tools/guard/webview` |
-| `java_scope` | `0xFF3B5CF6`, `"/api/event"` or `setText("Allow")` in Java | Text and colour read from a bridge frame |
+| `java_scope` | `0xFF161616`, `"/api/event"` or `setText("Allow")` in Java | Text and colour read from a bridge frame |
 | `c_scope` | `android/app/src/main/c/extra.c`; `malloc` kept in a global | Copy into a fixed, bounds-checked buffer |
 | `harness_names` | `if source.kind == "opencode"` in `core/screen/hub.blood` | `if caps.approvals` |
 | `brand` | A DSH name in `core/text/en.blood`; a vendor logo in `assets/icons/` | An original glyph |
 | `secrets` | A private-key header or token assembled at test time; a `.jks` file | `TEST-ONLY` stand-in in a fixture |
-| `tokens` | `#3B5CF6`, `radius: 28` or `280ms` in `core/ui/components/`; a default accent literal in `core/state/settings.blood` | `tokens.accent`, `motion.island`; the user's accent as a value from settings state |
+| `tokens` | `#161616`, `radius: 28` or `280ms` in `core/ui/components/`; a default accent literal in `core/state/settings.blood` | `tokens.accent`, `motion.island`; the user's accent as a value from settings state |
 | `dependencies` | `import androidx.core.app.*;`; a `.jar` under `android/` | `import java.util.*;` |
 | `vendor` | One changed byte, one added or one missing file in a copy of `vendor/blood` | Tree equal to `tree_sha256` |
 | `imports` | `core/ui/shape.blood` importing `core/state/hub` | `core/screen/hub.blood` importing `core/state/hub` |
@@ -212,7 +212,7 @@ Every screen and the widget carry the words "Sample data" / «دادهٔ نمو�
 Values to settle in B4, then put before the owner:
 
 - `mark.1`–`mark.8`, light and dark: 3:1 on `island`, apart from the hues of `needs`, `failed` and `live`.
-- The default accent is already decided (D-30). The owner judges it, the customiser and its warning on the phone.
+- The default accent and the dark default are already decided (D-31). The owner judges it, the customiser and its warning on the phone.
 - Hub mark and two demo harness marks as original geometry: docked, travelling, detached, outline.
 - Launcher icon from the Hub mark, with a monochrome layer.
 - Icon set on the 24 grid, only the icons M0 screens use.
@@ -221,7 +221,7 @@ Values to settle in B4, then put before the owner:
 | --- | --- |
 | Each component | Light, dark, RTL, 200% text, reduced motion, and its own states |
 | Hub, Connect, Session, Settings | 360, 600 and 840 dp × English and Persian × light and dark, plus 200% text at 360 dp |
-| Screen states (DESIGN §10) | Skeleton, cached, live, stale, failed, empty; 360 dp, light, English and Persian |
+| Screen states (DESIGN §10) | Skeleton, cached, live, stale, failed, empty; 360 dp, dark, English and Persian |
 | Approval | Exact, cut, cut unavailable, hidden characters, sending, answered elsewhere, offline |
 | Attention widget | Light, dark, English, Persian; needs you, calm, stale |
 | Custom accent | Components that use `accent`, the four screens at 360 dp and the widget: light and dark, RTL, 200% text (screens and components), one fixed custom pair. `ColorPicker` and Settings also with a low-contrast pair and its warning |
@@ -249,7 +249,8 @@ Evidence goes into `docs/acceptance/M0.md`: date, device, Android version, refre
 | [ ] | No WebView, JavaScript, DSH identity or third-party Java library | APK inspection from §7 |
 | [ ] | Hub, Connect, Session with approval, Settings and Attention widget on the phone, labelled as sample data | Agent's run, then the owner's own run |
 | [ ] | Owner has seen light, dark, English and Persian and approves shape, colour, type and motion | Owner's words and date, one line per item |
-| [ ] | Accent is Anomaly's blue by default; a custom colour per mode appears at once on every M0 screen and the widget, survives an app restart and resets | Reducer and store tests, custom-accent goldens, phone run in light and dark with the process killed between; then the owner's own colour |
+| [ ] | New install is dark while the phone is set to light; Light and System can be chosen, apply at once and survive a restart | Fresh install on the phone set to light, then each choice with the process killed between; store test for a missing value |
+| [ ] | Accent is neutral by default (`#161616` light, `#FAFAFA` dark); a custom colour per mode appears at once on every M0 screen and the widget, survives an app restart and resets | Reducer and store tests, custom-accent goldens, phone run in light and dark with the process killed between; then the owner's own colour |
 | [ ] | A cut approval keeps Allow disabled until its full text is shown | Reducer test, golden, phone run with `approval_cut` and `approval_cut_unavailable` |
 | [ ] | Marks move in all states; Q-5 confirmed | Owner's answer; Q-5 closed by a record |
 | [ ] | P-3, P-5, P-7 and P-9 measured and within target | §10 numbers, median and worst |

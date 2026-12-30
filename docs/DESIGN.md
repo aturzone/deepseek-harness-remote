@@ -40,8 +40,8 @@ Rendering a clean notch is unproven (DECISIONS §4). M0 order: overlapping shape
 | `well` | `#EEF0F2` | `#253240` | Field, code, nested tile |
 | `ink` | `#121416` | `#EEF2F6` | Text |
 | `quiet` | `#5C6167` | `#A3AEBA` | Secondary text |
-| `accent` | `#3B5CF6` (default) | `#6B8FFF` (default) | The user's colour (§3.1): primary action, selection, focus, switched-on toggle, Hub mark tile |
-| `on_accent` | derived; `#FFFFFF` by default | derived; `#121416` by default | Content on accent |
+| `accent` | `#161616` (default) | `#FAFAFA` (default) | The user's colour (§3.1): primary action, selection, focus, switched-on toggle, Hub mark tile |
+| `on_accent` | derived; `#FBFBFB` by default | derived; `#0C0C0C` by default | Content on accent |
 | `accent_text` | derived from `accent` | derived from `accent` | Links and accent-coloured words |
 | `live` | `#2FDAA9` | `#2FDAA9` | State only: live, success fill |
 | `on_live` | `#121416` | `#121416` | Content on live |
@@ -53,7 +53,7 @@ Rendering a clean notch is unproven (DECISIONS §4). M0 order: overlapping shape
 | `mark.1`–`mark.8` | set in M0 | set in M0 | Harness mark only |
 
 - Text needs 4.5:1, large text and meaningful shapes 3:1. The golden suite computes every pair used. Only a colour the user chose may fall below this, and then Settings says so (§3.1).
-- Default accent on `island`: 5.19:1 light, 5.17:1 dark. On the dark `well` it is 4.35:1, so words there need `accent_text`, never `accent`.
+- Default accent, light / dark: 18.10:1 / 14.86:1 on `island`, 16.44:1 / 17.73:1 on `ground`, 15.84:1 / 12.50:1 on `well`. `on_accent` on it: 17.49:1 / 18.74:1. Words still use `accent_text`, never `accent`, because a user's colour may contrast less.
 - `live` on white is about 1.8:1, so it is never text or the only sign of state in light mode.
 - Mark colours avoid the hues of `needs`, `failed` and `live`. Neither a mark colour nor `accent` ever encodes state (D-04, D-30).
 
@@ -67,15 +67,25 @@ Rendering a clean notch is unproven (DECISIONS §4). M0 order: overlapping shape
 
 ### 3.1 The user's colour
 
-Settings → Look → Colour (D-30, I-16). `tokens.blood` holds the default pair and the derivation; the user's values arrive as plain data, so no component knows whether the colour is custom.
+Settings → Look → Colour (D-30, D-31, I-16). The default is neutral: near-black in light, near-white in dark. `tokens.blood` holds the default pair and the derivation; the user's values arrive as plain data, so no component knows whether the colour is custom.
 
 - **Any colour.** Light and dark each have a hex field (`#RRGGBB`, laid out left-to-right) and sliders for hue, saturation and brightness. There is no preset-only path. An incomplete or invalid hex changes nothing and says why.
 - **Live.** Each valid value redraws the app in the next frame, without a restart. Both modes have a preview with a button, a link and a selected row, so the inactive mode can be judged too. Widgets are repainted when the value is stored.
 - **Kept.** A value is stored when a slider is released or a valid hex is complete.
-- **Reset.** Each mode has "Use default", which removes the stored value.
-- **Derived.** `on_accent` is `#FFFFFF` or `#121416`, whichever contrasts more. `accent_text` is `accent` moved towards `ink` until it reaches 4.5:1 on `ground`, `island` and `well`; it equals `accent` when that already passes.
+- **Reset.** Each mode has "Use default", which removes the stored value and returns to `#161616` in light or `#FAFAFA` in dark.
+- **Never colour alone.** The default is close to `ink`, so a link is also underlined, a selection has a filled ground, and a toggle shows its position.
+- **Derived.** `on_accent` is `#FBFBFB` or `#0C0C0C`, whichever contrasts more. `accent_text` is `accent` moved towards `ink` until it reaches 4.5:1 on `ground`, `island` and `well`; it equals `accent` when that already passes.
 - **Warning, never a refusal.** Below 3:1 on `island`: the shape is hard to see. `on_accent` below 4.5:1: labels are hard to read. The notice names the mode and the measured ratio. The colour is kept exactly as chosen.
 - **Not affected.** `live`, `needs`, `failed`, `navy`, mark colours, and the launcher icon, which Android draws from fixed resources.
+
+### 3.2 Appearance mode
+
+Settings → Look → Mode offers Dark, Light and System (D-31).
+
+- **Dark is the default.** A new install is dark even when the phone is set to light. Only System follows the phone.
+- **Kept.** The choice is stored and read before the first frame. A missing value means dark.
+- **Bars.** Status and navigation bar icons fit the mode being drawn, not the phone's setting.
+- **Launch window.** Android draws it before any setting is read, so it is always the dark `ground`.
 
 ## 4. Type
 
@@ -105,7 +115,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 ## 6. Icons and marks
 
 - One original icon set, rounded joins, filled when selected.
-- **Hub mark:** a notched squircle with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *Detached, in `needs`*: needs you. *Outline*: offline. Position and outline carry the state, not the accent. It is also the launcher icon, there always in the default accent.
+- **Hub mark:** a notched squircle with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *Detached, in `needs`*: needs you. *Outline*: offline. Position and outline carry the state, not the accent. It is also the launcher icon, there always on the dark ground with the neutral dark default, `#FAFAFA`.
 - **Harness marks:** original glyphs with the same state movement, never a vendor's logo (I-7). Each uses its own `mark.n` colour, which appears nowhere else.
 - A state always has a shape and a word as well as a colour.
 
@@ -169,7 +179,7 @@ Hub                                  Session
 | Tools (M4) | One island per kind, failed and needs sign-in first. A row shows name, origin and state. Items for the computer say why. Same layout for every harness |
 | Terminal (M5), Files, Automations (M6) | Reached from Tools or a session. An automation shows its next run first |
 | Remote, Voice (M7), Channel (M8) | Designed at their milestone's design gate |
-| Settings | Look (mode, language, the user's colour, §3.1), sources, voice, alerts, lock, about with licences |
+| Settings | Look (mode, dark by default, §3.2; language; the user's colour, §3.1), sources, voice, alerts, lock, about with licences |
 | Lock | Mark and one Unlock action; no source names |
 
 | Width | Layout |
@@ -179,7 +189,7 @@ Hub                                  Session
 | 840 dp and over | Rail, session list, session |
 | Under 480 dp high | Dock becomes a side rail; approval buttons stay visible |
 
-**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They follow the system theme with the user's accent for that mode, show the time of their data and open the app; they never approve.
+**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They use the app's mode (§3.2) with the user's accent for that mode, show the time of their data and open the app; they never approve.
 
 ## 10. States
 
