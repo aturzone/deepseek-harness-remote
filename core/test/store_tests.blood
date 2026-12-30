@@ -1,0 +1,44 @@
+/// Which migration runs. The SQL itself is run by tools/guard/_sql.py, on the SQLite of the host.
+namespace openhub.test.store
+
+priv fn answer(move value: openhub.port.db.Value) -> openhub.port.db.Rows {
+    let values: Vec<openhub.port.db.Value> = []
+    values.push(move value)
+    openhub.port.db.Rows { columns: 1, values }
+}
+
+test "a new file gets every step and the version" {
+    let plan = openhub.store.migrate.plan(0)
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(0).len() + 1
+}
+
+test "a current file is left alone" {
+    assert openhub.store.migrate.plan(openhub.store.schema.VERSION) is .Current
+}
+
+test "a file of a later app is not touched" {
+    assert openhub.store.migrate.plan(openhub.store.schema.VERSION + 1) is .Newer
+}
+
+test "a version must be one whole number" {
+    assert openhub.store.migrate.number(answer(openhub.port.db.Value.Int(3))) is .Some(n) && n == 3
+    assert openhub.store.migrate.number(answer(openhub.port.db.Value.Int(-1))).is_none()
+    assert openhub.store.migrate.number(answer(openhub.port.db.Value.Text("1"))).is_none()
+    assert openhub.store.migrate.number(openhub.port.db.Rows { columns: 1, values: [] }).is_none()
+}
+
+test "a changed source is updated before it is inserted" {
+    let row = openhub.store.queries.SourceRow {
+        id: "a"
+        name: "b"
+        adapter: "c"
+        capabilities: []
+        alert_mode: 0
+        last_contact: .None
+    }
+    let both = openhub.store.queries.put_source(row)
+    assert both.len() == 2
+    assert both[0].sql.starts_with("UPDATE ")
+    assert both[1].sql.starts_with("INSERT OR IGNORE ")
+    assert both[0].args.len() == 6 && both[1].args.len() == 6
+}

@@ -91,10 +91,65 @@ check_apk() {
   fi
 }
 
+check_java() {
+  local main=android/app/src/main/java/ir/aturzone/openhub out=build/test/java
+  step "Java host tests (D-28)"
+  rm -rf "$out"
+  mkdir -p "$out"
+  # android.jar is not on the class path, so a class here that starts to need Android fails to compile.
+  find "$main/bridge" "$main/store/DbCodec.java" android/app/src/test/java \
+    -name '*.java' ! -path "$main/bridge/Bridge.java" -print0 | LC_ALL=C sort -z > build/test/java-sources
+  (
+    if [[ -n "${JAVA_HOME:-}" ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
+    xargs -0 -a build/test/java-sources javac --release 11 -encoding UTF-8 \
+      -Xlint:all,-options,-serial -Werror -d "$out"
+    java -cp "$out" ir.aturzone.openhub.HostTests fixtures/bridge/vectors.txt
+  )
+}
+
+check_blood() {
+  local stage=build/test/blood
+  step "Blood tests"
+  # A package of its own: these layers need neither the UI nor the C sources that tools/build adds.
+  # A batch that brings another layer with tests adds it to the copy.
+  rm -rf "$stage"
+  mkdir -p "$stage/core"
+  cp -R core/port core/store core/test "$stage/core/"
+  printf 'Workspace {\n    members: ["core"]\n}\n' > "$stage/workspace.blood"
+  printf 'Package {\n    name: "openhub"\n}\n' > "$stage/core/package.blood"
+  python3 - fixtures/bridge/vectors.txt >> "$stage/core/test/bridge_tests.blood" <<'PY'
+import sys
+
+# One test per shared vector, so that Blood and Java read the same bytes from one file.
+count = 0
+with open(sys.argv[1], encoding="utf-8") as vectors:
+    for number, line in enumerate(vectors, 1):
+        words = [word if word != "-" else "" for word in line.split()]
+        if not words or words[0].startswith("#"):
+            continue
+        kind, name = words[:2]
+        if kind == "good":
+            call = f'check_good({int(words[2])}, 0x{int(words[3], 16):x}, "{words[4]}", "{"".join(words[5:])}")'
+        elif kind == "bad":
+            call = f'check_bad("{"".join(words[2:])}")'
+        elif kind == "payload":
+            call = f'check_payload_{name}("{"".join(words[2:])}")'
+        else:
+            sys.exit(f"{sys.argv[1]}:{number}: unknown kind {kind}")
+        print(f'\ntest "vector {name}" {{ {call} }}')
+        count += 1
+if not count:
+    sys.exit(f"{sys.argv[1]}: no vectors")
+PY
+  (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test --engine vm core/test)
+}
+
 check_units() {
-  step "Unit suites"
-  not_yet "Java host tests (D-28)" B2 android/app/src/test
-  not_yet "Blood reducer, decode, contract and store tests" "B2 to B5" core/test
+  check_java
+  check_blood
+  step "SQL of core/store"
+  python3 tools/guard/_sql.py
+  step "Later suites"
   not_yet "fixture replays" B3 fixtures/demo
 }
 

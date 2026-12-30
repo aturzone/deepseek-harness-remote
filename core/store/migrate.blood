@@ -1,0 +1,52 @@
+/// Which migration a file needs. Pure: the caller sends the statements and feeds the rows back.
+///
+///     has_meta ─ no ──► plan(0)
+///        └── yes ─► version ─► plan(version) ─► Current: go on
+///                                            ├► Migrate: send as DB_MIGRATE
+///                                            └► Newer: written by a later app; do not touch it
+///
+/// DB_MIGRATE runs all steps and the new version number in one transaction on a copy. Java replaces the
+/// file only after the copy is complete, so a failure or a crash leaves the old file as it was.
+namespace openhub.store.migrate
+
+pub enum Plan {
+    Current
+    Migrate { statements: Vec<openhub.port.db.Statement> }
+    Newer
+}
+
+/// Asks whether the file has a `meta` table. A new file has none.
+pub fn has_meta() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'")
+}
+
+/// Asks for the version. Only valid when `meta` exists.
+pub fn version() -> openhub.port.db.Statement {
+    openhub.store.queries.read_meta(openhub.store.schema.VERSION_KEY)
+}
+
+/// The number in the answer to `has_meta` or `version`. None means that the file is not ours or is
+/// damaged; the caller treats it as an unreadable database (ARCHITECTURE §12).
+pub fn number(rows: openhub.port.db.Rows) -> Option<u64> {
+    if rows.values.len() != 1 { return .None }
+    match rows.values[0] {
+        .Int(value) => {
+            if value < 0 { return .None }
+            .Some(value.to_u64())
+        }
+        _ => .None
+    }
+}
+
+pub fn plan(from: u64) -> Plan {
+    let target = openhub.store.schema.VERSION
+    if from == target { return Plan.Current }
+    if from > target { return Plan.Newer }
+    let statements: Vec<openhub.port.db.Statement> = []
+    for at in from..target {
+        for sql in openhub.store.schema.step(at) { statements.push(openhub.port.db.statement(sql)) }
+    }
+    let number: openhub.port.db.Value = .Int(target.to_i64())
+    statements.push(openhub.store.queries.write_meta(openhub.store.schema.VERSION_KEY, move number))
+    Plan.Migrate(statements)
+}

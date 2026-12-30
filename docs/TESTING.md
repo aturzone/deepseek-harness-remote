@@ -21,11 +21,18 @@ How a change is proven. A green run shows that known cases still work; it does n
 | Text | Host | Same keys in `en` and `fa`, placeholders, digits, plurals, Markdown |
 | Golden | Blood off-screen render | Components and screens |
 | Java | Host JVM | HTTP, WebSocket, SSE, `NetPolicy`, frame codec |
-| Bridge | Host | Round trip, wrong length, unknown op, chunking, cancel |
+| Bridge | Host, Blood and Java, both from `fixtures/bridge/vectors.txt` | Round trip, wrong length, unknown op, chunking, cancel |
 | Integration | Fake servers in `tools/fake/` | Sign-in, reconnect, gaps, slow and lost networks |
 | Device | Owner's phone, Agent Phone | §7 |
 
 The contract suite includes: repeated events are harmless; a gap ends in the same state as no gap; a cancelled call ends once; an undeclared capability is never called; a cut approval reports `complete = false`. From M4 also: an unknown item kind appears as `other`; a change with an old revision is refused; no item change enters the outbox.
+
+**How the host suites run.** Work files go to the ignored `build/test/`.
+
+- Java: `tools/check` compiles the classes without Android together with `android/app/src/test/` and runs `HostTests` (D-28). `android.jar` is not on the class path.
+- Blood: `tools/check` copies `core/port`, `core/store` and `core/test` into a package of their own, adds one test per shared vector and runs `blood test`. A batch that brings another tested layer adds it to the copy.
+- SQL: `tools/guard/_sql.py` runs the schema of `core/store/` and prepares every other statement on the SQLite of the host's Python, which is newer than Android's.
+- Not covered on the host: `Bridge.java`, `bridge.c` and `Db.java`, which means write-ahead logging, the replacement of the file in a migration, cancelling a running query and the mapping of SQLite errors. They need a phone.
 
 **Coverage.** From M1, `tools/check` compares each `docs/coverage/<id>.md` with the rows of ECOSYSTEM §7. It fails on a missing row, a missing outcome, an open row whose milestone has been accepted, or a **phone** or **view** outcome without a fixture (D-24).
 
@@ -84,14 +91,14 @@ fixtures/<id>/<case>/
 | `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |
 | `vendor` | Vendored tree differs from its pinned commit | I-14 |
 | `imports` | An import against AGENTS §4 | – |
-| `ops` | Op numbers differ between Blood and Java | – |
+| `ops` | Op numbers or failure codes differ between Blood and Java, or are declared elsewhere in `core/` | – |
 | `text` | Different keys in `en` and `fa`; literal text in screens | – |
 | `manifest` | New permission or exported component without a recorded reason | – |
 
 - I-3, I-8, I-10, I-12 and I-16 need review, tests or measurement; no pattern search proves them.
 - `vendor/`, `fixtures/` and `docs/` are excluded where a name is legitimate, except from `secrets`.
 - `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
-- Each guard states its exact scope at the top of its file. `tools/guard/<name>` checks the repository, `tools/guard/<name> <folder>` another tree, and `tools/guard/<name> --self-test` runs its examples in temporary folders. Files there that start with `_` are shared code, the version lock (D-29) and the APK inspection.
+- Each guard states its exact scope at the top of its file. `tools/guard/<name>` checks the repository, `tools/guard/<name> <folder>` another tree, and `tools/guard/<name> --self-test` runs its examples in temporary folders. Files there that start with `_` are shared code, the version lock (D-29), the APK inspection and the SQL check (§2).
 - `dependencies` and the APK inspection accept one vendored Java package, `org.bloodlang.ui`: the Android view of the pinned Blood, compiled from `vendor/blood`.
 - `tokens` accepts the placeholder values in `core/app/main.blood` while that file says "B0 only" and `core/ui/tokens.blood` does not exist. The exception ends by itself in B4.
 - `manifest` reads a reason from a comment in the manifest: `<!-- reason(<android:name>): <why> (D-nn) -->`, naming an existing decision record. The launcher activity needs none.
@@ -119,7 +126,7 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | Command | Runs |
 | --- | --- |
 | `tools/check` | Everything that needs no phone |
-| `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, reducer and decode tests |
+| `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, Java and Blood host tests, SQL check |
 | `tools/check guards` | Version lock and guards with their self-tests; needs only Python and Git |
 | `tools/check golden` | Goldens only |
 | `tools/measure/<case>` | One measurement from PERFORMANCE §7 |

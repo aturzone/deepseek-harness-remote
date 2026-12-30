@@ -6,8 +6,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import ir.aturzone.openhub.bridge.Bridge;
-import ir.aturzone.openhub.bridge.Frame;
+import ir.aturzone.openhub.bridge.Message;
 import ir.aturzone.openhub.bridge.Ops;
+import ir.aturzone.openhub.store.Db;
 import org.bloodlang.ui.BloodView;
 
 /**
@@ -34,7 +35,7 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
 
             @Override public void onViewDetachedFromWindow(View detached) {}
         });
-        Bridge.attach(this);
+        Bridge.attach(this, view, Db.get(this));
         setContentView(view);
     }
 
@@ -48,16 +49,16 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         reportTheme();
     }
 
-    @Override public boolean onFrame(Frame frame) {
-        if (frame.op != Ops.SYSTEM_BARS || frame.payload.length != 1) return false;
-        view.setDarkStatusBarIcons(frame.payload[0] == 1);
+    @Override public boolean onEvent(Message message) {
+        if (message.op != Ops.SYSTEM_BARS || message.payload.length != 1) return false;
+        view.setDarkStatusBarIcons(message.payload[0] == 1);
         return true;
     }
 
     private void reportTheme() {
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         byte dark = (byte) (night == Configuration.UI_MODE_NIGHT_YES ? 1 : 0);
-        Bridge.send(view, new Frame(Ops.SYSTEM_THEME, 0, new byte[] {dark}));
+        Bridge.send(new Message(Ops.SYSTEM_THEME, 0, new byte[] {dark}));
     }
 
     private void drawBehindBars() {

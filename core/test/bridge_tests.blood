@@ -1,0 +1,196 @@
+/// The frame and DB codecs of core/port/. tools/check runs a copy of this file and appends one test for
+/// each line of fixtures/bridge/vectors.txt; those tests call the `check_` functions below.
+namespace openhub.test.bridge
+
+priv fn nibble(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        out.push(nibble(text.byte(at)) * 16 + nibble(text.byte(at + 1)))
+        at += 2
+    }
+    out
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+priv fn filled(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    for i in 0..size { out.push((i % 251).to_u8()) }
+    out
+}
+
+/// The frames of a body that must be valid.
+priv fn frames(op: u32, id: u64, body: [u8]) -> Vec<Vec<u8>> {
+    openhub.port.frame.encode(op, id, body) ?? []
+}
+
+// --- Called by the appended tests
+
+priv fn check_good(op: u32, id: u64, payload: str, frame: str) {
+    let body = unhex(payload)
+    let bytes = unhex(frame)
+    let made = frames(op, id, body)
+    assert made.len() == 1
+    assert same(made[0], bytes)
+    let j = openhub.port.frame.Joiner.new()
+    let .Some(message) = j.accept(bytes) else {
+        assert false
+        return
+    }
+    assert message.op == op
+    assert message.id == id
+    assert same(message.payload, body)
+    assert !message.damaged
+    assert j.rejected == 0
+}
+
+priv fn check_bad(frame: str) {
+    let j = openhub.port.frame.Joiner.new()
+    assert j.accept(unhex(frame)).is_none()
+    assert j.rejected == 1
+}
+
+priv fn check_payload_statements(bytes: str) {
+    let first = openhub.port.db.statement("A?")
+    first.args.push(openhub.port.db.Value.Null)
+    first.args.push(openhub.port.db.Value.Int(-2))
+    let second = openhub.port.db.statement("é")
+    second.args.push(openhub.port.db.Value.Text("ش"))
+    second.args.push(openhub.port.db.Value.Blob(unhex("00ff")))
+    let list: Vec<openhub.port.db.Statement> = []
+    list.push(move first)
+    list.push(move second)
+    assert same(openhub.port.db.many(list), unhex(bytes))
+}
+
+priv fn check_payload_rows(bytes: str) {
+    let .Some(rows) = openhub.port.db.rows(unhex(bytes)) else {
+        assert false
+        return
+    }
+    assert rows.columns == 2
+    assert rows.values.len() == 4
+    assert rows.values[0] is .Int(n) && n == 1
+    assert rows.values[1] is .Text(t) && t == "a"
+    assert rows.values[2] is .Null
+    assert rows.values[3] is .Blob(b) && b.len() == 0
+}
+
+// --- Bodies in several frames
+
+test "a body of exactly one frame has no second frame" {
+    let made = frames(17, 5, filled(openhub.port.frame.MAX_PAYLOAD))
+    assert made.len() == 1
+}
+
+test "a large body is cut and joined again" {
+    let body = filled(openhub.port.frame.MAX_PAYLOAD * 2 + 3)
+    let made = frames(17, 5, body)
+    assert made.len() == 3
+    let j = openhub.port.frame.Joiner.new()
+    assert j.accept(made[0]).is_none()
+    assert j.accept(made[1]).is_none()
+    let .Some(message) = j.accept(made[2]) else {
+        assert false
+        return
+    }
+    assert same(message.payload, body)
+    assert j.rejected == 0
+}
+
+test "bodies of two ids may interleave" {
+    let body = filled(openhub.port.frame.MAX_PAYLOAD + 1)
+    let a = frames(17, 5, body)
+    let b = frames(16, 6, body)
+    let j = openhub.port.frame.Joiner.new()
+    assert j.accept(a[0]).is_none()
+    assert j.accept(b[0]).is_none()
+    assert j.accept(a[1]).is_some()
+    assert j.accept(b[1]).is_some()
+    assert j.rejected == 0
+}
+
+test "a damaged frame spoils an unfinished body until its last frame" {
+    let made = frames(17, 5, filled(openhub.port.frame.MAX_PAYLOAD * 2 + 3))
+    let j = openhub.port.frame.Joiner.new()
+    assert j.accept(made[0]).is_none()
+    assert j.accept(unhex("00")).is_none()
+    assert j.accept(made[1]).is_none()
+    let .Some(message) = j.accept(made[2]) else {
+        assert false
+        return
+    }
+    assert message.damaged
+    assert message.payload.len() == 0
+    assert j.rejected == 3
+}
+
+test "a frame of another op does not end a body" {
+    let made = frames(17, 5, filled(openhub.port.frame.MAX_PAYLOAD + 1))
+    let j = openhub.port.frame.Joiner.new()
+    assert j.accept(made[0]).is_none()
+    assert j.accept(openhub.port.frame.cancel(5)).is_none()
+    let .Some(message) = j.accept(made[1]) else {
+        assert false
+        return
+    }
+    assert message.op == 17
+    assert message.damaged
+    assert j.rejected == 2
+}
+
+test "bodies over a limit are refused" {
+    // The 4 MiB body limit is covered by the Java host tests; the VM byte cap is below it.
+    assert openhub.port.frame.encode(1, 0, filled(openhub.port.frame.MAX_PAYLOAD + 1)).is_none()
+    assert openhub.port.frame.encode(0, 5, filled(1)).is_none()
+}
+
+// --- Requests
+
+test "a request ends once" {
+    let calls = openhub.port.frame.Calls.starting_at(100)
+    let id = calls.begin()
+    assert calls.begin() != id
+    let done = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_DONE, id, payload: unhex("01") }
+    assert calls.end(done) is .Some(end) && end is .Done(bytes) && bytes.len() == 1
+    assert calls.end(done).is_none()
+    assert !calls.is_open(id)
+}
+
+test "a failed or damaged end is a failure" {
+    let calls = openhub.port.frame.Calls.starting_at(0)
+    let a = calls.begin()
+    let b = calls.begin()
+    let failed = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_FAIL, id: a, payload: unhex("0100") }
+    assert calls.end(failed) is .Some(end) && end is .Fail(code) && code == openhub.port.frame.FAIL_CANCELLED
+    let lost = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_DONE, id: b, payload: [], damaged: true }
+    assert calls.end(lost) is .Some(end) && end is .Fail(code) && code == openhub.port.frame.FAIL_BAD_REQUEST
+}
+
+test "only an end closes a request" {
+    let calls = openhub.port.frame.Calls.starting_at(0)
+    let id = calls.begin()
+    let event = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_THEME, id, payload: unhex("01") }
+    assert calls.end(event).is_none()
+    assert calls.is_open(id)
+}
+
+// --- Payloads
+
+test "damaged rows are refused" {
+    // Too short, a count without values, an unknown tag, a byte too many, and text that is not UTF-8.
+    assert openhub.port.db.rows(unhex("0100")).is_none()
+    assert openhub.port.db.rows(unhex("0100ffffffff00")).is_none()
+    assert openhub.port.db.rows(unhex("01000100000009")).is_none()
+    assert openhub.port.db.rows(unhex("0100010000000000")).is_none()
+    assert openhub.port.db.rows(unhex("0100010000000201000000ff")).is_none()
+}
+
+test "a flag is 0 or 1" {
+    assert openhub.port.frame.read_flag(unhex("01")) is .Some(on) && on
+    assert openhub.port.frame.read_flag(unhex("02")).is_none()
+    assert openhub.port.frame.read_flag(unhex("0101")).is_none()
+}

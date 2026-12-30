@@ -47,15 +47,7 @@ priv const TEXT_TAP: str = "Tap"
 /// Face slot of the display figures; the slots below it belong to Blood.
 priv const FACE_FIGURE: u8 = ui.FACE_USER
 
-// Bridge frame: len u32, op u16, ver u16, id u64, little-endian, then `len` bytes of payload.
-// Equal to bridge/Frame.java and bridge/Ops.java.
-priv const FRAME_VERSION: u32 = 1
-priv const FRAME_HEADER: u64 = 16
-/// Java to Blood. Payload: 1 when the system appearance is dark, else 0.
-priv const SYSTEM_THEME: u32 = 1
-/// Blood to Java. Payload: 1 when the system bars need dark icons, else 0.
-priv const SYSTEM_BARS: u32 = 2
-
+// The C symbols stay beside the exports that Android calls. What the frames mean is in core/port/.
 extern service Bridge {
     fn register(vm: u64) -> i32 = "blood_android_register_view"
     fn init(vm: u64) -> bool = "openhub_bridge_init"
@@ -135,7 +127,9 @@ struct State {
     model: Model
     surface: ui.android.Surface<Msg>
     fonts_bound: bool = false
-    /// Frames from Java that were not understood.
+    /// Joins the frames from Java and counts the damaged ones.
+    frames: openhub.port.frame.Joiner
+    /// Whole messages from Java that were not understood.
     rejected: u64 = 0
 }
 
@@ -153,6 +147,7 @@ pub fn open(snapshot: [u8]) -> u64 {
     std.hot.box_new<State>(State {
         model: Model { taps }
         surface: ui.android.Surface.new<Msg>(64u64, ui.tokens.Theme.Dark)
+        frames: openhub.port.frame.Joiner.new()
     })
 }
 
@@ -195,14 +190,19 @@ priv fn bind_fonts(handle: u64) needs { ui.WindowHost } {
 priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { Bridge } {
     match ev.kind {
         ui.android.EV_EXTERNAL => {
-            let .Some(system_dark) = read_theme(text) else {
+            let .Some(message) = s.frames.accept(text) else { return }
+            let .Some(event) = openhub.port.system.read(message) else {
                 s.rejected += 1
                 return
             }
-            // Only the System appearance follows this, and B6 adds that choice (D-31).
-            let _ = system_dark
-            // The bars match what is drawn, not the system.
-            let _ = Bridge.send(flag_frame(SYSTEM_BARS, !s.model.dark))
+            match event {
+                .Theme(system_dark) => {
+                    // Only the System appearance follows this, and B6 adds that choice (D-31).
+                    let _ = system_dark
+                    // The bars match what is drawn, not the system.
+                    let _ = Bridge.send(openhub.port.system.bars(!s.model.dark))
+                }
+            }
         }
         ui.android.EV_EDGES => {
             let .Some(edges) = ui.android.Edges.decode(text) else { return }
@@ -215,31 +215,6 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { 
         }
         _ => ui.android.route(mut s.surface.inner.window, mut s.model, ev)
     }
-}
-
-/// The payload of a SYSTEM_THEME frame. None for any other or damaged frame.
-priv fn read_theme(frame: [u8]) -> Option<bool> {
-    if frame.len() != FRAME_HEADER + 1 { return .None }
-    if std.bytes.load_u32_le(frame, 0) != 1 { return .None }
-    if std.bytes.load_u32_le(frame, 4) != (SYSTEM_THEME | (FRAME_VERSION << 16u32)) { return .None }
-    let value = frame[FRAME_HEADER]
-    if value > 1 { return .None }
-    .Some(value == 1)
-}
-
-/// A frame whose payload is one byte, 0 or 1. Its id is 0 because it expects no answer.
-priv fn flag_frame(op: u32, value: bool) -> Vec<u8> {
-    let out: Vec<u8> = []
-    put_le(mut out, 1, 4)
-    put_le(mut out, op.to_u64(), 2)
-    put_le(mut out, FRAME_VERSION.to_u64(), 2)
-    put_le(mut out, 0, 8)
-    out.push(if value { 1u8 } else { 0u8 })
-    out
-}
-
-priv fn put_le(mut out: Vec<u8>, value: u64, width: u64) {
-    for i in 0..width { out.push(((value >> (i * 8)) & 0xFF).to_u8()) }
 }
 
 @export("blood_android_snapshot")

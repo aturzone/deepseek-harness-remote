@@ -1,0 +1,231 @@
+/// The bridge protocol of ARCHITECTURE §5: op numbers, frames, bodies in several frames, and the calls
+/// that wait for an answer. Pure; core/app/ hands the bytes to the bridge.
+namespace openhub.port.frame
+
+// Ops. Equal to bridge/Ops.java; tools/guard/ops compares them.
+
+/// Java to Blood. Payload: 1 when the system appearance is dark, else 0.
+pub const SYSTEM_THEME: u32 = 1
+/// Blood to Java. Payload: 1 when the system bars need dark icons, else 0.
+pub const SYSTEM_BARS: u32 = 2
+/// Blood to Java, with the id of the request to cancel. No payload and no answer of its own.
+pub const SYSTEM_CANCEL: u32 = 3
+/// The good end of a request. Payload: the result of its op.
+pub const SYSTEM_DONE: u32 = 4
+/// The bad end of a request. Payload: a FAIL_ code as u16.
+pub const SYSTEM_FAIL: u32 = 5
+
+/// One statement without rows. Payloads of the DB ops are in core/port/db.blood.
+pub const DB_EXEC: u32 = 16
+/// One statement with rows.
+pub const DB_QUERY: u32 = 17
+/// Several statements in one transaction.
+pub const DB_TX: u32 = 18
+/// DB_TX on a copy of the file, which replaces the file only on success.
+pub const DB_MIGRATE: u32 = 19
+
+// Failure codes. Equal to bridge/Failures.java; tools/guard/ops compares them.
+
+pub const FAIL_CANCELLED: u32 = 1
+/// The payload could not be read, or a frame of it was lost.
+pub const FAIL_BAD_REQUEST: u32 = 2
+/// Nobody serves this op.
+pub const FAIL_UNSUPPORTED: u32 = 3
+pub const FAIL_TOO_LARGE: u32 = 4
+/// The resource could not be opened.
+pub const FAIL_UNAVAILABLE: u32 = 5
+/// The stored data is damaged. It is left where it is.
+pub const FAIL_CORRUPT: u32 = 6
+/// No space left.
+pub const FAIL_FULL: u32 = 7
+/// A constraint of the schema was broken.
+pub const FAIL_CONSTRAINT: u32 = 8
+pub const FAIL_INTERNAL: u32 = 9
+
+pub const HEADER: u64 = 16
+/// Payload of one frame.
+pub const MAX_PAYLOAD: u64 = 262144
+/// One body, over all its frames.
+pub const MAX_BODY: u64 = 4194304
+/// Unfinished bodies at the same time.
+pub const MAX_OPEN: u64 = 8
+pub const VERSION: u32 = 1
+
+pub struct Frame {
+    pub op: u32
+    pub id: u64
+    /// Another frame of the same body follows.
+    pub more: bool
+    pub payload: Vec<u8>
+}
+
+/// None for any frame that breaks a rule of ARCHITECTURE §5.
+pub fn decode(bytes: [u8]) -> Option<Frame> {
+    let size = bytes.len()
+    if size < HEADER || size > HEADER + MAX_PAYLOAD { return .None }
+    if std.bytes.load_u32_le(bytes, 0) != size - HEADER { return .None }
+    let word = std.bytes.load_u32_le(bytes, 4)
+    let op = word & 0xFFFFu32
+    let version = (word >> 16u32) & 0x7FFFu32
+    let more = (word >> 31u32) == 1u32
+    let id = std.bytes.load_u64_le(bytes, 8)
+    if op == 0 || version != VERSION { return .None }
+    if more && (id == 0 || size != HEADER + MAX_PAYLOAD) { return .None }
+    let payload = bytes[HEADER..size]
+    .Some(Frame { op, id, more, payload: payload.to_vec() })
+}
+
+/// The frames of one body, in order. Always at least one, also for an empty body. None when the body
+/// is too large; an event (id 0) must fit in one frame.
+pub fn encode(op: u32, id: u64, body: [u8]) -> Option<Vec<Vec<u8>>> {
+    let size = body.len()
+    let limit = if id == 0 { MAX_PAYLOAD } else { MAX_BODY }
+    if op == 0 || op > 0xFFFFu32 || size > limit { return .None }
+    let frames: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while size - at > MAX_PAYLOAD {
+        frames.push(encode_one(op, id, true, body[at..at + MAX_PAYLOAD]))
+        at += MAX_PAYLOAD
+    }
+    frames.push(encode_one(op, id, false, body[at..size]))
+    .Some(frames)
+}
+
+priv fn encode_one(op: u32, id: u64, more: bool, payload: [u8]) -> Vec<u8> {
+    let version = if more { VERSION | 0x8000u32 } else { VERSION }
+    let out: Vec<u8> = Vec.with_capacity<u8>(HEADER + payload.len())
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(op | (version << 16u32))
+    out.push_u64_le(id)
+    out.push_bytes(payload)
+    out
+}
+
+/// An event whose payload is one byte, 0 or 1. It expects no answer.
+pub fn flag(op: u32, value: bool) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(if value { 1u8 } else { 0u8 })
+    encode_one(op, 0, false, payload)
+}
+
+/// The value of an event made like `flag`. None for any other payload.
+pub fn read_flag(payload: [u8]) -> Option<bool> {
+    if payload.len() != 1 || payload[0] > 1 { return .None }
+    .Some(payload[0] == 1)
+}
+
+/// One whole body with its op and id.
+pub struct Message {
+    pub op: u32
+    /// 0 for an event.
+    pub id: u64
+    /// Empty when `damaged`.
+    pub payload: Vec<u8>
+    /// A frame of this body was rejected. The body is lost, but its request must still end.
+    pub damaged: bool = false
+}
+
+priv struct Part {
+    op: u32
+    body: Vec<u8>
+    /// A frame of this body was rejected.
+    damaged: bool
+}
+
+/// Turns frames back into messages and counts the ones it rejects. Bodies of different ids may
+/// interleave. A body that lost a frame is remembered until its last frame, so its tail is never taken
+/// for a whole body.
+pub struct Joiner {
+    priv parts: Map<u64, Part>
+    pub rejected: u64
+}
+
+pub fn Joiner.new() -> Joiner { Joiner { parts: [], rejected: 0 } }
+
+/// The message that this frame completes, or None.
+pub fn Joiner.accept(mut j: Joiner, bytes: [u8]) -> Option<Message> {
+    let .Some(frame) = decode(bytes) else {
+        j.rejected += 1
+        spoil_all(mut j)
+        return .None
+    }
+    let op = frame.op
+    let id = frame.id
+    let more = frame.more
+    let known = j.parts.contains(id)
+    if !known && !more { return .Some(Message { op, id, payload: frame.payload.clone() }) }
+    let full = !known && j.parts.len() >= MAX_OPEN
+    let part = j.parts.remove(id) ?? Part { op, body: [], damaged: full }
+    if part.op != op {
+        // Not a frame of this body, so it does not end it either.
+        j.rejected += 1
+        j.parts.insert(id, Part { op: part.op, body: [], damaged: true })
+        return .None
+    }
+    if part.body.len() + frame.payload.len() > MAX_BODY { part.damaged = true }
+    if part.damaged {
+        j.rejected += 1
+        part.body = []
+    } else {
+        part.body.push_bytes(frame.payload)
+    }
+    if more {
+        j.parts.insert(id, move part)
+        return .None
+    }
+    let damaged = part.damaged
+    .Some(Message { op, id, payload: std.mem.take(mut part.body), damaged })
+}
+
+/// A frame without a readable header may have belonged to any unfinished body.
+priv fn spoil_all(mut j: Joiner) {
+    let ids = j.parts.keys()
+    for id in ids {
+        if j.parts.remove(id) is .Some(part) {
+            j.parts.insert(id, Part { op: part.op, body: [], damaged: true })
+        }
+    }
+}
+
+pub enum End {
+    Done { payload: Vec<u8> }
+    Fail { code: u32 }
+}
+
+/// The requests that wait for their end. Ids are never used twice in a process, so an answer that
+/// arrives after Android recreated the view cannot reach another request.
+pub struct Calls {
+    priv next: u64
+    priv open: Set<u64>
+}
+
+/// `now_ns` is the clock at the time the view opened. It grows faster than ids are used.
+pub fn Calls.starting_at(now_ns: u64) -> Calls { Calls { next: now_ns + 1, open: [] } }
+
+/// The id for a new request.
+pub fn Calls.begin(mut c: Calls) -> u64 {
+    let id = c.next
+    c.next += 1
+    let _ = c.open.insert(id)
+    id
+}
+
+/// Whether the request has not ended. A cancelled request stays open until its end arrives.
+pub fn Calls.is_open(c: Calls, id: u64) -> bool { c.open.contains(id) }
+
+/// The end of an open request. None for any other message and for a second end; count those as rejected.
+pub fn Calls.end(mut c: Calls, message: Message) -> Option<End> {
+    if message.op != SYSTEM_DONE && message.op != SYSTEM_FAIL { return .None }
+    if !c.open.remove(message.id) { return .None }
+    if message.damaged { return .Some(End.Fail(FAIL_BAD_REQUEST)) }
+    if message.op == SYSTEM_DONE { return .Some(End.Done(message.payload.clone())) }
+    let code = std.bytes.Reader.new(message.payload)
+    let .Some(number) = code.u16_le() else { return .Some(End.Fail(FAIL_INTERNAL)) }
+    .Some(End.Fail(number.to_u32()))
+}
+
+/// The frame that cancels a request.
+pub fn cancel(id: u64) -> Vec<u8> {
+    let nothing: Vec<u8> = []
+    encode_one(SYSTEM_CANCEL, id, false, nothing)
+}

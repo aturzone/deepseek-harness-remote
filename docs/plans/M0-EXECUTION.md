@@ -142,7 +142,7 @@ Together with §4 this covers every file in ROADMAP §3.
 
 | Batch | Files | Interfaces proven |
 | --- | --- | --- |
-| **B2** Bridge, ports, store | `core/port/{frame,net,db,vault,widget,clock,system}.blood`; `bridge/{Bridge,Ops,Frame}.java`; `store/Db.java`; `bridge.c`, `bridge.h`; `core/store/{schema,migrate,queries}.blood` | The same frame codec in both languages, tested from shared byte vectors; chunking, cancel, exactly one `done` or `fail`; rejected and counted bad frames; `db.exec`, `db.query`, `db.tx` on the `db` thread; `net` and `vault` as interfaces only, with no Java side |
+| **B2** Bridge, ports, store | `core/port/{frame,net,db,vault,widget,clock,system}.blood`; `bridge/{Bridge,Router,Requests,Joiner,Message,Frame,Ops,Failures}.java`; `store/{Db,DbCodec}.java`; `bridge.c`, `bridge.h`; `core/store/{schema,migrate,queries}.blood`; `core/test/`; `android/app/src/test/`; `fixtures/bridge/` | The same frame codec in both languages, tested from shared byte vectors; chunking, cancel, exactly one `done` or `fail`; rejected and counted bad frames; `db.exec`, `db.query`, `db.tx` on the `db` thread; `net` and `vault` as interfaces only, with no Java side |
 | **B3** Model, contract, demo | `core/model/{source,project,session,block,request,capability,failure,mark}.blood`; `core/adapter/{contract,registry}.blood`; `core/adapter/demo/`; `core/text/{en,fa,format,markdown}.blood`; `fixtures/demo/` | Contract commands and events (ADAPTERS §2) settled as real Blood signatures; `demo` passes the shared contract suite; fixture → neutral events; equal `en` and `fa` keys; Persian digits, dates and plurals |
 | **B4** Design system | `core/ui/{tokens,type,motion,shape,icon}.blood`; `core/ui/components/`; `assets/icons/`; `fixtures/golden/` | Components take plain values and a label; no import of `state`, `adapter` or `port`; contrast computed for each used pair; every neutral is a step of the scale in D-32; the look is built from the tokens and a plain accent pair, neutral by default (D-31), with `on_accent`, `accent_text` and the warnings derived in `tokens.blood` (DESIGN §3.1); goldens stable across two runs |
 | **B5** State and app | `core/state/{hub,source,session,approval,compose,connect,settings}.blood`; `core/app/{main,route,headless}.blood`; `core/test/` | Reducer shape of AGENTS §5; same messages give the same state; snapshots with revisions; Back is one level up; process restart returns to a valid screen; the mode and the accent pair are set, reset, stored in `meta` and read before the first frame; with nothing stored, the mode is dark and the accent is the neutral pair |
@@ -150,7 +150,7 @@ Together with §4 this covers every file in ROADMAP §3.
 | **B7** Widget | `core/surface/{displaylist,attention}.blood`; `surface/{WidgetHost,WidgetPainter}.java` | Display list of shapes, text runs, images and hit regions; Java paints without a design value of its own; tap opens the app, never approves; data time shown; a changed accent repaints it |
 | **B8** Measure | `tools/measure/{start,frames}`; `docs/acceptance/M0.md` | P-3, P-5, P-7 and P-9 from the phone; one command per measurement; build id in every report |
 
-**Frame header.** ARCHITECTURE §5 gives `len` u32, `op` u16, `ver` u16 and `id` u64, which is 16 bytes without padding. Fix this size in both codecs and test it.
+**Frame header.** ARCHITECTURE §5 gives `len` u32, `op` u16, `ver` u16 and `id` u64, which is 16 bytes without padding. Fix this size in both codecs and test it. Chunks, requests and DB payloads are settled in D-38.
 
 **Components in M0:** `Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`. `Table` and `ImageBlock` wait for M2; until then such a block shows its readable summary.
 
@@ -178,7 +178,7 @@ Examples are written to a temporary folder by each guard's own test, because a c
 | `dependencies` | `import androidx.core.app.*;`; a `.jar` under `android/` | `import java.util.*;` |
 | `vendor` | One changed byte, one added or one missing file in a copy of `vendor/blood` | Tree equal to `tree_sha256` |
 | `imports` | `core/ui/shape.blood` importing `core/state/hub` | `core/screen/hub.blood` importing `core/state/hub` |
-| `ops` | `DB_QUERY` with different numbers in Blood and Java; an op on one side only | Equal tables |
+| `ops` | `DB_QUERY` with different numbers in Blood and Java; an op or failure code on one side only; an op declared outside `core/port/frame.blood` | Equal tables |
 | `text` | Key only in `en`; placeholder missing in `fa`; `"Settings"` literal in a screen | Same keys and placeholders |
 | `manifest` | `INTERNET` or an exported service with no recorded reason | Launcher activity and widget provider, with reasons |
 

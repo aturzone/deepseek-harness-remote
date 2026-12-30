@@ -782,6 +782,31 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 **Upstream issue.** None; the path works.
 
+### D-38 Bridge chunks, requests and DB payloads
+
+**Decision.** 2026-12-30, architect, in batch B2. Settles what ARCHITECTURE §5 left open. The layouts are in ARCHITECTURE §5.1 and §5.2.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| Where the end flag is | The high bit of `ver` means "more frames follow"; cleared is the end | The header stays 16 bytes, and the single frames of B0 stay valid |
+| Size of a chunk | Every frame but the last is full | One body has exactly one encoding, and a short frame in the middle is an error |
+| Limits | 4 MiB for a body, 8 unfinished bodies | A damaged peer cannot fill the memory. Larger transfers need a streaming op |
+| Damaged body | Discarded, but remembered until its last frame | Its request still ends, and its tail is not taken for a new body |
+| End of a request | Shared ops `system.done` and `system.fail` | One rule for every family |
+| Cancel | `system.cancel` without an answer; the worker ends the request | An answer to the cancel would be a second end |
+| Migration | An op of its own, `db.migrate` | Only Java can copy and replace the file; Blood keeps the statements and the version |
+| Numbers | Integers only in DB payloads | The schema has no floating-point column |
+
+**Limits.**
+
+- Writing a frame back into Blood goes through `BloodView.postEvent`, so answers reach Blood only while the view is attached. Headless use (B7, M3) needs its own path.
+- No op sets a damaged database aside yet, as ARCHITECTURE §12 requires. Java reports `CORRUPT` and never deletes the file. The op comes in B5, with the code that opens the database at start.
+- `Db.java` was not run when this record was written. Its behaviour on a phone is **[U]**.
+
+**Verification, 2026-12-30.** Executor ran the full `tools/check` on the host: guards and their self-tests pass, Java host tests 43/43 pass, Blood tests 33/33 pass under the VM engine (no host `clang`; `--engine vm`), SQL of `core/store` prepares 20 statements on SQLite 3.46.1, debug APK builds (3,228,709 bytes) and passes APK inspection. The debug APK was installed and the B0 screen opens on the phone. `Db.java` on Android (WAL, migration rename, query cancel, error mapping) has not yet been exercised on the phone. The 4 MiB body limit test is covered by the Java hosts tests because the Blood VM byte cap is below it.
+
+**Relation to the gates.** B2 does not depend on S-6 or S-4 and continues under D-35. No gate changes.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

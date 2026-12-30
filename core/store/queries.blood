@@ -1,0 +1,169 @@
+/// Every statement that reads or writes the tables of core/store/schema.blood. Values are bound, never
+/// written into the text.
+///
+/// A `put_` returns two statements for one DB_TX: update the row, then insert it if it was missing.
+/// INSERT OR REPLACE would delete a source first and take its projects and sessions with it.
+namespace openhub.store.queries
+
+pub struct SourceRow {
+    pub id: str
+    pub name: str
+    pub adapter: str
+    pub capabilities: Vec<u8>
+    pub alert_mode: i64
+    /// Unix milliseconds. None when never reached.
+    pub last_contact: Option<i64>
+}
+
+pub struct ProjectRow {
+    pub source: str
+    pub id: str
+    pub title: str
+    pub last_activity: Option<i64>
+}
+
+pub struct SessionRow {
+    pub source: str
+    pub id: str
+    pub project: Option<str>
+    pub title: str
+    pub state: i64
+    pub unread: bool
+    pub last_activity: Option<i64>
+}
+
+// --- meta
+
+pub fn read_meta(key: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("SELECT value FROM meta WHERE key = ?")
+    s.args.push(text(key))
+    s
+}
+
+pub fn write_meta(key: str, move value: openhub.port.db.Value) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+    s.args.push(text(key))
+    s.args.push(move value)
+    s
+}
+
+/// Back to the default, which is what a missing key means.
+pub fn clear_meta(key: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM meta WHERE key = ?")
+    s.args.push(text(key))
+    s
+}
+
+// --- sources
+
+/// Columns: id, name, adapter, capabilities, alert_mode, last_contact.
+pub fn list_sources() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT id, name, adapter, capabilities, alert_mode, last_contact FROM sources ORDER BY name, id")
+}
+
+pub fn put_source(row: SourceRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE sources SET name = ?, adapter = ?, capabilities = ?, alert_mode = ?, last_contact = ? WHERE id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sources (name, adapter, capabilities, alert_mode, last_contact, id) VALUES (?, ?, ?, ?, ?, ?)")
+    bind_source(mut update, row)
+    bind_source(mut insert, row)
+    pair(move update, move insert)
+}
+
+/// Its projects and sessions go with it.
+pub fn remove_source(id: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM sources WHERE id = ?")
+    s.args.push(text(id))
+    s
+}
+
+// --- projects
+
+/// Columns: source, id, title, last_activity.
+pub fn list_projects() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT source, id, title, last_activity FROM projects ORDER BY last_activity DESC, source, id")
+}
+
+pub fn put_project(row: ProjectRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE projects SET title = ?, last_activity = ? WHERE source = ? AND id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO projects (title, last_activity, source, id) VALUES (?, ?, ?, ?)")
+    bind_project(mut update, row)
+    bind_project(mut insert, row)
+    pair(move update, move insert)
+}
+
+// --- sessions
+
+/// Columns: source, id, project, title, state, unread, last_activity.
+pub fn list_sessions(limit: u64) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("SELECT source, id, project, title, state, unread, last_activity FROM sessions ORDER BY last_activity DESC, source, id LIMIT ?")
+    s.args.push(int(limit.to_i64()))
+    s
+}
+
+pub fn put_session(row: SessionRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE sessions SET project = ?, title = ?, state = ?, unread = ?, last_activity = ? WHERE source = ? AND id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sessions (project, title, state, unread, last_activity, source, id) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    bind_session(mut update, row)
+    bind_session(mut insert, row)
+    pair(move update, move insert)
+}
+
+pub fn remove_session(source: str, id: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM sessions WHERE source = ? AND id = ?")
+    s.args.push(text(source))
+    s.args.push(text(id))
+    s
+}
+
+// --- values
+
+priv fn bind_source(mut s: openhub.port.db.Statement, row: SourceRow) {
+    s.args.push(text(row.name))
+    s.args.push(text(row.adapter))
+    s.args.push(openhub.port.db.Value.Blob(row.capabilities.clone()))
+    s.args.push(int(row.alert_mode))
+    s.args.push(int_or_null(row.last_contact))
+    s.args.push(text(row.id))
+}
+
+priv fn bind_project(mut s: openhub.port.db.Statement, row: ProjectRow) {
+    s.args.push(text(row.title))
+    s.args.push(int_or_null(row.last_activity))
+    s.args.push(text(row.source))
+    s.args.push(text(row.id))
+}
+
+priv fn bind_session(mut s: openhub.port.db.Statement, row: SessionRow) {
+    s.args.push(text_or_null(row.project))
+    s.args.push(text(row.title))
+    s.args.push(int(row.state))
+    s.args.push(int(if row.unread { 1 } else { 0 }))
+    s.args.push(int_or_null(row.last_activity))
+    s.args.push(text(row.source))
+    s.args.push(text(row.id))
+}
+
+priv fn text(value: str) -> openhub.port.db.Value { openhub.port.db.Value.Text(value.clone()) }
+
+priv fn int(value: i64) -> openhub.port.db.Value { openhub.port.db.Value.Int(value) }
+
+priv fn int_or_null(value: Option<i64>) -> openhub.port.db.Value {
+    match value {
+        .Some(number) => int(number)
+        .None => openhub.port.db.Value.Null
+    }
+}
+
+priv fn text_or_null(value: Option<str>) -> openhub.port.db.Value {
+    match value {
+        .Some(words) => text(words)
+        .None => openhub.port.db.Value.Null
+    }
+}
+
+priv fn pair(move first: openhub.port.db.Statement, move second: openhub.port.db.Statement) -> Vec<openhub.port.db.Statement> {
+    let out: Vec<openhub.port.db.Statement> = []
+    out.push(move first)
+    out.push(move second)
+    out
+}

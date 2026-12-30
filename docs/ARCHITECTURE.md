@@ -61,9 +61,10 @@ android/app/src/main/
   AndroidManifest.xml
   java/ir/aturzone/openhub/
     HubActivity.java
-    bridge/   Bridge.java, Ops.java, Frame.java
+    bridge/   Bridge.java, Router.java, Requests.java, Joiner.java, Message.java, Frame.java,
+              Ops.java, Failures.java
     net/      Http.java, WebSocket.java, Sse.java, NetPolicy.java
-    store/    Db.java
+    store/    Db.java, DbCodec.java
     vault/    Vault.java
     service/  HubLinkService.java, RefreshWorker.java, PushReceiver.java
     surface/  Notifier.java, WidgetPainter.java, WidgetHost.java
@@ -71,7 +72,7 @@ android/app/src/main/
   c/          bridge.c, bridge.h
   res/        launcher icon, widget host layouts, network security config
 gateway/      openhubd (M5)
-fixtures/     demo/, dsh/, opencode/, gateway/, golden/
+fixtures/     bridge/, demo/, dsh/, opencode/, gateway/, golden/
 tools/        build, check, guard/, toolchain.toml, fake/, measure/
 vendor/       blood/, tinyasr/
 assets/       fonts/, icons/
@@ -96,26 +97,90 @@ One versioned frame format in both directions:
 | --- | --- | --- |
 | `len` | u32 | Payload length, at most 256 KiB |
 | `op` | u16 | Operation number |
-| `ver` | u16 | Payload version of that op |
+| `ver` | u16 | Low 15 bits: payload version of that op. High bit (`0x8000`): more frames of this body follow |
 | `id` | u64 | Request id; 0 for unsolicited events |
 | payload | `len` | Little-endian fields, length-prefixed UTF-8 or bytes |
 
-- Bodies above the limit are chunked with the same `id` and an end flag. A frame that is too long, short or has an unknown version is rejected and counted, never guessed.
-- Op numbers live in `core/port/frame.blood` and `bridge/Ops.java`. A guard fails when they differ.
+- Bodies above the limit are chunked with the same `id` and an end flag (§5.1). A frame that is too long, short or has an unknown version is rejected and counted, never guessed.
+- Op numbers and failure codes live in `core/port/frame.blood` and in `bridge/Ops.java` and `bridge/Failures.java`. A guard fails when they differ.
 - Every request ends in exactly one `done` or `fail`, and every request can be cancelled.
 
 | Family | Ops |
 | --- | --- |
 | net | `http.start/chunk/done`, `ws.open/send/recv/close`, `sse.open/event/close`, `net.status` |
-| db | `db.exec`, `db.query`, `db.tx` |
+| db | `db.exec`, `db.query`, `db.tx`, `db.migrate` |
 | vault | `vault.wrap`, `vault.unwrap`, `vault.random`, `vault.agree`, `vault.seal`, `vault.open` |
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
 | media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan`, `file.pick`, `file.read`, `file.save` (M5) |
-| system | `clipboard`, `open.external`, `haptic`, `insets`, `locale`, `theme`, `font.scale`, `lifecycle` |
+| system | `cancel`, `done`, `fail`, `clipboard`, `open.external`, `haptic`, `insets`, `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
 
 Host-screen video (M7) would need a decoding op in Java. I-4 does not list one, so the M7 design gate must record that decision first.
+
+### 5.1 Chunks and requests
+
+Settled in D-38. The payload version of every op is 1 today.
+
+**Chunks.** A body is sent as one or more frames with the same `op` and `id`.
+
+- Every frame except the last has the high bit of `ver` set and a payload of exactly 256 KiB. The cleared bit is the end flag, so a body that fits in one frame is a plain frame.
+- A body holds at most 4 MiB. An event (`id` 0) must fit in one frame.
+- Bodies of different ids may interleave. At most 8 may be unfinished in one direction.
+
+**Rejected frames.** Each one is counted once. Rejected are: a `len` that differs from the bytes received, `op` 0, an unknown version, a chunk that breaks the rules above, and a frame whose `op` differs from the unfinished body of its `id`.
+
+- A frame that cannot be decoded may have belonged to any unfinished body, so all of them count as damaged.
+- A damaged body is discarded. It is remembered until its last frame, so its tail is never read as a whole body, and its request then ends in `fail`.
+
+**Requests.** Any `id` other than 0 is a request.
+
+| Step | Frame |
+| --- | --- |
+| Start | The op, with a new id |
+| Cancel | `system.cancel` with the id of the request and no payload. It has no answer of its own |
+| End | `system.done` with the result, or `system.fail` with a code as u16 |
+
+- The worker decides how a cancelled request ends, because the work may already be done. Blood waits for that end. Cancelling a request that has ended is harmless.
+- An op that nobody serves is counted and ends in `fail`. A second request with an id that is still open is counted and not answered, because the id belongs to the first one.
+- When the Activity's view goes away, open requests are cancelled. Their answers may be lost with it.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 1 | `CANCELLED` | Stopped by a cancel |
+| 2 | `BAD_REQUEST` | Payload unreadable, or a frame of it lost |
+| 3 | `UNSUPPORTED` | Nobody serves the op |
+| 4 | `TOO_LARGE` | The result does not fit in one body |
+| 5 | `UNAVAILABLE` | The resource could not be opened |
+| 6 | `CORRUPT` | The stored data is damaged |
+| 7 | `FULL` | No space left |
+| 8 | `CONSTRAINT` | A schema constraint was broken |
+| 9 | `INTERNAL` | Anything else |
+
+| Op | Number | Direction |
+| --- | --- | --- |
+| `system.theme` | 1 | Event to Blood |
+| `system.bars` | 2 | Event to Java |
+| `system.cancel` | 3 | To Java |
+| `system.done`, `system.fail` | 4, 5 | To Blood |
+| `db.exec`, `db.query`, `db.tx`, `db.migrate` | 16, 17, 18, 19 | Request to Java |
+
+### 5.2 Payloads of the DB ops
+
+| Part | Layout |
+| --- | --- |
+| Text, bytes | Length u32, then UTF-8 or bytes |
+| Value | Tag u8, then: 0 null, nothing; 1 integer, i64; 2 text; 3 bytes |
+| Statement | SQL as text, number of values u16, values |
+
+| Op | Request | Result |
+| --- | --- | --- |
+| `db.exec` | One statement | Changed rows, u64 |
+| `db.query` | One statement | Columns u16, rows u32, then the values row by row |
+| `db.tx` | Number of statements u16, statements | Changed rows, u64 |
+| `db.migrate` | As `db.tx` | As `db.tx` |
+
+There is no floating-point value: a query that returns one ends in `fail`. The number of changed rows means something only after insert, update and delete.
 
 ## 6. Threads
 
@@ -166,7 +231,9 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 
 - Terminal, voice and screen streams are not stored.
 - Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
-- Migrations run in one transaction on a copy; the old file is replaced only on success.
+- Migrations run in one transaction on a copy; the old file is replaced only on success. `db.migrate` closes the database, which empties its write-ahead log, copies the file, runs the statements on the copy, syncs it and renames it over the old file.
+- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`, without the credential column. The other tables and that column come as later versions.
+- SQL is limited to the SQLite of Android 10 (3.22): no upsert, `RETURNING`, `STRICT` or `DROP COLUMN`.
 - Removing a source deletes its rows, its vault key and its push route.
 
 ## 9. Background and system surfaces

@@ -1,0 +1,112 @@
+/// Payloads of the DB ops, equal to store/DbCodec.java (ARCHITECTURE §5.2). A request is made of
+/// `openhub.port.frame.encode(DB_…, id, payload)`; its end carries the payloads read here.
+namespace openhub.port.db
+
+/// SQLite's REAL is left out: no column uses it.
+pub enum Value {
+    Null
+    Int { value: i64 }
+    Text { value: str }
+    Blob { value: Vec<u8> }
+}
+
+/// Exactly one SQL statement. Values are always bound with `?`, never written into the text, because
+/// Android may log the text of a statement that fails. No BEGIN, COMMIT or ROLLBACK: use DB_TX.
+pub struct Statement {
+    pub sql: str
+    pub args: Vec<Value>
+}
+
+pub struct Rows {
+    pub columns: u64
+    /// Row by row; `values.len()` is a multiple of `columns`.
+    pub values: Vec<Value>
+}
+
+pub fn statement(sql: str) -> Statement { Statement { sql: sql.clone(), args: [] } }
+
+/// Payload of DB_EXEC and DB_QUERY.
+pub fn one(s: Statement) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_statement(mut out, s)
+    out
+}
+
+/// Payload of DB_TX and DB_MIGRATE. At most 65535 statements.
+pub fn many(list: [Statement]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(list.len().to_u16())
+    for s in list { push_statement(mut out, s) }
+    out
+}
+
+/// The result of DB_EXEC, DB_TX and DB_MIGRATE. It counts inserts, updates and deletes only.
+pub fn changes(payload: [u8]) -> Option<u64> {
+    if payload.len() != 8 { return .None }
+    .Some(std.bytes.load_u64_le(payload, 0))
+}
+
+/// The result of DB_QUERY. None when any part of it is damaged.
+pub fn rows(payload: [u8]) -> Option<Rows> {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(columns) = r.u16_le() else { return .None }
+    let .Some(count) = r.u32_le() else { return .None }
+    let total = columns.to_u64() * count.to_u64()
+    // Every value takes at least one byte.
+    if total > r.remaining() { return .None }
+    let values: Vec<Value> = []
+    while values.len() < total {
+        let .Some(tag) = r.u8() else { return .None }
+        if tag == 0 {
+            values.push(Value.Null)
+        } else if tag == 1 {
+            let .Some(number) = r.i64_le() else { return .None }
+            values.push(Value.Int(number))
+        } else if tag == 2 {
+            let .Some(size) = r.u32_le() else { return .None }
+            let .Some(bytes) = r.take(size.to_u64()) else { return .None }
+            let .Some(text) = read_text(bytes) else { return .None }
+            values.push(Value.Text(text))
+        } else if tag == 3 {
+            let .Some(size) = r.u32_le() else { return .None }
+            let .Some(bytes) = r.take(size.to_u64()) else { return .None }
+            values.push(Value.Blob(bytes.to_vec()))
+        } else {
+            return .None
+        }
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(Rows { columns: columns.to_u64(), values })
+}
+
+priv fn read_text(bytes: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn push_statement(mut out: Vec<u8>, s: Statement) {
+    push_text(mut out, s.sql)
+    out.push_u16_le(s.args.len().to_u16())
+    for arg in s.args {
+        match arg {
+            .Null => { out.push(0u8) }
+            .Int(value) => {
+                out.push(1u8)
+                out.push_u64_le(value.to_u64())
+            }
+            .Text(value) => {
+                out.push(2u8)
+                push_text(mut out, value)
+            }
+            .Blob(value) => {
+                out.push(3u8)
+                out.push_u32_le(value.len().to_u32())
+                out.push_bytes(value)
+            }
+        }
+    }
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+}
