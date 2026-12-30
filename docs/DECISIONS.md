@@ -465,6 +465,145 @@ The rest of the diagnostic build's report:
 
 **Upstream issue.** None opened yet. A draft is in the ignored `reports/S-6/upstream-issue.md`. Its link is added here once it is posted.
 
+#### D-33 addendum, 2026-12-30: the stall follows the row-card fills
+
+Added after the record above, which is unchanged. **S-6 still fails and M0 stays blocked.** Where the two differ on the cause, this addendum is the newer reading.
+
+**Result.** The stall of about 30 ms a frame appears when the row cards have a filled background and disappears when they do not. Text, corner shape, blending mode and swapchain image count are not the cause. Why these fills are so slow in Blood's renderer or the driver is **not proven**.
+
+**What was run.** Phase (b), 10 flings, one run per build, all at 60.000004 Hz on the same phone. Phone state as above: `plugged=true`, battery 100% at about 44–45 °C, `thermal=0`, battery saver off, animators on, accessibility off. Every build drew the row text, the status line and the control labels. In builds 3 and 4 the shared card-style helper returned an empty style, so the fills of both the row cards and the control buttons were gone; only the ground background and text remained. Changes to the host were made only in the spike's staged copy (I-14).
+
+| # | Build | Images | Report |
+| --- | --- | --- | --- |
+| 1 | `BloodView.Blending.SRGB` instead of the default | 3 | APK SHA-256 `a12b5d1f627fbd49127032eaabba522968df3c0f4455e8a1fd99a9ab6abe4c34` |
+| 2 | Host asks for 4 swapchain images; squircle cards | 4 | `1798642707-1-b.json` |
+| 3 | As 2, without the ground and row-card backgrounds | 4 | `1798642847-1-b.json` |
+| 4 | Ground kept, row-card backgrounds removed | 3 | `1798642970-1-b.json` |
+| 5 | Ground kept, row cards filled with `radius: 0.0` | 3 | `1798643091-1-b.json` |
+
+Times in µs; the two waits are medians. "–" means not recorded here.
+
+| Measure | 1 SRGB | 2 Four images | 3 No fills | 4 No card fills | 5 Square cards |
+| --- | --- | --- | --- | --- | --- |
+| Row cards filled | Yes | Yes | **No** | **No** | Yes |
+| Window | 46,527 ms | 44,307 ms | 44,432 ms | 44,736 ms | 44,196 ms |
+| Scrolling presents | 418 | 435 | 936 | 929 | 437 |
+| `interval_mean_us` | 37,583 | 36,165 | **16,676** | **16,616** | 35,931 |
+| `over_pct` | 64.21 | 62.30 | 0.21 | 1.72 | 63.20 |
+| `missed_pct` | – | 53.94 | 0.00 | 0.12 | 53.70 |
+| `wait_image_us` | 30,898 | 0 | 0 | 8,481 | 29,351 |
+| `wait_present_us` | – | 31,916 | 1,730 | 1,811 | 2,077 |
+
+**What the numbers support.**
+
+1. **The row-card fills trigger the stall.** Builds 4 and 5 differ only in those fills: 60 against 28 frames per second. Builds 2 and 3 show the same with four images, although 3 also drops the ground.
+2. **Text, layout and scrolling can run at 60 frames per second** on this phone.
+3. **Corner shape is not the cause.** Cards with radius 0 and no squircle are as slow as squircle cards.
+4. **The blending mode is not the cause.** SRGB is no faster than the default.
+5. **The image count is not the cause.** With four images the wait moves from `wait_image_us` to `vkQueuePresentKHR` (31,916 / 37,788 / 74,591) and the pace stays the same.
+6. **The previous frame's GPU work finishes late.** In build 2 it was unfinished just before the present in 426 of 435 scrolling frames, and finished during the present in all 426. `image_held` was 0, so its image had already been released. This points away from a late release by the display. The zeros for `gpu_busy` in builds with three images say nothing, as explained above.
+
+**What is still open.**
+
+- Fragment shader cost, pipeline state, memory bandwidth, the draw path, the driver and the GPU clock are not separated. No GPU timestamps were taken.
+- The finding does not separate row-card fills from control-button fills: builds 3 and 4 removed the backgrounds of both through their shared card-style helper. Whether the number, area, overlap or the kind of filled style matters was not tested; only the ground and text remained in those fast builds.
+- Build 4 kept the ground and was fast. The host's Vulkan clear is always black **[V]**, so the ground is probably a full-screen quad, but how Blood encodes it was not traced **[I]**.
+- 120 Hz was not run on these builds.
+
+**Limits.** Build 4 is slightly above the 1% gate (`work_late` 15, one missed vsync). Builds 3 and 4 are diagnostics without the card design, so neither is a pass of S-6. The caveats above on USB power, the warm battery and single runs apply here too.
+
+**Consequence.** Nothing changes in the gates, the budgets or the table of blocked work. Removing card backgrounds is not adopted as a workaround: that would change the design (D-05) and needs the owner. The upstream draft now leads with this finding and is still not posted.
+
+### D-34 Spike S-4, text: failed on mixed-direction order
+
+**Result.** 2026-12-30. **S-4 fails** on rendering. Wrapped Persian text with Latin paths, and a code line with a Persian comment, are drawn in a different order from Android. M0 stays blocked, now by S-6 (D-33) and S-4.
+
+**Question.** Does Blood paint and edit Persian and mixed-direction text as Android does, at 100% and 200%?
+
+**Setup.**
+
+| | |
+| --- | --- |
+| Blood | 0.0.25, commit `e0475d0ffc586c7e1efb039dbc48cfeaba661bdd` |
+| Device | Xiaomi 2209116AG (sweet), Android 13 (API 33), display at 60 Hz |
+| Build | `ir.aturzone.openhub.spike.s4`, APK SHA-256 `a4bd74096483d23773161f3cbc75bb7b6cbf0257658c0f94b9f2b908e4355b76` |
+| Scale | System font scale 1.0; the spike's own factor at 100% and 200% |
+| Locale | en-US |
+
+**What was run.** Seven rows painted by Blood and by an Android `TextView`, both from the strings in one `Samples.java`, compared by eye in screenshots. The reference takes its direction from the first strong letter of the paragraph; the code row is fixed to left-to-right. The spike is in the ignored `tmp/spikes/S-4/`. The screenshots are local evidence in the ignored `reports/S-4/` and are not committed.
+
+**Strings that fail.** Row 3 is Row 2 with each Latin part inside LRI/PDI isolates. The code line is one line of Row 7.
+
+```text
+Row 2:  فایل core/app/main.blood تغییر کرد. پیش از ادامه، دستور tools/check fast را در پوشهٔ ~/Workspace/openhub اجرا کنید و نتیجه را بفرستید.
+Row 7:  # توضیح: run tools/check --fast
+```
+
+**Results at 100%.** Line breaks are the same in every row.
+
+| Row | Content | Joining | Order | Result |
+| --- | --- | --- | --- | --- |
+| 1 | Persian paragraph | Matches | Matches | Pass |
+| 2 | Persian with paths and a command | Matches | **Last line differs** | **Fail** |
+| 3 | Row 2 with isolates | Matches | **Last line differs** | **Fail** |
+| 4 | Latin with «سلام دنیا» | Matches | Matches | Pass |
+| 5 | `0.0.14`, `1,024`, `۷۵٪`, `۱۴:۳۰` | Matches | Matches | Pass |
+| 6 | ZWNJ words such as «می‌شود» | Matches | Matches | Pass |
+| 7 | Code block | Matches | **Comment line differs**; the other lines match | **Fail** |
+
+**Results at 200%.** The saved screenshots cover less.
+
+| Row | What was captured | Result |
+| --- | --- | --- |
+| 1 | All of it in Blood; only the last line in Android | That line matches |
+| 2 | The first three lines in Blood; all of it in Android | **Fail**: lines 1 and 2 differ |
+| 3 | Nothing in Blood; the first lines in Android | Not compared |
+| 4–7 | Nothing | Not compared |
+
+No text was cut in the captured part. The rest was not fully inspected.
+
+**Exact differences.** Positions are as seen on the screen.
+
+| Where | Android | Blood |
+| --- | --- | --- |
+| Rows 2 and 3, 100%, last line, which starts with `Workspace/openhub` | The path is at the right, the Persian follows to its left, the full stop is at the far left | The path is at the **left**, the Persian is to its right, the full stop is at the **far right** |
+| Row 2, 200%, line 1, which ends after `core/app/` | The last slash is at the right of `app` | The last slash is at the **left** of `core`, so it reads `/core/app` |
+| Row 2, 200%, line 2, which starts with `main.blood` | The file name is at the right, the full stop at the far left | The file name is at the **left**, the full stop at the **far right** |
+| Row 7, 100%, comment line | From the left: `#`, the Persian word, the colon, `run tools/check --fast` | From the left: `run tools/check --fast`, the colon, the Persian word, `#` |
+
+**What is not a fault.** At 100% the path breaks after `~/`. In Row 2 this piece appears with the slash at the left of the tilde in **both** renderers; in Row 3 it appears as `~/` in **both**. The isolates therefore work for this piece, but do not repair the last line.
+
+**Evidence.** All names are in `reports/S-4/`.
+
+| Rows | Screenshots |
+| --- | --- |
+| 1–4 at 100%, start of 5 | `s4-blood-100.png`, `s4-android-100.png` |
+| 2 and start of 3 at 100%, cropped | `s4-blood-100-rows23.png`, `s4-android-100-rows23.png` |
+| End of 3, 4–7 at 100% | `s4-blood-100-bottom.png`, `s4-android-100-bottom.png` |
+| 200% | `s4-blood-200.png`, `s4-android-200.png` |
+
+**Likely reason, not proven.** From reading the source **[V]**: Blood breaks the text itself and paints each line separately, and the direction set by the app mirrors layout and alignment but does not reach the painter. The differences fit a direction chosen again for each line instead of once for the paragraph **[I]**. The root cause is for upstream to confirm.
+
+**Not run.**
+
+- All input checks: field, focus, caret, selection handles, copy and paste, IME composing in Persian and English, field above the keyboard.
+- Selecting and copying painted text. No support for it was found in the source **[V]**; it was not tried.
+- The system font scale at 200%, and 120 Hz.
+
+**Consequence.** This is a rendering fault, so M0-EXECUTION §5 asks for an upstream issue and an owner decision on scope. The exception for input faults does not apply, and input remains unknown. Isolates (DESIGN §5) are not enough on their own. Paths and commands inside Persian text are ordinary content for OpenHub, and an approval must show the exact action (I-8). `vendor/blood` is not patched (I-14).
+
+**Owner decision needed.** Whether to send the upstream issue, and what M0 does about mixed-direction text until it is fixed. Recommended: send it, keep the gate as it is, and complete the 200% and input checks before S-4 is judged again.
+
+**Upstream issue.** None opened yet. A draft is in the ignored `reports/S-4/upstream-issue.md`. Its link is added here once it is posted.
+
+### D-35 Quality first while S-6 and S-4 are solved
+
+**Decision.** 2026-12-30, from the owner directly, after S-6 and S-4 failed. Quality is not lowered to move forward: M0 is not accepted while S-6 or S-4 is open, their thresholds stay as written, and the failures are solved rather than hidden. The owner asked to keep moving, to wait for solvable blockers, and to use Blood's resources and examples where they help.
+
+**How work continues.** Independent work that does not depend on the blocked results may continue while the blockers are solved through upstream reports and further diagnosis (for example S-5 accessibility, S-2 headless, tooling, and host-side or test work). The blocked parts stay blocked: no scrolling performance claim, no text-order workaround, and no milestone acceptance until the gates pass or the owner changes a gate in a new decision record. Both upstream drafts (reports/S-6/, reports/S-4/) are ready to post once GitHub access is re-authenticated.
+
+**Why.** The owner wants a high-quality app; a failing spike is a problem to solve, not a reason to lower the bar. Independent progress keeps the project moving without pretending the blocked gates passed.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

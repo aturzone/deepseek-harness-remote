@@ -102,6 +102,7 @@ Common rules:
 - **Record.** Screenshots beside the same strings in an Android `TextView` from a throwaway test app; result per row: joining, order, line breaks, caret position, selection handles, copy result, IME composing in Persian and English, field above the keyboard.
 - **Pass.** Joining and order match the reference in every row; nothing important is cut at 200%; typing, deleting, moving the caret, selecting, copying and pasting work in both languages.
 - **Fail.** Rendering fault: upstream issue and owner decision on scope. Input fault only: M0 can continue if the owner accepts a composer that is display-only, since M0 sends to `demo`; it blocks M1.
+- **Result, 2026-12-30: fail.** Order differs from the reference in Rows 2, 3 and 7. The input checks were not run and 200% was only partly compared. Details: [D-34](../DECISIONS.md).
 
 ### S-3 Threads
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-Current milestone: **M0, stopped at spike S-6 and not accepted.** Scrolling failed its frame-pacing gate on 2026-12-30; the owner decides how to proceed (D-33). Only the current milestone is implemented (AGENTS §7).
+Current milestone: **M0, blocked by spikes S-6 and S-4 and not accepted.** On 2026-12-30 scrolling failed its frame-pacing gate (D-33) and mixed Persian and Latin text failed its order check (D-34). Quality is not lowered: independent work continues while the blockers are solved (D-35). Only the current milestone is implemented (AGENTS §7).
 
 ## 1. Rules
 
