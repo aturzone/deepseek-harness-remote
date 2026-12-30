@@ -50,7 +50,7 @@ final class CookieBridge {
                         manager.setCookie(baseUrl, line);
                     }
                 }
-                // TODO(DshHttp): use the path and expiry of the cookie once the jar can be read.
+                // DshHttp keeps one value per name without path/expiry metadata; export uses Path=/. 
                 manager.setCookie(baseUrl, name + "=" + cookie.getValue() + "; Path=/; HttpOnly" + (secure ? "; Secure" : ""));
                 changed = true;
             }

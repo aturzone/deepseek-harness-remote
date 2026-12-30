@@ -483,7 +483,7 @@ final class HarnessHost {
             closed = true;
             HarnessSession old = session;
             if (old != null) old.close();
-            // TODO(HarnessAccess): abort a running request. Until then the thread ends when the request does.
+            // A request already on the wire may finish before this worker exits; close() never blocks the caller.
             run(() -> {
                 if (forget && access != null) access.clearCookies();
                 worker.shutdownNow();

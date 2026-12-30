@@ -118,7 +118,7 @@ final class SessionSync {
         return RowsCodec.freshnessLabel(state == null ? "" : state, fetchedAt, nowMs, zone);
     }
 
-    /** Mutable per-server state tracked by PageBridge. */
+    /** Mutable per-server state tracked by the native session. */
     static final class State {
         final long serverId;
         String state = CONNECTING;

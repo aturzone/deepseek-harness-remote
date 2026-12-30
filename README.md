@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.12 is a preview. It is not an official DeepSeek product.
+Version 0.0.13 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -19,7 +19,7 @@ Version 0.0.12 is a preview. It is not an official DeepSeek product.
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.12.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.13.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -40,7 +40,7 @@ Removing a server also deletes its cookies from the phone, unless another saved 
 
 - **In-page server drawer and quick panel.** The 0.0.3 dock translates the opaque Blood surface instead of hiding it, so native panels slide over the live DSH page without resizing or reloading it. Swipe from the left edge to open **Servers** (switch server, add, scan QR, edit or remove); swipe from the right edge for **Quick actions** (reload page, copy server address, switch server, add, scan). The scrim tap and system Back close an open panel. A server switch opens the target page without leaving the app.
 - **Motion foundation.** New DSH-token icons, server-face motion helpers, skeletons, scanner sweep, voice waveform helpers and spring/breath primitives (`core/motion.blood`, `server_face.blood`, `skeleton.blood`); the home mark breath rests after ~10 s instead of drawing every vsync forever.
-- **Groundwork:** persistent SQLite store + page bridge (`Store`, `PageBridge`) and the Telegram TinyASR voice engine (`vendor/tinyasr`, GPL-3.0-or-later), which [voice typing](#voice-typing) now uses. The app is licensed GPL-3.0-or-later (see `LICENSE` and `NOTICE.md`/`licenses/`).
+- **Groundwork:** persistent SQLite store (`Store`, schema v3), the native harness transport (`DshHttp`/`DshSocket`/`DshLogin`/`DshClient`), and the Telegram TinyASR voice engine (`vendor/tinyasr`, GPL-3.0-or-later), which [voice typing](#voice-typing) now uses. The app is licensed GPL-3.0-or-later (see `LICENSE` and `NOTICE.md`/`licenses/`).
 
 ## 0.0.5 native DSH client preview with harness identities
 
@@ -131,7 +131,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.12.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.13.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.
