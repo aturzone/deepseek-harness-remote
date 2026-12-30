@@ -60,11 +60,11 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 
 ### D-05 Visual direction
 
-**Decision.** Docked islands: notched squircle islands on cool grey; light, dark and system modes; Persian and English with full RTL; Vazirmatn.
+**Decision.** Docked islands: notched squircle islands on neutral grey (D-32); light, dark and system modes; Persian and English with full RTL; Vazirmatn.
 
 **Why.** It is the owner's stated direction (O-5), matches the "curved square" and island quality the owner asked for, and stays calm for both lists and long transcripts.
 
-**Revised, 2026-12-30.** This record first made light the leading mode. D-31 makes dark the default; the rest stands.
+**Revised, 2026-12-30.** This record first made light the leading mode. D-31 makes dark the default. It also first named a cool grey; D-32 replaces that with OpenCode's neutral greys. The rest stands.
 
 ### D-06 Background alerts
 
@@ -296,11 +296,11 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 | --- | --- | --- |
 | Default `accent` | `#161616` | `#FAFAFA` |
 | `on_accent` for the default | `#FBFBFB`, 17.49:1 | `#0C0C0C`, 18.74:1 |
-| Default `accent` on `ground` | 16.44:1 | 17.73:1 |
-| Default `accent` on `island` | 18.10:1 | 14.86:1 |
-| Default `accent` on `well` | 15.84:1 | 12.50:1 |
+| Default `accent` on `ground` | 17.49:1 | 18.74:1 |
+| Default `accent` on `island` | 18.10:1 | 17.34:1 |
+| Default `accent` on `well` | 16.60:1 | 16.67:1 |
 
-Ratios follow the WCAG 2 formula, worked out by hand for this record; the golden suite computes them again (TESTING §4).
+The last three rows were recomputed on 2026-12-30 for the surfaces of D-32. Ratios follow the WCAG 2 formula, worked out by hand for this record; the golden suite computes them again (TESTING §4).
 
 **Source.** OpenCode's official neutral pair from `opencode.ai/brand`: its primary button (step 11) on its page background (step 1), checked 2026-12-30. Only the colour values are used: no logo, no asset and no suggestion of affiliation (I-7).
 
@@ -317,6 +317,37 @@ Ratios follow the WCAG 2 formula, worked out by hand for this record; the golden
 **Limit.** Android draws the launch window and the launcher icon from fixed resources before any setting is read. The launch window is dark for everyone, including a user who chose Light, and the icon uses the dark default accent.
 
 **Why.** The owner did not want a blue default or a light first impression. A neutral default leaves colour to the user and to state.
+
+### D-32 Neutral palette from OpenCode
+
+**Decision.** 2026-12-30, from the owner directly, after seeing the B0 build. The dark palette is taken from OpenCode's black, white and grey system. Light uses the same scale, so both modes are one system. No neutral is tinted cool or warm.
+
+| Role | OpenCode step | Light, before → after | Dark, before → after |
+| --- | --- | --- | --- |
+| `ground` | 1, page background | `#F3F4F6` → `#FBFBFB` | `#0E141B` → `#0C0C0C` |
+| `island` | 2, cards and panels | `#FFFFFF`, unchanged | `#1B2530` → `#161616` |
+| `well` | 3, subtle fill, fields | `#EEF0F2` → `#F5F5F5` | `#253240` → `#1A1A1A` |
+| `raised`, before `navy` | 4, chips, selected tab | `#1E2A38` → `#EEEEEE` | `#2F4054` → `#242424` |
+| `quiet` | 8, muted text | `#5C6167` → `#6B6B6B` | `#A3AEBA` → `#8F8F8F` |
+| `ink` | 11, headings, strong text | `#121416` → `#161616` | `#EEF2F6` → `#FAFAFA` |
+| `on_raised`, before `on_navy` | 11 | `#FFFFFF` → `#161616` | `#EEF2F6` → `#FAFAFA` |
+| `on_live` | 11 of light, in both modes | `#121416` → `#161616` | `#121416` → `#161616` |
+
+`navy` is renamed because it no longer names a colour. No code used it.
+
+**Steps without a role.** 5 `#E0E0E0` / `#2E2E2E` (borders), 6 `#D2D2D2` / `#4B4B4B` (strong borders), 7 `#888888` / `#6A6A6A` (icons, disabled), 9 `#5C5C5C` / `#AEAEAE` (body text) and 10 `#3A3A3A` / `#DBDBDB` (emphasis). Islands have no border (DESIGN §2) and all primary text is `ink`, so none is needed now. A later neutral role takes one of these.
+
+**Source.** The table "Making it look like OpenCode" in `services/site/src/lib/brand-content.ts`, lines 549–563, in the local checkout of `anomalyco/opencode`, read 2026-12-30. It says: "Use no other greys, and no warm or tinted greys." The interface tokens in `packages/ui/src/styles/tokens/colors.css`, lines 4–16, are a separate, equally untinted scale that shares some of these values. The brand table is the one we follow. Only colour values are used: no logo, no asset and no suggestion of affiliation (I-7).
+
+**Contrast.** Every text pair reaches 4.5:1; the lowest is `quiet` on `raised` in light, 4.59:1. All ratios are in DESIGN §3.
+
+**Relation to D-31 and I-16.** This record revises surface and text values only. The user still owns `accent`; its default pair, derivation, warnings, storage and reset are unchanged, and dark stays the default mode. The default accent now has exactly the value of `ink`, so the rule of D-31 that a link, a selection and a toggle also have a shape matters more. `live`, `needs`, `failed` and their tints are unchanged.
+
+**B0 icon.** The placeholder draws its quiet islands in step 8, `#8F8F8F`, and the one that asks for attention in `#FAFAFA`, on `#0C0C0C`. The two differ by 3.10:1.
+
+**Risk.** Surfaces are closer together than before: in dark, `island` on `ground` goes from 1.19:1 to 1.08:1, and `well` on `island` from 1.19:1 to 1.04:1. OpenCode adds hairline borders, which our islands do not have. The owner judges this on the phone. If fields are too faint, `well` moves to step 4; borders would need a change to DESIGN §2.
+
+**Why.** The owner rejected the cool blue-grey dark palette. OpenCode's neutral monochrome reads cleaner and more professional, and leaves colour to the user's accent and to state.
 
 ## 3. Open items for the owner
 
