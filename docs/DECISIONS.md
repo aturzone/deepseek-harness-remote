@@ -357,6 +357,114 @@ The last three rows were recomputed on 2026-12-30 for the surfaces of D-32. Rati
 
 **Why.** The owner rejected the cool blue-grey dark palette. OpenCode's neutral monochrome reads cleaner and more professional, and leaves colour to the user's accent and to state.
 
+### D-33 Spike S-6, frame pacing: failed, M0 stops
+
+**Result.** 2026-12-30. **S-6 fails.** Idle and background drawing pass, but scrolling misses its gate at both refresh rates. By the rule of ROADMAP §3, this blocks M0. M0 is not accepted.
+
+**Question.** Does Blood draw zero idle frames and scroll a virtual list of 1,000 rows steadily on the reference phone?
+
+**Setup.**
+
+| | |
+| --- | --- |
+| Blood | 0.0.25, commit `e0475d0ffc586c7e1efb039dbc48cfeaba661bdd` |
+| Device | Xiaomi 2209116AG (sweet), Android 13 (API 33) |
+| Refresh rates | 60.000004 and 120.00001 Hz at the same size; both were run. The rate in force was checked with `rate_mhz` and `coast_vsync_us` |
+| Phone state | Battery 100%, `plugged=true`, 44.0–45.4 °C, `thermal=0`, battery saver off, animators on, accessibility off |
+| Swapchain | 3 images (surface minimum 3), 1080 × 2400 |
+
+**What was run.** The four phases of M0-EXECUTION §5 at both rates on the original build, then phase (b) once at 120 Hz on each of three diagnostic builds. The spike is in the ignored `tmp/spikes/S-6/`, the raw reports in the ignored `reports/S-6/`.
+
+| Build | Difference | APK SHA-256 |
+| --- | --- | --- |
+| Original | Rows with text, squircle cards | `2a140de0f861fda299a08ed4aa20f9bb7b2fa82fd4e48d68a4c56f09ac677743` |
+| Diagnostic | The same, with a timer on each blocking Vulkan call | `71260d1aa43209b17c9dcf8785ac39dad4f87051b2cb341e7d16b0ce98c9a137` |
+| Geometry | Diagnostic without row text | `139c8131c30de9a9d24531dd634ad0558cad48c774a39ece1603b47bda6c1009` |
+| Plain | Geometry with `squircle: false`; the 20 dp corner radius stays | `5a0a161f1114cc38657a4af33431ba57351820d66f89c97678fb013414907274` |
+
+**Gates, original build.**
+
+| Phase | Gate | 60 Hz | 120 Hz | Result |
+| --- | --- | --- | --- | --- |
+| (a) Still | 0 frames | 0 in 10,005 ms | 0 in 10,005 ms | Pass |
+| (b) Fling | ≤ 1% over budget | **63.56%** | **89.29%** | **Fail** |
+| (c) Tap to present, 20 taps | Median ≤ 50 ms | 27.1 ms | 22.1 ms | Pass, with the warning below |
+| (d) Background | 0 frames | 0 in 12,901 ms | 0 in 14,040 ms | Pass |
+
+**Numbers, original build.** Times in µs as median / p95 / worst.
+
+| Measure | 60 Hz | 120 Hz |
+| --- | --- | --- |
+| (b) window, presents, ticks | 44,990 ms, 414, 420 | 47,271 ms, 421, 430 |
+| (b) scrolling presents, flings, lost | 414, 10, 0 | 420, 10, 0 |
+| (b) `interval_us` | 37,415 / 43,001 / 53,621 | 37,190 / 43,626 / 58,953 |
+| (b) `total_us` | 46,260 / 56,036 / 93,201 | 41,779 / 50,172 / 88,096 |
+| (b) `work_us` | 11,800 / 22,027 / 29,019 | 8,667 / 15,382 / 25,639 |
+| (b) `coast_vsync_us` | 33,350 / 50,040 / 66,830 | 33,445 / 41,728 / 58,330 |
+| (b) `work_late`, `total_late`, `missed_vsync` | 93, 406, 467 | 234, 420, 1,317 |
+| (c) window, presents | 36,847 ms, 23 | 51,809 ms, 28 |
+| (c) finger up to present; finger down is the same | 27,132 / 92,020 / 93,849 | 22,105 / 95,710 / 98,319 |
+| (d) return: presents in 2,000 ms, first after | 1, 976,584 µs | 1, 1,579,294 µs |
+
+**Numbers, diagnostic builds.** Phase (b) at 120 Hz, 10 flings each. "–" means the value is only in the raw report.
+
+| Measure | Diagnostic | Geometry | Plain |
+| --- | --- | --- | --- |
+| Window, presents, ticks | 44,206 ms, 401, 413 | 44,191 ms, 438, 446 | 44,275 ms, 456, 463 |
+| Scrolling presents | 400 | 436 | 455 |
+| `interval_mean_us` | 37,567 | 35,734 | 34,408 |
+| `missed_pct`, `over_pct` | 77.87, 86.75 | 76.74, 84.56 | 75.77, 84.72 |
+| `work_late`, `missed_vsync` | 180, 1,260 | 169, 1,293 | – |
+| `cpu_us` | 2,342 / 3,497 / 6,395 | 1,736 / 2,908 / 5,938 | 1,739 / 2,945 / 4,990 |
+| `wait_image_us` | 31,684 / 39,598 / 78,553 | 30,345 / 35,549 / 75,511 | 28,997 / 35,345 / 69,699 |
+| `wait_present_us` | 1,899 / 3,144 / 4,722 | 1,993 / 3,545 / 8,548 | 1,991 / 3,105 / 11,837 |
+
+The rest of the diagnostic build's report:
+
+- `wait_us` 33,682 / 41,647 / 80,059, of which `wait_release_us` 2 / 3 / 22, `wait_in_flight_us` 0 / 1 / 4, `wait_acquire_fence_us` 1 / 1 / 192 and `wait_acquire_us` 143 / 263 / 3,454.
+- `submit_us` 203 / 502 / 4,845 and `age_us` 5,554 / 9,841 / 11,261.
+- `interval_us` 37,331 / 41,295 / 49,365, `total_us` 41,961 / 48,514 / 87,327, `work_us` 7,964 / 12,513 / 15,803, `coast_vsync_us` 33,482 / 41,703 / 50,006, `total_late` 395, lost 0.
+- 0 frames each for `gpu_busy`, `gpu_done_in_present`, `image_held`, `atlas_uploads` and `cpu_late`.
+
+**What the numbers support.**
+
+1. A new frame comes about every 34–38 ms, or 26–29 frames per second. The original build has nearly the same median interval at 60 and 120 Hz, so the pace hardly depends on the refresh rate.
+2. Row text and squircle corners are not the main cause. Without both, the mean interval falls only from 37.6 to 34.4 ms; 120 Hz allows 8.3 ms. No scrolling frame uploaded to the glyph atlas.
+3. CPU work is not the limit: its median is 1.7–2.3 ms, and no scrolling frame of the diagnostic build exceeded one refresh period.
+4. Nearly all the time goes into one wait, `wait_image_us`: the fence in `images_in_flight[img_idx]`, waited on after `vkAcquireNextImageKHR` returns.
+
+**What is still open.** The root cause in Blood, the driver or the display path is **not known**.
+
+- From reading `vulkan_android.c` **[V]**: with two frame slots and the test `!= f->in_flight`, that fence is always the other slot's. Fences are reused, so the wait is for the most recently submitted frame, not for the last use of the acquired image.
+- `gpu_busy` and `image_held` are sampled after that wait, so 0 is expected **[I]**. They do **not** show that the GPU was idle or that the display released its image on time. The near-zero waits on the frame's own slot have the same limit.
+- The submitted frame also waits for its image to become available. `wait_image_us` can therefore hold GPU execution, a late release by the display, or both. Separating them needs GPU timestamps, or a timer on the previous frame's `acquire_fence` before this wait.
+- Rounded corners in general, fill rate and the GPU clock were not tested. The status line and the control labels kept their text in every build.
+
+**Caveats.**
+
+- **Validity.** PERFORMANCE §7 asks for a phone that is cooled and not charging. These runs had USB power, which Agent Phone needed, and a battery at 44–45 °C. Android reported the battery as full and not charging, no thermal throttling and no battery saver, but a lower GPU clock is not excluded. The passes are therefore provisional. The miss in (b) is too large to dismiss for this reason. A run after any fix should be unplugged and cool if possible.
+- **`over_pct` errs towards failing.** `work_us` includes the age of the vsync (`age_us`), and a slow frame can count twice. `missed_pct`, which cannot, is still 76–78%.
+- **(c).** The p95 of 92–96 ms is far above the median. The time also ends when the display queue accepts the frame. With the two refresh periods the spike's own instructions add for the display, 60 Hz comes to about 60 ms. P-3 on screen is open at 60 Hz.
+- **Return from background.** The first frame came 1.0 s and 1.6 s after the return. S-6 has no gate for this, but P-2 (≤ 200 ms) will apply in M1.
+- **Sample size.** One run of each phase per rate and build. The diagnostic builds were not run at 60 Hz.
+
+**Consequence.** M0 stops here (M0-EXECUTION §5 and §13). No budget changes, and a lower frame rate is not a pass. `vendor/blood` is not patched (I-14).
+
+| Work | State |
+| --- | --- |
+| S-3 Threads | Blocked: it uses the S-6 list and its gate is S-6 (b) |
+| S-1 Notch | Its animation gate (≤ 1% over budget) is blocked; edges and mirroring could be checked alone |
+| S-4 Text, S-5 Accessibility, S-2 Headless | Technically independent of this result |
+| B2 and B3 | Technically independent, but behind the gate after the spikes |
+| B4, B5, B6 and B7 | Blocked: they need the spike results and, from B5, the thread model |
+| B8 and M0 acceptance | Blocked: P-5 cannot pass |
+
+"Independent" is not permission: none of this starts until the owner decides.
+
+**Owner decision needed.** Whether to send the upstream issue; whether the independent spikes may continue meanwhile; and whether to spend one more diagnostic run on the open question above. Recommended: yes to all three, with M0 still blocked until (b) passes.
+
+**Upstream issue.** None opened yet. A draft is in the ignored `reports/S-6/upstream-issue.md`. Its link is added here once it is posted.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -381,6 +489,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Acceptance phone | Model, codename and Android version are as the owner gave them; not read from the device in this pass. |
 | ACP and native streams | Codex App Server over stdio JSONL, Claude Code stream JSON and several ACP launch commands are **[V]** second-hand from OpenBot's README. ACP method names and exact approval content are **[U]** until the M5 design gate. |
 | Blood threads, accessibility nodes, clearing secrets from memory | **[U]**; the first two are M0 spikes, the third is in SECURITY §4. |
-| Blood on Android: headless run, notch rendering, frame pacing | Unproven; M0 spikes decide (ROADMAP §M0). |
-| Every performance number | A target. Nothing has been measured. |
+| Blood on Android: headless run, notch rendering | Unproven; M0 spikes decide (ROADMAP §M0). |
+| Blood on Android: frame pacing | Measured 2026-12-30 and failed; the root cause is **[U]** (D-33). |
+| Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |
 | DSH protocol facts | Taken from the legacy plan, which read DSH source. The deployed DSH (0.3.0-rc.1) differs from the local source (0.4.1-alpha.1); verified against the real server in M1. |

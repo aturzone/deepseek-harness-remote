@@ -94,6 +94,7 @@ Common rules:
 - **Record.** Presented frames in (a) and (d), frame-time distribution, share over budget, tap to presented frame.
 - **Pass.** 0 frames in (a) and while in background in (d); at most 1% over budget in (b); median at most 50 ms in (c).
 - **Fail.** Upstream issue with the minimal case; M0 stops. A lower frame rate is not a pass.
+- **Result, 2026-12-30: fail.** (a), (c) and (d) met their gates; (b) was 63.56% over budget at 60 Hz and 89.29% at 120 Hz. Numbers, caveats and what is blocked: [D-33](../DECISIONS.md).
 
 ### S-4 Text
 

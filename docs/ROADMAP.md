@@ -1,6 +1,6 @@
 # Roadmap
 
-Current milestone: **M0, not started.** Only the current milestone is implemented (AGENTS §7).
+Current milestone: **M0, stopped at spike S-6 and not accepted.** Scrolling failed its frame-pacing gate on 2026-12-30; the owner decides how to proceed (D-33). Only the current milestone is implemented (AGENTS §7).
 
 ## 1. Rules
 
