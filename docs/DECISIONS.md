@@ -604,6 +604,105 @@ No text was cut in the captured part. The rest was not fully inspected.
 
 **Why.** The owner wants a high-quality app; a failing spike is a problem to solve, not a reason to lower the bar. Independent progress keeps the project moving without pretending the blocked gates passed.
 
+### D-36 Spike S-5, accessibility: native path passes, human TalkBack checks open
+
+**Result.** 2026-12-30. **Pass for the native path and the measured bridge and unchanged-tree criteria. Human TalkBack speech, the double-tap gesture and focus after a change were not run and are not verified.** This is a spike result, not owner acceptance. M0 stays blocked by S-6 (D-33) and S-4 (D-34).
+
+**Question.** Can TalkBack read and operate a Blood surface, and does an unchanged tree stay off the bridge?
+
+**Setup.**
+
+| | |
+| --- | --- |
+| Blood | 0.0.25, commit `e0475d0ffc586c7e1efb039dbc48cfeaba661bdd` |
+| Device | Xiaomi 2209116AG (sweet), Android 13 (API 33), display at 60 Hz |
+| Build | `ir.aturzone.openhub.spike.s5`, APK SHA-256 `40d11054545b04c5ab40a8fdd01160c2db1362ad8b3a874858fe9f6038dee67b` |
+| Screen reader | TalkBack, `com.google.android.marvin.talkback`; version not captured |
+| Scale | System font scale 0.86 |
+
+**Path used.** Blood's own accessibility path, with the vendored host unmodified (I-14). `BloodView` already contains the `AccessibilityNodeProvider`, so the Java fallback in ROADMAP §3 is not needed.
+
+| Step | API |
+| --- | --- |
+| A service comes or goes, or the tree is paused | `EV_ACCESS` → `surface.reader_enabled(ev)` |
+| After a drawn frame, while a reader is on | `surface.project_reader(actions)` |
+| Java asks for the tree | Export `blood_android_reader`: size first, then bytes |
+| The reader presses a node | `EV_A11Y_ACTION` through `ui.android.route` |
+| Semantics | `describe_heading`, `describe_label`, `describe(ui.DISABLED, "")`, `describe_live_polite`, `decorative`, `button_box` |
+
+**What was run.** One approval card, with TalkBack and touch exploration on, operated by fast taps injected through Agent Phone. The spike is in the ignored `tmp/spikes/S-5/`, the log in the ignored `reports/S-5/logcat.txt`.
+
+**Reading order.** The tree Android received while TalkBack was on has 7 nodes, in the order of DESIGN §12. The decorative dot is left out. This is the order of the tree, not an order heard by a person.
+
+| # | Label | Class | State |
+| --- | --- | --- | --- |
+| 1 | Approve command? | `TextView` | Heading; had the focus |
+| 2 | echo hello from the sample | `TextView` | |
+| 3 | Source: Sample agent one | `TextView` | |
+| 4 | Folder: /home/sample/project | `TextView` | |
+| 5 | Deny | `Button` | Clickable, enabled |
+| 6 | Allow | `Button` | Clickable, `enabled=false` |
+| 7 | No decision yet | `TextView` | |
+
+**Activation and disabled Allow.** Injected taps may bypass TalkBack's gestures, so this shows that a press reaches the app while TalkBack is on. It does not show that a double tap activates a button exactly once.
+
+| Action | Outcome |
+| --- | --- |
+| Two taps on Deny | `press deny` twice; TalkBack's focus moved to Deny |
+| Tap on Allow while disabled | The executor reported no effect. The log has neither `press allow` nor `press allow-refused-while-disabled`, but does not record the tap itself |
+| Tap on Allow after enabling it | `press allow` once; TalkBack's focus moved to Allow |
+
+The executor also reported `enabled=true` for Allow after the change. The saved log has only the tree from before it, so that value is not backed by the log.
+
+**Focus after a content change.** Not run.
+
+**Bridge and cost.** Four windows. Times in µs as median / worst. "Changes" holds an equal tree back in the spike's own code; "always" is Blood's plain recipe.
+
+| Measure | A | B | C | D |
+| --- | --- | --- | --- | --- |
+| Service | TalkBack | TalkBack | TalkBack | All off |
+| Send | Changes | Changes | Always | Changes |
+| Window | Idle 10 s | Redraw 100 | Redraw 100 | Redraw 100 |
+| Frames | 0 | 100 | 100 | 100 |
+| `frames_us` | – | 3,716.511 / 6,141.615 | 3,502.448 / 6,033.906 | 3,415.781 / 6,293.333 |
+| Projections | 0 | 100 | 100 | 0 |
+| `project_us` | – | 62.396 / 122.031 | 62.135 / 167.448 | – |
+| `tree_changed` | 0 | 0 | 0 | 0 |
+| `size_queries` | 0 | 100 | 100 | 0 |
+| `suppressed` | 0 | 100 | 0 | 0 |
+| `empty` | 0 | 0 | 0 | 0 |
+| **Trees sent, bytes** | **0, 0** | **0, 0** | **100, 48,700** | **0, 0** |
+| `card_events` | 0 | 0 | 0 | 0 |
+
+A first attempt at D still reported a service on (`service=true`) and was discarded. The table has the valid second run.
+
+**What the numbers support.**
+
+1. Idle stays free with TalkBack on: no frame, projection or query in 10 s (I-12).
+2. An unchanged tree sends no tree data, **but only because the app holds it back**. Blood's plain recipe sent the same 487-byte tree 100 times.
+3. Java still asks for the size once per drawn frame. That is one small native call with no tree data.
+4. Building the tree took about 0.06 ms a frame. The frame times of B, C and D are too close, with one run each, to give a total cost for accessibility.
+5. With all services off, nothing is projected or queried.
+
+**Not run.**
+
+- By a person: swiping through the card, listening to the speech, including "heading", "button" and "disabled", and the double tap.
+- Focus stability with `Change in 8 s`, and whether changed text is spoken.
+- Persian labels and RTL, lists, Switch Access and 200% text.
+
+**Phone state.** Before the run, `enabled_accessibility_services` held only Bitwarden's service, with `accessibility_enabled=0` and `touch_exploration_enabled=0`. The executor restored all three afterwards. Android Accessibility Suite was granted `POST_NOTIFICATIONS` to pass its prompt; the executor revoked it afterwards (`granted=false`).
+
+**Consequence.** S-5 is solved at spike level, and components can rely on Blood's semantics. The product must adopt these rules:
+
+1. **Hold equal trees back:** compare with the last tree sent, and forget it on `EV_ACCESS` with `mods == 0`.
+2. **Request no frame** after `EV_ACCESS` with `mods != 0`.
+3. **Project only** after a drawn frame or on resume.
+4. **Use `button_box`** for a labelled button, so that it is one node.
+
+The reducer must also refuse a disabled action, because the flag only describes it (I-8). The open human checks must be done before M0 acceptance; M0-EXECUTION §11 already asks for a TalkBack pass over Hub and an approval.
+
+**Upstream issue.** None; the path works.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -627,7 +726,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Surfaces of each harness | The expectations in ECOSYSTEM §8 are **[U]** unless marked. Each inventory (D-24) settles them. |
 | Acceptance phone | Model, codename and Android version are as the owner gave them; not read from the device in this pass. |
 | ACP and native streams | Codex App Server over stdio JSONL, Claude Code stream JSON and several ACP launch commands are **[V]** second-hand from OpenBot's README. ACP method names and exact approval content are **[U]** until the M5 design gate. |
-| Blood threads, accessibility nodes, clearing secrets from memory | **[U]**; the first two are M0 spikes, the third is in SECURITY §4. |
+| Blood threads, clearing secrets from memory | **[U]**; threads are the M0 spike S-3, secrets clearing is in SECURITY §4. Blood accessibility nodes are verified at spike level by S-5/D-36 through the native `BloodView` path; human TalkBack speech, double-tap and focus-after-change checks remain open. |
 | Blood on Android: headless run, notch rendering | Unproven; M0 spikes decide (ROADMAP §M0). |
 | Blood on Android: frame pacing | Measured 2026-12-30 and failed; the root cause is **[U]** (D-33). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |

@@ -124,6 +124,7 @@ Common rules:
 - **Record.** Which path works, reading order, activation by double tap, focus after a content change, cost per frame when the tree is unchanged.
 - **Pass.** TalkBack reads in the order of DESIGN §12, activates both buttons, reports the disabled Allow, and an unchanged tree sends nothing over the bridge.
 - **Fail.** Both paths fail: owner decision. Every component takes a label from its first version in either case.
+- **Result, 2026-12-30: pass for the native path and the bridge criteria; human checks open.** Tree order and the disabled state are right, and an unchanged tree sends no data when the app holds it back. Speech, a double tap by hand and focus after a change were not run. Details: [D-36](../DECISIONS.md).
 
 ### S-2 Headless
 

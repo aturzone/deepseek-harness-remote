@@ -219,7 +219,7 @@ Short, plain and specific. Name the thing, then the action: "office did not answ
 - New streamed text is announced as a finished block, not per word; a new request is announced once.
 - Focus order follows reading order and mirrors in RTL. Focus returns to its origin when a sheet closes.
 - Every gesture has a button. Nothing depends on long press alone.
-- How a Blood surface exposes accessibility nodes to Android is **[U]** and is an M0 spike.
+- A Blood surface exposes accessibility nodes through Blood's native path (`BloodView` node provider and `surface.project_reader`); spike S-5 confirmed the tree, reading order and that an unchanged tree is held back (D-36). Human TalkBack speech, double-tap and focus-after-change checks remain open.
 
 ## 13. Design gate
 
