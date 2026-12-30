@@ -1,0 +1,347 @@
+/// Every colour and size of the interface (DESIGN §3), and what is derived from the user's colour (§3.1).
+/// Plain numbers only: this file knows nothing of the UI toolkit, so its rules are tested on the host.
+namespace openhub.ui.tokens
+
+// --- Mode and accent
+
+@derive(Copy, Eq)
+pub enum Mode { Dark, Light }
+
+/// A new install is dark whatever the phone is set to (D-31).
+pub const DEFAULT_MODE: Mode = Mode.Dark
+
+pub const ACCENT_LIGHT: u32 = 0x161616u32
+pub const ACCENT_DARK: u32 = 0xFAFAFAu32
+
+/// The user's colour, one per mode (I-16). Any sRGB value is allowed and none is altered.
+@derive(Copy, Eq)
+pub struct Accent {
+    pub light: u32 = ACCENT_LIGHT
+    pub dark: u32 = ACCENT_DARK
+}
+
+pub fn default_accent(mode: Mode) -> u32 { if mode == Mode.Light { ACCENT_LIGHT } else { ACCENT_DARK } }
+
+pub fn Accent.of(accent: Accent, mode: Mode) -> u32 { if mode == Mode.Light { accent.light } else { accent.dark } }
+
+/// Changes one mode and never the other.
+pub fn Accent.with(accent: Accent, mode: Mode, value: u32) -> Accent {
+    if mode == Mode.Light { Accent { light: value, dark: accent.dark } } else { Accent { light: accent.light, dark: value } }
+}
+
+/// "Use default" for one mode.
+pub fn Accent.reset(accent: Accent, mode: Mode) -> Accent { accent.with(mode, default_accent(mode)) }
+
+// --- Colour roles
+
+@derive(Copy, Eq)
+pub struct Palette {
+    pub mode: Mode
+    pub ground: u32
+    pub island: u32
+    pub well: u32
+    pub raised: u32
+    pub ink: u32
+    pub on_raised: u32
+    pub quiet: u32
+    pub accent: u32
+    pub on_accent: u32
+    pub accent_text: u32
+    pub live: u32
+    pub on_live: u32
+    pub live_text: u32
+    pub needs: u32
+    pub needs_tint: u32
+    pub failed: u32
+    pub failed_tint: u32
+}
+
+/// The colours of `mode` with the user's `accent`. Call it when one of them changes, not in every frame.
+pub fn palette(mode: Mode, accent: u32) -> Palette {
+    // Neutrals are steps of one grey scale (D-32).
+    let base = if mode == Mode.Light {
+        Palette {
+            mode
+            ground: 0xFBFBFBu32
+            island: 0xFFFFFFu32
+            well: 0xF5F5F5u32
+            raised: 0xEEEEEEu32
+            ink: 0x161616u32
+            on_raised: 0x161616u32
+            quiet: 0x6B6B6Bu32
+            accent
+            on_accent: on_accent(accent)
+            accent_text: accent
+            live: 0x2FDAA9u32
+            on_live: 0x161616u32
+            live_text: 0x08775Au32
+            needs: 0x8A4B00u32
+            needs_tint: 0xFFE9C2u32
+            failed: 0xB3261Eu32
+            failed_tint: 0xFCE4E1u32
+        }
+    } else {
+        Palette {
+            mode
+            ground: 0x0C0C0Cu32
+            island: 0x161616u32
+            well: 0x1A1A1Au32
+            raised: 0x242424u32
+            ink: 0xFAFAFAu32
+            on_raised: 0xFAFAFAu32
+            quiet: 0x8F8F8Fu32
+            accent
+            on_accent: on_accent(accent)
+            accent_text: accent
+            live: 0x2FDAA9u32
+            on_live: 0x161616u32
+            live_text: 0x2FDAA9u32
+            needs: 0xFFC25Cu32
+            needs_tint: 0x3A2C12u32
+            failed: 0xFF8A80u32
+            failed_tint: 0x3D1F1Eu32
+        }
+    }
+    Palette { accent_text: accent_text(base), ..base }
+}
+
+pub fn default_palette() -> Palette { palette(DEFAULT_MODE, default_accent(DEFAULT_MODE)) }
+
+// Blue, violet, cyan, pink, green, purple, olive, indigo. At least 25 degrees of hue away from needs, failed
+// and live, and at least 3:1 on island.
+priv const MARKS_LIGHT: [u32; 8] = [
+    0x2F6FDEu32, 0x7B4FE0u32, 0x0A7EA4u32, 0xC2377Eu32, 0x3E8526u32, 0xA63BC2u32, 0x6B7A12u32, 0x4A52C9u32,
+]
+priv const MARKS_DARK: [u32; 8] = [
+    0x7CA9F7u32, 0xB197FAu32, 0x5CC4E6u32, 0xF28CBDu32, 0x8FD46Fu32, 0xDB93EEu32, 0xC3CF5Au32, 0x9BA2F7u32,
+]
+
+/// `mark.1` to `mark.8`, for a harness mark and nothing else. Another slot has no colour of its own.
+pub fn Palette.mark(p: Palette, slot: u8) -> u32 {
+    if slot < 1 || slot > 8 { return p.quiet }
+    let at = slot.to_u64() - 1
+    if p.mode == Mode.Light { MARKS_LIGHT[at] } else { MARKS_DARK[at] }
+}
+
+/// What darkens the screen behind a sheet, in both modes: the dark `ground`.
+pub const SCRIM: u32 = 0x0C0C0Cu32
+
+/// What a coloured part reports. It is always shown with a shape and a word as well.
+@derive(Copy, Eq)
+pub enum Signal { Quiet, Live, Needs, Failed }
+
+pub fn Palette.signal_text(p: Palette, signal: Signal) -> u32 {
+    match signal {
+        .Quiet => p.quiet
+        .Live => p.live_text
+        .Needs => p.needs
+        .Failed => p.failed
+    }
+}
+
+/// The fill behind `signal_text`. Live has no tint, so it uses the neutral one.
+pub fn Palette.signal_fill(p: Palette, signal: Signal) -> u32 {
+    match signal {
+        .Quiet => p.well
+        .Live => p.well
+        .Needs => p.needs_tint
+        .Failed => p.failed_tint
+    }
+}
+
+// --- Contrast
+
+/// Smallest contrast of text, and of large text and meaningful shapes.
+pub const TEXT_CONTRAST: f64 = 4.5
+pub const SHAPE_CONTRAST: f64 = 3.0
+
+priv const ON_DARK: u32 = 0xFBFBFBu32
+priv const ON_LIGHT: u32 = 0x0C0C0Cu32
+
+/// WCAG 2 relative luminance of 0xRRGGBB.
+pub fn luminance(rgb: u32) -> f64 {
+    0.2126 * linear(red(rgb)) + 0.7152 * linear(green(rgb)) + 0.0722 * linear(blue(rgb))
+}
+
+/// WCAG 2 contrast, from 1 to 21, in either order.
+pub fn contrast(a: u32, b: u32) -> f64 { ratio(luminance(a), luminance(b)) }
+
+priv fn ratio(a: f64, b: f64) -> f64 { if a >= b { (a + 0.05) / (b + 0.05) } else { (b + 0.05) / (a + 0.05) } }
+
+priv fn red(rgb: u32) -> u32 { (rgb >> 16) & 0xFFu32 }
+
+priv fn green(rgb: u32) -> u32 { (rgb >> 8) & 0xFFu32 }
+
+priv fn blue(rgb: u32) -> u32 { rgb & 0xFFu32 }
+
+priv fn linear(channel: u32) -> f64 {
+    let x = channel.to_f64() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// Whichever of the two candidates contrasts more with the accent.
+pub fn on_accent(accent: u32) -> u32 {
+    if contrast(accent, ON_DARK) >= contrast(accent, ON_LIGHT) { ON_DARK } else { ON_LIGHT }
+}
+
+// The accent moved towards ink in 1/256 steps, only as far as text needs on ground, island and well.
+priv fn accent_text(p: Palette) -> u32 {
+    let ground = luminance(p.ground)
+    let island = luminance(p.island)
+    let well = luminance(p.well)
+    if reads(p.accent, ground, island, well) { return p.accent }
+    let low: u32 = 0
+    let high: u32 = 256
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if reads(towards(p.accent, p.ink, middle), ground, island, well) { high = middle } else { low = middle }
+    }
+    towards(p.accent, p.ink, high)
+}
+
+priv fn reads(color: u32, ground: f64, island: f64, well: f64) -> bool {
+    let own = luminance(color)
+    ratio(own, ground) >= TEXT_CONTRAST && ratio(own, island) >= TEXT_CONTRAST && ratio(own, well) >= TEXT_CONTRAST
+}
+
+priv fn towards(from: u32, to: u32, step: u32) -> u32 {
+    (blend(red(from), red(to), step) << 16) | (blend(green(from), green(to), step) << 8) | blend(blue(from), blue(to), step)
+}
+
+priv fn blend(from: u32, to: u32, step: u32) -> u32 { (from * (256 - step) + to * step + 128) / 256 }
+
+/// What Settings warns about. It informs; the colour is kept as chosen.
+@derive(Copy, Eq)
+pub struct AccentCheck {
+    pub on_island: f64
+    pub on_accent: f64
+}
+
+pub fn check_accent(mode: Mode, accent: u32) -> AccentCheck {
+    let island = palette(mode, accent).island
+    AccentCheck { on_island: contrast(accent, island), on_accent: contrast(accent, on_accent(accent)) }
+}
+
+/// The shape is hard to see.
+pub fn AccentCheck.is_faint(c: AccentCheck) -> bool { c.on_island < SHAPE_CONTRAST }
+
+/// Labels on it are hard to read.
+pub fn AccentCheck.is_unreadable(c: AccentCheck) -> bool { c.on_accent < TEXT_CONTRAST }
+
+// --- Hex and hue
+
+/// `#RRGGBB` or `RRGGBB`. Anything else changes nothing.
+pub fn parse_hex(text: str) -> Option<u32> {
+    let value: u32 = 0
+    let digits: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let digit: u32 = 16
+        if c >= 48 && c <= 57 { digit = c - 48 }
+        if c >= 65 && c <= 70 { digit = c - 55 }
+        if c >= 97 && c <= 102 { digit = c - 87 }
+        if digit < 16 {
+            if digits == 6 { return .None }
+            value = value * 16 + digit
+            digits += 1
+        } else if c != 35 || at != 0 {
+            return .None
+        }
+        at += 1
+    }
+    if digits == 6 { .Some(value) } else { .None }
+}
+
+pub fn hex(rgb: u32) -> str {
+    let table: str = "0123456789ABCDEF"
+    let out: str = "#"
+    for i in 0u32..6u32 {
+        let digit = ((rgb >> (20 - i * 4)) & 0xFu32).to_u64()
+        out.push(table[digit..digit + 1])
+    }
+    out
+}
+
+/// `hue` in degrees from 0 to 360, the others from 0 to 1. Kept beside the colour while the user edits, because
+/// a grey has no hue to go back to.
+@derive(Copy, Eq)
+pub struct Hsv {
+    pub hue: f32
+    pub saturation: f32
+    pub brightness: f32
+}
+
+pub fn Hsv.from_rgb(rgb: u32) -> Hsv {
+    let r = red(rgb).to_f32() / 255.0
+    let g = green(rgb).to_f32() / 255.0
+    let b = blue(rgb).to_f32() / 255.0
+    let high = std.num.max<f32>(r, std.num.max<f32>(g, b))
+    let spread = high - std.num.min<f32>(r, std.num.min<f32>(g, b))
+    if spread <= 0.0 { return Hsv { hue: 0.0, saturation: 0.0, brightness: high } }
+    let turn: f32 = if high == r { (g - b) / spread } else if high == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 }
+    Hsv { hue: if turn < 0.0 { (turn + 6.0) * 60.0 } else { turn * 60.0 }, saturation: spread / high, brightness: high }
+}
+
+pub fn Hsv.to_rgb(c: Hsv) -> u32 {
+    let s = unit(c.saturation)
+    let v = unit(c.brightness)
+    (wave(c.hue, 5.0, s, v) << 16) | (wave(c.hue, 3.0, s, v) << 8) | wave(c.hue, 1.0, s, v)
+}
+
+priv fn wave(hue: f32, shift: f32, s: f32, v: f32) -> u32 {
+    let k = shift + unit(hue / 360.0) * 6.0
+    while k >= 6.0 { k = k - 6.0 }
+    let share = unit(std.num.min<f32>(k, 4.0 - k))
+    (v * (1.0 - s * share) * 255.0 + 0.5).to_u32()
+}
+
+priv fn unit(x: f32) -> f32 { if x > 1.0 { 1.0 } else if x > 0.0 { x } else { 0.0 } }
+
+// --- Sizes in dp
+
+pub const SPACE_4: f32 = 4.0
+pub const SPACE_6: f32 = 6.0
+pub const SPACE_8: f32 = 8.0
+pub const SPACE_12: f32 = 12.0
+pub const SPACE_16: f32 = 16.0
+pub const SPACE_20: f32 = 20.0
+pub const SPACE_24: f32 = 24.0
+pub const SPACE_32: f32 = 32.0
+
+pub const SCREEN_MARGIN: f32 = SPACE_12
+pub const CLUSTER_GAP: f32 = SPACE_6
+pub const GROUP_GAP: f32 = SPACE_20
+
+pub const RADIUS_ISLAND: f32 = 28.0
+pub const RADIUS_TILE: f32 = 20.0
+pub const RADIUS_CONTROL: f32 = 14.0
+pub const RADIUS_SMALL: f32 = 8.0
+
+/// Smallest side of anything that can be pressed.
+pub const TARGET: f32 = 48.0
+/// Allow, Deny, Send and the docked tile.
+pub const TARGET_DECISION: f32 = 56.0
+
+/// Icons are drawn on this grid with this stroke.
+pub const ICON_GRID: f32 = 24.0
+pub const STROKE: f32 = 2.0
+
+/// Widest island on a phone held sideways.
+pub const ISLAND_MAX_W: f32 = 480.0
+/// Widest own message.
+pub const BUBBLE_MAX_W: f32 = 320.0
+
+pub const MARK_SMALL: f32 = 24.0
+pub const MARK_LARGE: f32 = 64.0
+pub const RING: f32 = 40.0
+pub const BAR_W: f32 = 6.0
+pub const BARS_H: f32 = 40.0
+pub const TOGGLE_W: f32 = 52.0
+pub const TOGGLE_H: f32 = 32.0
+pub const SLIDER_TRACK: f32 = 16.0
+pub const SLIDER_THUMB: f32 = 28.0
+pub const PLACEHOLDER_LINE: f32 = 12.0
+
+pub const PRESSED_OPACITY: f32 = 0.85
+pub const DISABLED_OPACITY: f32 = 0.4
+pub const SCRIM_OPACITY: f32 = 0.56

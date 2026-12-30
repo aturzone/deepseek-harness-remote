@@ -835,6 +835,39 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 **Relation to the gates.** B3 does not depend on S-6 or S-4 and continues under D-35. No gate changes.
 
+### D-40 Design system: values, components and what tests can show
+
+**Decision.** 2026-12-30, architect, in batch B4. Settles what DESIGN left to M0. The owner still judges shape, colour and motion on the phone.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| `mark.1`–`mark.8` | The values in DESIGN §3: 3:1 on `island`, at least 25° of hue from `needs`, `failed` and `live` | A mark must be visible and must not look like a state |
+| `accent_text` | The accent moved towards `ink` in steps of 1/256, by the smallest step found that gives 4.5:1 on all three surfaces | The user's colour stays recognisable |
+| Look of a component | One value `Look`: colours, scaled type sizes, direction, reduced motion. It is in an extra file, `core/ui/look.blood` | Tokens, type, motion and shape stay plain numbers and can be tested without the UI toolkit |
+| Buttons | One file, `components/action.blood`, makes them all. A button without a message is the disabled one | A disabled button has nothing to send. The reducer still refuses (D-36) |
+| Approval | `components/approval_gate.blood` decides; the card ignores a message the gate does not allow | I-8 holds even if a screen passes the wrong message |
+| Full text unavailable | Allow is absent | M0-EXECUTION §6: only Deny is offered |
+| Notch | A shape in the colour of `ground` over the corner | The first fallback order of DESIGN §2 that needs no upstream change. S-1 has no result, so the edges are unproven |
+| Body of the Hub mark | `quiet`, not `ink` | The default accent equals `ink`, and the tile would not stand out |
+| Motion | Springs of the durations in DESIGN §7; only docking bounces | Blood has no easing curves |
+| Android resources | The launcher icon and launch window keep literal colours that repeat the dark defaults | Android draws them before Blood runs |
+| `tokens` guard | The B0 exception is removed | `core/ui/tokens.blood` exists |
+
+**Limits.**
+
+- **No image golden exists.** The off-screen renderer needs host clang 19 or later, `wgpu-native` 29 and font development files. The B4 line "goldens stable across two runs" is therefore **not met** for images. Component frames are compared across two runs instead, without paint and with fixed text widths.
+- The components were written before S-1 had a result, which M0-EXECUTION §1 rule 3 does not allow, and while S-4 has failed. They continue under D-35. A failed S-1 changes `notch_island.blood` and `look.cut`; S-4 affects every component with mixed Persian and Latin text.
+- Pressing dims a control; the scale of 0.97 is not implemented.
+- `Field` and `Composer` have one line.
+
+**Verification.** 2026-12-30, executor.
+
+- `tools/check`: passed. 14 guards and their self-tests passed; Java host tests 43/43; Blood VM tests 104/104; component frames 9/9; SQL 20 statements; APK inspection passed for the debug and release APKs. Image goldens were not run, with the reason above.
+- `tools/build debug`: 3,253,285 bytes, SHA-256 `ba100764bbf13811545492d09d1123e98575cf11e2b8c9600f6a10c19fc857d7`. `tools/build sample` and `tools/build release`: 1,664,037 bytes, SHA-256 `70a1e8b529003767cfb3819542e107c2d2d2e73a878d9a8c861bd89d4a81b4e9`.
+- Phone (Xiaomi 2209116AG `sweet`, Android 13, serial `f4a68da10013`): the debug APK was installed through File Manager. The B0 screen, now built from `Island`, `action`, typography and the default dark palette, showed the title, counter and Tap button; one tap changed the counter to 11. Light, Persian, RTL and a custom accent were not shown on the phone because the mode, language and accent controls arrive in B6; the component frames cover those layouts without paint or real fonts.
+
+**Relation to the gates.** S-6 and S-4 stay open and block M0 as before. No gate changes.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

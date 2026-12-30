@@ -2,48 +2,6 @@
 /// All exports run on the view's own thread.
 namespace openhub.app
 
-// B0 only. B4 moves these values to core/ui/{tokens,type}.blood. The words are English until B5 has the
-// language of the app.
-@derive(Copy)
-priv struct Look {
-    ground: u32
-    island: u32
-    ink: u32
-    quiet: u32
-    /// The user's colour (I-16). B0 shows the neutral default of D-31; B6 adds the setting.
-    accent: u32
-    on_accent: u32
-}
-
-// Neutrals are steps 1, 2, 11 and 8 of OpenCode's grey scale (D-32).
-priv const LIGHT: Look = Look {
-    ground: 0xFBFBFBu32
-    island: 0xFFFFFFu32
-    ink: 0x161616u32
-    quiet: 0x6B6B6Bu32
-    accent: 0x161616u32
-    on_accent: 0xFBFBFBu32
-}
-priv const DARK: Look = Look {
-    ground: 0x0C0C0Cu32
-    island: 0x161616u32
-    ink: 0xFAFAFAu32
-    quiet: 0x8F8F8Fu32
-    accent: 0xFAFAFAu32
-    on_accent: 0x0C0C0Cu32
-}
-priv const ISLAND_RADIUS: f32 = 28.0
-priv const TILE_RADIUS: f32 = 20.0
-priv const SCREEN_MARGIN: f32 = 12.0
-priv const ISLAND_PAD: f32 = 24.0
-priv const ISLAND_MAX_W: f32 = 480.0
-priv const GAP: f32 = 16.0
-priv const TARGET: f32 = 56.0
-priv const PRESSED_OPACITY: f32 = 0.85
-
-/// Face slot of the display figures; the slots below it belong to Blood.
-priv const FACE_FIGURE: u8 = ui.FACE_USER
-
 // The C symbols stay beside the exports that Android calls. What the frames mean is in core/port/.
 extern service Bridge {
     fn register(vm: u64) -> i32 = "blood_android_register_view"
@@ -57,7 +15,9 @@ pub enum Msg { Tap }
 pub struct Model {
     pub taps: u64 = 0
     /// Dark until the user chooses otherwise (D-31). B6 sets it from the stored appearance.
-    pub dark: bool = true
+    pub mode: openhub.ui.tokens.Mode = openhub.ui.tokens.DEFAULT_MODE
+    /// The colours of `mode` with the default accent. They are computed when one of the two changes.
+    pub colors: openhub.ui.tokens.Palette = openhub.ui.tokens.default_palette()
     pub insets: ui.android.Insets = ui.android.Insets.zero()
     /// The sp-to-dp curve of the system.
     pub text_scale: Vec<u8> = []
@@ -71,52 +31,44 @@ impl ui.App<Msg> for Model {
     }
 }
 
-priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
-
-priv fn type_style(s: Model, mut v: ui.View<Msg>, size: f32, line: f32, face: u8, color: u32) -> ui.StyleId {
-    let pt = ui.android.scaled_size(s.text_scale.view_of(), size)
-    let font = ui.Font { line_height: line * pt / size, tabular_digits: true, ..ui.Font.sized(pt, face) }
-    v.style(ui.Style { color: .Some(rgb(color)), font })
+priv fn look_of(s: Model) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: s.colors
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| ui.android.scaled_size(s.text_scale.view_of(), sp))
+    }
 }
 
+// The words are English until B5 has the language of the app.
 priv fn draw_counter(s: Model, mut v: ui.View<Msg>) {
-    let look = if s.dark { DARK } else { LIGHT }
+    let look = look_of(s)
+    let colors = look.colors
     let words = openhub.text.en.words()
-    let ground = v.style(ui.Style { bg: .Some(rgb(look.ground)) })
+    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(colors.ground)) })
+    let margin = openhub.ui.tokens.SCREEN_MARGIN
     let safe = ui.Insets {
-        left: s.insets.left + SCREEN_MARGIN
-        top: s.insets.top + SCREEN_MARGIN
-        right: s.insets.right + SCREEN_MARGIN
-        bottom: s.insets.bottom + SCREEN_MARGIN
+        left: s.insets.left + margin
+        top: s.insets.top + margin
+        right: s.insets.right + margin
+        bottom: s.insets.bottom + margin
     }
     v.col("screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: safe, style: ground }) { mut v =>
-        let island = v.style(ui.Style {
-            bg: .Some(rgb(look.island))
-            radius: ISLAND_RADIUS
-            squircle: true
-            pad: ui.Insets.all(ISLAND_PAD)
-        })
-        v.col("island", ui.Box { max_w: ISLAND_MAX_W, gap: GAP, align: .Center, style: island }) { mut v =>
-            let title = type_style(s, mut v, 21.0, 30.0, ui.FACE_BOLD, look.ink)
+        let island = v.style(look.surface(colors.island, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_24))
+        let box = ui.Box {
+            max_w: openhub.ui.tokens.ISLAND_MAX_W, gap: openhub.ui.tokens.SPACE_16, align: .Center, style: island,
+        }
+        v.col("island", box) { mut v =>
+            let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, colors.ink)
             v.text("title", words.app_name, title)
             v.describe_heading()
             let count = s.taps
-            let figure = type_style(s, mut v, 48.0, 52.0, FACE_FIGURE, look.ink)
+            let figure = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Figure, colors.ink)
             v.text("count", "$count", figure)
-            let label = type_style(s, mut v, 15.0, 22.0, ui.FACE_MEDIUM, look.quiet)
+            let label = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, colors.quiet)
             v.text("label", words.taps, label)
-            let button = v.style(ui.Style {
-                bg: .Some(rgb(look.accent))
-                pressed_opacity: .Some(PRESSED_OPACITY)
-                radius: TILE_RADIUS
-                squircle: true
-            })
-            v.row("tap", ui.Box { min_h: TARGET, align: .Center, justify: .Center, style: button }) { mut v =>
-                v.on_click(.Tap)
-                v.describe_label(words.tap)
-                let word = type_style(s, mut v, 15.0, 22.0, ui.FACE_MEDIUM, look.on_accent)
-                v.text("word", words.tap, word)
-            }
+            let accent = openhub.ui.components.action.Tone.Accent
+            openhub.ui.components.action.draw(
+                look, mut v, "tap", words.tap, accent, openhub.ui.tokens.TARGET_DECISION, .Some(Msg.Tap),
+            )
         }
     }
 }
@@ -179,10 +131,14 @@ pub fn event(
 }
 
 priv fn bind_fonts(handle: u64) needs { ui.WindowHost } {
-    let _ = ui.android.font(handle, ui.FACE_REGULAR, "fonts/Vazirmatn-Regular.ttf", 0, false)
-    let _ = ui.android.font(handle, ui.FACE_MEDIUM, "fonts/Vazirmatn-Medium.ttf", 0, false)
-    let _ = ui.android.font(handle, ui.FACE_BOLD, "fonts/Vazirmatn-Bold.ttf", 0, false)
-    let _ = ui.android.font(handle, FACE_FIGURE, "fonts/Vazirmatn-ExtraBold.ttf", 0, false)
+    bind_font(handle, openhub.ui.typography.Weight.Regular)
+    bind_font(handle, openhub.ui.typography.Weight.Medium)
+    bind_font(handle, openhub.ui.typography.Weight.Bold)
+    bind_font(handle, openhub.ui.typography.Weight.ExtraBold)
+}
+
+priv fn bind_font(handle: u64, weight: openhub.ui.typography.Weight) needs { ui.WindowHost } {
+    let _ = ui.android.font(handle, openhub.ui.look.face(weight), openhub.ui.typography.font_file(weight), 0, false)
 }
 
 priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { Bridge } {
@@ -198,7 +154,7 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { 
                     // Only the System appearance follows this, and B6 adds that choice (D-31).
                     let _ = system_dark
                     // The bars match what is drawn, not the system.
-                    let _ = Bridge.send(openhub.port.system.bars(!s.model.dark))
+                    let _ = Bridge.send(openhub.port.system.bars(s.model.mode == openhub.ui.tokens.Mode.Light))
                 }
             }
         }

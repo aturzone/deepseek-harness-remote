@@ -4,10 +4,10 @@
 #   tools/check          all of the below
 #   tools/check fast     pins, version lock, guards and their self-tests, debug build, unit suites
 #   tools/check guards   version lock, guards and their self-tests; needs only Python and Git
-#   tools/check golden   goldens only
+#   tools/check golden   component frames, and the state of the image goldens
 #
-# A suite that a later batch brings is announced as "not present yet". That message is tied to a path:
-# once the path exists, the check fails until the suite is called here, so nothing is skipped silently.
+# Image goldens cannot run on this host yet. The check says so each time, and it fails as soon as an image is
+# committed without a comparison here, so nothing is skipped silently.
 #
 # Overrides for the build: BLOOD, ANDROID_SDK_ROOT, ANDROID_NDK_HOME, JAVA_HOME (see tools/build).
 set -euo pipefail
@@ -32,15 +32,6 @@ try() { # label, command...
 }
 stop_if_failed() {
   (( ${#FAILED[@]} == 0 )) || die "failed: $(printf '%s; ' "${FAILED[@]}")"
-}
-
-not_yet() { # suite, batch, paths that show it has arrived
-  local suite="$1" batch="$2" path
-  shift 2
-  for path in "$@"; do
-    [[ ! -e "$path" ]] || die "$path exists, but tools/check does not run the $suite yet; add it here"
-  done
-  echo "not present yet: $suite (arrives in $batch)"
 }
 
 check_python() {
@@ -115,6 +106,11 @@ check_blood() {
   rm -rf "$stage"
   mkdir -p "$stage/core"
   cp -R core/model core/adapter core/text core/port core/store core/test "$stage/core/"
+  # Of core/ui only what is plain numbers. check_frames runs the tests that need the UI.
+  rm -r "$stage/core/test/ui"
+  mkdir -p "$stage/core/ui/components"
+  cp core/ui/{tokens,type,motion,shape}.blood "$stage/core/ui/"
+  cp core/ui/components/approval_gate.blood "$stage/core/ui/components/"
   # fixtures/demo/ is the only source of the sample data: frames for the adapter, one replay test per case.
   python3 tools/demo_data.py data > "$stage/core/adapter/demo/data.blood"
   python3 tools/demo_data.py tests >> "$stage/core/test/demo_tests.blood"
@@ -147,16 +143,60 @@ PY
   (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test --engine vm core/test)
 }
 
+check_frames() {
+  local stage=build/test/frames
+  step "Component frames"
+  # Off-screen layout of every component with the vendored UI. Nothing is painted: see fixtures/golden/README.md.
+  rm -rf "$stage"
+  mkdir -p "$stage/core/test" "$stage/vendor/blood"
+  cp -R core/model core/ui "$stage/core/"
+  cp -R core/test/ui "$stage/core/test/"
+  cp -R vendor/blood/pkg "$stage/vendor/blood/"
+  # Test metadata in vendored package manifests names packages that are not vendored. The files stay
+  # untouched on disk; only this staged copy drops those fields.
+  python3 - "$stage/vendor/blood/pkg" <<'PY'
+import pathlib, re, sys
+for path in pathlib.Path(sys.argv[1]).rglob("package.blood"):
+    lines, kept, depth = path.read_text().splitlines(keepends=True), [], 0
+    for line in lines:
+        if depth:
+            depth += sum(line.count(c) for c in "[{(") - sum(line.count(c) for c in "]})")
+            continue
+        if re.match(r"^\s*test_(caps|deps):", line):
+            depth = sum(line.count(c) for c in "[{(") - sum(line.count(c) for c in "]})")
+            continue
+        kept.append(line)
+    path.write_text("".join(kept))
+PY
+  printf 'Workspace {\n    members: ["core", "vendor/blood/pkg/**"]\n}\n' > "$stage/workspace.blood"
+  cat > "$stage/core/package.blood" <<'EOF'
+Package {
+    name: "openhub"
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "motion" },
+    ]
+}
+EOF
+  (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test core/test/ui)
+}
+
 check_units() {
   check_java
   check_blood
+  check_frames
   step "SQL of core/store"
   python3 tools/guard/_sql.py
 }
 
 check_goldens() {
-  step "Goldens"
-  not_yet "goldens" B4 fixtures/golden core/ui/components
+  local images
+  step "Image goldens"
+  # An image that nothing compares would look like proof.
+  images="$(find fixtures/golden -type f ! -name README.md ! -path '*/_actual/*' -print -quit)"
+  [[ -z "$images" ]] || die "$images exists, but tools/check compares no images yet; add it here"
+  echo "NOT RUN: image goldens. Blood's off-screen renderer needs host clang 19 or later, wgpu-native 29 and the"
+  echo "FreeType, HarfBuzz and Fontconfig headers (fixtures/golden/README.md). No screen or component was compared."
 }
 
 (( $# <= 1 )) || die "usage: tools/check [fast|guards|golden]"
@@ -164,8 +204,9 @@ MODE="${1:-all}"
 case "$MODE" in all|fast|guards|golden) ;; *) die "unknown mode '$MODE'; use fast, guards or golden" ;; esac
 
 if [[ "$MODE" == golden ]]; then
+  check_frames
   check_goldens
-  printf '\ntools/check golden: nothing to compare yet\n'
+  printf '\ntools/check golden: component frames passed; image goldens were not run\n'
   exit 0
 fi
 

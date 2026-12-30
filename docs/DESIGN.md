@@ -52,10 +52,11 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 | `live_text` | `#08775A` | `#2FDAA9` | State only: live and success words |
 | `needs` / `needs_tint` | `#8A4B00` / `#FFE9C2` | `#FFC25C` / `#3A2C12` | Approval, question |
 | `failed` / `failed_tint` | `#B3261E` / `#FCE4E1` | `#FF8A80` / `#3D1F1E` | Error, destructive action |
-| `mark.1`–`mark.8` | set in M0 | set in M0 | Harness mark only |
+| `mark.1`–`mark.4` | `#2F6FDE` `#7B4FE0` `#0A7EA4` `#C2377E` | `#7CA9F7` `#B197FA` `#5CC4E6` `#F28CBD` | Harness mark only |
+| `mark.5`–`mark.8` | `#3E8526` `#A63BC2` `#6B7A12` `#4A52C9` | `#8FD46F` `#DB93EE` `#C3CF5A` `#9BA2F7` | Harness mark only |
 
-- Text needs 4.5:1, large text and meaningful shapes 3:1. The golden suite computes every pair used. Only a colour the user chose may fall below this, and then Settings says so (§3.1).
-- Contrast of the default palette, light / dark, worked out by hand until the golden suite confirms it:
+- Text needs 4.5:1, large text and meaningful shapes 3:1. `core/test/design_tests.blood` computes every pair used. Only a colour the user chose may fall below this, and then Settings says so (§3.1).
+- Contrast of the default palette, light / dark, worked out by hand; the same test checks a sample of these numbers:
 
 | Colour | on `ground` | on `island` | on `well` | on `raised` |
 | --- | --- | --- | --- | --- |
@@ -69,7 +70,7 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 - Words use `accent_text`, never `accent`, because a user's colour may contrast less. A link on `raised` uses `on_raised` with an underline, because `accent_text` is not derived for that surface.
 - Neutral surfaces differ only slightly: in dark, `island` on `ground` is 1.08:1 and `well` on `island` 1.04:1. They group content and are never the only sign of a control: a field shows its label or placeholder, and a button its word.
 - `live` on white is about 1.8:1, so it is never text or the only sign of state in light mode.
-- Mark colours avoid the hues of `needs`, `failed` and `live`. Neither a mark colour nor `accent` ever encodes state (D-04, D-30).
+- Mark colours stay at least 25° of hue away from `needs`, `failed` and `live`, and reach 3:1 on `island`. Neither a mark colour nor `accent` ever encodes state (D-04, D-30).
 
 | Scale | Values (dp) |
 | --- | --- |
@@ -129,7 +130,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 ## 6. Icons and marks
 
 - One original icon set, rounded joins, filled when selected.
-- **Hub mark:** a notched squircle with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *Detached, in `needs`*: needs you. *Outline*: offline. Position and outline carry the state, not the accent. It is also the launcher icon, there always on the dark ground with the neutral dark default, `#FAFAFA`.
+- **Hub mark:** a notched squircle in `quiet` with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *Detached, in `needs`*: needs you. *Outline*: offline. Position and outline carry the state, not the accent. It is also the launcher icon, there always on the dark ground with the neutral dark default, `#FAFAFA`.
 - **Harness marks:** original glyphs with the same state movement, never a vendor's logo (I-7). Each uses its own `mark.n` colour, which appears nowhere else.
 - A state always has a shape and a word as well as a colour.
 
@@ -147,6 +148,8 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 | Figure change | 400 ms | Digits roll once |
 | Reduced motion | 120 ms | Fade replaces every movement |
 
+- Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking bounces (D-40).
+- Press dims the control to 85%. Blood 0.0.25 has no pressed scale, so 0.97 is not implemented.
 - Movement starts within one frame of input and never delays it. A new input interrupts it.
 - Only transform, opacity and corner geometry animate. Lists do not re-lay out per frame.
 - Looping movement: the working mark only, at most one large instance, stopped off-screen and in battery saver.

@@ -30,7 +30,8 @@ The contract suite includes: repeated events are harmless; a gap ends in the sam
 **How the host suites run.** Work files go to the ignored `build/test/`.
 
 - Java: `tools/check` compiles the classes without Android together with `android/app/src/test/` and runs `HostTests` (D-28). `android.jar` is not on the class path.
-- Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy.
+- Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy. The parts of `core/ui` that are plain numbers are in it too: tokens, type, motion, shape and the approval gate.
+- Component frames: a second package with `core/ui`, `core/model`, `core/test/ui` and the vendored UI. It lays out each component off-screen and checks sizes, places, messages and warnings, and that two runs agree. It paints nothing and measures text with fixed widths, so it does not replace §4.
 - Contract: `core/test/contract_suite.blood` knows only the contract. The test file of each adapter opens the adapter on its own fixtures and calls the `check_` functions. The suite cannot see whether a caller asks for capabilities; it tests `allows`, which the reducers of B5 must use.
 - SQL: `tools/guard/_sql.py` runs the schema of `core/store/` and prepares every other statement on the SQLite of the host's Python, which is newer than Android's.
 - Not covered on the host: `Bridge.java`, `bridge.c` and `Db.java`, which means write-ahead logging, the replacement of the file in a migration, cancelling a running query and the mapping of SQLite errors. They need a phone.
@@ -66,6 +67,8 @@ fixtures/<id>/<case>/
 - `session_1000` has no `expect.jsonl`, because it is made from a seed. Its `checked_by` names the test that covers it.
 
 ## 4. Goldens
+
+**State, 2026-12-30: no image golden exists.** Blood's off-screen renderer needs host tools that are missing; [fixtures/golden/README.md](../fixtures/golden/README.md) lists them. The rules below apply once it runs. Until then `tools/check` reports the images as not run, and the component frames of §2 cover layout and state only.
 
 - Each component: light, dark, RTL, 200% text, reduced motion, and its states.
 - Each screen: 360, 600 and 840 dp wide, English and Persian, with the states in DESIGN §10.
@@ -114,7 +117,7 @@ fixtures/<id>/<case>/
 - `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
 - Each guard states its exact scope at the top of its file. `tools/guard/<name>` checks the repository, `tools/guard/<name> <folder>` another tree, and `tools/guard/<name> --self-test` runs its examples in temporary folders. Files there that start with `_` are shared code, the version lock (D-29), the APK inspection and the SQL check (§2).
 - `dependencies` and the APK inspection accept one vendored Java package, `org.bloodlang.ui`: the Android view of the pinned Blood, compiled from `vendor/blood`.
-- `tokens` accepts the placeholder values in `core/app/main.blood` while that file says "B0 only" and `core/ui/tokens.blood` does not exist. The exception ends by itself in B4.
+- `tokens` has no exception for the app any more. It does not cover `android/app/src/main/res/`: Android draws the launcher icon and the launch window before Blood runs, so their colours are resources that repeat the dark defaults (D-40).
 - `manifest` reads a reason from a comment in the manifest: `<!-- reason(<android:name>): <why> (D-nn) -->`, naming an existing decision record. The launcher activity needs none.
 
 ## 7. Device acceptance
@@ -142,9 +145,9 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | `tools/check` | Everything that needs no phone |
 | `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, Java and Blood host tests, SQL check |
 | `tools/check guards` | Version lock and guards with their self-tests; needs only Python and Git |
-| `tools/check golden` | Goldens only |
+| `tools/check golden` | Component frames, and the state of the image goldens |
 | `tools/measure/<case>` | One measurement from PERFORMANCE §7 |
 
-The full `tools/check` adds the inspection of the built APK and the goldens to `fast`. A suite that belongs to a later batch prints "not present yet" and passes, `tools/check golden` included. As soon as the files of that suite exist, the same step fails until `tools/check` runs it.
+The full `tools/check` adds the inspection of the built APK and the state of the image goldens to `fast`, which includes the component frames. Image goldens print "NOT RUN" with the reason. As soon as an image is in `fixtures/golden/`, the same step fails until `tools/check` compares it.
 
 CI runs `tools/check` on every change. A skipped or flaky test is a failure until it is fixed or removed with a reason.

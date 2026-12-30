@@ -50,7 +50,7 @@ core/
   adapter/    contract.blood, registry.blood, demo/, dsh/ (M1), opencode/ (M4), gateway/ (M5)
   store/      schema, migrate, queries
   port/       frame, net, db, vault, notify, widget, audio, camera, file, clock, system
-  ui/         tokens, type, motion, shape, icon, components/
+  ui/         tokens, type, motion, shape, look, icon, components/
   screen/     hub, connect, sessions, session, new, settings, lock, share,
               source and tools (M4), terminal (M5), files and automations (M6),
               remote and voice (M7), channel (M8)

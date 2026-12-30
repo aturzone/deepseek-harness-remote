@@ -1,0 +1,190 @@
+/// The user's colour for one mode (I-16, DESIGN §3.1): hex, three sliders, a preview, and the way back to the
+/// default. Any colour is taken as it is; a faint one is only pointed out. Storing the colour is up to the caller.
+namespace openhub.ui.components.color_picker
+
+pub struct Words {
+    /// Names the mode.
+    pub title: str
+    pub hex: str
+    /// Why the text in the hex field is not a colour. Empty when it is one.
+    pub hex_problem: str
+    pub hue: str
+    pub saturation: str
+    pub brightness: str
+    pub reset: str
+    pub preview_button: str
+    pub preview_link: str
+    pub preview_row: str
+    /// Drawn when the shape is hard to see on an island. The caller fills in the mode and the ratio.
+    pub faint: str
+    /// Drawn when labels on the colour are hard to read.
+    pub unreadable: str
+}
+
+/// What is being edited. `hex` is the text as typed. `color` keeps the hue while the colour is grey.
+pub struct Edit {
+    pub mode: openhub.ui.tokens.Mode
+    pub accent: u32
+    pub color: openhub.ui.tokens.Hsv
+    pub hex: str
+}
+
+/// `width` is the width of the sliders. `look` is that of the app; the preview uses the mode of `edit`.
+pub fn draw<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, move words: Words, move edit: Edit, width: f32,
+    on_hex: |move str| -> Msg, on_color: |openhub.ui.tokens.Hsv| -> Msg, move on_reset: Msg,
+) {
+    let outer = v.style(ui.Style { direction: look.direction() })
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_16, style: outer })
+    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+    v.text("title", words.title, title)
+    v.describe_heading()
+    preview(look, mut v, words, edit.mode, edit.accent)
+
+    let check = openhub.ui.tokens.check_accent(edit.mode, edit.accent)
+    if check.is_faint() { warning(look, mut v, "faint", words.faint) }
+    if check.is_unreadable() { warning(look, mut v, "unreadable", words.unreadable) }
+
+    openhub.ui.components.field.draw(look, mut v, "hex", words.hex, edit.hex.clone(), words.hex_problem, true, on_hex)
+
+    let c = edit.color
+    slider(look, mut v, "hue", words.hue, channel_ratio(c, 0), width, c, 0, on_color)
+    slider(look, mut v, "saturation", words.saturation, channel_ratio(c, 1), width, c, 1, on_color)
+    slider(look, mut v, "brightness", words.brightness, channel_ratio(c, 2), width, c, 2, on_color)
+    openhub.ui.components.action.draw(
+        look, mut v, "reset", words.reset, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET,
+        .Some(move on_reset),
+    )
+    v.end(move g)
+}
+
+priv fn warning<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, text: str) {
+    openhub.ui.components.notice.draw(look, mut v, key, text, openhub.ui.tokens.Signal.Needs, "", .None)
+}
+
+// A button, a link and a selected row in the edited mode, which may not be the one the app is drawn in. Nothing in
+// it can be pressed.
+priv fn preview<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: Words, mode: openhub.ui.tokens.Mode, accent: u32,
+) {
+    let shown = openhub.ui.look.Look { colors: openhub.ui.tokens.palette(mode, accent), ..look }
+    let ground = v.style(shown.surface(shown.colors.ground, openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_12))
+    let g = v.open_col("preview", ui.Box { style: ground })
+    v.decorative()
+    let radius = openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_6)
+    let island = v.style(shown.surface(shown.colors.island, radius, openhub.ui.tokens.SPACE_16))
+    let inner = v.open_col("island", ui.Box { gap: openhub.ui.tokens.SPACE_12, style: island })
+
+    let label = openhub.ui.typography.Style.Label
+    let fill = v.style(ui.Style {
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, shown.pad_to(label, openhub.ui.tokens.TARGET))
+        ..shown.surface(shown.colors.accent, openhub.ui.tokens.RADIUS_CONTROL, 0.0)
+    })
+    let button = v.open_col("button", ui.Box { align: .Center, style: fill })
+    let on = openhub.ui.look.text(shown, mut v, label, shown.colors.on_accent)
+    v.text("word", words.preview_button, on)
+    v.end(move button)
+
+    // The line under the link is part of it: with the default colour a link looks like other text.
+    let link = v.open_col("link", ui.Box { w: .Hug })
+    let accent = openhub.ui.look.text(shown, mut v, label, shown.colors.accent_text)
+    v.text("word", words.preview_link, accent)
+    let line = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(shown.colors.accent_text)) })
+    v.rect("line", ui.Box { h: .Fixed { pt: openhub.ui.tokens.STROKE }, style: line })
+    v.end(move link)
+
+    let row_style = v.style(ui.Style {
+        direction: shown.direction()
+        bg: .Some(openhub.ui.look.paint(shown.colors.well))
+        radius: openhub.ui.tokens.RADIUS_CONTROL
+        squircle: true
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_8, openhub.ui.tokens.SPACE_8)
+    })
+    let row = v.open_row("row", ui.Box { min_h: openhub.ui.tokens.TARGET, gap: openhub.ui.tokens.SPACE_12, align: .Center, style: row_style })
+    v.decorative()
+    let row_title = openhub.ui.look.text(shown, mut v, label, shown.colors.ink)
+    v.text("title", words.preview_row, row_title)
+    openhub.ui.icon.draw(shown, mut v, "icon", openhub.ui.icon.Icon.Check, openhub.ui.tokens.ICON_GRID, shown.colors.accent_text, false)
+    v.end(move row)
+    v.end(move inner)
+    v.end(move g)
+}
+
+/// Pieces of the strip behind a slider.
+priv const PIECES: u64 = 24
+
+priv fn channel_ratio(c: openhub.ui.tokens.Hsv, channel: u8) -> f32 {
+    if channel == 0 { c.hue / 360.0 } else if channel == 1 { c.saturation } else { c.brightness }
+}
+
+priv fn channel_hsv(c: openhub.ui.tokens.Hsv, channel: u8, at: f32) -> openhub.ui.tokens.Hsv {
+    if channel == 0 {
+        openhub.ui.tokens.Hsv { hue: at * 360.0, saturation: 1.0, brightness: 1.0 }
+    } else if channel == 1 {
+        openhub.ui.tokens.Hsv { hue: c.hue, saturation: at, brightness: c.brightness }
+    } else {
+        openhub.ui.tokens.Hsv { hue: c.hue, saturation: c.saturation, brightness: at }
+    }
+}
+
+// `ratio` from 0 to 1. The strip shows the colour that every place would give.
+priv fn slider<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, ratio: f32, width: f32,
+    c: openhub.ui.tokens.Hsv, channel: u8, on_change: |openhub.ui.tokens.Hsv| -> Msg,
+) {
+    let thumb = openhub.ui.tokens.SLIDER_THUMB
+    let travel = width - thumb
+    let place = ui.clamp01(ratio)
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text("label", label, name)
+    v.decorative()
+    let body = v.open_stack("body", ui.Box.fixed(width, openhub.ui.tokens.TARGET))
+    let owner = v.scope_id().child("action")
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let more = on_change(channel_hsv(c, channel, ui.clamp01(place + 0.02)))
+    let less = on_change(channel_hsv(c, channel, ui.clamp01(place - 0.02)))
+    v.button_box("action", "", .Fill, .Fill, clear, more.clone())
+    v.describe_label(label)
+    v.describe_u64(0u8, std.f32.round(place * 100.0).to_u64())
+    let rtl = look.rtl
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+        if ev.kind is .Cancel { return .None }
+        let span = ev.rect.w - thumb
+        let r = if span > 0.0 { ui.clamp01((ev.x - ev.rect.x - thumb * 0.5) / span) } else { 0.0 }
+        let at = if rtl { 1.0 - r } else { r }
+        if at == place { .None } else { .Some(on_change(channel_hsv(c, channel, at))) }
+    })
+    v.on_key(if rtl { .Right } else { .Left }, ui.Mods {}, less.clone())
+    v.on_key(.Down, ui.Mods {}, move less)
+    v.on_key(if rtl { .Left } else { .Right }, ui.Mods {}, more.clone())
+    v.on_key(.Up, ui.Mods {}, move more)
+
+    let face = v.open_row("face", ui.Box { h: .Fill, align: .Center })
+    v.decorative()
+    let strip = v.style(ui.Style { corners: .Capsule, clip_children: true })
+    let track = v.open_row("strip", ui.Box { h: .Fixed { pt: openhub.ui.tokens.SLIDER_TRACK }, style: strip })
+    for i in 0..PIECES {
+        let at = (i.to_f32() + 0.5) / PIECES.to_f32()
+        let next = channel_hsv(c, channel, at)
+        let piece = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(next.to_rgb())) })
+        v.col_ix(i, ui.Box { h: .Fill, style: piece }) { mut _v => }
+    }
+    v.end(move track)
+    v.end(move face)
+
+    // Ink with an edge of island, so it can be seen on every colour of the strip.
+    let seat = v.open_row("seat", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: travel * place } })
+    v.decorative()
+    let round = v.style(ui.Style {
+        corners: .Circle
+        bg: .Some(openhub.ui.look.paint(look.colors.ink))
+        border_w: openhub.ui.tokens.STROKE * 2.0
+        border: .Some(openhub.ui.look.paint(look.colors.island))
+        focus_for: owner
+    })
+    v.rect("thumb", ui.Box { style: round, ..ui.Box.fixed(thumb, thumb) })
+    v.end(move seat)
+    v.end(move body)
+    v.end(move g)
+}
