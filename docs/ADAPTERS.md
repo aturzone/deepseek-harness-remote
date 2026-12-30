@@ -5,7 +5,7 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 ## 1. Rules
 
 1. An adapter owns sign-in, wire format and translation. It owns no screen, component, colour value or user-facing sentence.
-2. Screens read capabilities. A missing capability removes the control; it is not shown disabled without a reason.
+2. Screens read capabilities. A missing capability removes the control; it is not shown disabled without a reason. A surface the harness **has** but the phone cannot operate is listed with that reason (§13).
 3. Two implementations exist at all times: `demo` and at least one real adapter (D-08).
 4. An adapter reaches the network only through `core/port/net.blood`.
 5. A harness appears in the app only when its adapter path works (I-10).
@@ -28,9 +28,12 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 | `lookup(client_id)` | optional | Outcome of an unconfirmed prompt |
 | `answer(request, decision)` | if `approvals` or `questions` | Exact answer to one request |
 | `cancel`, `create`, `rename`, `archive`, `search`, `set_model`, `attach`, `mark_read` | by capability | Session actions |
+| `list_items`, `read_item`, `set_enabled`, `run_item`, `change_item` | by capability | Tools and other managed things (§13) |
+| `open_stream(kind, ref)` / `stream_input` / `close_stream` | by capability | Terminal, live voice, screen (§13) |
+| `list_files`, `read_file`, `send_file` | if `files` | Files in folders the host allows |
 | `register_push(route)` / `revoke_push(route)` | if `push` | Closed-app alerts |
 
-Events: `SourceState`, `IndexSnapshot`, `IndexDelta`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `ContextUsage`, `CapabilityChanged`, `Failed(failure)`.
+Events: `SourceState`, `IndexSnapshot`, `IndexDelta`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `ContextUsage`, `ItemsSnapshot`, `ItemChanged`, `StreamData`, `StreamClosed`, `CapabilityChanged`, `Failed(failure)`.
 
 - Events carry the source id and a stable item id. A repeated event is harmless.
 - `RequestClosed(by)` says whether this phone, another client or the harness closed it.
@@ -55,8 +58,9 @@ Slots and keys, rather than values, let a descriptor follow D-04 without breakin
 
 | Type | Variants |
 | --- | --- |
-| `Block` | `Text`, `Code`, `Table`, `Image`, `Step`, `Request`, `Notice`, `Unknown(summary)` |
-| `Step` | Title, kind (read, edit, run, search, web, other), state, duration, output ref |
+| `Block` | `Text`, `Code`, `Diff`, `Table`, `Image`, `File`, `Tasks`, `Step`, `Request`, `Notice`, `Unknown(summary)` |
+| `Step` | Title, kind (read, edit, run, search, web, tool, skill, hook, agent, browser, screen, other), origin, parent step, state, duration, output ref |
+| `Item` | One managed thing; see §13 |
 | `Request` | `Approval(action, folder, scopes, complete)` or `Question(fields)` |
 | `SessionState` | `needs_you`, `working`, `queued(n)`, `new_reply`, `failed`, `idle` |
 
@@ -180,25 +184,30 @@ Phone-side plugins are data (D-13): a signed-in source may offer a manifest with
 | Direction | What | Milestone |
 | --- | --- | --- |
 | Agents → phone | `openhubd mcp` offers `ask_user`, `notify_user`, `request_approval`, `send_to_phone` (D-14) | M5 |
-| Phone → host's MCP servers | See, enable, disable and check servers a harness exposes, by capability `mcp_manage` | M4 where the source supports it |
+| Phone → host's MCP servers | See, enable, disable and check servers a harness exposes, with their tools, resources and prompts, by capability `mcp_manage` | M4 where the source supports it |
+| Phone → host's MCP servers | Add, edit, remove and sign in, through the harness (§13) | M6 |
+| MCP Apps | Result data as neutral blocks; the HTML interface is named and opens on the computer | M4 |
 | MCP results | Text, images and structured data become neutral blocks | M2 onward |
 
 - `request_approval` states which agent asks and marks the text as the agent's own claim. It is not a harness approval and cannot unlock one.
-- The phone never starts an MCP server and never stores its secrets.
+- The phone never runs an MCP server and never stores its secrets.
 - Tool calls have a timeout and return "no answer" explicitly. Silence is never consent.
 
 ## 10. Capabilities
 
 | Group | Flags |
 | --- | --- |
-| Session | `history`, `output`, `create`, `rename`, `archive`, `search`, `mark_read`, `attach_image`, `attach_file` |
-| Control | `cancel`, `queue`, `queue_edit`, `steer`, `set_model`, `set_effort`, `compact` |
+| Session | `history`, `output`, `create`, `rename`, `archive`, `fork`, `rewind`, `export`, `search`, `mark_read`, `attach_image`, `attach_file` |
+| Control | `cancel`, `queue`, `queue_edit`, `steer`, `set_model`, `set_effort`, `compact`, `permission_mode` |
 | Decisions | `approvals`, `approval_scopes`, `questions` |
-| Insight | `context_usage`, `cost`, `diffs`, `terminal` |
-| Agents | `agents_list`, `agents_edit`, `agent_messages`, `channels`, `follow_ups`, `routines` |
-| Platform | `push`, `voice_out`, `voice_live`, `mcp_manage`, `plugins`, `screen_view` |
+| Insight | `context_usage`, `cost`, `tasks`, `reasoning`, `diffs` |
+| Tools | `tools_list`, `mcp_manage`, `plugins`, `connectors`, `skills`, `commands`, `hooks`, `instructions`, `permission_rules`, `catalogue` |
+| Agents | `agents_list`, `agents_edit`, `subagents`, `background`, `agent_messages`, `channels`, `follow_ups`, `routines`, `meetings` |
+| Computer | `terminal`, `files`, `vcs`, `previews`, `browser`, `computer_use`, `screen_view`, `screen_control` |
+| Harness | `providers`, `accounts`, `harness_settings` |
+| Platform | `push`, `voice_out`, `voice_live` |
 
-Capabilities come from `probe` and can change while connected. A flag is added only together with the first adapter that implements it.
+Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree; a flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
 
 ## 11. Failures
 
@@ -221,9 +230,37 @@ Failures keep the source, its cache and its drafts.
 
 ## 12. Adding an adapter
 
-1. Record real traffic into `fixtures/<id>/`, redacted (TESTING §3).
-2. Write the decoder and make the fixtures pass.
-3. Implement the contract; declare only capabilities that work.
-4. Add the descriptor, an original mark and one line in `registry.blood`.
-5. Run the shared contract suite and both guard sets.
-6. Change no file in `core/ui`, `core/screen`, `core/state`, `core/surface` or `android/`. If one must change, the contract is wrong: fix it for all adapters in a separate change.
+1. Write the inventory `docs/coverage/<id>.md`: every surface of the pinned version, one outcome each (D-24).
+2. Record real traffic into `fixtures/<id>/`, redacted (TESTING §3).
+3. Write the decoder and make the fixtures pass.
+4. Implement the contract; declare only capabilities that work.
+5. Add the descriptor, an original mark and one line in `registry.blood`.
+6. Run the shared contract suite and both guard sets.
+7. Change no file in `core/ui`, `core/screen`, `core/state`, `core/surface` or `android/`. If one must change, the contract is wrong: fix it for all adapters in a separate change.
+
+## 13. Tools and other surfaces
+
+A harness is more than its chat. Everything it lets a user manage is an `Item`, so one Tools screen serves every kind and every harness (D-24).
+
+| Field | Content |
+| --- | --- |
+| `ref`, `revision` | Stable id and the version that was read |
+| `kind` | `tool`, `mcp_server`, `mcp_resource`, `mcp_prompt`, `plugin`, `connector`, `skill`, `command`, `hook`, `instructions`, `permission_rule`, `catalogue_entry`, `agent`, `task`, `automation`, `provider`, `account`, `setting`, `preview`, `other` |
+| `name`, `summary` | Untrusted text from the source |
+| `origin`, `scope` | What supplied it (for example a plugin); session, project, user or managed by an organisation |
+| `state` | on, off, needs sign-in, failed(reason), running, next run |
+| `actions` | Subset of read, toggle, run, change and remove that this source allows for this item |
+| `on_computer` | Reason, when the phone cannot operate it |
+
+**Commands**
+
+- `list_items(kind, scope)` and `read_item(ref)` are read-only.
+- `set_enabled(ref, revision, on)` and `run_item(ref, arguments)` act on something that already exists on the host.
+- `change_item(ref, revision, change)` adds, edits, installs, updates or removes. The source must offer the operation itself, and a changed `revision` is refused instead of overwritten. The confirmation rules are in SECURITY §14.
+- None of these enters the outbox. Offline, items are readable with their age.
+
+**Streams.** Terminal, live voice and screen use `open_stream` with a kind, a size limit and explicit close. A stream ends when its screen closes, unless the user keeps it with a visible notice. Terminal text is a character grid (SECURITY §8). Formats for voice and screen are fixed at the M7 design gate.
+
+**Relations.** A subagent's steps carry their parent step; a tool call names its server, plugin or skill as origin; a hook that blocks a call is a `Notice`, not an approval.
+
+**Unknown kinds** become `other` with their name. They are never dropped.

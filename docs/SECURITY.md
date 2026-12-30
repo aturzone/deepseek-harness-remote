@@ -130,4 +130,22 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 - [ ] TLS failure, redirect, cleartext and DNS-change tests pass.
 - [ ] Approval tests pass: cut text, hidden characters, covered window, answered elsewhere, lost connection.
 - [ ] A logcat capture of a full session contains no secret or content.
+- [ ] From M4: the rules in §14 pass for every tool surface in the release.
 - [ ] Owner acceptance is recorded (ROADMAP §1).
+
+## 14. Tools, terminals, files and remote control
+
+Changing a tool can be as powerful as running a command: a hook, an MCP server or a plugin is code on the computer.
+
+1. **Exact change.** `change_item` shows the full change before it is sent: every command, argument, path, address, requested right and the scope it applies to. The rules of §7 for cut text, hidden characters, covered windows and closed or offline sources apply here too.
+2. **Through the harness.** The phone sends a change only through an operation the harness offers, or one `openhubd` performs on a documented file. Gateway connectors are the exception: they are installed on the computer only (§11).
+3. **No silent overwrite.** A change names the revision it was made from; a newer one is shown, not replaced.
+4. **Installing** names the publisher and origin. A catalogue description is the publisher's claim and is labelled so.
+5. **Widening rights** (permission mode, rule, sandbox) states its reach and lifetime, needs its own confirmation, and never happens as part of an approval.
+6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them. App and account sign-in finishes in the user's browser.
+7. **Terminal** input is full access to the computer as that user. It is off per source until enabled on the computer. Pasted text with several lines is shown before it is sent.
+8. **Files** stay inside folders allowed on the computer; the host resolves links before checking. Received files are never opened automatically.
+9. **Screen, browser and computer control** need consent on the computer, show an indicator there, and end with the screen, the connection or a stop from either side. An approval visible on the shared screen is still answered through its own card where the source provides one.
+10. **Microphone** in live voice and meetings has a visible state and a named destination. Voice never approves (§7).
+11. **Automations and webhooks** created from the phone show when they run and with which rights. Webhook addresses and secrets stay on the host.
+12. **Transfer between devices** (M8) is encrypted end to end and confirmed on both devices.

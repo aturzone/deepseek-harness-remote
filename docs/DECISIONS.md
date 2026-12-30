@@ -16,6 +16,9 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 | O-6 | 2026-12-30 | Excellent performance: no lag, fast connections, the user waits nowhere. |
 | O-7 | 2026-12-29 | Versions stay on `0.0.x`. |
 | O-8 | 2026-12-30 | Audit questions 1–6 are delegated to the architect (records D-01 to D-06). |
+| O-9 | 2026-12-30 | The licence is an open-source licence matching Anomaly's repositories (record D-22). |
+| O-10 | 2026-12-30 | The acceptance phone is the existing test phone, Xiaomi 2209116AG (sweet), Android 13 (record D-23). |
+| O-11 | 2026-12-30 | OpenHub is a hub for all harnesses, all agents **and** the tools and surfaces on and around them, not only chat and session control. Support must be 100%; nothing is missed (records D-24 and D-25). |
 
 ## 2. Architect decisions
 
@@ -169,18 +172,71 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 
 **Why.** With no Java dependency (I-13) Gradle adds a plugin supply chain and slow starts for little benefit. AGENTS §3 requires a record for a new top-level directory. If a required Android step cannot be done reasonably without Gradle, this record is replaced in M0.
 
+### D-22 MIT licence
+
+**Decision.** New code on `main` is MIT, copyright "OpenHub contributors". `LICENSE` is in the repository from now on. Resolves Q-1 and replaces its GPL default.
+
+**Why.** O-9. An inspection reported with that decision found opencode, hex, blood, tear, opentui, rune, browse and opentunnel under MIT. One licence across the ecosystem lets ideas and code move both ways.
+
+**Consequences.** Third-party notices ship with the app and are readable in Settings → About. The legacy releases were GPL: their code is not copied to `main` unless its copyright holders relicense it. Protocol facts and test data may be used. OpenBot stays ideas only.
+
+### D-23 Acceptance phone
+
+**Decision.** Xiaomi 2209116AG (sweet), Android 13 (API 33), is the reference device for acceptance and for every budget in PERFORMANCE. Resolves Q-2.
+
+**Limits of one phone.** These paths cannot be proven on it, and an acceptance record says "not run" for them unless another device or an emulator is used:
+
+- the API 29–30 push key path (SECURITY §9);
+- the `specialUse` foreground-service type (D-11), which exists from Android 14;
+- tablet layouts;
+- any refresh rate its display does not offer. M0 records the rates it does offer.
+
+### D-24 Coverage is a list, and every surface has an outcome
+
+**Decision.** "100%" (O-11) is measured, not claimed:
+
+1. ECOSYSTEM §7 lists every kind of surface a harness or agent can have, with an owner and a milestone for each step.
+2. Each harness has an inventory, `docs/coverage/<id>.md`, written from the pinned version before its adapter is accepted. Every surface found gets exactly one outcome: **phone** (operated natively), **view** (shown natively, changed on the computer), **computer** (named on the phone, opened on the computer) or **not offered** (the harness does not have it).
+3. **view** and **computer** need a written reason: an invariant, a safety rule or a missing harness API. "Not done yet" is not a reason; it is an open row with a milestone.
+4. A surface nobody foresaw reaches the phone as an `other` item with its name. It is never hidden.
+5. The inventory is repeated when a harness's pinned version changes.
+
+**Contract.** Tools and other managed things share one neutral `Item` type and one set of commands (ADAPTERS §13), so a new kind of tool does not need a new screen.
+
+**Why.** Chat and approvals are the visible part of a harness; the rest is easy to forget. A list with outcomes makes a gap visible in review.
+
+**Limit.** 100% does not mean drawing HTML (I-1), running server code on the phone (I-2, D-13) or inventing a feature a harness lacks (I-10). MCP Apps and GUI plugins therefore show their data natively and open their own interface on the computer.
+
+### D-25 Order after M5
+
+**Decision.** Three milestones follow M5. Each has a design gate and owner acceptance. Resolves Q-6; no OpenBot parity row is "Later" any more.
+
+| Order | Milestone | Content |
+| --- | --- | --- |
+| 1 | M6 Tools and automations | Managing MCP, plugins, connectors, skills, commands, hooks, permission rules, providers and accounts; routines and webhooks; mail and calendar follow-ups; files and terminals; Grok CLI, Pi and OpenClaw |
+| 2 | M7 Voice and screens | Live voice, Smart Turn, browser take-over, host screen, computer use, remote desktop |
+| 3 | M8 Together | Shared channels, agent reactions and transfers, Google Meet, OpenBot and Console as sources, device transfer, more languages |
+
+**Why.** M6 comes first because it is what O-11 stresses and it needs only the gateway. M7 needs video, audio and remote-input designs. M8 depends on both. OpenBot parity (O-3) is claimed only after the audit at the end of M8.
+
+**Differences from OpenBot that stay.** The result is matched by another route:
+
+| OpenBot | OpenHub | Reason |
+| --- | --- | --- |
+| Optional accounts | Encrypted transfer of sources between the user's own devices (M8) | No OpenHub cloud service (ARCHITECTURE §1) |
+| WebRTC and its own relay | HTTPS, overlay or tunnel | I-13, D-12 |
+| Obsidian plugin | Vault access through the host (M6) | An Obsidian plugin is JavaScript (I-2) |
+| Embedded browser | Host browser, seen and steered from the phone (M5, M7) | I-1 |
+
 ## 3. Open items for the owner
 
-None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise.
+None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
 
 | # | Item | Default |
 | --- | --- | --- |
-| Q-1 | Licence of the new code | GPL-3.0-or-later, as the legacy releases were GPL. A `LICENSE` file is added with the first code commit. |
-| Q-2 | Acceptance device model and Android version | Asked at M0 start; budgets are measured on that device. |
 | Q-3 | Name conflict: "OpenHub" may already be used by an Android GitHub client and a code-statistics site (unverified) | Keep the name; check before any store listing. |
 | Q-4 | The owner's own UnifiedPush distributor or ntfy server for push alerts | Link mode until one is configured. |
 | Q-5 | Harness personality: D-04 limits it to mark, accent and hints | Confirm at M0 acceptance, when marks can be seen moving. |
-| Q-6 | OpenBot parity rows marked "Later" (ECOSYSTEM §2): which come first after M5 | None is scheduled; full parity (O-3) is not reached at M5. |
 
 ## 4. What these documents could not verify
 
@@ -191,7 +247,9 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Console, Go, Zen | What the Console CLI sets up is **[V]**. It exports wire schemas, which were not read; a public API for a phone client is **[U]**. |
 | OpenTunnel | Use, address form and TLS ending at the client are **[V]** from the legacy research. The protocol is **[U]**; OpenHub needs only the HTTPS address. |
 | OpenCode voice | The `opencode-voice` plugin is **[V]**: ElevenLabs speech played on macOS, not a realtime protocol. A voice WebSocket exists in OpenCode 2.6.7 **[V]**; its format is **[U]**. |
-| Browse, Terminal Control, Hex, tear | No document was read in this pass; purpose, tools and licence are **[U]**. Rune UI and models.dev are **[I]**. |
+| Browse, Terminal Control, Hex, tear | No document was read in this pass; purpose and tools are **[U]**. The MIT licence of Browse, Hex and tear comes from the inspection in D-22 and was not re-checked here; Terminal Control's licence is **[U]**. Each licence file is checked again before code is used. Rune UI and models.dev are **[I]**. |
+| Surfaces of each harness | The expectations in ECOSYSTEM §8 are **[U]** unless marked. Each inventory (D-24) settles them. |
+| Acceptance phone | Model, codename and Android version are as the owner gave them; not read from the device in this pass. |
 | ACP and native streams | Codex App Server over stdio JSONL, Claude Code stream JSON and several ACP launch commands are **[V]** second-hand from OpenBot's README. ACP method names and exact approval content are **[U]** until the M5 design gate. |
 | Blood threads, accessibility nodes, clearing secrets from memory | **[U]**; the first two are M0 spikes, the third is in SECURITY §4. |
 | Blood on Android: headless run, notch rendering, frame pacing | Unproven; M0 spikes decide (ROADMAP §M0). |

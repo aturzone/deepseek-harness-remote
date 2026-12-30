@@ -1,6 +1,6 @@
 # Performance
 
-Budgets are release gates (I-12). **Every number is a target. Nothing has been measured.** The reference device is the owner's phone (DECISIONS Q-2).
+Budgets are release gates (I-12). **Every number is a target. Nothing has been measured.** The reference device is the owner's test phone, a Xiaomi 2209116AG (sweet) with Android 13 (DECISIONS D-23). Budgets for terminal, voice and screen streams are added at the design gates of M5 and M7.
 
 ## 1. Rules
 

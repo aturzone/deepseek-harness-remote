@@ -25,7 +25,9 @@ How a change is proven. A green run shows that known cases still work; it does n
 | Integration | Fake servers in `tools/fake/` | Sign-in, reconnect, gaps, slow and lost networks |
 | Device | Owner's phone, Agent Phone | §7 |
 
-The contract suite includes: repeated events are harmless; a gap ends in the same state as no gap; a cancelled call ends once; an undeclared capability is never called; a cut approval reports `complete = false`.
+The contract suite includes: repeated events are harmless; a gap ends in the same state as no gap; a cancelled call ends once; an undeclared capability is never called; a cut approval reports `complete = false`. From M4 also: an unknown item kind appears as `other`; a change with an old revision is refused; no item change enters the outbox.
+
+**Coverage.** From M1, `tools/check` compares each `docs/coverage/<id>.md` with the rows of ECOSYSTEM §7. It fails on a missing row, a missing outcome, an open row whose milestone has been accepted, or a **phone** or **view** outcome without a fixture (D-24).
 
 ## 3. Fixtures
 
@@ -37,7 +39,7 @@ fixtures/<id>/<case>/
 ```
 
 - Recorded from a throwaway source, then redacted: hosts, names, paths, ids, tokens and text become stable stand-ins.
-- Minimum set per adapter: sign-in success and each failure class, index, long session, stream, approval, cut approval, question, answered elsewhere, gap, unknown block, malformed frame.
+- Minimum set per adapter: sign-in success and each failure class, index, long session, stream, approval, cut approval, question, answered elsewhere, gap, unknown block, malformed frame. From M4, also one case per tool surface the adapter declares, and an unknown item kind.
 - Push fixtures use fixed test keys: valid box, wrong `ref`, wrong tag, replay, silent box and empty body.
 - Test keys and certificates are generated at run time or clearly marked as test data; `.gitignore` already excludes key files.
 - Useful legacy Java cases on branch `old` are ported to `fixtures/dsh/` as data, not code.
@@ -91,7 +93,7 @@ fixtures/<id>/<case>/
 
 ## 7. Device acceptance
 
-Run on the reference phone through Agent Phone, then by the owner.
+Run on the reference phone, a Xiaomi 2209116AG (sweet) with Android 13, through Agent Phone, then by the owner. D-23 lists what this phone cannot prove.
 
 | Journey | Pass |
 | --- | --- |
@@ -100,6 +102,8 @@ Run on the reference phone through Agent Phone, then by the owner.
 | 3. Catch up | Open at the first unread block; many steps read as one group |
 | 4. Start | New, last project preselected, speak or type in Persian or English, send |
 | 5. Bad network | Cached content opens with its age; one written message is sent once |
+
+From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its device run.
 
 - Matrix: light and dark, English and Persian, 100% and 200% text, TalkBack once per milestone, reduced motion.
 - Record device, Android version, build id, date, result and what was not tested in `docs/acceptance/<milestone>.md`.

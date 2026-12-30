@@ -114,7 +114,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 
 ## 8. Components
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`.
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`. With the milestone that needs them: `ItemRow`, `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
@@ -149,7 +149,11 @@ Hub                                  Session
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at the first unread block; steps are grouped; errors and requests never fold |
 | Connect | One step at a time; each failure names the failed step and one action |
-| Settings | Look, sources, voice, alerts, lock, about |
+| Source (M4) | Connection and age, then sessions and tools; harness version and account when reported |
+| Tools (M4) | One island per kind, failed and needs sign-in first. A row shows name, origin and state. Items for the computer say why. Same layout for every harness |
+| Terminal (M5), Files, Automations (M6) | Reached from Tools or a session. An automation shows its next run first |
+| Remote, Voice (M7), Channel (M8) | Designed at their milestone's design gate |
+| Settings | Look, sources, voice, alerts, lock, about with licences |
 | Lock | Mark and one Unlock action; no source names |
 
 | Width | Layout |

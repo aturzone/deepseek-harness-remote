@@ -1,6 +1,6 @@
 # OpenHub
 
-**Your agents, one place.** A native Android remote hub for every coding-agent harness.
+**Your agents, one place.** A native Android remote hub for every coding-agent harness, every agent, and the tools around them.
 
 OpenHub shows what every agent on every computer needs from you, lets you decide in one tap, and gets out of the way. It is drawn entirely in [Blood](https://github.com/anomalyco/blood): no WebView, no JavaScript, no borrowed web UI.
 
@@ -17,6 +17,7 @@ OpenHub is an independent project. It is not built by, affiliated with or endors
 | **Read and steer** | Native transcript with grouped tool steps, code, tables, images, history, search, model choice, queue and stop. |
 | **Speak** | On-device dictation in Persian and English; spoken replies where the harness supports them. |
 | **Stay informed** | Alerts while the app is closed, through a persistent link or end-to-end encrypted push. Launcher widgets fed from real state. |
+| **Reach the tools** | MCP servers, plugins, connectors, skills, commands, hooks, subagents, automations, terminals, browsers and files of each harness, not only its chat. Every surface is listed and scheduled in [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) §7. |
 | **Extend** | Host-side connectors add harnesses without an app update. Declarative plugins and MCP management add actions and cards without running code on the phone. |
 
 ## Harnesses
@@ -27,6 +28,8 @@ OpenHub is an independent project. It is not built by, affiliated with or endors
 | OpenCode | Direct adapter (HTTP API, event stream, pairing links, push) | M4 |
 | Claude Code, Codex, Gemini CLI and any ACP agent | Host-side gateway `openhubd` (ACP, then native stream, then PTY) | M5 |
 | Anything else with a terminal | Gateway PTY connector | M5 |
+| Grok CLI, Pi, OpenClaw | Gateway connectors | M6 |
+| OpenBot | Its MCP server, through the gateway | M8 |
 
 Screens never branch on a harness name. A harness supplies a mark, an accent, hints and a capability set; the layout is shared. See [docs/ADAPTERS.md](docs/ADAPTERS.md) and [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md).
 
@@ -57,12 +60,12 @@ Curved, notched squircle islands on cool grey; actions dock into the notch; comp
 | [AGENTS.md](AGENTS.md) | Hard invariants and coding rules. Read first. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System and app architecture, state ownership, bridge, threads, storage, background alerts |
 | [docs/ADAPTERS.md](docs/ADAPTERS.md) | Neutral adapter contract, DSH, OpenCode, gateway, connectors, plugins, MCP, capability and error models |
-| [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | OpenBot parity matrix, Anomaly service integrations, harness matrix |
+| [docs/ECOSYSTEM.md](docs/ECOSYSTEM.md) | OpenBot parity matrix, Anomaly service integrations, harness matrix, surface coverage |
 | [docs/DESIGN.md](docs/DESIGN.md) | Visual grammar, tokens, type, RTL, motion, accessibility, components |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Budgets, techniques, measurement |
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, signing, secrets, transport, approvals |
 | [docs/TESTING.md](docs/TESTING.md) | Test layers, fixtures, guards, device acceptance |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | M0–M5 with acceptance criteria and the M0 scaffold |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | M0–M8 with acceptance criteria and the M0 scaffold |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Resolved decisions with rationale, and open items |
 
 ## Requirements (planned)
@@ -70,6 +73,7 @@ Curved, notched squircle islands on cool grey; actions dock into the notch; comp
 | | |
 | --- | --- |
 | Android | 10 (API 29) or later, arm64-v8a, Vulkan 1.1 |
+| Acceptance phone | Xiaomi 2209116AG (sweet), Android 13 |
 | Build host | Linux x86-64, pinned Blood toolchain (`tools/toolchain.toml`), Clang, Android SDK and NDK |
 | Build entry | `tools/build`, `tools/check` (arrive with M0) |
 
@@ -81,4 +85,4 @@ Curved, notched squircle islands on cool grey; actions dock into the notch; comp
 
 ## Licence
 
-To be confirmed by the owner before the first code commit; see [docs/DECISIONS.md](docs/DECISIONS.md) §3. Bundled fonts keep their own licences (Vazirmatn: SIL OFL 1.1).
+[MIT](LICENSE), the licence Anomaly's own repositories use; see D-22 in [docs/DECISIONS.md](docs/DECISIONS.md). Vendored code and bundled fonts keep their own licences (Vazirmatn: SIL OFL 1.1). The legacy app on branch `old` keeps the licence it was released under.

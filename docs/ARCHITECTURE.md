@@ -1,6 +1,6 @@
 # Architecture
 
-How OpenHub fits together. Invariants are in [AGENTS.md](../AGENTS.md) §2; reasons are in [DECISIONS.md](DECISIONS.md). No code exists yet: this describes what M0–M5 build.
+How OpenHub fits together. Invariants are in [AGENTS.md](../AGENTS.md) §2; reasons are in [DECISIONS.md](DECISIONS.md). No code exists yet: this describes what M0–M8 build.
 
 Marks used in all documents: **[V]** read in a source, **[I]** inferred from a source, **[U]** not verified.
 
@@ -23,6 +23,7 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 - Agents run on computers. The phone never runs an agent, a tool call or server-supplied code.
 - No OpenHub account and no OpenHub cloud service exist. The phone talks to the user's own computers and, for push, to an endpoint the user chooses.
 - A **source** is one connected server: DSH, OpenCode or a gateway. One gateway source can carry several harnesses.
+- A source brings its sessions **and its tools**: MCP servers, plugins, connectors, skills, commands, hooks, agents, automations, terminals, files and settings. They reach the phone as neutral `Item` values and streams (ADAPTERS §13); they keep running on the computer.
 
 ## 2. Ownership
 
@@ -42,13 +43,17 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 ```text
 core/
   app/        main.blood (root state, update, view), route.blood, headless.blood
-  model/      source, project, session, block, request, capability, failure, mark
-  state/      hub, source, session, approval, outbox, compose, alert, settings, connect
+  model/      source, project, session, block, request, capability, failure, mark,
+              item and stream (M4)
+  state/      hub, source, session, approval, outbox, compose, alert, settings, connect,
+              items (M4), terminal (M5), files (M6), screen and voice (M7), channel (M8)
   adapter/    contract.blood, registry.blood, demo/, dsh/ (M1), opencode/ (M4), gateway/ (M5)
   store/      schema, migrate, queries
   port/       frame, net, db, vault, notify, widget, audio, camera, file, clock, system
   ui/         tokens, type, motion, shape, icon, components/
-  screen/     hub, connect, sessions, session, new, settings, lock, share
+  screen/     hub, connect, sessions, session, new, settings, lock, share,
+              source and tools (M4), terminal (M5), files and automations (M6),
+              remote and voice (M7), channel (M8)
   surface/    displaylist, attention, hub, new (launcher widgets), notice
   text/       en, fa, format (digits, dates, plurals), markdown
   test/       reducer, decode, store, layout and golden tests
@@ -107,8 +112,10 @@ One versioned frame format in both directions:
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
-| media | `audio.start/chunk/stop`, `audio.play`, `camera.scan`, `file.pick`, `file.read` |
+| media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan`, `file.pick`, `file.read`, `file.save` (M5) |
 | system | `clipboard`, `open.external`, `haptic`, `insets`, `locale`, `theme`, `font.scale`, `lifecycle` |
+
+Host-screen video (M7) would need a decoding op in Java. I-4 does not list one, so the M7 design gate must record that decision first.
 
 ## 6. Threads
 
@@ -138,7 +145,7 @@ input ──► Msg ──► reducer ──► new state ──► frame (only 
 
 **Order.** Needs you → working → new replies → failed → idle. Row order is held while a list is visible and re-sorted on return.
 
-**Outbox.** `draft → queued → sending → sent | not_sent | unconfirmed`. Each prompt has a client id. `unconfirmed` is checked against the source before any resend; with no way to check, the user decides. Approvals never enter the outbox (I-8).
+**Outbox.** `draft → queued → sending → sent | not_sent | unconfirmed`. Each prompt has a client id. `unconfirmed` is checked against the source before any resend; with no way to check, the user decides. Approvals never enter the outbox (I-8), and neither do changes to tools, terminal input or remote control.
 
 ## 8. Storage
 
@@ -152,11 +159,13 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 | `projects`, `sessions` | Neutral rows: title, state, unread, last activity | – |
 | `requests` | Open approvals and questions | Body |
 | `blocks` | Transcript pages, newest 30 sessions by default | Body |
+| `items` (M4) | Tools and other managed things: kind, name, state, revision | Details |
 | `outbox`, `drafts` | Unsent text | Body |
 | `activity_days` | Finished and failed turns seen by this phone | – |
 | `push_routes` | Push instance, `ref`, peer key, expiry | Keys |
 
-- Titles and folder names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
+- Terminal, voice and screen streams are not stored.
+- Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
 - Migrations run in one transaction on a copy; the old file is replaced only on success.
 - Removing a source deletes its rows, its vault key and its push route.
 
@@ -184,6 +193,8 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 ```text
 Hub ─► Session            Dock: Hub · Sessions · New
 Hub ─► Source ─► Sessions Back: always one level up
+             └─► Tools    MCP, plugins, skills, hooks, automations, files, terminals
+Session ─► its tools      Same screens, filtered to the session
 Hub ─► Settings           At most three levels from Hub to a session
 ```
 

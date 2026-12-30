@@ -21,6 +21,11 @@ Current milestone: **M0, not started.** Only the current milestone is implemente
 | M3 Everywhere | Alerts, widgets, share, lock, tablet; first public release | M2 |
 | M4 Second harness | OpenCode with no screen change | M3 |
 | M5 Gateway | Claude Code, Codex and ACP agents | M4 and its own design gate |
+| M6 Tools and automations | Everything around the agents, managed from the phone | M5 and its design gate |
+| M7 Voice and screens | Talk to agents; see and steer browser and desktop | M6 and its design gate |
+| M8 Together | Channels, meetings, remaining sources; parity audit | M7 and its design gate |
+
+Which surface arrives when is fixed row by row in [ECOSYSTEM.md](ECOSYSTEM.md) §7. A milestone's scope includes every row that names it. If a row cannot be met, a decision record moves it; it is never dropped.
 
 ## 3. M0 — Design on the phone
 
@@ -42,7 +47,7 @@ Each result is written into [DECISIONS.md](DECISIONS.md) with what was run and o
 ### Scaffold files
 
 ```text
-LICENSE                                   after Q-1
+LICENSE                                   present (MIT, D-22)
 .github/workflows/check.yml               D-21
 tools/toolchain.toml  tools/build  tools/check
 tools/guard/<one file per guard in TESTING §6>
@@ -85,15 +90,17 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 - [ ] Harness marks move in all states; the owner confirms Q-5.
 - [ ] P-3, P-5, P-7 and P-9 are measured and within target.
 - [ ] All six spikes have a recorded result.
+- [ ] The record names the acceptance phone (D-23) with the display rates it offers.
 
 ## 4. M1 — Hub
 
 **Scope.** DSH adapter, native QR, pairing and sign-in, several sources at once, session list, transcript with text, code and grouped steps, history, streaming, prompt, stop, approvals, questions, store with sealed secrets, drafts and outbox.
 
-**First task.** Check pairing, history, approvals and prompt de-duplication against the owner's deployed DSH, with permission, and record fixtures.
+**First task.** Check pairing, history, approvals and prompt de-duplication against the owner's deployed DSH, with permission, and record fixtures. Write the DSH inventory (D-24), covering its tools as well as its sessions.
 
 ### Acceptance
 
+- [ ] The DSH inventory has an outcome or an open row with a milestone for every surface.
 - [ ] Journeys 1, 2 and 5 (TESTING §7) pass on the owner's phone with the owner's server.
 - [ ] Two sources are live together; stopping one does not delay the other.
 - [ ] Every approval DSH sends can be read in full and answered natively, and the computer shows the result.
@@ -106,7 +113,7 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 ## 5. M2 — Session
 
-**Scope.** Full Markdown and tables, tool output, images, model choice, rename, search, queue, context meter where reported, New flow, on-device dictation.
+**Scope.** Full Markdown and tables, tool output, images, model choice, rename, search, queue, task lists, context meter where reported, New flow, on-device dictation.
 
 ### Acceptance
 
@@ -135,13 +142,18 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 ## 7. M4 — Second harness
 
-**Scope.** OpenCode adapter: pairing link and QR, password, several addresses, OpenTunnel address, sessions, stream, permissions, forms, models, push v2, live-voice spike.
+**Scope, in this order.**
 
-**First tasks.** Record fixtures from a throwaway server; settle the **[U]** items in ADAPTERS §5; read the OpenTunnel documentation.
+1. **Shared surfaces**, built against `demo` and DSH before the new adapter: the `Item` contract (ADAPTERS §13), the Source and Tools screens, command picker, diffs, nested subagent steps, account and usage view, spoken replies.
+2. **OpenCode adapter:** pairing link and QR, password, several addresses, OpenTunnel address, sessions, stream, permissions, forms, models, push v2, live-voice spike, and its tools: MCP, plugins, skills, commands, agents.
+
+**First tasks.** Write the OpenCode inventory; record fixtures from a throwaway server; settle the **[U]** items in ADAPTERS §5; read the OpenTunnel documentation.
 
 ### Acceptance
 
-- [ ] The M4 change touches no file in `core/ui`, `core/screen`, `core/state`, `core/surface` or `android/`, apart from contract fixes made separately first.
+- [ ] The OpenCode inventory is complete, and every surface marked for M4 works or is listed with its reason.
+- [ ] MCP servers, plugins, skills, commands and agents of DSH and OpenCode appear in one Tools view, as far as each source reports them; an MCP server can be switched off and on where the source allows it.
+- [ ] The OpenCode adapter change touches no file in `core/ui`, `core/screen`, `core/state`, `core/surface` or `android/`, apart from contract fixes made separately first.
 - [ ] The five journeys pass against a real OpenCode server.
 - [ ] DSH and OpenCode sessions appear together on Hub, sorted by need.
 - [ ] A sealed push arrives while the app is closed and opens the right session; a replay does not alert twice. If the server cannot send to our endpoint, this is recorded, Link mode covers it, and the owner decides whether that is acceptable.
@@ -152,10 +164,11 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 **Design gate.** Before code: OGP v1 specification, threat model, verified ACP and native-stream facts, proof that Blood can run processes, PTYs and sockets on the host (otherwise Rust, D-12), and the owner's approval.
 
-**Scope.** `openhubd` with pairing, Claude Code, Codex and one ACP agent; then further connectors, PTY, the MCP server, push sender, DSH watcher, connector and plugin manifests, basic follow-ups.
+**Scope.** `openhubd` with pairing, Claude Code, Codex and one ACP agent; then further connectors, PTY, the MCP server, push sender, DSH watcher, connector and plugin manifests, basic follow-ups, agent definitions, subagent control, background tasks, agent messages, files sent to the phone, browser steps.
 
 ### Acceptance
 
+- [ ] Claude Code, Codex and each ACP agent that ships has a complete inventory, including its MCP servers, plugins, skills, commands, hooks and subagents.
 - [ ] Claude Code, Codex and one ACP agent pass journeys 1, 3 and 4.
 - [ ] A new ACP connector works without an app update.
 - [ ] An exact approval on the phone results in exactly that action on the computer.
@@ -165,17 +178,64 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 - [ ] Stopping `openhubd` leaves the user's agents and files intact.
 - [ ] Push reaches a closed app from DSH through the watcher.
 
-## 9. After M5
+## 9. M6 — Tools and automations
 
-Not scheduled. Each item needs a decision record and its own acceptance: shared channels, Google Meet, host screen view and computer use, Smart Turn, mail and calendar follow-ups, agent transfers, routines, skills, a direct Console source, and OpenBot as a source. These rows are "Later" in [ECOSYSTEM.md](ECOSYSTEM.md) §2, so full OpenBot parity (O-3) is **not** reached at M5.
+The order of M6–M8 and its reasons are in D-25. OpenBot parity (O-3) is not reached before the audit in M8.
 
-## 10. Gates per milestone
+**Design gate.** Before code: which management operations each harness really offers, the change and confirmation flow (SECURITY §14), file and terminal limits, and the owner's approval.
 
-| Gate | M0 | M1 | M2 | M3 | M4 | M5 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Guards and `tools/check` | ● | ● | ● | ● | ● | ● |
-| Design gate (DESIGN §13) | ● | ● | ● | ● | ● | ● |
-| Performance budgets | P-3, 5, 7, 9 | P-1–7, 9–11 | P-1–11 | all | all | all |
-| Security checklist | – | logs, approvals | logs, approvals | full | full | full + gateway |
-| Owner phone acceptance | ● | ● | ● | ● | ● | ● |
-| Public release allowed | no | no | no | after acceptance | after acceptance | after acceptance |
+**Scope.**
+
+- **Manage**, not only see: MCP servers, plugins, app connectors, skills, commands, hooks, instructions, permission rules, catalogues.
+- **Automations:** schedules, routines, webhooks, event watches. Follow-ups from mail and calendar, with topics and attention limits.
+- **Harness:** providers and custom endpoints, accounts, settings, updates, diagnosis.
+- **Computer:** file browsing and transfer, vault notes, git and worktree actions, harness terminals, previews.
+- **Connectors:** Grok CLI, Pi, OpenClaw.
+
+### Acceptance
+
+- [ ] For Claude Code, Codex, OpenCode and DSH, every surface marked for M6 works on the phone, or its inventory names the invariant, safety rule or missing API that prevents it.
+- [ ] Adding an MCP server and editing a hook show the exact change first; a change made meanwhile on the computer is not overwritten.
+- [ ] A routine can be created, paused, run now and read back; the computer shows the same state.
+- [ ] A file goes both ways; a path outside the allowed folders is refused.
+- [ ] A terminal is off until enabled on the computer, and closes when revoked.
+- [ ] No provider key is found in the phone's storage or logs.
+
+## 10. M7 — Voice and screens
+
+**Design gate.** Before code: live-voice protocol, model and licence for end-of-turn detection, video and input path without a third-party Java library and any change to I-4, threat model for remote control, new performance budgets, and the owner's approval.
+
+**Scope.** Live voice, Smart Turn, browser take-over, questions about the host screen, screen view and control, computer use and Glide-like control.
+
+### Acceptance
+
+- [ ] A spoken conversation works in English and Persian; the destination of the audio is always visible.
+- [ ] End of turn is detected on the phone; nothing is approved by voice.
+- [ ] The user can take over a host browser and hand it back to the agent.
+- [ ] Computer use can be watched and is stopped at once from the phone.
+- [ ] Remote control needs consent on the computer, shows there while active and ends with the screen.
+
+## 11. M8 — Together
+
+**Design gate.** Before code: channel ownership rules, meeting consent duties, transfer encryption, facts about the OpenBot MCP server and a Console API, and the owner's approval.
+
+**Scope.** Shared channels, agent reactions and transfers, Google Meet, OpenBot as a source, a direct Console source, encrypted transfer of sources between devices, further languages.
+
+### Acceptance
+
+- [ ] A channel shows its task owner; Stop, Resume and Reassign work from the phone.
+- [ ] An agent joins a meeting only after the user confirms, and the transcript reaches the session.
+- [ ] Sources move to a second device without a server that can read them.
+- [ ] **Coverage audit:** every row of ECOSYSTEM §2 and §7 has a fixture and a phone run, or a recorded reason under D-24; every inventory is current. Only then may O-3 and O-11 be called met.
+
+## 12. Gates per milestone
+
+| Gate | M0 | M1 | M2 | M3 | M4 | M5 | M6–M8 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Guards and `tools/check` | ● | ● | ● | ● | ● | ● | ● |
+| Design gate (DESIGN §13) | ● | ● | ● | ● | ● | ● | ● |
+| Performance budgets | P-3, 5, 7, 9 | P-1–7, 9–11 | P-1–11 | all | all | all | all + those set at the design gate |
+| Security checklist | – | logs, approvals | logs, approvals | full | full + tools | full + gateway | full + tools and gateway |
+| Harness inventories (D-24) | – | DSH | DSH | DSH | + OpenCode | + gateway harnesses | all, audited in M8 |
+| Owner phone acceptance | ● | ● | ● | ● | ● | ● | ● |
+| Public release allowed | no | no | no | after acceptance | after acceptance | after acceptance | after acceptance |
