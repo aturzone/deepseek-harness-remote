@@ -74,6 +74,7 @@ android/app/src/main/java/ir/aturzone/openhub/store/Db.java
 android/app/src/main/java/ir/aturzone/openhub/surface/{WidgetHost,WidgetPainter}.java
 android/app/src/main/c/bridge.c  bridge.h
 android/app/src/main/res/
+android/app/src/test/                     Java host tests, plain main runner (D-28)
 fixtures/demo/  fixtures/golden/
 docs/acceptance/M0.md
 ```

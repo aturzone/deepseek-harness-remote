@@ -228,6 +228,24 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 | Obsidian plugin | Vault access through the host (M6) | An Obsidian plugin is JavaScript (I-2) |
 | Embedded browser | Host browser, seen and steered from the phone (M5, M7) | I-1 |
 
+### D-26 A `sample` build variant
+
+**Decision.** 2026-12-30, delegated by the owner. `tools/build` has three variants: `debug`, `sample` and `release`. `sample` has the release optimisations plus the `demo` adapter and goes to the owner's phone only. `release` never contains `demo`; `tools/check` verifies this in the built APK. Replaces the sentence in D-08 that limits `demo` to debug builds; the rest of D-08 stands.
+
+**Why.** PERFORMANCE §7 accepts measurements from release builds only, and `demo` is the only adapter in M0. Without this variant, M0 could not be measured or accepted with data on screen.
+
+### D-27 Languages for host tools
+
+**Decision.** 2026-12-30, delegated by the owner. Entry scripts under `tools/` are Bash. Guards under `tools/guard/` are Python 3 using the standard library only. Both run on the host and in CI; neither ships in the app.
+
+**Why.** I-2 rules out JavaScript. Bash is enough to call the SDK tools (D-21), and Python handles parsing and comparison. With no packages to install, the tools add no supply chain.
+
+### D-28 Java host tests without JUnit
+
+**Decision.** 2026-12-30, delegated by the owner. Java host tests live under `android/app/src/test/` and run on the host JVM through a plain `main` runner, called by `tools/check`. JUnit and other test libraries are not allowed. Test classes are never packaged in an APK.
+
+**Why.** AGENTS §5 asks for transport and storage tests on the host JVM. A plain runner keeps Java free of third-party code in tests as well as at runtime (I-13).
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
