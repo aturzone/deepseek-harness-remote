@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""I-5: our C is the JNI bridge and nothing else.
+
+Files: C, C++, Objective-C and assembly may exist only as bridge.c and bridge.h in
+android/app/src/main/c/, and under vendor/.
+
+Allocation: the bridge copies into fixed, bounds-checked buffers or into a JVM array, so it needs no
+heap call at all. Refusing every heap call is stricter than "none that outlives a call", and unlike
+that rule a pattern can check it. The one JNI global reference taken at load is not heap memory of ours.
+That the bridge holds no logic is left to review.
+"""
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, files, main, matches, sources
+
+FOLDER = "android/app/src/main/c/"
+BRIDGE = {FOLDER + "bridge.c", FOLDER + "bridge.h"}
+SUFFIXES = (".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx", ".m", ".mm", ".s", ".asm", ".inc")
+HEAP = (
+    r"\b(?:malloc|calloc|realloc|reallocarray|aligned_alloc|posix_memalign|memalign|valloc"
+    r"|strdup|strndup|asprintf|vasprintf|open_memstream|mmap)\b"
+)
+
+
+def check(root):
+    found = []
+    for path in files(root):
+        if path.startswith("vendor/") or path in BRIDGE:
+            continue
+        if path.startswith(FOLDER) or path.lower().endswith(SUFFIXES):
+            found.append(Violation(path, 1, "I-5 only bridge.c and bridge.h may hold C of ours"))
+    for path, source in sources(root, *BRIDGE):
+        found += matches(path, source.code, HEAP, "I-5 the bridge makes no heap allocation: {0}")
+    return found
+
+
+BRIDGE_C = FOLDER + "bridge.c"
+
+main(
+    check,
+    allowed=[
+        Case("copy into a fixed buffer", {
+            BRIDGE_C: "// No malloc here.\nstatic bool copy(const uint8_t *in, size_t len) {\n"
+                      "    uint8_t out[64];\n    if (len > sizeof out) return false;\n"
+                      "    memcpy(out, in, len);\n    return use(out, len);\n}\n",
+            FOLDER + "bridge.h": "#pragma once\n",
+        }),
+        Case("vendored C", {"vendor/blood/pkg/ui/a.c": "void *p = malloc(1);\n"}),
+    ],
+    forbidden=[
+        Case("another file", {FOLDER + "extra.c": "int a;\n"}, FOLDER + "extra.c"),
+        Case("C elsewhere", {"core/fast.c": "int a;\n"}, "core/fast.c"),
+        Case("allocation kept in a global", {
+            BRIDGE_C: "static char *kept;\nvoid keep(size_t n) { kept = malloc(n); }\n",
+        }, BRIDGE_C),
+    ],
+)

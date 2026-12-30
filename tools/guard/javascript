@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""I-2: no JavaScript, TypeScript or WebAssembly file, package manifest, script runner or JS engine.
+
+File names and script runners: the whole repository except vendor/, whose content is pinned by the
+`vendor` guard. JS engines: core/, android/ and gateway/ only, because guards must be able to name them.
+This file has no extension, so its own name is no finding.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, all_files, main, matches, read_text, sources
+
+RULE = "I-2 no JavaScript: {0}"
+SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".wasm")
+MANIFESTS = {
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "bun.lock", "bun.lockb", "bunfig.toml", "deno.json", "deno.jsonc", "deno.lock", "tsconfig.json",
+}
+RUNNER = re.compile(r"^#!.*\b(?:node|nodejs|deno|bun|tsx|ts-node)\b")
+ENGINE = (
+    r"(?i:\b(?:lib)?quickjs\w*|\bduktape\b|\bjavascriptcore\b|\blibjsc\b|\blibv8\w*|\borg\.mozilla\.javascript\b"
+    r"|\bcom\.facebook\.(?:hermes|jni|react)\b|\blibhermes\b|\bcom\.eclipsesource\.v8\b)"
+    r"|\bjavax\.script\b|\bevaluateJavascript\b|\baddJavascriptInterface\b|\bsetJavaScriptEnabled\b"
+)
+
+
+def check(root):
+    found = []
+    for path in all_files(root):
+        if path.startswith("vendor/"):
+            continue
+        parts = path.split("/")
+        if parts[-1].lower().endswith(SUFFIXES) or parts[-1] in MANIFESTS or "node_modules" in parts:
+            found.append(Violation(path, 1, RULE.format(f"{parts[-1]} is not allowed")))
+            continue
+        with open(root / path, "rb") as source:
+            first = source.readline(200)
+        if first.startswith(b"#!") and RUNNER.match(first.decode(errors="replace")):
+            found.append(Violation(path, 1, RULE.format("a script runner in the first line")))
+    for path, source in sources(root, "core/", "android/", "gateway/"):
+        found += matches(path, source.bare, ENGINE, RULE)
+    return found
+
+
+JAVA = "android/app/src/main/java/ir/aturzone/openhub/Example.java"
+
+main(
+    check,
+    allowed=[
+        Case("a guard", {"tools/guard/webview": "#!/usr/bin/env python3\n"}),
+        Case("vendored file", {"vendor/blood/pkg/x/host.js": "0\n"}),
+        Case("recorded frames", {"fixtures/demo/calm/in.jsonl": "{}\n"}),
+    ],
+    forbidden=[
+        Case("module", {"tools/x.mjs": "export {}\n"}, "tools/x.mjs"),
+        Case("package manifest", {"package.json": "{}\n"}, "package.json"),
+        Case("TypeScript", {"gateway/a.ts": "let a\n"}, "gateway/a.ts"),
+        Case("WebAssembly", {"assets/a.wasm": b"\0asm"}, "assets/a.wasm"),
+        Case("runner", {"tools/run": "#!/usr/bin/env node\n"}, "tools/run"),
+        Case("engine", {JAVA: "import javax.script.ScriptEngine;\n"}, JAVA),
+    ],
+)

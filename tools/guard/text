@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""AGENTS §5: en and fa have the same keys and placeholders, and no other file holds text for the user.
+
+Tables: core/text/en.blood and core/text/fa.blood. B3 decides their form, so three are understood:
+
+    pub const SETTINGS: str = "Settings"            key SETTINGS
+    settings: "Settings"   or   .Settings => "…"    key settings / Settings
+    pub fn waiting(n: u64) -> str { "$n waiting" }  key waiting; an arm inside is waiting.<Arm>
+
+A file with text but no key that is understood fails, so another form cannot pass unread. Wording that
+differs in structure between languages, such as plurals, belongs in core/text/format.blood.
+Placeholders are `$name`, `${…}` and `{name}`.
+
+Literal text: core/ui/, core/screen/, core/state/, core/surface/, and core/app/ once en.blood exists,
+because the words of the B0 screen move in B3. Tests are excluded. A literal counts as user text when it
+has a capitalised word, two words, a letter outside ASCII, or stands where text is drawn or described.
+Lower-case ids such as "title" and names of exports pass.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, line_of, main, lex, read_text, sources
+
+EN, FA = "core/text/en.blood", "core/text/fa.blood"
+SCREENS = ("core/ui/", "core/screen/", "core/state/", "core/surface/")
+KEY = re.compile(r"\.?\b([A-Za-z_]\w*)\s*(?::\s*str\s*=|:|=>|=)\s*(?:r#*)?\"")
+FUNCTION = re.compile(r"\bfn\s+([\w.]+)\s*(?:<[^>]*>)?\(")
+PLACEHOLDER = re.compile(r"\$\{([^}]*)\}|\$([A-Za-z_]\w*)|(?<!\$)\{(\w+)\}")
+DRAWS = re.compile(r"\.(?:text|describe_\w+)\([^\"\n]*(?:\"[^\"\n]*\"\s*,\s*)?$")
+USER_TEXT = re.compile(r"^[^A-Za-z]*[A-Z][a-z]+(?![A-Za-z]*_)|[^\W\d_]{2,}[,.:;!?]? +[^\W\d_]{2,}|[^\x00-\x7F]*[\u0080-\uFFFF]")
+
+
+def placeholders(text):
+    names = set()
+    for m in PLACEHOLDER.finditer(text.replace("$$", "")):
+        names.add(re.sub(r"\s", "", next(group for group in m.groups() if group is not None)))
+    return names
+
+
+def block_end(code, start):
+    """End of the braces that open at or after `start`."""
+    depth, at = 0, code.find("{", start)
+    if at < 0:
+        return len(code)
+    while at < len(code):
+        depth += {"{": 1, "}": -1}.get(code[at], 0)
+        at += 1
+        if depth == 0:
+            break
+    return at
+
+
+def read_table(root, path):
+    """key -> (placeholders, line), and whether the file holds any string."""
+    source = lex(path, read_text(root, path) or "")
+    functions = [(m.start(), block_end(source.code, m.end()), m[1]) for m in FUNCTION.finditer(source.code)]
+    # KEY ends at the opening quote; the string starts one to three characters later.
+    keys = {m.end(): m for m in KEY.finditer(source.code)}
+    table = {}
+    for offset, text in source.strings:
+        owner = next((name for start, end, name in functions if start <= offset < end), None)
+        m = keys.get(offset) or keys.get(offset - 2)
+        name = m[1] if m else None
+        if owner:
+            name = f"{owner}.{name}" if name else owner
+        if name:
+            known, line = table.get(name, (set(), line_of(source.text, offset)))
+            table[name] = (known | placeholders(text), line)
+    return table, bool(source.strings)
+
+
+def check_tables(root):
+    present = [path for path in (EN, FA) if (root / path).is_file()]
+    if not present:
+        return []
+    if len(present) == 1:
+        return [Violation(present[0], 1, "the other language table is missing")]
+    found = []
+    (en, en_text), (fa, fa_text) = read_table(root, EN), read_table(root, FA)
+    for path, table, text in ((EN, en, en_text), (FA, fa, fa_text)):
+        if text and not table:
+            found.append(Violation(path, 1, "no key understood; teach tools/guard/text the form of this table"))
+    for path, table, other_path, other in ((EN, en, FA, fa), (FA, fa, EN, en)):
+        for key, (names, line) in table.items():
+            if key not in other:
+                found.append(Violation(path, line, f"key {key} is missing in {other_path}"))
+            elif path == EN and names != other[key][0]:
+                wanted, got = sorted(names), sorted(other[key][0])
+                found.append(Violation(FA, other[key][1], f"key {key} has placeholders {got}, but {wanted} in {EN}"))
+    return found
+
+
+def check_literals(root):
+    scopes = SCREENS + (("core/app/",) if (root / EN).is_file() else ())
+    found = []
+    for path, source in sources(root, *scopes, suffixes=(".blood",)):
+        if path.endswith(("_tests.blood", "_spec.blood", "/tests.blood")):
+            continue
+        for offset, text in source.strings:
+            words = re.sub(r"\$\{[^}]*\}|\$[A-Za-z_]\w*", " ", text)
+            before = source.bare[source.bare.rfind("\n", 0, offset) + 1:offset].rstrip('"')
+            if re.search(r"\btest\s*$|@export\(\s*$", before):
+                continue
+            drawn = DRAWS.search(before) and before.count('"') >= (2 if ".text(" in before else 0)
+            if USER_TEXT.search(words) or (drawn and re.search(r"[^\W\d_]", words)):
+                found.append(Violation(path, line_of(source.text, offset), f'user text belongs in core/text/: "{text}"'))
+    return found
+
+
+def check(root):
+    return check_tables(root) + check_literals(root)
+
+
+HUB = "core/screen/hub.blood"
+TABLE = 'namespace openhub.text.{}\npub const SETTINGS: str = "{}"\npub fn waiting(n: u64) -> str {{ "{}" }}\n'
+ENGLISH = TABLE.format("en", "Settings", "$n waiting")
+PERSIAN = TABLE.format("fa", "تنظیمات", "$n در انتظار")
+
+main(
+    check,
+    allowed=[
+        Case("same keys and placeholders", {
+            EN: ENGLISH, FA: PERSIAN,
+            HUB: 'namespace openhub.screen\n// Shows "Settings".\nv.text("title", openhub.text.en.SETTINGS, style)\n',
+        }),
+        Case("struct table", {
+            EN: 'const EN: Words = Words { settings: "Settings", ago: "{n} min" }\n',
+            FA: 'const FA: Words = Words { settings: "تنظیمات", ago: "{n} دقیقه" }\n',
+        }),
+        Case("ids and numbers", {HUB: 'v.col("island", b)\nv.text("count", "$count", figure)\nv.row("d${i}", b)\n'}),
+    ],
+    forbidden=[
+        Case("key only in en", {EN: ENGLISH + 'pub const HUB: str = "Hub"\n', FA: PERSIAN}, EN),
+        Case("key only in fa", {EN: ENGLISH, FA: PERSIAN + 'pub const HUB: str = "هاب"\n'}, FA),
+        Case("placeholder missing in fa", {EN: ENGLISH, FA: PERSIAN.replace("$n ", "")}, FA),
+        Case("one table only", {EN: ENGLISH}, EN),
+        Case("table that cannot be read", {EN: 'push("Settings")\n', FA: 'push("تنظیمات")\n'}, EN),
+        Case("literal in a screen", {HUB: 'let title = "Settings"\n'}, HUB),
+        Case("lower-case literal that is drawn", {HUB: 'v.text("title", "settings", style)\n'}, HUB),
+        Case("label for TalkBack", {HUB: 'v.describe_label("back")\n'}, HUB),
+        Case("Persian literal", {HUB: 'let title = "تنظیمات"\n'}, HUB),
+    ],
+)

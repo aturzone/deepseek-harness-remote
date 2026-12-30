@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""I-13: Java uses the JDK, the Android SDK and this package. Nothing else, and no Gradle (D-21).
+
+Imports and full class names: every .java file under android/, tests included (D-28: no JUnit).
+One vendored exception: org.bloodlang.ui, the Android view of the pinned Blood, built from the source in
+vendor/blood. Host tests may not use it, because it needs an Android device.
+
+Files: no .jar, .aar, Gradle, Maven or Kotlin file outside vendor/.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, all_files, line_of, main, matches, sources
+
+RULE = "I-13 "
+ALLOWED = (
+    "java.", "javax.crypto.", "javax.net.", "javax.security.", "javax.microedition.khronos.",
+    "android.", "ir.aturzone.openhub.",
+)
+VENDORED = "org.bloodlang.ui."
+IMPORT = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+(?:\s*\.\s*\*)?)\s*;", re.M)
+# A class can also be used by its full name, without an import.
+FULL_NAME = (
+    r"(?<![\w.])(?:androidx|kotlin|kotlinx|dagger|okhttp3|okio|retrofit2|junit|org\.(?:junit|apache|jetbrains)"
+    r"|com\.(?:google|squareup|facebook|fasterxml)|io\.(?:reactivex|netty|grpc)|android\.support)\.\w+"
+)
+FILES = re.compile(
+    r"\.(?:jar|aar|gradle|gradle\.kts|kt|kts)$|(?:^|/)(?:gradlew(?:\.bat)?|gradle\.properties"
+    r"|libs\.versions\.toml|pom\.xml|proguard-rules\.pro)$"
+)
+
+
+def check(root):
+    found = []
+    for path in all_files(root):
+        if not path.startswith("vendor/") and FILES.search(path):
+            found.append(Violation(path, 1, RULE + "no Java library, Kotlin, Gradle or Maven file"))
+    for path, source in sources(root, "android/", suffixes=(".java",)):
+        allowed = ALLOWED + ((VENDORED,) if path.startswith("android/app/src/main/") else ())
+        for m in IMPORT.finditer(source.code):
+            if not m[1].startswith(allowed) or m[1].startswith("android.support."):
+                found.append(Violation(path, line_of(source.code, m.start(1)),
+                                       f"{RULE}import outside the JDK, the Android SDK and this package: {m[1]}"))
+        body = IMPORT.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source.code)
+        found += matches(path, body, FULL_NAME, RULE + "third-party class: {0}")
+    return found
+
+
+JAVA = "android/app/src/main/java/ir/aturzone/openhub/Example.java"
+TEST = "android/app/src/test/java/ir/aturzone/openhub/ExampleTest.java"
+
+main(
+    check,
+    allowed=[
+        Case("platform and own classes", {
+            JAVA: "import java.util.*;\nimport static java.util.Objects.requireNonNull;\nimport android.app.Activity;\n"
+                  "import javax.crypto.Cipher;\nimport ir.aturzone.openhub.bridge.Frame;\n// import androidx.core.app.*;\n",
+        }),
+        Case("vendored Blood view", {JAVA: "import org.bloodlang.ui.BloodView;\n"}),
+    ],
+    forbidden=[
+        Case("AndroidX", {JAVA: "import androidx.core.app.*;\n"}, JAVA),
+        Case("full name", {JAVA: "Object o = new com.google.gson.Gson();\n"}, JAVA),
+        Case("JUnit", {TEST: "import org.junit.Test;\n"}, TEST),
+        Case("library", {"android/app/libs/a.jar": b"PK\x03\x04"}, "android/app/libs/a.jar"),
+        Case("Gradle", {"build.gradle": "plugins {}\n"}, "build.gradle"),
+    ],
+)

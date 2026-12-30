@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""No permission and no exported component without a recorded reason (SECURITY §10).
+
+A reason is a comment in the manifest itself, naming exactly the android:name it is for:
+
+    <!-- reason(android.permission.INTERNET): why it is needed (D-nn) -->
+
+It must say something and end with a decision record that exists in docs/DECISIONS.md. The launcher
+activity needs none: it is exported by its role, as long as MAIN/LAUNCHER is its only intent filter.
+A component with an intent filter must state android:exported.
+
+tools/build refuses every permission in M0 whatever its reason, and tools/check compares the manifest
+inside the APK with this file.
+"""
+import re
+import sys
+import xml.parsers.expat
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from _lib import Case, Failure, Violation, files, main
+
+MANIFEST = "android/app/src/main/AndroidManifest.xml"
+DECISIONS = "docs/DECISIONS.md"
+ANDROID = "http://schemas.android.com/apk/res/android "
+PERMISSIONS = {"uses-permission", "uses-permission-sdk-23", "permission", "permission-tree", "permission-group"}
+COMPONENTS = {"activity", "activity-alias", "service", "receiver", "provider"}
+LAUNCHER = {"android.intent.action.MAIN", "android.intent.category.LAUNCHER"}
+REASON = re.compile(r"^\s*reason\(([\w.$]+)\):\s*(\S.{9,}?)\s*\((D-\d+)\)\s*$", re.S)
+
+
+def parse(data):
+    """(permissions, components, reasons). Also used by _apk.py to know what the APK should contain."""
+    permissions, components, reasons = [], [], {}
+    package = ""
+    current = None
+    parser = xml.parsers.expat.ParserCreate(namespace_separator=" ")
+
+    def start(tag, attributes):
+        nonlocal package, current
+        name = attributes.get(ANDROID + "name", "")
+        line = parser.CurrentLineNumber
+        if tag == "manifest":
+            package = attributes.get("package", "")
+        elif tag in PERMISSIONS:
+            permissions.append({"name": name, "line": line})
+        elif tag in COMPONENTS:
+            current = {"tag": tag, "name": name, "line": line, "filters": [],
+                       "exported": attributes.get(ANDROID + "exported")}
+            components.append(current)
+        elif tag == "intent-filter" and current is not None:
+            current["filters"].append(set())
+        elif tag in ("action", "category", "data") and current is not None and current["filters"]:
+            current["filters"][-1].add(name if tag != "data" else "data")
+
+    def end(tag):
+        nonlocal current
+        if tag in COMPONENTS:
+            current = None
+
+    def comment(text):
+        if m := REASON.match(text):
+            reasons[m[1]] = m[3]
+
+    parser.StartElementHandler, parser.EndElementHandler, parser.CommentHandler = start, end, comment
+    parser.Parse(data, True)
+    for component in components:
+        if component["name"].startswith("."):
+            component["full_name"] = package + component["name"]
+        else:
+            component["full_name"] = component["name"]
+    return permissions, components, reasons
+
+
+def check(root):
+    found = [
+        Violation(path, 1, f"only {MANIFEST} is reviewed; no second manifest")
+        for path in files(root, "android/")
+        if path.endswith("/AndroidManifest.xml") and path != MANIFEST
+    ]
+    manifest = Path(root, MANIFEST)
+    if not manifest.is_file():
+        raise Failure(f"{MANIFEST} is missing")
+    try:
+        permissions, components, reasons = parse(manifest.read_bytes())
+    except xml.parsers.expat.ExpatError as error:
+        return found + [Violation(MANIFEST, error.lineno, f"not valid XML: {error}")]
+    decisions = Path(root, DECISIONS)
+    records = set(re.findall(r"^### (D-\d+)\b", decisions.read_text(encoding="utf-8"), re.M)) if decisions.is_file() else set()
+
+    def explained(name):
+        return reasons.get(name) in records
+
+    for permission in permissions:
+        if not explained(permission["name"]):
+            found.append(Violation(MANIFEST, permission["line"], f"permission {permission['name']} has no recorded reason"))
+    for component in components:
+        name, line = component["name"], component["line"]
+        if component["exported"] not in ("true", "false", None):
+            found.append(Violation(MANIFEST, line, f"{name}: android:exported must be true or false, not a reference"))
+        elif component["exported"] is None and component["filters"]:
+            found.append(Violation(MANIFEST, line, f"{name} has an intent filter and must state android:exported"))
+        elif component["exported"] == "true":
+            launcher = component["tag"] == "activity" and component["filters"] == [LAUNCHER]
+            if not launcher and not explained(name):
+                found.append(Violation(MANIFEST, line, f"exported {component['tag']} {name} has no recorded reason"))
+    return found
+
+
+def example(before="", inside=""):
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="ir.aturzone.openhub">\n'
+        f"{before}<application>\n"
+        '<activity android:name=".HubActivity" android:exported="true"><intent-filter>\n'
+        '<action android:name="android.intent.action.MAIN" />\n'
+        '<category android:name="android.intent.category.LAUNCHER" />\n'
+        f"</intent-filter></activity>\n{inside}</application>\n</manifest>\n"
+    )
+
+
+INTERNET = '<uses-permission android:name="android.permission.INTERNET" />\n'
+WIDGET = (
+    '<receiver android:name=".surface.WidgetHost" android:exported="true"><intent-filter>\n'
+    '<action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter></receiver>\n'
+)
+RECORD = {DECISIONS: "### D-10 Widgets and notifications are painted from Blood display lists\n"}
+
+if __name__ == "__main__":
+    main(
+        check,
+        allowed=[
+            Case("launcher activity", {MANIFEST: example()}),
+            Case("widget provider with a reason", {
+                MANIFEST: example(inside="<!-- reason(.surface.WidgetHost): the launcher updates the widget (D-10) -->\n" + WIDGET),
+                **RECORD,
+            }),
+            Case("private service", {MANIFEST: example(inside='<service android:name=".A" android:exported="false" />\n')}),
+        ],
+        forbidden=[
+            Case("INTERNET", {MANIFEST: example(before=INTERNET)}, MANIFEST),
+            Case("widget provider without a reason", {MANIFEST: example(inside=WIDGET), **RECORD}, MANIFEST),
+            Case("reason without its record", {
+                MANIFEST: example(before="<!-- reason(android.permission.INTERNET): we need the network (D-999) -->\n" + INTERNET),
+                **RECORD,
+            }, MANIFEST),
+            Case("exported service", {
+                MANIFEST: example(inside='<service android:name=".A" android:exported="true" />\n'),
+            }, MANIFEST),
+            Case("exported not stated", {
+                MANIFEST: example(inside=WIDGET.replace(' android:exported="true"', "")),
+            }, MANIFEST),
+            Case("second manifest", {
+                MANIFEST: example(), "android/app/src/debug/AndroidManifest.xml": example(),
+            }, "android/app/src/debug/AndroidManifest.xml"),
+        ],
+    )

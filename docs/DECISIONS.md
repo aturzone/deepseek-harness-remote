@@ -254,6 +254,14 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 
 **Decision.** 2026-12-30, from the owner directly. Every OpenHub build stays on `0.0.1x`: `0.0.14`, `0.0.15`, `0.0.16`, and so on. The version does not reach `0.1.0` until the owner has explicitly approved the engineering, structure, UI/UX, scope and plan in the conversation. After that approval, any move to `0.1.0` is recorded as a new decision before the version changes. `tools/check` enforces the `0.0.x` range and `tools/build` refuses `versionName` at or above `0.1.0` without that decision in this file. Recorded as invariant I-15.
 
+**How the lock reads an approval.** `tools/guard/_version.py`, called by `tools/build` and `tools/check`, accepts any `0.0.x`. It refuses every higher version unless a decision record in this file has one line of exactly this form, with a real date and series:
+
+```text
+**Version approval.** YYYY-MM-DD, from the owner directly: series `X.Y.x`.
+```
+
+One line approves one series. It is added only after the owner has said so in the conversation. No such line exists today.
+
 **Why.** The owner is not satisfied with the engineering, structure, UI/UX, scope and plan yet and wants the `0.0.x` line to stay clearly pre-release until they are. Reserving `0.1.0` as an explicit satisfaction gate prevents a silent semantic jump.
 
 ### D-30 The third colour is the user's (default revised by D-31)

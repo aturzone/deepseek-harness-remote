@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""The bridge op table is the same in Blood and Java (ARCHITECTURE §5).
+
+Java:  every `static final int NAME = N;` in bridge/Ops.java is an op.
+Blood: `const NAME: u16 = N` (or u32) in core/port/frame.blood, or in core/app/main.blood until B2
+       creates that file. Other constants live there too, so an op is recognised by the family prefix of
+       its name. A constant that is no op must not use such a prefix.
+
+Fails on a different number, an op on one side only, a number used twice, one outside 1-65535, and a
+Java op whose family is not listed here.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, lex, line_of, main, read_text
+
+JAVA = "android/app/src/main/java/ir/aturzone/openhub/bridge/Ops.java"
+BLOOD = "core/port/frame.blood"
+BLOOD_B0 = "core/app/main.blood"
+# The families of ARCHITECTURE §5 and the prefixes of their ops.
+FAMILIES = (
+    "NET", "HTTP", "WS", "SSE", "DB", "VAULT", "NOTIFY", "WIDGET", "LINK", "PUSH", "JOB", "AUDIO",
+    "CAMERA", "FILE", "SYSTEM",
+)
+FAMILY = re.compile(rf"(?:{'|'.join(FAMILIES)})_[A-Z0-9_]+")
+NUMBER = r"(0[xX][0-9a-fA-F_]+|[0-9][0-9_]*)"
+JAVA_OP = re.compile(rf"\bstatic\s+final\s+(?:int|short)\s+(\w+)\s*=\s*{NUMBER}\s*;")
+BLOOD_OP = re.compile(rf"\bconst\s+(\w+)\s*:\s*(?:u8|u16|u32|u64)\s*=\s*{NUMBER}")
+
+
+def table(root, path, pattern):
+    """name -> (number, line)"""
+    if not (root / path).is_file():
+        return {}
+    code = lex(path, read_text(root, path) or "").code
+    return {m[1]: (int(m[2].replace("_", ""), 0), line_of(code, m.start(1))) for m in pattern.finditer(code)}
+
+
+def check(root):
+    blood_path = BLOOD if (root / BLOOD).is_file() else BLOOD_B0
+    java = table(root, JAVA, JAVA_OP)
+    blood = {name: op for name, op in table(root, blood_path, BLOOD_OP).items() if FAMILY.fullmatch(name)}
+    found = []
+    for name, (_, line) in java.items():
+        if not FAMILY.fullmatch(name):
+            found.append(Violation(JAVA, line, f"op {name} belongs to no family known to tools/guard/ops"))
+        elif name not in blood:
+            found.append(Violation(JAVA, line, f"op {name} is missing in {blood_path}"))
+    for name, (number, line) in blood.items():
+        if name not in java:
+            found.append(Violation(blood_path, line, f"op {name} is missing in Ops.java"))
+        elif java[name][0] != number:
+            found.append(Violation(blood_path, line, f"op {name} is {number} in Blood and {java[name][0]} in Java"))
+    for path, ops in ((JAVA, java), (blood_path, blood)):
+        used = {}
+        for name, (number, line) in ops.items():
+            if not 1 <= number <= 0xFFFF:
+                found.append(Violation(path, line, f"op {name} is {number}, outside 1-65535"))
+            if number in used:
+                found.append(Violation(path, line, f"ops {used[number]} and {name} share the number {number}"))
+            used.setdefault(number, name)
+    return found
+
+
+def java_ops(**ops):
+    lines = "".join(f"    public static final int {name} = {number};\n" for name, number in ops.items())
+    return f"public final class Ops {{\n{lines}}}\n"
+
+
+def blood_ops(**ops):
+    return "namespace openhub.port\npriv const HEADER: u64 = 16\n" + "".join(
+        f"pub const {name}: u32 = {number}\n" for name, number in ops.items())
+
+
+main(
+    check,
+    allowed=[
+        Case("equal tables", {JAVA: java_ops(DB_QUERY=17, DB_EXEC=16), BLOOD: blood_ops(DB_EXEC="0x10", DB_QUERY=17)}),
+        Case("B0 place", {JAVA: java_ops(SYSTEM_THEME=1), BLOOD_B0: blood_ops(SYSTEM_THEME=1)}),
+    ],
+    forbidden=[
+        Case("different numbers", {JAVA: java_ops(DB_QUERY=17), BLOOD: blood_ops(DB_QUERY=18)}, BLOOD),
+        Case("only in Java", {JAVA: java_ops(DB_QUERY=17, DB_EXEC=16), BLOOD: blood_ops(DB_QUERY=17)}, JAVA),
+        Case("only in Blood", {JAVA: java_ops(DB_QUERY=17), BLOOD: blood_ops(DB_QUERY=17, DB_EXEC=16)}, BLOOD),
+        Case("number used twice", {
+            JAVA: java_ops(DB_QUERY=17, DB_EXEC=17), BLOOD: blood_ops(DB_QUERY=17, DB_EXEC=17),
+        }, BLOOD),
+        Case("unknown family", {JAVA: java_ops(QUERY=17), BLOOD: blood_ops()}, JAVA),
+    ],
+)

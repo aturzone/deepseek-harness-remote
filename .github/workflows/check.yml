@@ -1,0 +1,73 @@
+# Runs tools/check, the same command as on a developer's machine (D-21, TESTING §8).
+# Every version comes from tools/toolchain.toml; tools/build stops if the runner differs from it.
+# No secret is used, and nothing is published: the APK is signed with a throwaway key and discarded.
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read the pins
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import tomllib
+
+          with open("tools/toolchain.toml", "rb") as source:
+              pins = tomllib.load(source)
+          print(f"PIN_BLOOD={pins['blood']['version']}")
+          print(f"PIN_BLOOD_SHA256={pins['blood']['archive_sha256']}")
+          print(f"PIN_PLATFORM={pins['android']['platform']}")
+          print(f"PIN_BUILD_TOOLS={pins['android']['build_tools']}")
+          print(f"PIN_NDK_REVISION={pins['android']['ndk_revision']}")
+          print(f"PIN_JDK={pins['jdk']['major']}")
+          PY
+
+      # The runner image carries several JDKs and names each in JAVA_HOME_<major>_X64.
+      - name: Select the JDK
+        run: |
+          name="JAVA_HOME_${PIN_JDK}_X64"
+          [[ -n "${!name:-}" ]] || { echo "::error::the runner has no JDK $PIN_JDK"; exit 1; }
+          echo "JAVA_HOME=${!name}" >> "$GITHUB_ENV"
+
+      # The image also sets ANDROID_NDK_HOME, to another NDK, so it is replaced here.
+      - name: Install the Android SDK packages
+        run: |
+          sdk="${ANDROID_HOME:?the runner has no Android SDK}"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-$PIN_PLATFORM" "build-tools;$PIN_BUILD_TOOLS" "ndk;$PIN_NDK_REVISION" \
+            < <(yes 2> /dev/null) > /dev/null
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/$PIN_NDK_REVISION" >> "$GITHUB_ENV"
+
+      # The compiler and its std-store must stay together in one folder.
+      - name: Install Blood
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --proto '=https' --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$PIN_BLOOD/blood-$PIN_BLOOD-linux-x86_64.tar.gz"
+          echo "$PIN_BLOOD_SHA256  $archive" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "BLOOD=$RUNNER_TEMP/blood/blood" >> "$GITHUB_ENV"
+
+      - name: tools/check
+        run: tools/check

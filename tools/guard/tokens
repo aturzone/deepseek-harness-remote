@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""I-11: no raw colour, size, radius, duration or font outside the three token files.
+
+    colour             core/ except the token files and core/test/. A 0x number counts as a colour only
+                       in the drawn layers, because ports and adapters use such numbers as masks.
+    size and radius    drawn layers; core/ui/icon.blood is excluded, its numbers are glyph geometry
+    duration, font     drawn layers
+
+Drawn layers: core/app/, core/ui/, core/screen/, core/state/, core/surface/. Zero is always allowed.
+The user's accent passes as a value read from settings; its default is a literal and belongs in
+core/ui/tokens.blood (D-31).
+
+Exception for B0: core/app/main.blood holds the values of the first screen until B4. It counts only
+while the file says "B0 only" and core/ui/tokens.blood does not exist, so it ends by itself in B4.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, main, matches, sources
+
+TOKEN_FILES = {"core/ui/tokens.blood", "core/ui/type.blood", "core/ui/motion.blood"}
+DRAWN = ("core/app/", "core/ui/", "core/screen/", "core/state/", "core/surface/")
+GEOMETRY = "core/ui/icon.blood"
+B0_FILE = "core/app/main.blood"
+RULE = "I-11 raw {}, use a token: {{0}}"
+
+HEX_TEXT = r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})\b"
+HEX_NUMBER = r"\b0x(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})(?:u32|u64)?\b|\bColor\.\w+\(\s*(?:0x|\d)"
+# Any number except zero, in the forms 0, 0.0 and 0u32.
+NUMBER = r"-?(?!0+(?:\.0+)?(?:[uif]\d+)?(?![\w.]))\d[\d_]*(?:\.\d+)?"
+FIELDS = (
+    "radius|gap|pad|padding|margin|inset|left|right|top|bottom|w|h|width|height|min_w|max_w|min_h|max_h"
+    "|size|line|line_height|stroke|stroke_width|border|border_width|letter_spacing"
+)
+SIZE = (
+    rf"(?<![\w.])(?:{FIELDS})\s*:\s*{NUMBER}"
+    r"|\bFont\.sized\(\s*\d[\d.]*"
+    rf"|\bInsets\.\w+\(\s*{NUMBER}"
+    rf"|\bconst\s+\w+\s*:\s*f(?:32|64)\s*=\s*(?!1(?:\.0+)?(?![\w.])){NUMBER}"
+)
+DURATION = (
+    r"(?<![\w.])\d+(?:\.\d+)?\s?ms\b|\b(?:millis|micros|seconds)\(\s*[1-9]"
+    rf"|(?<![\w.])(?:duration|delay|duration_ms|delay_ms|ms)\s*:\s*{NUMBER}"
+)
+FONT = re.compile(r"(?i)\b(?:vazirmatn|commit ?mono|monospace|sans-serif|roboto)\b|\.(?:ttf|otf)\b")
+
+
+def check(root):
+    tokens_exist = (root / "core/ui/tokens.blood").exists()
+    found = []
+    for path, source in sources(root, "core/", suffixes=(".blood",)):
+        if path in TOKEN_FILES or path.startswith("core/test/"):
+            continue
+        if path == B0_FILE and not tokens_exist and "B0 only" in source.text:
+            continue
+        found += matches(path, source.bare, HEX_TEXT, RULE.format("colour"))
+        if not path.startswith(DRAWN):
+            continue
+        found += matches(path, source.code, HEX_NUMBER, RULE.format("colour"))
+        # `bare`, because a duration can also hide in a string.
+        found += matches(path, source.bare, DURATION, RULE.format("duration"))
+        if path != GEOMETRY:
+            found += matches(path, source.code, SIZE, RULE.format("size"))
+        for offset, text in source.strings:
+            if FONT.search(text):
+                padded = "\n" * source.text.count("\n", 0, offset) + text.replace("\n", " ")
+                found += matches(path, padded, FONT.pattern, RULE.format("font"))
+    return found
+
+
+ISLAND = "core/ui/components/island.blood"
+SETTINGS = "core/state/settings.blood"
+B0 = "// B0 only. B4 moves these values.\npriv const RADIUS: f32 = 28.0\npriv const INK: u32 = 0x161616u32\n"
+
+main(
+    check,
+    allowed=[
+        Case("tokens", {
+            ISLAND: "// Was #161616.\nlet s = ui.Style { bg: tokens.accent, radius: tokens.radius.island, pad: 0.0 }\n"
+                    "animate(motion.island)\n",
+            SETTINGS: "s.accent_dark = value\nlet accent = settings.accent_dark ?? tokens.accent\n",
+        }),
+        Case("token files", {
+            "core/ui/tokens.blood": "const INK: u32 = 0x161616\nconst ISLAND: f32 = 28.0\n",
+            "core/ui/motion.blood": "const ISLAND: u64 = 280 // 280ms\n",
+        }),
+        Case("mask in a port", {"core/port/frame.blood": "let low = n & 0x00FFFFFF\n"}),
+        Case("B0 placeholders", {B0_FILE: B0}),
+    ],
+    forbidden=[
+        Case("colour", {ISLAND: 'let c = "#161616"\n'}, ISLAND),
+        Case("colour as a number", {ISLAND: "let c = rgb(0x161616u32)\n"}, ISLAND),
+        Case("radius", {ISLAND: "ui.Style { radius: 28 }\n"}, ISLAND),
+        Case("size constant", {"core/screen/hub.blood": "priv const PAD: f32 = 24.0\n"}, "core/screen/hub.blood"),
+        Case("fraction", {ISLAND: "priv const PRESSED: f32 = 0.85\n"}, ISLAND),
+        Case("duration", {ISLAND: "animate(280ms)\n"}, ISLAND),
+        Case("font", {ISLAND: 'face("Vazirmatn")\n'}, ISLAND),
+        Case("default accent in settings", {SETTINGS: "const ACCENT: u32 = 0xFAFAFA\n"}, SETTINGS),
+        Case("default accent as text", {SETTINGS: 'let accent = "#FAFAFA"\n'}, SETTINGS),
+        Case("B0 exception after B4", {B0_FILE: B0, "core/ui/tokens.blood": "namespace openhub.ui\n"}, B0_FILE),
+    ],
+)

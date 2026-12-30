@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""I-4: Java is a platform shim. No harness name, colour, dimension, endpoint path or user-facing text.
+
+Scope: android/app/src/main/java/. Host tests (android/app/src/test/) may hold test data, and vendored
+Java is not ours. Comments are ignored.
+
+Not a finding: op names, library names, algorithm names, header names, and the message of an exception,
+because none of these is shown to the user. What a pattern cannot see (a product rule written in plain
+Java) is left to review.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, harness_mentions, line_of, main, matches, sources
+
+SCOPE = "android/app/src/main/java/"
+RULE = "I-4 Java holds no "
+# Six or eight hex digits, except the masks FF... and 7FFFFFFF used to widen or clamp integers.
+COLOUR = (
+    r"\b0[xX](?![fF]+[lL]?\b)(?!7[fF]{7}\b)(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6})[lL]?\b"
+    r"|\bColor\s*\.\s*(?:parseColor|rgb|argb|valueOf|[A-Z][A-Z_]+)\b|\bR\.color\.\w+"
+)
+COLOUR_TEXT = re.compile(r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})")
+DIMENSION = (
+    r"\bCOMPLEX_UNIT_(?:DIP|SP|PX|PT|MM|IN)\b|\bR\.dimen\.\w+"
+    r"|\bset(?:TextSize|Padding|PaddingRelative|Margins|CornerRadius|StrokeWidth|Elevation|LetterSpacing"
+    r"|MinimumHeight|MinimumWidth)\s*\([^;]*?(?<![\w.])(?:[1-9]\d*(?:\.\d+)?|0\.\d+)[fF]?(?![\w.])[^;]*"
+    r"|(?<![\w.])\d+(?:\.\d+)?[fF]?\s*\*\s*(?:\w+\.)*density\b|\bdensity\s*\*\s*\d"
+)
+ENDPOINT = re.compile(r"^/[A-Za-z][\w\-./{}:?=&%]*$|/api/|\b(?:https?|wss?)://[\w\[]")
+TEXT_CALL = (
+    r"\b(?:setText|setTitle|setSubtitle|setContentTitle|setContentText|setSubText|setTicker|setHint|setError"
+    r"|setContentDescription|setMessage|setLabel|setSummary|setBigContentTitle|bigText|makeText"
+    r"|setPositiveButton|setNegativeButton|setNeutralButton)\s*\([^;\"]*\"[^\"\n]*[^\W\d_][^\"\n]*\""
+    r"|\bR\.string\.\w+"
+)
+# A capitalised phrase, or anything in Arabic script.
+PROSE = re.compile(r"^[A-Z][a-z]+(?:,)? \S|[\u0600-\u06FF]")
+EXCEPTION = re.compile(r"\b\w*(?:Exception|Error)\s*\([^;]*$")
+
+
+def check(root):
+    found = []
+    for path, source in sources(root, SCOPE, suffixes=(".java",)):
+        for line, name in harness_mentions(root, path, source):
+            found.append(Violation(path, line, f"{RULE}harness knowledge: {name}"))
+        found += matches(path, source.code, COLOUR, RULE + "colour: {0}")
+        found += matches(path, source.code, DIMENSION, RULE + "dimension: {0}")
+        found += matches(path, source.bare, TEXT_CALL, RULE + "user-facing text: {0}")
+        for offset, text in source.strings:
+            line = line_of(source.text, offset)
+            if COLOUR_TEXT.fullmatch(text):
+                found.append(Violation(path, line, f'{RULE}colour: "{text}"'))
+            if ENDPOINT.search(text):
+                found.append(Violation(path, line, f'{RULE}endpoint path: "{text}"'))
+            if PROSE.search(text) and not EXCEPTION.search(source.code[:offset]):
+                found.append(Violation(path, line, f'{RULE}user-facing text: "{text}"'))
+    return found
+
+
+JAVA = SCOPE + "ir/aturzone/openhub/Example.java"
+
+main(
+    check,
+    allowed=[
+        Case("text and colour from a bridge frame", {
+            JAVA: "// Paints 0xFF161616 and says \"Allow\" when Blood asks for it.\n"
+                  "paint.setColor(frame.readInt());\nview.setText(frame.readText());\n",
+        }),
+        Case("platform names and exception messages", {
+            JAVA: 'System.loadLibrary("openhub");\nthrow new IllegalArgumentException("Wrong length of a frame");\n'
+                  'Cipher.getInstance("AES/GCM/NoPadding");\nlong n = value & 0xFFFFFFFFL;\nCursor cursor = db.query();\n',
+        }),
+        Case("host test data", {"android/app/src/test/java/A.java": 'String path = "/api/event";\n'}),
+    ],
+    forbidden=[
+        Case("colour", {JAVA: "int c = 0xFF161616;\n"}, JAVA),
+        Case("colour as text", {JAVA: 'read("#161616");\n'}, JAVA),
+        Case("endpoint", {JAVA: 'open("/api/event");\n'}, JAVA),
+        Case("text in a view", {JAVA: 'button.setText("Allow");\n'}, JAVA),
+        Case("prose", {JAVA: 'String s = "Needs you";\n'}, JAVA),
+        Case("dimension", {JAVA: "paint.setTextSize(16f);\n"}, JAVA),
+        Case("harness name", {JAVA: "final class OpenCodeClient {}\n"}, JAVA),
+        Case("harness id that is a word", {JAVA: 'if (kind.equals("cursor")) stop();\n'}, JAVA),
+    ],
+)

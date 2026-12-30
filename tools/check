@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Everything that can be proven without a phone (docs/TESTING.md §8). CI runs this same command.
+#
+#   tools/check          all of the below
+#   tools/check fast     pins, version lock, guards and their self-tests, debug build, unit suites
+#   tools/check guards   version lock, guards and their self-tests; needs only Python and Git
+#   tools/check golden   goldens only
+#
+# A suite that a later batch brings is announced as "not present yet". That message is tied to a path:
+# once the path exists, the check fails until the suite is called here, so nothing is skipped silently.
+#
+# Overrides for the build: BLOOD, ANDROID_SDK_ROOT, ANDROID_NDK_HOME, JAVA_HOME (see tools/build).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$ROOT"
+export PYTHONDONTWRITEBYTECODE=1
+
+# One per row of TESTING §6.
+GUARDS=(webview javascript java_scope c_scope harness_names brand secrets tokens dependencies vendor
+  imports ops text manifest)
+
+step() { printf '\n==> %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+FAILED=()
+# Run a command and remember a failure, so that one run reports every broken rule.
+try() { # label, command...
+  local label="$1"
+  shift
+  "$@" || FAILED+=("$label")
+}
+stop_if_failed() {
+  (( ${#FAILED[@]} == 0 )) || die "failed: $(printf '%s; ' "${FAILED[@]}")"
+}
+
+not_yet() { # suite, batch, paths that show it has arrived
+  local suite="$1" batch="$2" path
+  shift 2
+  for path in "$@"; do
+    [[ ! -e "$path" ]] || die "$path exists, but tools/check does not run the $suite yet; add it here"
+  done
+  echo "not present yet: $suite (arrives in $batch)"
+}
+
+check_python() {
+  command -v python3 > /dev/null || die "python3 is missing"
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "python3 3.11 or later is needed"
+}
+
+check_version() {
+  step "Version lock (I-15)"
+  try "version lock self-test" python3 tools/guard/_version.py --self-test
+  try "version lock" python3 tools/guard/_version.py "$ROOT"
+}
+
+check_guards() {
+  local guard file name
+  step "Guard files"
+  for guard in "${GUARDS[@]}"; do
+    [[ -x "tools/guard/$guard" ]] || die "tools/guard/$guard is missing or not executable"
+  done
+  for file in tools/guard/*; do
+    name="${file##*/}"
+    [[ "$name" == _* || " ${GUARDS[*]} " == *" $name "* ]] || die "$file is not listed in tools/check"
+  done
+  echo "${#GUARDS[@]} guards"
+  step "Guard self-tests"
+  for guard in "${GUARDS[@]}"; do try "$guard self-test" "tools/guard/$guard" --self-test; done
+  step "Guards"
+  for guard in "${GUARDS[@]}"; do try "$guard" "tools/guard/$guard" "$ROOT"; done
+  stop_if_failed
+}
+
+check_build() {
+  step "Debug build"
+  tools/build debug
+}
+
+check_apk() {
+  local version release
+  step "APK inspection"
+  version="$(python3 -c 'import tomllib; print(tomllib.load(open("tools/toolchain.toml", "rb"))["app"]["version_name"])')"
+  python3 tools/guard/_apk.py --self-test
+  python3 tools/guard/_apk.py "dist/openhub-$version-debug.apk"
+  release="dist/openhub-$version-release.apk"
+  if [[ -f "$release" ]]; then
+    python3 tools/guard/_apk.py "$release"
+  else
+    echo "no $release here: a release build was not inspected"
+  fi
+}
+
+check_units() {
+  step "Unit suites"
+  not_yet "Java host tests (D-28)" B2 android/app/src/test
+  not_yet "Blood reducer, decode, contract and store tests" "B2 to B5" core/test
+  not_yet "fixture replays" B3 fixtures/demo
+}
+
+check_goldens() {
+  step "Goldens"
+  not_yet "goldens" B4 fixtures/golden core/ui/components
+}
+
+(( $# <= 1 )) || die "usage: tools/check [fast|guards|golden]"
+MODE="${1:-all}"
+case "$MODE" in all|fast|guards|golden) ;; *) die "unknown mode '$MODE'; use fast, guards or golden" ;; esac
+
+if [[ "$MODE" == golden ]]; then
+  check_goldens
+  printf '\ntools/check golden: nothing to compare yet\n'
+  exit 0
+fi
+
+check_python
+if [[ "$MODE" != guards ]]; then tools/build pins; fi
+check_version
+check_guards
+if [[ "$MODE" != guards ]]; then
+  check_build
+  check_units
+fi
+if [[ "$MODE" == all ]]; then
+  check_apk
+  check_goldens
+fi
+printf '\ntools/check %s: passed\n' "$MODE"

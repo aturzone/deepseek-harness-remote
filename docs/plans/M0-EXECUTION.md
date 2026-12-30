@@ -73,9 +73,9 @@ Everything below is pinned in `tools/toolchain.toml`. `tools/build` compares ins
 | Batch | Files | Proves |
 | --- | --- | --- |
 | **B0** Toolchain | `tools/toolchain.toml`, `tools/build`, `vendor/blood/`, `assets/fonts/`; first minimal versions of `AndroidManifest.xml`, `HubActivity.java`, `bridge/Bridge.java`, `bridge.c`, `bridge.h`, `res/`, `core/app/main.blood` | Clean checkout → signed APK without Gradle (D-21). One Blood-drawn island and a tap counter on the phone, dark even when the phone is set to light (D-31). Surface survives rotation, background and return |
-| **B1** Guards | `tools/check`, `tools/guard/*`, `.github/workflows/check.yml` | Each guard passes its allowed example and fails its forbidden one. CI runs the same command with the same pins |
+| **B1** Guards | `tools/check`, `tools/guard/*`, `.github/workflows/check.yml` | Each guard passes its allowed example and fails its forbidden one. CI runs the same command with the same pins. `0.1.0` is refused (D-29). Modes of `tools/check`: all, `fast`, `guards`, `golden` (TESTING §8) |
 
-`tools/build <debug|sample|release>` steps: verify pins → Blood to native library → bridge through NDK clang → `aapt2` compile and link → `javac` → `d8` → package → `zipalign` → sign → print size and SHA-256. If a step cannot be done reasonably without Gradle, stop and replace D-21 by a record.
+`tools/build <debug|sample|release>` steps: verify pins and the version lock (alone: `tools/build pins`) → Blood to native library → bridge through NDK clang → `aapt2` compile and link → `javac` → `d8` → package → `zipalign` → sign → print size and SHA-256. If a step cannot be done reasonably without Gradle, stop and replace D-21 by a record.
 
 ## 5. Spikes
 
@@ -178,7 +178,9 @@ Examples are written to a temporary folder by each guard's own test, because a c
 | `text` | Key only in `en`; placeholder missing in `fa`; `"Settings"` literal in a screen | Same keys and placeholders |
 | `manifest` | `INTERNET` or an exported service with no recorded reason | Launcher activity and widget provider, with reasons |
 
-`tools/check` also opens the built APK: no `.js`, `.html` or `.wasm`; no `android/webkit` reference in the dex; no class outside `ir.aturzone.openhub`; no `demo` in `release`; final manifest equal to the reviewed list.
+`tools/check` also opens the built APK: no `.js`, `.html` or `.wasm`; no `android/webkit` reference in the dex; no class outside `ir.aturzone.openhub`, except the vendored `org.bloodlang.ui`; no `demo` in `release`; final manifest equal to the reviewed list, which is the source manifest that the `manifest` guard has passed. The `demo` check looks for the adapter's name in the APK; B3 must show that it fails on a build that contains the adapter.
+
+Blood has no import statement, so `imports` reads qualified names such as `openhub.state.hub` and requires each namespace to follow its folder. Until B4 creates `core/ui/tokens.blood`, `tokens` accepts the B0 placeholder values in `core/app/main.blood` (TESTING §6).
 
 I-3, I-8, I-10, I-12 and I-16 have no guard. The reviewer states how each was checked.
 

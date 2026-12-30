@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""I-7: no DSH identity outside its adapter, and no vendor's logo.
+
+DSH names: core/, android/, gateway/ and assets/, in file names, code, strings and resources, except
+core/adapter/dsh/ and core/adapter/registry.blood. Comments are ignored. docs/, vendor/, fixtures/ and
+tools/ are out of scope: there the name is history, a protocol fact or a list like toolchain.toml.
+
+Logos: icons under assets/ (not assets/fonts/) and drawables under android/ may not carry a harness or
+vendor name in their file name or their markup. A copied shape without a name needs the reviewer's eye,
+and so does a file named after a common word such as `cursor`.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, files, lex, line_of, main, name_pattern, read_text, toolchain
+
+SCOPES = ("core/", "android/", "gateway/", "assets/")
+EXEMPT = ("core/adapter/dsh/", "core/adapter/registry.blood")
+DSH = name_pattern(["dsh", "dshremote", "deepseek-harness", "whale"])
+DRAWABLE = re.compile(r"^assets/(?!fonts/)|^android/.*/res/(?:drawable|mipmap)[^/]*/")
+
+
+def check(root):
+    guard = toolchain(root)["guard"]
+    logo = name_pattern(guard["harness_ids"] + guard["vendor_names"])
+    found = []
+    for path in files(root, *SCOPES):
+        if path.startswith(EXEMPT):
+            continue
+        text = read_text(root, path)
+        source = lex(path, text or "")
+        rules = [(DSH, "I-7 no DSH identity outside core/adapter/dsh/: ")]
+        if DRAWABLE.search(path):
+            rules.append((logo, "I-7 marks are original glyphs, never a vendor's: "))
+        for find, rule in rules:
+            found += [Violation(path, 1, rule + m[0]) for m in find(path)]
+            found += [Violation(path, line_of(source.text, m.start()), rule + m[0]) for m in find(source.bare)]
+    return found
+
+
+GLYPH = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v10h-6v6H4z"/></svg>\n'
+
+main(
+    check,
+    allowed=[
+        Case("original glyph", {"assets/icons/hub.svg": GLYPH, "core/text/en.blood": 'const HUB: str = "Hub"\n'}),
+        Case("adapter and history", {
+            "core/adapter/dsh/id.blood": 'const NAME: str = "DSH"\n',
+            "docs/DECISIONS.md": "DSH Remote had a whale.\n",
+        }),
+    ],
+    forbidden=[
+        Case("DSH in shared text", {"core/text/en.blood": 'const TITLE: str = "DSH Remote"\n'}, "core/text/en.blood"),
+        Case("DSH in a resource", {
+            "android/app/src/main/res/values/strings.xml": "<resources><string name='a'>DSH</string></resources>\n",
+        }, "android/app/src/main/res/values/strings.xml"),
+        Case("logo by file name", {"assets/icons/openai.svg": GLYPH}, "assets/icons/openai.svg"),
+        Case("logo by title", {
+            "assets/icons/one.svg": GLYPH.replace("<path", "<title>Anthropic</title><path"),
+        }, "assets/icons/one.svg"),
+        Case("logo as a drawable", {
+            "android/app/src/main/res/drawable/ic_claude.xml": "<vector/>\n",
+        }, "android/app/src/main/res/drawable/ic_claude.xml"),
+    ],
+)

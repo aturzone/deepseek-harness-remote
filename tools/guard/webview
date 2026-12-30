@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""I-1: no WebView, Custom Tabs, embedded engine or HTML rendering.
+
+Scope: code, resources and assets under core/, android/, gateway/ and assets/. Comments are ignored,
+strings are not, so a class name used for reflection is found. vendor/ and docs/ are out of scope;
+tools/check looks for android/webkit in the built APK, which covers what vendored code really ships.
+"""
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, files, main, matches, sources
+
+SCOPES = ("core/", "android/", "gateway/", "assets/")
+RULE = "I-1 no WebView or web content in the app: {0}"
+PATTERN = (
+    r"android[./]webkit\b"
+    r"|\bWebView\b|\bWebChromeClient\b|\bWebViewClient\b"
+    r"|\bCustomTabs\w*|\bandroidx\.browser\b|android\.support\.customtabs"
+    r"|\bGeckoView\b|org\.mozilla\.gecko\w*|org\.chromium\b|org\.xwalk\b|\blibcef\b"
+    r"|\bHtml\s*\.\s*(?:fromHtml|toHtml)\b|\bandroid\.text\.Html\b"
+)
+
+
+def check(root):
+    found = []
+    for path, source in sources(root, *SCOPES):
+        found += matches(path, source.bare, PATTERN, RULE)
+    for path in files(root, *SCOPES, suffixes=(".html", ".htm", ".xhtml")):
+        found.append(Violation(path, 1, RULE.format("an HTML file")))
+    return found
+
+
+JAVA = "android/app/src/main/java/ir/aturzone/openhub/Example.java"
+
+main(
+    check,
+    allowed=[
+        Case("external page through an intent", {
+            JAVA: "import android.content.Intent;\nimport android.net.Uri;\n"
+                  '// Not a WebView.\nIntent i = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org"));\n',
+        }),
+    ],
+    forbidden=[
+        Case("import", {JAVA: "import android.webkit.WebView;\n"}, JAVA),
+        Case("reflection", {JAVA: 'Class.forName("android.webkit.WebView");\n'}, JAVA),
+        Case("custom tabs", {JAVA: "new CustomTabsIntent.Builder().build();\n"}, JAVA),
+        Case("HTML rendering", {JAVA: "view.set(Html.fromHtml(text, 0));\n"}, JAVA),
+        Case("layout", {"android/app/src/main/res/layout/a.xml": "<WebView/>\n"},
+             "android/app/src/main/res/layout/a.xml"),
+        Case("page", {"assets/help.html": "<p>help</p>\n"}, "assets/help.html"),
+    ],
+)

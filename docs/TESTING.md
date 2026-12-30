@@ -91,6 +91,10 @@ fixtures/<id>/<case>/
 - I-3, I-8, I-10, I-12 and I-16 need review, tests or measurement; no pattern search proves them.
 - `vendor/`, `fixtures/` and `docs/` are excluded where a name is legitimate, except from `secrets`.
 - `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
+- Each guard states its exact scope at the top of its file. `tools/guard/<name>` checks the repository, `tools/guard/<name> <folder>` another tree, and `tools/guard/<name> --self-test` runs its examples in temporary folders. Files there that start with `_` are shared code, the version lock (D-29) and the APK inspection.
+- `dependencies` and the APK inspection accept one vendored Java package, `org.bloodlang.ui`: the Android view of the pinned Blood, compiled from `vendor/blood`.
+- `tokens` accepts the placeholder values in `core/app/main.blood` while that file says "B0 only" and `core/ui/tokens.blood` does not exist. The exception ends by itself in B4.
+- `manifest` reads a reason from a comment in the manifest: `<!-- reason(<android:name>): <why> (D-nn) -->`, naming an existing decision record. The launcher activity needs none.
 
 ## 7. Device acceptance
 
@@ -115,8 +119,11 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | Command | Runs |
 | --- | --- |
 | `tools/check` | Everything that needs no phone |
-| `tools/check fast` | Guards, compile, reducer and decode tests |
+| `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, reducer and decode tests |
+| `tools/check guards` | Version lock and guards with their self-tests; needs only Python and Git |
 | `tools/check golden` | Goldens only |
 | `tools/measure/<case>` | One measurement from PERFORMANCE §7 |
+
+The full `tools/check` adds the inspection of the built APK and the goldens to `fast`. A suite that belongs to a later batch prints "not present yet" and passes, `tools/check golden` included. As soon as the files of that suite exist, the same step fails until `tools/check` runs it.
 
 CI runs `tools/check` on every change. A skipped or flaky test is a failure until it is fixed or removed with a reason.

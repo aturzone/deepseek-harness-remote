@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""AGENTS §4: dependency direction between the layers of core/.
+
+Blood has no import statement: a file uses another module by its full name, `openhub.state.hub.Hub`. So an
+import is any `openhub.<layer>` name in code, or inside `${...}` of a string. For this to be complete, the
+namespace of a file must follow its folder, `core/state/hub.blood` -> `openhub.state` or below, and the
+guard checks that too.
+
+ALLOWED spells out the arrows of AGENTS §4. Where AGENTS is silent the narrow reading is used:
+  - ui may use model, because a mark is `model/mark` geometry (ADAPTERS §2); it still takes plain values.
+  - screen and surface may use text; text may use model.
+  - app wires everything and test may reach everything.
+Another arrow is a change to AGENTS §4 first, then to this table.
+"""
+import re
+import sys
+
+sys.dont_write_bytecode = True
+from _lib import Case, Violation, line_of, main, sources
+
+ALLOWED = {
+    "model": set(),
+    "text": {"model"},
+    "port": set(),
+    "store": {"port", "model"},
+    "contract": {"model"},
+    "adapter": {"contract", "port", "model"},
+    "registry": {"adapter", "contract", "model"},
+    "state": {"contract", "model"},
+    "ui": {"model"},
+    "surface": {"ui", "state", "model", "text"},
+    "screen": {"ui", "state", "model", "text"},
+}
+UNLIMITED = {"app", "test"}
+RULE = "AGENTS §4 "
+NAMESPACE = re.compile(r"^\s*namespace\s+([\w.]+)", re.M)
+NAME = re.compile(r"(?<![\w.])openhub\.(\w+)(?:\.(\w+))?")
+INTERPOLATED = re.compile(r"\$\{[^\n]*?\}")
+
+
+def layer(first, second):
+    """core/adapter/ holds three layers: the contract, the registry and one per harness."""
+    if first == "adapter" and second in ("contract", "registry"):
+        return second
+    return first
+
+
+def check(root):
+    found = []
+    for path, source in sources(root, "core/", suffixes=(".blood",)):
+        parts = path.removesuffix(".blood").split("/")[1:]
+        if len(parts) == 1:
+            if parts != ["package"]:
+                found.append(Violation(path, 1, RULE + "a Blood file belongs in a layer folder of core/"))
+            continue
+        own = layer(*parts[:2])
+        if own not in ALLOWED and own not in UNLIMITED:
+            found.append(Violation(path, 1, f"{RULE}core/{parts[0]}/ is not a known layer"))
+            continue
+        spaces = list(NAMESPACE.finditer(source.code))
+        if not spaces:
+            found.append(Violation(path, 1, f"{RULE}no namespace; expected openhub.{parts[0]}"))
+        for m in spaces:
+            if m[1] != f"openhub.{parts[0]}" and not m[1].startswith(f"openhub.{parts[0]}."):
+                found.append(Violation(path, line_of(source.code, m.start(1)),
+                                       f"{RULE}namespace {m[1]} does not follow its folder; expected openhub.{parts[0]}"))
+        if own in UNLIMITED:
+            continue
+        names = [(m.start(), m) for m in NAME.finditer(NAMESPACE.sub(lambda m: " " * len(m[0]), source.code))]
+        for offset, text in source.strings:
+            for part in INTERPOLATED.finditer(text):
+                names += [(offset + part.start() + m.start(), m) for m in NAME.finditer(part[0])]
+        for offset, m in names:
+            line = line_of(source.text, offset)
+            target = layer(m[1], m[2])
+            if own == target == "adapter" and m[2] != parts[1]:
+                found.append(Violation(path, line, f"{RULE}adapter/{parts[1]} may not use another adapter: {m[0]}"))
+            elif target != own and target not in ALLOWED[own]:
+                found.append(Violation(path, line, f"{RULE}{own} may not use {target}: {m[0]}"))
+    return found
+
+
+SHAPE = "core/ui/shape.blood"
+HUB = "core/screen/hub.blood"
+DSH = "core/adapter/dsh/index.blood"
+
+main(
+    check,
+    allowed=[
+        Case("screen uses state", {HUB: "namespace openhub.screen.hub\npub fn draw(h: openhub.state.hub.Hub) {}\n"}),
+        Case("adapter uses contract, port and itself", {
+            DSH: "namespace openhub.adapter.dsh\n// Like openhub.adapter.demo.\n"
+                 "fn a(e: openhub.adapter.contract.Event, n: openhub.port.net.Reply) { openhub.adapter.dsh.b() }\n",
+            "core/adapter/registry.blood": "namespace openhub.adapter.registry\nfn all() { openhub.adapter.dsh.make() }\n",
+        }),
+        Case("app wires everything", {"core/app/main.blood": "namespace openhub.app\nfn a() { openhub.port.db.open() }\n"}),
+    ],
+    forbidden=[
+        Case("ui uses state", {SHAPE: "namespace openhub.ui.shape\nfn a(h: openhub.state.hub.Hub) {}\n"}, SHAPE),
+        Case("inside a string", {SHAPE: 'namespace openhub.ui\nfn a() { "n ${openhub.state.hub.count()}" }\n'}, SHAPE),
+        Case("model uses anything", {
+            "core/model/source.blood": "namespace openhub.model\nfn a() { openhub.port.clock.now() }\n",
+        }, "core/model/source.blood"),
+        Case("state uses the registry", {
+            "core/state/hub.blood": "namespace openhub.state.hub\nfn a() { openhub.adapter.registry.all() }\n",
+        }, "core/state/hub.blood"),
+        Case("adapter uses another", {DSH: "namespace openhub.adapter.dsh\nfn a() { openhub.adapter.demo.b() }\n"}, DSH),
+        Case("namespace of another layer", {SHAPE: "namespace openhub.state.hub\n"}, SHAPE),
+    ],
+)
