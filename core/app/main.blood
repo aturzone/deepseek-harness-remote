@@ -1,0 +1,265 @@
+/// Entry points that Blood's Android view calls, and the B0 screen: one island with a tap counter.
+/// All exports run on the view's own thread.
+namespace openhub.app
+
+// B0 only. B4 moves these values to core/ui/{tokens,type}.blood, and B3 the words to core/text/.
+@derive(Copy)
+priv struct Look {
+    ground: u32
+    island: u32
+    ink: u32
+    quiet: u32
+    /// The user's colour (I-16). B0 shows the default of D-30; B6 adds the setting.
+    accent: u32
+    on_accent: u32
+}
+
+priv const LIGHT: Look = Look {
+    ground: 0xF3F4F6u32
+    island: 0xFFFFFFu32
+    ink: 0x121416u32
+    quiet: 0x5C6167u32
+    accent: 0x3B5CF6u32
+    on_accent: 0xFFFFFFu32
+}
+priv const DARK: Look = Look {
+    ground: 0x0E141Bu32
+    island: 0x1B2530u32
+    ink: 0xEEF2F6u32
+    quiet: 0xA3AEBAu32
+    accent: 0x6B8FFFu32
+    on_accent: 0x121416u32
+}
+priv const ISLAND_RADIUS: f32 = 28.0
+priv const TILE_RADIUS: f32 = 20.0
+priv const SCREEN_MARGIN: f32 = 12.0
+priv const ISLAND_PAD: f32 = 24.0
+priv const ISLAND_MAX_W: f32 = 480.0
+priv const GAP: f32 = 16.0
+priv const TARGET: f32 = 56.0
+priv const PRESSED_OPACITY: f32 = 0.85
+
+priv const TEXT_TITLE: str = "OpenHub"
+priv const TEXT_COUNT: str = "Taps"
+priv const TEXT_TAP: str = "Tap"
+
+/// Face slot of the display figures; the slots below it belong to Blood.
+priv const FACE_FIGURE: u8 = ui.FACE_USER
+
+// Bridge frame: len u32, op u16, ver u16, id u64, little-endian, then `len` bytes of payload.
+// Equal to bridge/Frame.java and bridge/Ops.java.
+priv const FRAME_VERSION: u32 = 1
+priv const FRAME_HEADER: u64 = 16
+/// Java to Blood. Payload: 1 when the system appearance is dark, else 0.
+priv const SYSTEM_THEME: u32 = 1
+/// Blood to Java. Payload: 1 when the system bars need dark icons, else 0.
+priv const SYSTEM_BARS: u32 = 2
+
+extern service Bridge {
+    fn register(vm: u64) -> i32 = "blood_android_register_view"
+    fn init(vm: u64) -> bool = "openhub_bridge_init"
+    fn send(frame: [u8]) -> bool = "openhub_bridge_send"
+}
+
+@derive(Copy, Eq)
+pub enum Msg { Tap }
+
+pub struct Model {
+    pub taps: u64 = 0
+    pub dark: bool = false
+    pub insets: ui.android.Insets = ui.android.Insets.zero()
+    /// The sp-to-dp curve of the system.
+    pub text_scale: Vec<u8> = []
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) { draw_counter(s, mut v) }
+
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg { .Tap => { s.taps += 1 } }
+    }
+}
+
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+priv fn type_style(s: Model, mut v: ui.View<Msg>, size: f32, line: f32, face: u8, color: u32) -> ui.StyleId {
+    let pt = ui.android.scaled_size(s.text_scale.view_of(), size)
+    let font = ui.Font { line_height: line * pt / size, tabular_digits: true, ..ui.Font.sized(pt, face) }
+    v.style(ui.Style { color: .Some(rgb(color)), font })
+}
+
+priv fn draw_counter(s: Model, mut v: ui.View<Msg>) {
+    let look = if s.dark { DARK } else { LIGHT }
+    let ground = v.style(ui.Style { bg: .Some(rgb(look.ground)) })
+    let safe = ui.Insets {
+        left: s.insets.left + SCREEN_MARGIN
+        top: s.insets.top + SCREEN_MARGIN
+        right: s.insets.right + SCREEN_MARGIN
+        bottom: s.insets.bottom + SCREEN_MARGIN
+    }
+    v.col("screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: safe, style: ground }) { mut v =>
+        let island = v.style(ui.Style {
+            bg: .Some(rgb(look.island))
+            radius: ISLAND_RADIUS
+            squircle: true
+            pad: ui.Insets.all(ISLAND_PAD)
+        })
+        v.col("island", ui.Box { max_w: ISLAND_MAX_W, gap: GAP, align: .Center, style: island }) { mut v =>
+            let title = type_style(s, mut v, 21.0, 30.0, ui.FACE_BOLD, look.ink)
+            v.text("title", TEXT_TITLE, title)
+            v.describe_heading()
+            let count = s.taps
+            let figure = type_style(s, mut v, 48.0, 52.0, FACE_FIGURE, look.ink)
+            v.text("count", "$count", figure)
+            let label = type_style(s, mut v, 15.0, 22.0, ui.FACE_MEDIUM, look.quiet)
+            v.text("label", TEXT_COUNT, label)
+            let button = v.style(ui.Style {
+                bg: .Some(rgb(look.accent))
+                pressed_opacity: .Some(PRESSED_OPACITY)
+                radius: TILE_RADIUS
+                squircle: true
+            })
+            v.row("tap", ui.Box { min_h: TARGET, align: .Center, justify: .Center, style: button }) { mut v =>
+                v.on_click(.Tap)
+                v.describe_label(TEXT_TAP)
+                let word = type_style(s, mut v, 15.0, 22.0, ui.FACE_MEDIUM, look.on_accent)
+                v.text("word", TEXT_TAP, word)
+            }
+        }
+    }
+}
+
+struct State {
+    model: Model
+    surface: ui.android.Surface<Msg>
+    fonts_bound: bool = false
+    /// Frames from Java that were not understood.
+    rejected: u64 = 0
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
+    let _ = reserved
+    if !Bridge.init(vm) { return -1 }
+    Bridge.register(vm)
+}
+
+/// `snapshot` is what `snapshot` wrote before Android recreated the view, or empty.
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 {
+    let taps: u64 = if snapshot.len() == 8 { std.bytes.load_u64_le(snapshot, 0) } else { 0 }
+    std.hot.box_new<State>(State {
+        model: Model { taps }
+        surface: ui.android.Surface.new<Msg>(64u64, ui.tokens.Theme.Dark)
+    })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+@export("blood_android_event")
+pub fn event(
+    handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8],
+) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, Bridge } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if !s.fonts_bound {
+        // Before anything is measured. A font that cannot be read leaves the system face in place.
+        s.fonts_bound = true
+        bind_fonts(handle)
+    }
+    s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    let before = s.model.taps
+    if kind == ui.engine.EV_TICK {
+        ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        s.surface.frame(s.model, handle)
+    } else {
+        s.handle(ev, text)
+    }
+    let flags = s.surface.view_requests(handle, 0u32, s.model.taps != before)
+    // One frame after input, so a change is always shown. Nothing is requested while idle.
+    if kind != ui.engine.EV_TICK && kind != ui.android.EV_DISPLAY_RATE { flags = flags | ui.android.REQ_WANTS_FRAME }
+    flags
+}
+
+priv fn bind_fonts(handle: u64) needs { ui.WindowHost } {
+    let _ = ui.android.font(handle, ui.FACE_REGULAR, "fonts/Vazirmatn-Regular.ttf", 0, false)
+    let _ = ui.android.font(handle, ui.FACE_MEDIUM, "fonts/Vazirmatn-Medium.ttf", 0, false)
+    let _ = ui.android.font(handle, ui.FACE_BOLD, "fonts/Vazirmatn-Bold.ttf", 0, false)
+    let _ = ui.android.font(handle, FACE_FIGURE, "fonts/Vazirmatn-ExtraBold.ttf", 0, false)
+}
+
+priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { Bridge } {
+    match ev.kind {
+        ui.android.EV_EXTERNAL => {
+            let .Some(dark) = read_theme(text) else {
+                s.rejected += 1
+                return
+            }
+            s.model.dark = dark
+            s.surface.inner.window.invalidate()
+            let _ = Bridge.send(flag_frame(SYSTEM_BARS, !dark))
+        }
+        ui.android.EV_EDGES => {
+            let .Some(edges) = ui.android.Edges.decode(text) else { return }
+            s.model.insets = edges.combined()
+            s.surface.inner.window.invalidate()
+        }
+        ui.android.EV_TEXT_SCALE => {
+            s.model.text_scale = text.to_vec()
+            s.surface.inner.window.invalidate()
+        }
+        _ => ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+    }
+}
+
+/// The payload of a SYSTEM_THEME frame. None for any other or damaged frame.
+priv fn read_theme(frame: [u8]) -> Option<bool> {
+    if frame.len() != FRAME_HEADER + 1 { return .None }
+    if std.bytes.load_u32_le(frame, 0) != 1 { return .None }
+    if std.bytes.load_u32_le(frame, 4) != (SYSTEM_THEME | (FRAME_VERSION << 16u32)) { return .None }
+    let value = frame[FRAME_HEADER]
+    if value > 1 { return .None }
+    .Some(value == 1)
+}
+
+/// A frame whose payload is one byte, 0 or 1. Its id is 0 because it expects no answer.
+priv fn flag_frame(op: u32, value: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_le(mut out, 1, 4)
+    put_le(mut out, op.to_u64(), 2)
+    put_le(mut out, FRAME_VERSION.to_u64(), 2)
+    put_le(mut out, 0, 8)
+    out.push(if value { 1u8 } else { 0u8 })
+    out
+}
+
+priv fn put_le(mut out: Vec<u8>, value: u64, width: u64) {
+    for i in 0..width { out.push(((value >> (i * 8)) & 0xFF).to_u8()) }
+}
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let taps = s.model.taps
+    if out.len() >= 8 {
+        for i in 0u64..8u64 { out[i] = ((taps >> (i * 8)) & 0xFF).to_u8() }
+    }
+    8u64
+}
+
+/// No text field exists yet.
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    0u64
+}
+
+/// TalkBack has no tree yet: spike S-5 decides how it is built.
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    0u64
+}

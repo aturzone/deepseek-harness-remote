@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# Build and sign dist/openhub-<version>-<variant>.apk without Gradle (D-21). Downloads nothing.
+#
+#   tools/build [debug|sample|release]      default: debug
+#
+#   debug    unoptimised native code, debuggable
+#   sample   optimised; carries the demo adapter once one exists (D-26)
+#   release  optimised
+#
+# Overrides: BLOOD, ANDROID_SDK_ROOT, ANDROID_NDK_HOME, JAVA_HOME, and OPENHUB_KEY_DIR for the
+# throwaway signing key, which must stay outside the repository.
+set -euo pipefail
+umask 022
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$ROOT"
+
+step() { printf '\n==> %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+mismatch() { die "$1: expected $2, found ${3:-nothing}"; }
+
+(( $# <= 1 )) || die "usage: tools/build [debug|sample|release]"
+VARIANT="${1:-debug}"
+case "$VARIANT" in
+  debug) BLOOD_MODE=--dev; D8_MODE=--debug; AAPT_MODE=(--debug-mode) ;;
+  sample|release) BLOOD_MODE=--release; D8_MODE=--release; AAPT_MODE=() ;;
+  *) die "unknown variant '$VARIANT'; use debug, sample or release" ;;
+esac
+
+# --- Pins -------------------------------------------------------------------------------------------
+
+step "Pins"
+[[ "$(uname -sm)" == "Linux x86_64" ]] || mismatch "host" "Linux x86_64" "$(uname -sm)"
+command -v python3 > /dev/null || die "python3 is missing"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || mismatch "python3" "3.11 or later" "$(python3 --version)"
+
+PINS="$(python3 - tools/toolchain.toml <<'PY'
+import shlex, sys, tomllib
+
+with open(sys.argv[1], "rb") as source:
+    pins = tomllib.load(source)
+for name, table, key in (
+    ("PIN_BLOOD", "blood", "version"),
+    ("PIN_BLOOD_COMMIT", "blood", "commit"),
+    ("PIN_BLOOD_TREE", "blood", "tree_sha256"),
+    ("PIN_PLATFORM", "android", "platform"),
+    ("PIN_BUILD_TOOLS", "android", "build_tools"),
+    ("PIN_NDK", "android", "ndk"),
+    ("PIN_NDK_REVISION", "android", "ndk_revision"),
+    ("MIN_SDK", "android", "min_sdk"),
+    ("TARGET_SDK", "android", "target_sdk"),
+    ("PIN_JDK", "jdk", "major"),
+    ("VERSION_NAME", "app", "version_name"),
+    ("VERSION_CODE", "app", "version_code"),
+):
+    print(f"{name}={shlex.quote(str(pins[table][key]))}")
+fonts = pins["fonts"]
+print("FONTS=(" + " ".join(shlex.quote(name) for name in fonts) + ")")
+print("FONT_HASHES=(" + " ".join(shlex.quote(font["sha256"]) for font in fonts.values()) + ")")
+PY
+)" || die "tools/toolchain.toml is not valid"
+eval "$PINS"
+
+BLOOD="${BLOOD:-/home/atur/.blood/bin/blood}"
+[[ -x "$BLOOD" ]] || die "Blood $PIN_BLOOD is missing at $BLOOD; set BLOOD"
+FOUND="$("$BLOOD" --version 2>&1)" || die "$BLOOD --version failed: $FOUND"
+FOUND="${FOUND%%$'\n'*}"
+[[ " $FOUND " =~ [^0-9.]"$PIN_BLOOD"[^0-9.] ]] || mismatch "Blood" "$PIN_BLOOD" "$FOUND"
+
+SDK="${ANDROID_SDK_ROOT:-/home/atur/Workspace/deepseek-harness/.tools/android-sdk}"
+[[ -d "$SDK" ]] || die "the Android SDK is missing at $SDK; set ANDROID_SDK_ROOT"
+ANDROID_JAR="$SDK/platforms/android-$PIN_PLATFORM/android.jar"
+TOOLS="$SDK/build-tools/$PIN_BUILD_TOOLS"
+[[ -f "$ANDROID_JAR" ]] || mismatch "Android platform" "$PIN_PLATFORM" "no $ANDROID_JAR"
+for tool in aapt2 d8 zipalign apksigner; do
+  [[ -x "$TOOLS/$tool" ]] || mismatch "build-tools" "$PIN_BUILD_TOOLS" "no $TOOLS/$tool"
+done
+
+NDK="${ANDROID_NDK_HOME:-}"
+if [[ -z "$NDK" ]]; then
+  NDK="$SDK/ndk/android-ndk-$PIN_NDK"
+  [[ -d "$NDK" ]] || NDK="$SDK/ndk/$PIN_NDK_REVISION"
+fi
+[[ -f "$NDK/source.properties" ]] || die "NDK $PIN_NDK is missing at $NDK; set ANDROID_NDK_HOME"
+FOUND="$(sed -n 's/^Pkg\.Revision *= *//p' "$NDK/source.properties")"
+[[ "$FOUND" == "$PIN_NDK_REVISION" ]] || mismatch "NDK" "$PIN_NDK_REVISION ($PIN_NDK)" "$FOUND"
+export ANDROID_NDK_HOME="$NDK"
+LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+CLANG="$LLVM/aarch64-linux-android$MIN_SDK-clang"
+for tool in "$CLANG" "$LLVM/llvm-nm" "$LLVM/llvm-strip"; do [[ -x "$tool" ]] || die "missing $tool"; done
+
+if [[ -n "${JAVA_HOME:-}" ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
+for tool in java javac jar keytool; do command -v "$tool" > /dev/null || die "$tool is missing; set JAVA_HOME"; done
+FOUND="$(javac -version 2>&1)"
+[[ "$FOUND" =~ ^javac\ $PIN_JDK([.+-]|$) ]] || mismatch "JDK" "$PIN_JDK" "$FOUND"
+
+FOUND="$(tr -d '[:space:]' < vendor/blood/UPSTREAM-COMMIT)" || die "vendor/blood/UPSTREAM-COMMIT is missing"
+[[ "$FOUND" == "$PIN_BLOOD_COMMIT" ]] || mismatch "vendor/blood" "$PIN_BLOOD_COMMIT" "$FOUND"
+
+BLOOD_UI=vendor/blood/pkg/ui
+for file in AndroidApp.h host/native_activity.c java/org/bloodlang/ui/BloodView.java; do
+  [[ -f "$BLOOD_UI/android/$file" ]] || die "$BLOOD_UI/android/$file is missing.
+Copy AndroidApp.h, host/ and java/ of pkg/ui/android from Blood commit $PIN_BLOOD_COMMIT into $BLOOD_UI/android/."
+done
+[[ -f assets/fonts/OFL.txt ]] || die "assets/fonts/OFL.txt is missing; the font licence must ship with the fonts"
+
+# Report every wrong hash at once, so that a new pin needs one round.
+WRONG=0
+check_hash() { # name, expected, found, key
+  [[ "$2" != "$3" ]] || return 0
+  printf 'error: %s: expected %s, found\n  %s = "%s"\n' "$1" "${2:-a pinned hash}" "$4" "$3" >&2
+  WRONG=1
+}
+FOUND="$(cd vendor/blood && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)"
+check_hash "vendor/blood" "$PIN_BLOOD_TREE" "${FOUND%% *}" tree_sha256
+for i in "${!FONTS[@]}"; do
+  [[ -f "assets/fonts/${FONTS[i]}" ]] || die "assets/fonts/${FONTS[i]} is missing"
+  FOUND="$(sha256sum < "assets/fonts/${FONTS[i]}")"
+  check_hash "assets/fonts/${FONTS[i]}" "${FONT_HASHES[i]}" "${FOUND%% *}" sha256
+done
+(( WRONG == 0 )) || die "review the files above, then record their hashes in tools/toolchain.toml"
+
+# --- Build ------------------------------------------------------------------------------------------
+
+WORK="$ROOT/build/$VARIANT"
+STAGE="$WORK/blood"
+APK="$ROOT/dist/openhub-$VERSION_NAME-$VARIANT.apk"
+MAIN="$ROOT/android/app/src/main"
+rm -rf "$WORK"
+rm -f "$APK"
+mkdir -p "$STAGE/vendor/blood" "$WORK"/{lib,obj,gen,classes,dex,assets/fonts,assets/licenses} "$ROOT/dist"
+
+step "Blood to native library ($VARIANT)"
+# The C sources of a Blood package must lie inside it, so the package is assembled in a copy.
+cp workspace.blood "$STAGE/"
+cp -R core "$STAGE/core"
+cp -R vendor/blood/pkg "$STAGE/vendor/blood/pkg"
+mkdir -p "$STAGE/core/android" "$STAGE/core/mac" "$STAGE/core/native"
+cp "$BLOOD_UI/android/AndroidApp.h" "$STAGE/core/android/"
+cp -R "$BLOOD_UI/android/host" "$STAGE/core/android/host"
+cp "$BLOOD_UI"/{ui_host_abi.h,ui_host_abi_gen.h,ui_clips.h,ui_icons.h} "$STAGE/core/"
+cp "$BLOOD_UI/mac/ui_types.h" "$STAGE/core/mac/"
+cp "$MAIN"/c/bridge.{c,h} "$STAGE/core/native/"
+LIBRARY="$WORK/lib/libopenhub.so"
+(cd "$STAGE" && "$BLOOD" build openhub.app "$BLOOD_MODE" --emit cdylib --target android-arm64 -o "$LIBRARY")
+[[ -s "$LIBRARY" ]] || die "Blood reported success but wrote no $LIBRARY"
+
+step "Bridge"
+# Blood links bridge.c into the library. This compiles it alone with every warning as an error.
+"$CLANG" -std=c23 -Wall -Wextra -Wshadow -Werror -fPIC -O2 -c "$MAIN/c/bridge.c" -o "$WORK/obj/bridge.o"
+[[ "$VARIANT" == debug ]] || "$LLVM/llvm-strip" --strip-unneeded "$LIBRARY"
+"$LLVM/llvm-nm" -D --defined-only "$LIBRARY" > "$WORK/obj/exports.txt"
+for symbol in JNI_OnLoad blood_android_open blood_android_event; do
+  grep -qw "$symbol" "$WORK/obj/exports.txt" || die "libopenhub.so does not export $symbol"
+done
+
+step "Resources"
+for font in "${FONTS[@]}"; do cp "assets/fonts/$font" "$WORK/assets/fonts/"; done
+cp assets/fonts/OFL.txt "$WORK/assets/licenses/Vazirmatn.txt"
+cp vendor/blood/LICENSE "$WORK/assets/licenses/Blood.txt"
+cp LICENSE "$WORK/assets/licenses/OpenHub.txt"
+"$TOOLS/aapt2" compile --dir "$MAIN/res" -o "$WORK/resources.zip"
+"$TOOLS/aapt2" link "${AAPT_MODE[@]}" \
+  -I "$ANDROID_JAR" --manifest "$MAIN/AndroidManifest.xml" --java "$WORK/gen" \
+  -A "$WORK/assets" -0 ttf \
+  --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
+  -o "$WORK/unsigned.apk" "$WORK/resources.zip"
+
+step "Java"
+find "$MAIN/java" "$BLOOD_UI/android/java" "$WORK/gen" -name '*.java' -print0 | LC_ALL=C sort -z > "$WORK/sources"
+# Deprecation is off because API 29 needs calls that later levels replaced.
+xargs -0 -a "$WORK/sources" javac -source 11 -target 11 -encoding UTF-8 \
+  -Xlint:all,-options,-classfile,-serial,-deprecation -Werror -classpath "$ANDROID_JAR" -d "$WORK/classes"
+
+step "Dex"
+jar --create --file "$WORK/classes.jar" -C "$WORK/classes" .
+"$TOOLS/d8" "$D8_MODE" --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output "$WORK/dex" "$WORK/classes.jar"
+[[ -f "$WORK/dex/classes.dex" && ! -e "$WORK/dex/classes2.dex" ]] || die "expected exactly one dex file"
+
+step "Package"
+python3 - "$WORK/unsigned.apk" "$WORK/dex/classes.dex" "$LIBRARY" <<'PY'
+import sys, zipfile
+
+apk, dex, library = sys.argv[1:]
+with zipfile.ZipFile(apk, "a") as archive:
+    # A fixed date keeps builds comparable. Android maps the stored library straight from the APK.
+    for name, path, method in (
+        ("classes.dex", dex, zipfile.ZIP_DEFLATED),
+        ("lib/arm64-v8a/libopenhub.so", library, zipfile.ZIP_STORED),
+    ):
+        entry = zipfile.ZipInfo(name, (1981, 1, 1, 1, 1, 2))
+        entry.external_attr = 0o644 << 16
+        with open(path, "rb") as data:
+            archive.writestr(entry, data.read(), method)
+PY
+"$TOOLS/zipalign" -P 16 -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+
+# --- Sign -------------------------------------------------------------------------------------------
+
+step "Sign"
+KEY_DIR="$(realpath -m -- "${OPENHUB_KEY_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/openhub}")"
+[[ "$KEY_DIR/" != "$ROOT/"* ]] || die "the signing key must stay outside the repository: $KEY_DIR"
+KEYSTORE="$KEY_DIR/throwaway.p12"
+KEY_PASSWORD="$KEY_DIR/throwaway.password"
+if [[ ! -e "$KEYSTORE" && ! -e "$KEY_PASSWORD" ]]; then
+  echo "creating a throwaway key in $KEY_DIR"
+  (
+    umask 077
+    mkdir -p "$KEY_DIR"
+    python3 -c 'import secrets; print(secrets.token_hex(32))' > "$KEY_PASSWORD"
+    OPENHUB_KEY_PASS="$(< "$KEY_PASSWORD")" keytool -genkeypair -keystore "$KEYSTORE" -storetype PKCS12 \
+      -storepass:env OPENHUB_KEY_PASS -alias throwaway -keyalg RSA -keysize 3072 -validity 10000 \
+      -dname "CN=OpenHub throwaway key"
+  ) || { rm -f "$KEYSTORE" "$KEY_PASSWORD"; die "the throwaway key could not be created"; }
+fi
+[[ -f "$KEYSTORE" && -f "$KEY_PASSWORD" ]] || die "$KEY_DIR holds only half of the throwaway key; remove it or restore the rest"
+OPENHUB_KEY_PASS="$(< "$KEY_PASSWORD")" "$TOOLS/apksigner" sign \
+  --ks "$KEYSTORE" --ks-type PKCS12 --ks-key-alias throwaway --ks-pass env:OPENHUB_KEY_PASS \
+  --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false \
+  --out "$WORK/signed.apk" "$WORK/aligned.apk"
+"$TOOLS/apksigner" verify --print-certs "$WORK/signed.apk"
+"$TOOLS/zipalign" -c -P 16 4 "$WORK/signed.apk" || die "the signed APK is not aligned"
+PERMISSIONS="$("$TOOLS/aapt2" dump permissions "$WORK/signed.apk")"
+[[ "$PERMISSIONS" != *uses-permission* ]] || die "the APK asks for a permission: $PERMISSIONS"
+mv "$WORK/signed.apk" "$APK"
+
+HASH="$(sha256sum < "$APK")"
+printf '\nAPK      %s\nSize     %s bytes\nSHA-256  %s\nSigned with a throwaway key: not for publishing.\n' \
+  "$APK" "$(stat -c %s "$APK")" "${HASH%% *}"
