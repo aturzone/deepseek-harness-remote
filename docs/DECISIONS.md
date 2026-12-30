@@ -246,6 +246,12 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 
 **Why.** AGENTS §5 asks for transport and storage tests on the host JVM. A plain runner keeps Java free of third-party code in tests as well as at runtime (I-13).
 
+### D-29 Version lock: stay on 0.0.1x, no 0.1.0 without owner approval
+
+**Decision.** 2026-12-30, from the owner directly. Every OpenHub build stays on `0.0.1x`: `0.0.14`, `0.0.15`, `0.0.16`, and so on. The version does not reach `0.1.0` until the owner has explicitly approved the engineering, structure, UI/UX, scope and plan in the conversation. After that approval, any move to `0.1.0` is recorded as a new decision before the version changes. `tools/check` enforces the `0.0.x` range and `tools/build` refuses `versionName` at or above `0.1.0` without that decision in this file. Recorded as invariant I-15.
+
+**Why.** The owner is not satisfied with the engineering, structure, UI/UX, scope and plan yet and wants the `0.0.x` line to stay clearly pre-release until they are. Reserving `0.1.0` as an explicit satisfaction gate prevents a silent semantic jump.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

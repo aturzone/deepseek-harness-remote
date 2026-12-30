@@ -79,7 +79,7 @@ Curved, notched squircle islands on cool grey; actions dock into the notch; comp
 
 ## Versioning and releases
 
-- Versions stay on `0.0.x`. `main` starts at `0.0.14`, because tags `v0.0.1`–`v0.0.13` in this repository belong to the legacy app.
+- Versions stay on `0.0.x` (I-15). `main` starts at `0.0.14`, because tags `v0.0.1`–`v0.0.13` in this repository belong to the legacy app. No `0.1.0` until the owner explicitly approves the engineering, structure, UI/UX, scope and plan (D-29).
 - The package is new and signed with a new private key. OpenHub installs beside the legacy app and does not read its data.
 - Builds before M3 acceptance are pre-releases for the owner's device.
 
