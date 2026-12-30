@@ -1,0 +1,117 @@
+# Testing
+
+How a change is proven. A green run shows that known cases still work; it does not show that a screen looks right or feels fast.
+
+## 1. Rules
+
+1. Test behaviour at the boundary where it can break: wire → decoder → reducer → frame.
+2. Every fixed bug first gets a failing test or fixture.
+3. Tests are offline and deterministic: clock, random values and network come from ports.
+4. A report says what ran, what did not, and on which device.
+5. A golden or fixture is updated only with a sentence that explains the difference.
+
+## 2. Layers
+
+| Layer | Where | Covers |
+| --- | --- | --- |
+| Reducer | `core/test/`, host | State transitions, commands, outbox, approvals |
+| Decode | `core/test/` with `fixtures/<id>/` | Wire bytes to neutral events, unknown and damaged input |
+| Contract | `core/test/`, all adapters | The same suite for `demo` and every real adapter |
+| Store | Host SQLite | Schema, queries, migration from every shipped version |
+| Text | Host | Same keys in `en` and `fa`, placeholders, digits, plurals, Markdown |
+| Golden | Blood off-screen render | Components and screens |
+| Java | Host JVM | HTTP, WebSocket, SSE, `NetPolicy`, frame codec |
+| Bridge | Host | Round trip, wrong length, unknown op, chunking, cancel |
+| Integration | Fake servers in `tools/fake/` | Sign-in, reconnect, gaps, slow and lost networks |
+| Device | Owner's phone, Agent Phone | §7 |
+
+The contract suite includes: repeated events are harmless; a gap ends in the same state as no gap; a cancelled call ends once; an undeclared capability is never called; a cut approval reports `complete = false`.
+
+## 3. Fixtures
+
+```text
+fixtures/<id>/<case>/
+  meta.toml     harness, version, date, what it shows, redaction tool version
+  in.jsonl      recorded frames with relative times
+  expect.jsonl  neutral events
+```
+
+- Recorded from a throwaway source, then redacted: hosts, names, paths, ids, tokens and text become stable stand-ins.
+- Minimum set per adapter: sign-in success and each failure class, index, long session, stream, approval, cut approval, question, answered elsewhere, gap, unknown block, malformed frame.
+- Push fixtures use fixed test keys: valid box, wrong `ref`, wrong tag, replay, silent box and empty body.
+- Test keys and certificates are generated at run time or clearly marked as test data; `.gitignore` already excludes key files.
+- Useful legacy Java cases on branch `old` are ported to `fixtures/dsh/` as data, not code.
+
+## 4. Goldens
+
+- Each component: light, dark, RTL, 200% text, reduced motion, and its states.
+- Each screen: 360, 600 and 840 dp wide, English and Persian, with the states in DESIGN §10.
+- Rendering uses pinned fonts and a software path. Comparison allows a small tolerance for edges, none for layout.
+- New output goes to `fixtures/**/_actual/`, which is not tracked. A person looks at every changed image.
+- The suite computes contrast for each text and background pair in use.
+
+## 5. Integration cases
+
+| Case | Expected |
+| --- | --- |
+| Socket drops during a stream | No lost or repeated text after reconnect |
+| Prompt sent, reply lost | `unconfirmed`; no second prompt |
+| Two sources, one dead | The live one is not delayed |
+| Approval answered on the computer | Card closes and says so; Allow does nothing |
+| Pairing code used twice | One request; clear failure |
+| Host resolves to a public address after the check | Refused |
+| Redirect to another origin | No credential sent |
+| Process killed while sending | Draft or `unconfirmed` survives |
+| Push while the source is offline | Notification with age; no Allow |
+
+## 6. Guards
+
+`tools/guard/`, run by `tools/check` and CI. Each guard has a small test with one allowed and one forbidden example.
+
+| Guard | Fails on | Invariant |
+| --- | --- | --- |
+| `webview` | `android.webkit`, Custom Tabs, embedded engines, HTML rendering | I-1 |
+| `javascript` | Tracked `.js`, `.ts`, `.mjs`, `.wasm`, `package.json`, a JS engine | I-2 |
+| `java_scope` | Harness names, colours, dimensions, endpoint paths, user-facing text in Java | I-4 |
+| `c_scope` | New C files outside the bridge; allocation that outlives a call | I-5 |
+| `harness_names` | Harness ids in `core/ui`, `core/screen`, `core/state`, `core/surface` | I-6 |
+| `brand` | DSH identity outside its adapter; vendor logos | I-7 |
+| `secrets` | Keys, tokens, key files, unredacted fixtures | I-9 |
+| `tokens` | Raw colour, size, radius, duration or font outside the three token files | I-11 |
+| `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |
+| `vendor` | Vendored tree differs from its pinned commit | I-14 |
+| `imports` | An import against AGENTS §4 | – |
+| `ops` | Op numbers differ between Blood and Java | – |
+| `text` | Different keys in `en` and `fa`; literal text in screens | – |
+| `manifest` | New permission or exported component without a recorded reason | – |
+
+- I-3, I-8, I-10 and I-12 need review, tests or measurement; no pattern search proves them.
+- `vendor/`, `fixtures/` and `docs/` are excluded where a name is legitimate, except from `secrets`.
+- `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
+
+## 7. Device acceptance
+
+Run on the reference phone through Agent Phone, then by the owner.
+
+| Journey | Pass |
+| --- | --- |
+| 1. Approve | Read the exact command and source, allow it in two taps from opening the app |
+| 2. First connection | Scan, signed in, real sessions on Hub |
+| 3. Catch up | Open at the first unread block; many steps read as one group |
+| 4. Start | New, last project preselected, speak or type in Persian or English, send |
+| 5. Bad network | Cached content opens with its age; one written message is sent once |
+
+- Matrix: light and dark, English and Persian, 100% and 200% text, TalkBack once per milestone, reduced motion.
+- Record device, Android version, build id, date, result and what was not tested in `docs/acceptance/<milestone>.md`.
+- The owner performs the milestone's journeys without instructions. An agent's run is preparation, not acceptance.
+
+## 8. Entry points
+
+| Command | Runs |
+| --- | --- |
+| `tools/check` | Everything that needs no phone |
+| `tools/check fast` | Guards, compile, reducer and decode tests |
+| `tools/check golden` | Goldens only |
+| `tools/measure/<case>` | One measurement from PERFORMANCE §7 |
+
+CI runs `tools/check` on every change. A skipped or flaky test is a failure until it is fixed or removed with a reason.

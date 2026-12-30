@@ -1,0 +1,133 @@
+# Security
+
+OpenHub can allow commands on the user's computers. A mistake here is remote code execution, so the default answer is no.
+
+## 1. What is protected, and from whom
+
+| Asset | Worst case |
+| --- | --- |
+| Source credentials | Someone else controls the agents |
+| Approval decisions | A command runs that the user did not mean to allow |
+| Transcripts, code, commands | Private work leaks |
+| Signing key | A false update replaces the app |
+
+| Adversary | Answer |
+| --- | --- |
+| Network attacker | TLS with system trust, no bypass (§5) |
+| Malicious content in a transcript, tool result or repository | Treated as data; cannot reach a control (§8) |
+| A compromised source | Limited to its own rows; cannot act on other sources |
+| Push relay or distributor operator | Sees timing and size, not content (§9) |
+| Other apps on the phone | Private storage, non-exported components, validated intents |
+| Someone holding the unlocked phone | App lock (§10) |
+| Someone holding the signing key | New private key (§3) |
+
+Out of scope: a rooted or compromised phone, a compromised computer, and what a harness does after a valid approval.
+
+## 2. Boundaries
+
+1. Bytes from a source are untrusted until decoded into `model/` types.
+2. Links, QR codes, shared text, intents and push messages are untrusted input.
+3. The bridge accepts only known ops, versions and lengths.
+4. A source id is attached by the phone, not read from the message.
+
+## 3. Signing
+
+- `ir.aturzone.openhub` uses a new key, created offline by the owner (D-01). The key and its password never enter the repository, CI logs, a prompt or an agent's context.
+- `.gitignore` blocks key files and signing properties; the secret guard checks for them again.
+- Release builds are signed on the owner's machine until a CI signing decision exists. CI builds are unsigned or use a throwaway debug key.
+- Each release publishes the APK's SHA-256 and the certificate fingerprint.
+- Two encrypted offline backups of the key are kept; a lost key means another new package.
+- The legacy key is compromised. OpenHub never trusts anything signed with it.
+
+## 4. Secrets at rest
+
+- Each source has a random 256-bit data key. A non-exportable Android Keystore key wraps it, in StrongBox where available.
+- Credentials and bodies listed in ARCHITECTURE §8 are sealed with AES-256-GCM, a random nonce per value, and table, column and row id as associated data.
+- Plain secrets exist only in memory while used. Whether the pinned Blood version can reliably clear a buffer is **[U]**; until known, secrets stay in Java's vault where possible.
+- Titles, folder names and addresses are not sealed. This is stated in Settings.
+- Android backup and device transfer are disabled for all app data.
+
+## 5. Transport
+
+- Android's TLS stack, system trust store and hostname check. User-installed certificates are not trusted by default. A certificate error has no "continue" button.
+- Cleartext is accepted only for the private ranges in D-17, with a permanent "not encrypted" mark. `NetPolicy` checks the **resolved** address, connects to that same address, and repeats the check for every redirect.
+- Redirects never carry credentials to another origin and never go from HTTPS to HTTP.
+- No secret in a URL. An adapter that cannot avoid it is not accepted.
+- Limits for header, body, frame and message sizes are set per request by the adapter and capped by Java.
+
+## 6. Pairing and links
+
+- Accept `http` and `https` only. Reject user info, control characters and over-long input. Show the host before connecting to a new one.
+- One-use codes are sent once, to one address, and removed from memory. A used code is never retried.
+- Clipboard is read only after a tap. A pasted secret is not kept in history.
+- `openhub://` links select something to show. No link signs in, sends, approves or changes a setting.
+
+## 7. Approvals
+
+The card must show the exact action, source and folder. These rules hold in every path:
+
+1. Allow is disabled while the text is cut, the source is not live, or the request is already closed.
+2. Bidirectional controls, zero-width characters and line breaks inside a command are shown visibly. The command is laid out left-to-right.
+3. Allow answers one request id with "once". A wider scope is a separate choice that states its reach.
+4. Buttons ignore taps for 400 ms after a card appears or its content changes, and when another window covers them.
+5. Nothing approves by swipe, widget, voice, link, plugin, MCP tool or offline queue.
+6. Silence, timeout, crash and lost connection never mean Allow.
+
+**Allow from a notification** is off by default. All three conditions must hold:
+
+1. The user turned it on for that source, and the phone is unlocked when the action is tapped.
+2. The complete action, source and folder fit in the notification uncut, and the answer is "once".
+3. At the moment of the tap the source is live and confirms that the same request is still open with the same content.
+
+If one fails, the tap opens the card. Deny from a notification needs a live source too; if it cannot be delivered, the user is told.
+
+## 8. Untrusted content
+
+- No HTML, script, remote style or font. Markdown becomes neutral blocks.
+- Remote images are not loaded automatically: a request would reveal the reader. Images delivered by the source are decoded with size limits.
+- External links show their real host and open in the browser after a tap.
+- Text from an agent, tool, plugin or watched event cannot look like app chrome: it is always inside a block that names its origin.
+- Terminal escape sequences are parsed for colour and position only; clipboard, title and link sequences are dropped.
+
+## 9. Push
+
+- Content is sealed end to end; the format is in ADAPTERS §5.4. Private keys never leave the phone.
+- Android Keystore supports key agreement from API 31. On API 29–30 the P-256 key is held as software key material wrapped by the vault.
+- A push is a hint. The app re-reads the request from the source before showing any decision control.
+- A box that fails authentication gives the generic alert at most. Its error is not reported to the sender.
+- Seen nonces are remembered per route until its expiry, so a replayed box does not alert twice. Rate limit: 20 per source per minute.
+- The endpoint is a bearer capability: stored sealed, never shown or logged, revoked when a source is removed.
+
+## 10. On the phone
+
+- App lock uses the system biometric or device credential. It covers the app, share target and notification actions.
+- Lock-screen notifications hide commands and titles by default.
+- `FLAG_SECURE` is set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
+- Only the launcher activity, share target, widget providers and push receiver are exported, each with validated input. Pending intents are immutable and explicit.
+- Permissions are asked at first use: camera, microphone, notifications. No contacts, location or storage-wide permission.
+
+## 11. Gateway, connectors, plugins and MCP
+
+- `openhubd` binds to loopback and refuses a public address without an explicit setting. It checks Host and Origin and uses per-device tokens, stored hashed and revocable.
+- It runs as the user, never as root. The phone cannot supply a command line, path or environment value for a connector.
+- Agents get only the environment keys their connector names.
+- Plugin manifests are data with a strict schema (D-13). They cannot read credentials, answer approvals or name another source.
+- MCP tools can ask and notify. `request_approval` returns the user's answer to the calling agent and grants no right in OpenHub or a harness.
+- Each MCP client has its own key, limits and visible name.
+
+## 12. Logs, reports and repository
+
+- Logs contain event names, sizes, durations and failure classes. Never a URL, title, path, command, body or token.
+- No analytics and no automatic crash upload. "Copy report" shows the redacted text first.
+- Fixtures are redacted by a tool and checked by the secret guard (TESTING §3).
+- Agent and test sessions use throwaway sources, not the owner's real transcripts.
+
+## 13. Release checklist
+
+- [ ] Signature matches the published fingerprint; version is higher than the last one.
+- [ ] Guards pass; merged manifest has no new permission or exported component.
+- [ ] Vendored commits match `tools/toolchain.toml`; their known issues were reviewed.
+- [ ] TLS failure, redirect, cleartext and DNS-change tests pass.
+- [ ] Approval tests pass: cut text, hidden characters, covered window, answered elsewhere, lost connection.
+- [ ] A logcat capture of a full session contains no secret or content.
+- [ ] Owner acceptance is recorded (ROADMAP §1).

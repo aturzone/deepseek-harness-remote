@@ -1,0 +1,109 @@
+# Performance
+
+Budgets are release gates (I-12). **Every number is a target. Nothing has been measured.** The reference device is the owner's phone (DECISIONS Q-2).
+
+## 1. Rules
+
+1. Draw from the cache first; the network improves the screen, it never unlocks it.
+2. Input is answered in the next frame, even if the work takes longer.
+3. No frame without a visible change. No timer without a reason.
+4. Work is proportional to what is visible, not to the length of the history.
+5. A budget changes only through a decision record, never to make a test pass.
+
+## 2. Budgets
+
+| # | Measure | Target | Gate from |
+| --- | --- | --- | --- |
+| P-1 | Cold start to usable cached Hub | ≤ 700 ms | M1 |
+| P-2 | Warm start to Hub | ≤ 200 ms | M1 |
+| P-3 | Tap to first changed frame | ≤ 50 ms | M0 |
+| P-4 | Open a cached session | ≤ 150 ms | M1 |
+| P-5 | Frames over the display's budget, scrolling 1,000 blocks | ≤ 1% | M0 with sample data |
+| P-6 | Streaming text | At most one update per frame; no fixed delay | M1 |
+| P-7 | Idle drawing | 0 frames in 10 s | M0 |
+| P-8 | Memory (PSS) with one long session | ≤ 180 MB | M2 |
+| P-9 | APK without speech models | ≤ 6 MB | M0 |
+| P-10 | Wake network: foreground to first live source | ≤ 1 round trip more than TLS setup needs | M1 |
+| P-11 | Approval tap to request on the wire | ≤ 50 ms when live | M1 |
+| P-12 | Link mode battery, 3 sources, 8 h screen off | ≤ 2% | M3 |
+| P-13 | Widget repaint | ≤ 100 ms, no GPU context | M3 |
+
+P-12 is the least certain number and may need a decision after the first measurement.
+
+## 3. Start
+
+1. Create the surface and load fonts from the APK without copying.
+2. One query returns sources, open requests and the newest session rows.
+3. Draw Hub. Everything else, including the vault, speech, settings and adapters, starts after the first frame.
+4. Connect sources in parallel. Transcript pages load when a session opens.
+
+A first run without cache shows the first-run screen, not a loading state.
+
+## 4. Network
+
+- Reuse connections and TLS sessions per source. One light attention stream per source while visible; one full stream for the open session.
+- Try candidate addresses with a short head start for the last good one, then in parallel. First valid answer wins. A one-use code is never raced (ADAPTERS §5.1).
+- On resume, use the existing socket only after a fast liveness check; otherwise reconnect at once.
+- Restart backoff on a network change instead of waiting.
+- Page history; ask for deltas or cursors where the source has them; accept compressed bodies.
+- Cached content stays on screen during reconnects. The first 5 s are quiet.
+
+## 5. The per-frame path
+
+Scrolling, streaming and animation may not allocate beyond this:
+
+| Work | Allowed |
+| --- | --- |
+| Scrolling | Rows entering the window; layout reused by key and revision |
+| Streaming | Appending to one block buffer that grows geometrically; re-layout of its last paragraph only |
+| Animation | Nothing |
+| Bridge | Frames from a fixed pool |
+
+- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`.
+- Markdown is parsed once per finished block and incrementally for the open one, off `hub-ui`.
+- Code colouring, if added, runs after the first paint and only for visible wells.
+- Images are decoded off `hub-ui` at display size, with a bounded cache.
+- A tool output longer than 200 lines shows its head and tail and opens on demand.
+
+## 6. Idle, battery and memory
+
+- No polling in the foreground. Ages ("3 min") update on the minute only while visible.
+- Hidden screens and stopped widgets schedule nothing.
+- Link mode sends the longest heartbeat the connection survives, aligned across sources.
+- The speech model is unloaded after use and on memory pressure.
+- Under memory pressure, drop images, then transcript pages, then layout caches. Never drop drafts or the outbox.
+
+## 7. Measurement
+
+`tools/measure/` runs on the reference device through Agent Phone and writes to `reports/`.
+
+| Measure | Method |
+| --- | --- |
+| P-1, P-2 | Log marker from process start to the first Hub frame; 10 runs, median and worst |
+| P-3, P-11 | Input timestamp to presented frame or socket write |
+| P-4 | Tap to first full transcript frame, 10 sessions |
+| P-5, P-6 | Frame timing during a scripted scroll and a replayed stream |
+| P-7 | Presented-frame counter for 10 s on each screen |
+| P-8 | PSS after opening a 1,000-block fixture and after 10 min |
+| P-10 | Round trips counted on the fake server with added latency |
+| P-12 | Battery statistics overnight, against a night with the app stopped |
+
+Rules for a valid result:
+
+- Release build, device model, Android version, refresh rate and build id written down.
+- Battery above 50%, not charging, battery saver off, device cooled; the same fixture before and after.
+- Report median and worst, not only the best run. A missing measurement is written as "not measured".
+- Network cases: normal, 300 ms latency, 2% loss, and a dropped connection in the middle of a stream.
+
+Markers carry a name and a time. They never carry a title, address or text.
+
+## 8. Gate
+
+| When | Required |
+| --- | --- |
+| Performance-sensitive change | Before and after for the affected measures |
+| Milestone | Every measure whose "Gate from" has been reached |
+| 10% worse but within target | Explained in the change |
+| Over target | Blocks milestone acceptance |
+
+Host benchmarks in `tools/check` catch large regressions in decoding, reducers and layout. They do not replace a phone measurement.
