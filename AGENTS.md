@@ -32,6 +32,7 @@ A change that breaks one of these is rejected, whatever else it does. CI enforce
 | I-13 | **No third-party runtime dependency in Java.** Android SDK only. Blood and C dependencies are vendored and pinned by commit under `vendor/`. |
 | I-14 | **Vendored code is unmodified.** `vendor/blood` and `vendor/tinyasr` are never patched in place. Problems go upstream as issues; workarounds live in our code with a link. |
 | I-15 | **Version stays in `0.0.x`.** Every build is `0.0.1x` (`0.0.14`, `0.0.15`, ...). No `0.1.0` or higher until the owner explicitly approves the engineering, structure, UI/UX, scope and plan. **[CI]** |
+| I-16 | **The third colour belongs to the user.** `accent` can be any sRGB colour, set separately for light and dark. It applies live everywhere the app draws, survives restarts, and resets to the Anomaly default (`#3B5CF6` / `#6B8FFF`). Content on it is derived for contrast and low contrast is shown, but no colour is refused or altered. It never encodes state (D-30). |
 
 ## 3. Layout
 

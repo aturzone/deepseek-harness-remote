@@ -48,9 +48,10 @@ fixtures/<id>/<case>/
 
 - Each component: light, dark, RTL, 200% text, reduced motion, and its states.
 - Each screen: 360, 600 and 840 dp wide, English and Persian, with the states in DESIGN §10.
+- Custom accent (I-16): every component that uses `accent`, and every screen at 360 dp, in light and dark, RTL and 200% text, with a fixed custom pair. `ColorPicker` and Settings also with a low-contrast pair that shows the warning. `live`, `needs`, `failed` and mark colours must not change.
 - Rendering uses pinned fonts and a software path. Comparison allows a small tolerance for edges, none for layout.
 - New output goes to `fixtures/**/_actual/`, which is not tracked. A person looks at every changed image.
-- The suite computes contrast for each text and background pair in use.
+- The suite computes contrast for each text and background pair in use, with the default accent. For custom accents, a test over a fixed sample of the sRGB range checks the derivation instead: `on_accent` is the better of its two candidates, `accent_text` reaches 4.5:1 on `ground`, `island` and `well`, `accent` is unchanged, and the warning appears exactly below its limits.
 
 ## 5. Integration cases
 
@@ -79,7 +80,7 @@ fixtures/<id>/<case>/
 | `harness_names` | Harness ids in `core/ui`, `core/screen`, `core/state`, `core/surface` | I-6 |
 | `brand` | DSH identity outside its adapter; vendor logos | I-7 |
 | `secrets` | Keys, tokens, key files, unredacted fixtures | I-9 |
-| `tokens` | Raw colour, size, radius, duration or font outside the three token files | I-11 |
+| `tokens` | Raw colour, size, radius, duration or font outside the three token files. The user's accent passes as a value from settings, never as a literal | I-11 |
 | `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |
 | `vendor` | Vendored tree differs from its pinned commit | I-14 |
 | `imports` | An import against AGENTS §4 | – |
@@ -87,7 +88,7 @@ fixtures/<id>/<case>/
 | `text` | Different keys in `en` and `fa`; literal text in screens | – |
 | `manifest` | New permission or exported component without a recorded reason | – |
 
-- I-3, I-8, I-10 and I-12 need review, tests or measurement; no pattern search proves them.
+- I-3, I-8, I-10, I-12 and I-16 need review, tests or measurement; no pattern search proves them.
 - `vendor/`, `fixtures/` and `docs/` are excluded where a name is legitimate, except from `secrets`.
 - `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
 

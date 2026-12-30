@@ -48,7 +48,7 @@ Events: `SourceState`, `IndexSnapshot`, `IndexDelta`, `RequestOpened`, `RequestC
 | --- | --- |
 | `id`, `name` | Stable id and proper name |
 | `mark` | Original glyph as normalised geometry (`model/mark`), no colour |
-| `accent` | A neutral slot, `accent.1`–`accent.8`; the light/dark pair is in `tokens.blood` |
+| `mark_color` | A neutral slot, `mark.1`–`mark.8`, used on the mark only; the light/dark pair is in `tokens.blood`. `accent` is the user's colour (D-30), which an adapter can neither read nor set |
 | `hints` | Keys of neutral entries in `core/text/` |
 | `capabilities` | Default set, narrowed after `probe` |
 
@@ -164,7 +164,7 @@ A connector is a host-side definition that adds a harness without an app update:
 
 ```text
 id, name, tier, command, args, environment keys (names only), working-folder rule,
-capability overrides, accent slot, mark id
+capability overrides, mark colour slot, mark id
 ```
 
 - Connectors live on the host and are installed by the user there. The phone can list, enable and disable them; it cannot upload a command line.

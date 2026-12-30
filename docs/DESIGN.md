@@ -40,18 +40,22 @@ Rendering a clean notch is unproven (DECISIONS §4). M0 order: overlapping shape
 | `well` | `#EEF0F2` | `#253240` | Field, code, nested tile |
 | `ink` | `#121416` | `#EEF2F6` | Text |
 | `quiet` | `#5C6167` | `#A3AEBA` | Secondary text |
-| `mint` | `#2FDAA9` | `#2FDAA9` | Primary action and live fill |
-| `on_mint` | `#121416` | `#121416` | Content on mint |
-| `mint_text` | `#08775A` | `#2FDAA9` | Links, success |
+| `accent` | `#3B5CF6` (default) | `#6B8FFF` (default) | The user's colour (§3.1): primary action, selection, focus, switched-on toggle, Hub mark tile |
+| `on_accent` | derived; `#FFFFFF` by default | derived; `#121416` by default | Content on accent |
+| `accent_text` | derived from `accent` | derived from `accent` | Links and accent-coloured words |
+| `live` | `#2FDAA9` | `#2FDAA9` | State only: live, success fill |
+| `on_live` | `#121416` | `#121416` | Content on live |
+| `live_text` | `#08775A` | `#2FDAA9` | State only: live and success words |
 | `navy` | `#1E2A38` | `#2F4054` | Own messages, paired action |
 | `on_navy` | `#FFFFFF` | `#EEF2F6` | Content on navy |
 | `needs` / `needs_tint` | `#8A4B00` / `#FFE9C2` | `#FFC25C` / `#3A2C12` | Approval, question |
 | `failed` / `failed_tint` | `#B3261E` / `#FCE4E1` | `#FF8A80` / `#3D1F1E` | Error, destructive action |
-| `accent.1`–`accent.8` | set in M0 | set in M0 | Harness mark only |
+| `mark.1`–`mark.8` | set in M0 | set in M0 | Harness mark only |
 
-- Text needs 4.5:1, large text and meaningful shapes 3:1. The golden suite computes every pair used.
-- Mint on white is about 1.8:1, so it is never text or the only sign of state in light mode.
-- Accents avoid the hues of `needs`, `failed` and `mint`. An accent never encodes state (D-04).
+- Text needs 4.5:1, large text and meaningful shapes 3:1. The golden suite computes every pair used. Only a colour the user chose may fall below this, and then Settings says so (§3.1).
+- Default accent on `island`: 5.19:1 light, 5.17:1 dark. On the dark `well` it is 4.35:1, so words there need `accent_text`, never `accent`.
+- `live` on white is about 1.8:1, so it is never text or the only sign of state in light mode.
+- Mark colours avoid the hues of `needs`, `failed` and `live`. Neither a mark colour nor `accent` ever encodes state (D-04, D-30).
 
 | Scale | Values (dp) |
 | --- | --- |
@@ -60,6 +64,18 @@ Rendering a clean notch is unproven (DECISIONS §4). M0 order: overlapping shape
 | Radius | 28 island, 20 tile, 14 control, 8 small |
 | Target | 48 minimum; 56 for Allow, Deny and Send |
 | Stroke | 2 for icons on a 24 grid |
+
+### 3.1 The user's colour
+
+Settings → Look → Colour (D-30, I-16). `tokens.blood` holds the default pair and the derivation; the user's values arrive as plain data, so no component knows whether the colour is custom.
+
+- **Any colour.** Light and dark each have a hex field (`#RRGGBB`, laid out left-to-right) and sliders for hue, saturation and brightness. There is no preset-only path. An incomplete or invalid hex changes nothing and says why.
+- **Live.** Each valid value redraws the app in the next frame, without a restart. Both modes have a preview with a button, a link and a selected row, so the inactive mode can be judged too. Widgets are repainted when the value is stored.
+- **Kept.** A value is stored when a slider is released or a valid hex is complete.
+- **Reset.** Each mode has "Use default", which removes the stored value.
+- **Derived.** `on_accent` is `#FFFFFF` or `#121416`, whichever contrasts more. `accent_text` is `accent` moved towards `ink` until it reaches 4.5:1 on `ground`, `island` and `well`; it equals `accent` when that already passes.
+- **Warning, never a refusal.** Below 3:1 on `island`: the shape is hard to see. `on_accent` below 4.5:1: labels are hard to read. The notice names the mode and the measured ratio. The colour is kept exactly as chosen.
+- **Not affected.** `live`, `needs`, `failed`, `navy`, mark colours, and the launcher icon, which Android draws from fixed resources.
 
 ## 4. Type
 
@@ -89,8 +105,8 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 ## 6. Icons and marks
 
 - One original icon set, rounded joins, filled when selected.
-- **Hub mark:** a notched squircle with a docked mint tile. *Docked*: calm. *Travelling along the edge*: working. *Detached, amber*: needs you. *Outline*: offline. It is also the launcher icon.
-- **Harness marks:** original glyphs with the same state movement, never a vendor's logo (I-7).
+- **Hub mark:** a notched squircle with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *Detached, in `needs`*: needs you. *Outline*: offline. Position and outline carry the state, not the accent. It is also the launcher icon, there always in the default accent.
+- **Harness marks:** original glyphs with the same state movement, never a vendor's logo (I-7). Each uses its own `mark.n` colour, which appears nowhere else.
 - A state always has a shape and a word as well as a colour.
 
 ## 7. Motion
@@ -114,7 +130,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 
 ## 8. Components
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`. With the milestone that needs them: `ItemRow`, `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`. With the milestone that needs them: `ItemRow`, `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
@@ -153,7 +169,7 @@ Hub                                  Session
 | Tools (M4) | One island per kind, failed and needs sign-in first. A row shows name, origin and state. Items for the computer say why. Same layout for every harness |
 | Terminal (M5), Files, Automations (M6) | Reached from Tools or a session. An automation shows its next run first |
 | Remote, Voice (M7), Channel (M8) | Designed at their milestone's design gate |
-| Settings | Look, sources, voice, alerts, lock, about with licences |
+| Settings | Look (mode, language, the user's colour, §3.1), sources, voice, alerts, lock, about with licences |
 | Lock | Mark and one Unlock action; no source names |
 
 | Width | Layout |
@@ -163,7 +179,7 @@ Hub                                  Session
 | 840 dp and over | Rail, session list, session |
 | Under 480 dp high | Dock becomes a side rail; approval buttons stay visible |
 
-**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They follow the system theme, show the time of their data and open the app; they never approve.
+**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They follow the system theme with the user's accent for that mode, show the time of their data and open the app; they never approve.
 
 ## 10. States
 
@@ -183,4 +199,4 @@ Short, plain and specific. Name the thing, then the action: "office did not answ
 
 ## 13. Design gate
 
-A screen passes when goldens match in light, dark, English, Persian and 200% text; contrast pairs pass; and the owner has seen it on the phone. A screenshot alone does not pass the gate.
+A screen passes when goldens match in light, dark, English, Persian and 200% text, with the default and a custom accent (TESTING §4); contrast pairs pass; and the owner has seen it on the phone. A screenshot alone does not pass the gate.

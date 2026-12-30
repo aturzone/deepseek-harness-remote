@@ -50,11 +50,13 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 
 **Order inside the gateway.** ACP first, native stream second, PTY last. PTY cannot give exact approvals, so PTY sessions are labelled and limited (ADAPTERS §6).
 
-### D-04 One layout, per-harness mark, accent and hints
+### D-04 One layout, per-harness mark, mark colour and hints
 
-**Decision.** One shared layout and component set. A harness descriptor supplies: an original animated **mark**, an **accent** pair (light/dark), **hints** (placeholder and empty-state wording) and **capabilities**. It never supplies a screen, a component or a palette.
+**Decision.** One shared layout and component set. A harness descriptor supplies: an original animated **mark**, a **mark colour** (a slot with a light/dark pair), **hints** (placeholder and empty-state wording) and **capabilities**. It never supplies a screen, a component or a palette.
 
-**Why.** The owner asked both for harness personality (2026-12-29) and for a hub with its own identity, rejecting DSH styling (2026-12-30). The latest statement wins for identity; the mark and its animation carry personality. Accent never encodes state.
+**Why.** The owner asked both for harness personality (2026-12-29) and for a hub with its own identity, rejecting DSH styling (2026-12-30). The latest statement wins for identity; the mark and its animation carry personality. The mark colour appears only on the mark and never encodes state.
+
+**Wording, 2026-12-30.** The mark colour was called "accent" until D-30 gave that word to the user's colour. The meaning is unchanged.
 
 ### D-05 Visual direction
 
@@ -252,6 +254,34 @@ Deleted with the legacy app and not rebuilt: the web shell and everything under 
 
 **Why.** The owner is not satisfied with the engineering, structure, UI/UX, scope and plan yet and wants the `0.0.x` line to stay clearly pre-release until they are. Reserving `0.1.0` as an explicit satisfaction gate prevents a silent semantic jump.
 
+### D-30 The third colour is the user's, with Anomaly's blue as default
+
+**Decision.** 2026-12-30, from the owner directly. Beside the neutral surfaces and the text colours, the interface has one third colour, `accent`, and the user owns it. Recorded as invariant I-16.
+
+| | Light | Dark |
+| --- | --- | --- |
+| Default `accent` | `#3B5CF6` | `#6B8FFF` |
+| `on_accent` for the default | `#FFFFFF`, 5.19:1 | `#121416`, 6.15:1 |
+| Default `accent` on `island` | 5.19:1 | 5.17:1 |
+
+**Source.** Anomaly's official link blue, the only accent in its brand, from `opencode.ai/brand` and `brand-content.ts` in `anomalyco/opencode`, checked 2026-12-30. Anomaly's own primary button is normally ink; using the blue as the fill of our main action is our choice. Only the colour value is used: no logo, no asset and no suggestion of affiliation (I-7).
+
+**Customisation.** Any sRGB colour, not a preset list. Light and dark are set separately, and changing one never changes the other. A valid change shows at once on every screen and widget without a restart. Each value can be reset to its default.
+
+**Contrast.** The chosen colour is drawn exactly as chosen; it is never refused or corrected.
+
+- `on_accent` is `#FFFFFF` or `#121416`, whichever contrasts more. For a few middle tones even the better one falls short of 4.5:1, down to about 4.3:1.
+- `accent_text`, for links and words, is the accent moved towards `ink` only as far as 4.5:1 on `ground`, `island` and `well` needs.
+- Settings shows a warning when the accent is below 3:1 on `island`, or `on_accent` is below 4.5:1. The warning informs and does not block.
+
+**Persistence.** Only values the user has set are stored, in the settings of `meta` in `openhub.db`. A missing value means the default. The pair is read with the first query, so the first frame already has the right colour.
+
+**State stays separate.** The mint `#2FDAA9` is no longer the action colour. It remains a state colour under the role `live`. `live`, `needs` and `failed` do not follow the accent. A user may choose a colour close to one of them; states stay clear because each also has a shape and a word (DESIGN §6).
+
+**Limit.** Android draws the launcher icon from fixed resources, so it keeps the default blue.
+
+**Why.** On seeing the green button of the first build, the owner asked for full control of this colour, with a default from the Anomaly design team. One accent with derived companions gives that freedom without letting a choice hide a label or change the meaning of a state.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -260,7 +290,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | --- | --- | --- |
 | Q-3 | Name conflict: "OpenHub" may already be used by an Android GitHub client and a code-statistics site (unverified) | Keep the name; check before any store listing. |
 | Q-4 | The owner's own UnifiedPush distributor or ntfy server for push alerts | Link mode until one is configured. |
-| Q-5 | Harness personality: D-04 limits it to mark, accent and hints | Confirm at M0 acceptance, when marks can be seen moving. |
+| Q-5 | Harness personality: D-04 limits it to mark, mark colour and hints | Confirm at M0 acceptance, when marks can be seen moving. |
 
 ## 4. What these documents could not verify
 
