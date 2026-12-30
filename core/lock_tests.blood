@@ -1,0 +1,122 @@
+/// Tests of the app lock. What Android decides is tested with `LockStateTest`.
+namespace remote
+
+priv fn lock_id() -> ui.Id { ui.key("app").child("lock") }
+
+fn asks_lock(out: [Request], why: str) -> bool { pushed(out, .Lock { why: why.clone() }) }
+
+test "the app starts locked when the setting is on, and opens when Android says so" {
+    let m = flagged()
+    m.book.lock = true
+    let next = Model {}
+    next.load(m.book.encode())
+    assert next.locked && next.lock_note is .None && !next.can_go_back()
+    let w = scene_of(mut next)
+    assert asks_lock(send(mut w, mut next, .Unlock), LOCK_OPEN) && next.locked
+    let _ = post(mut w, mut next, ON_LOCK, "open")
+    assert !next.locked
+    // Nothing is asked for an open app.
+    assert send(mut w, mut next, .Unlock).is_empty()
+    let off = Model {}
+    off.load(flagged().book.encode())
+    assert !off.locked
+}
+
+test "a locked app draws nothing of its servers and sessions" {
+    let m = shown(RUNNING, FULL)
+    m.sheet = .Settings
+    m.toast = "Removed A"
+    type_text(mut m, "My text")
+    m.locked = true
+    let w = draw_at(mut m, 400.0, 860.0)
+    let app = ui.key("app")
+    for name in ["session", "remote", "settings-sheet", "toast", "home"] { assert w.rect_of(app.child(name)) is .None }
+    assert inside(w, lock_id().child("buttons").child("unlock"), (400.0, 860.0), 48.0)
+    m.panel = 1
+    let v = draw_at(mut m, 400.0, 860.0)
+    assert v.rect_of(lock_id()) is .Some(_)
+}
+
+test "locking keeps the screen and what was typed, and events still arrive" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    opened(mut w, mut m)
+    type_text(mut m, "Half a message")
+    let _ = post(mut w, mut m, ON_LOCK, "locked")
+    assert m.locked && w.focused().is_none()
+    // Back leaves the app, which Android does.
+    assert send(mut w, mut m, .Back).is_empty() && m.screen == .Session
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+    assert m.remote.page.listed() && m.locked
+    let _ = post(mut w, mut m, ON_LOCK, "open")
+    assert !m.locked && m.screen == .Session && m.composer.value == "Half a message"
+}
+
+test "a try that fails keeps the app locked and says why" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    m.book.lock = true
+    let _ = post(mut w, mut m, ON_LOCK, "locked")
+    for (word, note) in [("cancel", LockNote.Cancel), ("failed", LockNote.Failed), ("missing", LockNote.Missing)] {
+        let _ = post(mut w, mut m, ON_LOCK, word)
+        assert m.locked && m.lock_note == note && m.book.lock && m.toast == ""
+    }
+    frame(mut w, mut m, 900_000_000)
+    let settings = w.rect_of(lock_id().child("buttons").child("settings")) ?? ui.Rect.zero()
+    assert settings.h >= 48.0
+    assert asks_lock(send(mut w, mut m, .LockSettings), LOCK_SETTINGS) && m.locked
+    // Unknown words change nothing.
+    let _ = post(mut w, mut m, ON_LOCK, "opened")
+    assert m.locked
+}
+
+test "the setting changes only after the phone confirmed it" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    let ask = send(mut w, mut m, .Flip(.Lock))
+    assert asks_lock(ask, LOCK_ON) && !m.book.lock && saves(ask) == 0
+    let _ = post(mut w, mut m, ON_LOCK, "cancel")
+    assert !m.book.lock && m.toast == ""
+    let _ = post(mut w, mut m, ON_LOCK, "missing")
+    assert !m.book.lock && std.text.contains(m.toast, "screen lock")
+    let on = post(mut w, mut m, ON_LOCK, "on")
+    assert m.book.lock && !m.locked && saves(on) == 1
+    assert saves(post(mut w, mut m, ON_LOCK, "on")) == 0
+    let off = send(mut w, mut m, .Flip(.Lock))
+    assert asks_lock(off, LOCK_OFF) && m.book.lock && saves(off) == 0
+    let done = post(mut w, mut m, ON_LOCK, "off")
+    assert !m.book.lock && saves(done) == 1
+}
+
+test "the lock screen has its buttons, its words and its colors in every window" {
+    let found = ""
+    for look in 0..LOOKS {
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] {
+                for note in [LockNote.None, .Cancel, .Missing, .Failed] {
+                    let m = shown(LIVE, FULL)
+                    in_look(mut m, look)
+                    m.locked = true
+                    m.lock_note = note
+                    found.push(findings("lock", mut m, size, scale))
+                    let w = draw_at(mut m, size.0, size.1)
+                    assert inside(w, lock_id().child("buttons").child("unlock"), size, 48.0)
+                    if note is .Missing { assert inside(w, lock_id().child("buttons").child("settings"), size, 48.0) }
+                }
+            }
+        }
+    }
+    assert found == ""
+}
+
+test "the bars follow the lock screen, also over a page" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    online(mut w, mut m)
+    let _ = send(mut w, mut m, .SetAppearance(LOOK_DAMDAST))
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_SHOWN, "1")
+    assert !m.light_bars
+    assert bars(post(mut w, mut m, ON_LOCK, "locked")) == [true]
+    assert bars(post(mut w, mut m, ON_LOCK, "open")) == [false]
+}

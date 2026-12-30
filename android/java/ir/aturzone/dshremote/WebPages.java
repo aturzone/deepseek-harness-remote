@@ -302,7 +302,8 @@ final class WebPages {
         events.post(NativeBridge.ON_PAGE_SHOWN, String.valueOf(page.id));
     }
 
-    private void leave() {
+    /** Go back to the native screens and tell Blood. */
+    void leave() {
         Page page = current;
         if (page == null) return;
         // The page stays loaded, so tapping its server shows it again without a new sign-in.

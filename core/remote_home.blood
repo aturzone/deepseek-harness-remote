@@ -37,10 +37,16 @@ fn Model.remote_dock_height(s: Model, w: f32) -> f32 { if s.stacks_dock(w) { 126
 fn Model.stacks_dock(s: Model, w: f32) -> bool { s.stacks_actions(std.num.min<f32>(w, LIST_W)) }
 
 fn remote_home(s: Model, mut v: ui.View<Msg>) {
-    let w = v.width() - s.insets.left - s.insets.right
-    let st = s.enter(mut v)
-    v.col("remote", ui.Box { w: .Fill, h: .Fill, align: .Center, style: st, pad: s.safe() }) { mut v =>
-        remote_bar(s, mut v)
+    let pane = s.list_pane()
+    let paned = pane > 0.0
+    let w = if paned { pane } else { v.width() - s.insets.left - s.insets.right }
+    // Beside a session the list stays where it is and does not enter again.
+    let st = if paned && s.beside { v.style(ui.Style { transition: .Snap }) } else { s.enter(mut v) }
+    let pad = ui.Insets { right: if paned { 0.0 } else { s.insets.right }, ..s.safe() }
+    let place: ui.Sizing = if paned { .Fixed(pane + s.insets.left) } else { .Fill }
+    v.col("remote", ui.Box { w: place, h: .Fill, align: .Center, style: st, pad }) { mut v =>
+        let bar_w = if paned { pane } else { v.width() }
+        remote_bar(s, mut v, bar_w)
         if s.remote.notice(s.profile(s.remote.id)) is .Some(n) { notice_line(s, mut v, n, w) }
         scroll_column(mut v, ui.Box { max_w: LIST_W, pad: ui.Insets.xy(MARGIN, 0.0) }) { mut v =>
             let inner = std.num.min<f32>(w, LIST_W) - 2.0 * MARGIN
@@ -66,6 +72,7 @@ fn remote_home(s: Model, mut v: ui.View<Msg>) {
             }
         }
     }
+    v.describe_pane_title("Sessions")
 }
 
 /// The harness of the server and the other servers, where the window has the height for them. The
@@ -87,15 +94,15 @@ priv fn remote_actions(s: Model, mut v: ui.View<Msg>) {
 }
 
 /// The server and what is done with the whole list.
-priv fn remote_bar(s: Model, mut v: ui.View<Msg>) {
+priv fn remote_bar(s: Model, mut v: ui.View<Msg>, w: f32) {
     let p = s.look()
     let (name, address, theme) = if s.server(s.remote.id) is .Some(server) {
         (server.name.clone(), address_label(server), server.theme)
     } else { ("Server", "", 0u8) }
     let line = if s.remote.refreshing { "Refreshing…" } else { address }
     v.row("bar", ui.Box { min_h: 56.0, gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-        s.icon_button(mut v, "back", "Back to servers", .Back, 22.0, p.label_1, .Back)
-        if v.width() >= 360.0 * s.font_scale() {
+        s.icon_button(mut v, "back", "Back to servers", .Back, 22.0, p.label_1, .ToServers)
+        if w >= 360.0 * s.font_scale() {
             hub_mark(s, mut v, "tile", theme, 36.0, HubMark { live: link_words(s) == "Connected" })
             v.spacer("tile-gap", .Fixed(4.0), .Fixed(1.0))
         }
@@ -107,7 +114,7 @@ priv fn remote_bar(s: Model, mut v: ui.View<Msg>) {
             v.text_box("address", shorten(line, 32), .Fill, .Hug, second)
         }
         // The card of the harness leads there too, and so do the options.
-        if v.width() >= 400.0 * s.font_scale() || !s.has_room(v.height()) && v.width() >= 360.0 * s.font_scale() {
+        if w >= 400.0 * s.font_scale() || !s.has_room(v.height()) && w >= 360.0 * s.font_scale() {
             hub_round(s, mut v, "style", "Appearance, ${look_name(s.book.appearance)}", .Image, 17.0, p.label_2, .ShowStyle)
         }
         hub_round(s, mut v, "refresh", "Refresh the list", .Refresh, 17.0, if s.remote.refreshing { p.label_4 } else { p.label_2 }, .Refresh)
@@ -293,20 +300,22 @@ fn session_label(row: SessionRow) -> str {
 }
 
 /// Color of the words of a state. One that asks for the user stands out.
-priv fn state_ink(p: Palette, state: SessionState) -> u32 {
+fn state_ink(p: Palette, state: SessionState) -> u32 {
     match state { .Input => p.input, .Failed => p.failed, _ => p.label_3 }
 }
 
 priv fn session_row(s: Model, mut v: ui.View<Msg>, row: SessionRow, edge: ui.CornerRadii) {
     let p = s.look()
+    let shown = s.shows_session(row.id)
     let st = v.style(ui.Style {
+        bg: .Some(if shown { rgb(p.surface_pressed) } else { ui.Color.clear() })
         pressed_bg: .Some(p.veil(A_PRESSED)), radii: .Some(edge), transition: .Snap
         pad: ui.Insets { left: 17.0, top: 10.0, right: 16.0, bottom: 10.0 }
     })
     let loud = !(row.state is .Idle)
     v.row("session-${row.id}", ui.Box { min_h: 54.0, gap: 20.0, align: .Center, style: st }) { mut v =>
         v.on_click(.OpenSession(row.id.clone()))
-        v.describe_label(session_label(row))
+        v.describe_label(if shown { "${session_label(row)}, open" } else { session_label(row) })
         v.describe_click_label("Open")
         state_mark(mut v, p, "state", row.state)
         v.col("text", ui.Box { gap: 1.0 }) { mut v =>
@@ -314,7 +323,7 @@ priv fn session_row(s: Model, mut v: ui.View<Msg>, row: SessionRow, edge: ui.Cor
                 color: .Some(rgb(p.label_1)), font: s.font(15.0, 21.0, if loud { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
             })
             v.text_box("title", clip(row.title, 72), .Fill, .Hug, title)
-            if row.subtitle != "" { s.paragraph(mut v, "state-text", clip(row.subtitle, 60), 13.0, 18.0, state_ink(p, row.state), false) }
+            if row.subtitle != "" { s.paragraph(mut v, "state-text", clip(row.subtitle, 60), 13.0, 18.0, if shown { p.label_2 } else { state_ink(p, row.state) }, false) }
         }
         if row.pinned { icon(mut v, "pin", .Pin, 14.0, rgb(p.label_3)) }
         if row.time != "" {

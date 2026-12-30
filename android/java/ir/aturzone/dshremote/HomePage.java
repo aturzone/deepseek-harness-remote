@@ -107,7 +107,7 @@ final class HomePage {
         return out.toString();
     }
 
-    private static boolean shown(SessionMerge.Session session) {
+    static boolean shown(SessionMerge.Session session) {
         if (session.archived || "subagent".equals(session.origin)) return false;
         if (session.running || session.needsInput()) return true;
         // A workspace can name a session before the session list has it.
@@ -144,17 +144,24 @@ final class HomePage {
     }
 
     private static void row(StringBuilder out, SessionMerge.Session session, String place, long now, TimeZone zone) {
-        String state = words(session);
-        String subtitle = state.isEmpty() || place.isEmpty() ? state + place : state + " · " + place;
-        String title = session.title.trim();
-        if (title.isEmpty()) title = session.blank ? "New session" : "Untitled session";
         RowsCodec.line(out, "S", session.id, session.workspaceId == null ? "" : session.workspaceId,
                 String.valueOf(code(session)), RowsCodec.flags(session), RowsCodec.timeLabel(session.updatedAt, now, zone),
-                title, subtitle);
+                title(session), about(session, place));
+    }
+
+    static String title(SessionMerge.Session session) {
+        String title = session.title.trim();
+        return !title.isEmpty() ? title : session.blank ? "New session" : "Untitled session";
+    }
+
+    /** The state in words and the workspace, or the one that there is. */
+    static String about(SessionMerge.Session session, String place) {
+        String state = words(session);
+        return state.isEmpty() || place.isEmpty() ? state + place : state + " · " + place;
     }
 
     /** As {@link SessionMerge.Session#stateCode}, but an unseen failure shows as a failure. */
-    private static char code(SessionMerge.Session session) {
+    static char code(SessionMerge.Session session) {
         if (session.needsInput()) return 'i';
         if (session.running) return 'r';
         if (session.failed) return 'f';
@@ -173,7 +180,7 @@ final class HomePage {
     }
 
     /** The title of a workspace, or the last part of its path. */
-    private static String name(SessionMerge.Workspace workspace) {
+    static String name(SessionMerge.Workspace workspace) {
         if (!workspace.title.trim().isEmpty()) return workspace.title;
         String[] parts = workspace.path.split("[/\\\\]");
         return parts.length == 0 || parts[parts.length - 1].isEmpty() ? RowsCodec.displayWorkspace(workspace) : parts[parts.length - 1];

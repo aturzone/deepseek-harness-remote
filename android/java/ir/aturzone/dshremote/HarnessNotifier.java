@@ -48,7 +48,7 @@ final class HarnessNotifier {
         // The server was removed in the meantime.
         if (server.isEmpty() || !book.notify || !manager.areNotificationsEnabled()) return;
         createChannels(app);
-        boolean hide = Boolean.TRUE.equals(book.hideTitles);
+        boolean hide = Boolean.TRUE.equals(book.titlesHidden());
         for (HarnessNotices.Notice notice : notices) {
             String channel = notice.kind == HarnessNotices.Kind.NEEDS ? CHANNEL_NEEDS : CHANNEL_ENDED;
             PendingIntent open = Links.pending(app, Links.Action.OPEN, serverId, notice.session, "");

@@ -191,6 +191,11 @@ final class HarnessHost {
         if (current != null && current.id == id && SessionMerge.validId(session)) current.draft(session, text);
     }
 
+    /** Put a shared text into the composer, behind the saved draft. It is not sent. */
+    void addText(long id, String session, String text) {
+        if (current != null && current.id == id && SessionMerge.validId(session)) current.addText(session, text);
+    }
+
     /** {@code place} is the session id and the id of the request, one on each line. */
     void answer(long id, String place, String text) {
         int line = place.indexOf('\n');
@@ -448,6 +453,15 @@ final class HarnessHost {
             if (draftsPlanned) return;
             draftsPlanned = true;
             main.postDelayed(this::saveDrafts, SAVE_DRAFT_MS);
+        }
+
+        void addText(String sessionId, String text) {
+            saveDrafts();
+            store.requestDraft(id, base, sessionId, saved -> {
+                // Blood takes a saved draft once, so the one of openChat does no harm.
+                if (!saved.isEmpty()) post(Contract.ON_DRAFT, id + "\n" + sessionId + "\nr\n" + saved);
+                post(Contract.ON_DRAFT, id + "\n" + sessionId + "\ns\n" + text);
+            });
         }
 
         void saveDrafts() {

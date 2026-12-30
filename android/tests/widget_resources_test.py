@@ -115,6 +115,24 @@ def unused(res, sources):
     return problems
 
 
+def activity_problems(manifest):
+    """MainActivity is the one activity for other apps: the launcher, and plain text that is shared."""
+    name = "{http://schemas.android.com/apk/res/android}"
+    problems = []
+    for activity in ElementTree.fromstring(manifest).iter("activity"):
+        filters = sorted((sorted(item.get(name + "name").split(".")[-1] for item in found if item.tag != "data"),
+                          [dict(data.attrib) for data in found.iter("data")]) for found in activity.iter("intent-filter"))
+        main = activity.get(name + "name") == ".MainActivity"
+        wanted = [(["DEFAULT", "SEND"], [{name + "mimeType": "text/plain"}]), (["LAUNCHER", "MAIN"], [])] if main else []
+        if filters != wanted:
+            problems.append(f"{activity.get(name + 'name')} has other intent filters: {filters}")
+        if activity.get(name + "exported") != ("true" if main else "false"):
+            problems.append(f"{activity.get(name + 'name')} has the wrong value for exported")
+        if main and activity.get(name + "launchMode") != "singleTask":
+            problems.append("a shared text must reach the open MainActivity")
+    return problems
+
+
 def png_size(path):
     head = path.read_bytes()[:24]
     return struct.unpack(">II", head[16:24]) if head[:8] == b"\x89PNG\r\n\x1a\n" else None
@@ -124,7 +142,7 @@ def main():
     android = Path(__file__).resolve().parent.parent
     res = android / "res"
     manifest = (android / "AndroidManifest.xml").read_text(encoding="utf-8")
-    problems = manifest_problems(manifest)
+    problems = manifest_problems(manifest) + activity_problems(manifest)
     for widget in WIDGETS:
         problems += info_problems(widget, (res / f"xml/widget_{widget}_info.xml").read_text(encoding="utf-8"))
         if png_size(res / f"drawable-nodpi/widget_preview_{widget}.png") is None:
@@ -140,6 +158,11 @@ def main():
     for label, found in {
         "an exported receiver": manifest_problems(manifest.replace('exported="false"', 'exported="true"')),
         "a missing update filter": manifest_problems(manifest.replace(UPDATE, "other")),
+        "a share filter for every type": activity_problems(manifest.replace("text/plain", "*/*")),
+        "a link from the browser": activity_problems(manifest.replace(
+            'category.DEFAULT" />', 'category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" />')),
+        "a second exported activity": activity_problems(manifest.replace('exported="false"', 'exported="true"')),
+        "a second MainActivity": activity_problems(manifest.replace("singleTask", "standard")),
         "a short update period": info_problems("server", info.replace('"1800000"', '"60000"')),
         "a view outside the list": layout_problems("widget_loading", loading.replace("TextView", "View")),
         "sample text while loading": layout_problems("widget_loading", loading.replace(

@@ -3,6 +3,7 @@ package ir.aturzone.dshremote;
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -18,6 +19,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
@@ -30,7 +32,11 @@ import org.bloodlang.ui.BloodView;
 public final class MainActivity extends Activity implements NativeBridge.Host, WebPages.Events {
     private static final int REQUEST_SCAN = 103;
     private static final int REQUEST_NOTIFY = 104;
+    private static final int REQUEST_LOCK = 106;
     private static final String STATE_FRONT = "front";
+    private static final String STATE_LINK = "link";
+    private static final String STATE_SHARE = "share";
+    private static final String STATE_SHARE_CUT = "share.cut";
 
     static {
         System.loadLibrary("dshremote");
@@ -46,11 +52,21 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     /** Null until the first voice request, so an app launch does nothing for voice typing. */
     private VoiceController voice;
     private boolean started;
+    private LockState lock;
+    /** What the screen shows. {@link #showLock} brings it in line with {@link #lock}. */
+    private boolean locked;
+    /** A question of Android opens over this Activity. */
+    private boolean asking;
+    private boolean asksNotify;
+    private final Arrivals arrivals = new Arrivals();
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         drawBehindBars(this);
+        lock = AppLock.of(this);
+        if (state == null) lock.forget();
+        AppLock.protectRecents(this, lock.enabled());
         NativeBridge.attach(this, this);
 
         ShellDock.Mode mode = ShellDock.Mode.parse(Settings.get(this).overlayMode().value);
@@ -84,23 +100,133 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         harness = new HarnessHost(this, this::post);
         long front = state == null ? 0 : state.getLong(STATE_FRONT);
         if (front != 0) post(NativeBridge.ON_REOPEN, String.valueOf(front));
-        // With a saved state this is the intent of an earlier start.
-        if (state == null) openLink(getIntent());
+        showLock();
+        // With a saved state the intent is the one of an earlier start.
+        if (state == null) {
+            arrive(getIntent());
+        } else {
+            String link = state.getString(STATE_LINK, "");
+            SharedText share = SharedText.restore(state.getString(STATE_SHARE), state.getBoolean(STATE_SHARE_CUT));
+            if (!link.isEmpty()) arrivals.link(link);
+            else if (share != null) arrivals.share(share);
+            deliver();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        openLink(intent);
+        arrive(intent);
     }
 
-    /** Go where a home-screen widget points. Any other intent only opens the app. */
-    private void openLink(Intent intent) {
+    /** Take in the link of a home-screen widget or a shared text. Any other intent only opens the app. */
+    private void arrive(Intent intent) {
+        if (SharedText.isShare(intent)) {
+            SharedText text = SharedText.fromIntent(intent);
+            if (text == null) Toast.makeText(this, R.string.share_no_text, Toast.LENGTH_LONG).show();
+            else arrivals.share(text);
+        }
         Set<Long> saved = new HashSet<>();
         for (Store.BookServer server : Store.parseBook(Store.savedBook(this)).servers) saved.add(server.id);
         Links.LinkTarget target = Links.fromIntent(this, intent, Links.among(saved));
-        if (target != null) post(Contract.ON_LINK, Links.eventText(target));
+        if (target != null) arrivals.link(Links.eventText(target));
+        deliver();
+    }
+
+    /** Tell Blood what arrived. While the app is locked it waits. */
+    private void deliver() {
+        if (lock.locked()) return;
+        String link = arrivals.takeLink();
+        if (!link.isEmpty()) post(Contract.ON_LINK, link);
+        SharedText share = arrivals.tellShare();
+        if (share == null) return;
+        // The sheet is a native one, so a page gives way to it.
+        if (layer.isFront()) pages.leave();
+        post(Contract.ON_SHARE, share.eventText());
+        Store.get(this).requestShareTargets(Store.parseBook(Store.savedBook(this)), rows -> {
+            if (!isDestroyed() && arrivals.waiting() == share) post(Contract.ON_SHARE_ROWS, rows);
+        });
+    }
+
+    // App lock
+
+    /** Cover the app or give it back. The native lock screen is drawn by Blood, over a page too. */
+    private void showLock() {
+        if (locked == lock.locked()) return;
+        locked = !locked;
+        layer.setVisibility(locked ? View.INVISIBLE : View.VISIBLE);
+        if (locked) {
+            if (voice != null) voice.handle("cancel");
+            dock.set(ShellDock.Dock.FULL, false);
+            blood.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            blood.requestFocus();
+        }
+        post(Contract.ON_LOCK, locked ? "locked" : "open");
+        blood.requestFrame();
+        if (locked) return;
+        if (layer.isFront()) onFrontChanged(true);
+        deliver();
+    }
+
+    @Override
+    public void onLockSetting() {
+        AppLock.protectRecents(this, lock.enabled());
+        showLock();
+    }
+
+    private void askLock(String word) {
+        if (word.equals("settings")) {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS));
+            } catch (ActivityNotFoundException missing) {
+                post(Contract.ON_LOCK, "failed");
+            }
+            return;
+        }
+        LockState.Question question = LockState.Question.of(word);
+        // The second tap of a double tap comes before the question covers the app.
+        if (question == null || asking) return;
+        Intent confirm = AppLock.confirm(this, question);
+        if (confirm == null) {
+            post(Contract.ON_LOCK, "missing");
+            return;
+        }
+        lock.ask(question);
+        asking = true;
+        try {
+            startActivityForResult(confirm, REQUEST_LOCK);
+        } catch (ActivityNotFoundException | SecurityException refused) {
+            asking = false;
+            lock.answer(false);
+            post(Contract.ON_LOCK, "failed");
+        }
+    }
+
+    private void onLockAnswer(boolean confirmed) {
+        LockState.Question question = lock.answer(confirmed);
+        showLock();
+        if (question == null) {
+            post(Contract.ON_LOCK, "cancel");
+        } else if (question != LockState.Question.OPEN) {
+            // Blood saves the setting. The app is not protected less in the meantime.
+            AppLock.protectRecents(this, true);
+            post(Contract.ON_LOCK, question.word);
+        }
+    }
+
+    /** Android calls this for each request with a result, except for permissions. */
+    @Override
+    public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
+        // The scanner is a screen of this app and reports its own state.
+        boolean expected = requestCode >= 0 && requestCode != REQUEST_SCAN;
+        if (expected) lock.expect();
+        try {
+            super.startActivityForResult(intent, requestCode, options);
+        } catch (RuntimeException refused) {
+            if (expected) lock.returned();
+            throw refused;
+        }
     }
 
     /** Let the window cover the area of the status and navigation bars. */
@@ -131,6 +257,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     protected void onStart() {
         super.onStart();
         started = true;
+        lock.started();
+        showLock();
         harness.appShown(true);
         showHarness();
         if (voice != null) voice.setVisible(true);
@@ -139,6 +267,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onResume() {
         super.onResume();
+        asking = false;
+        lock.returned();
         pages.onResume();
     }
 
@@ -152,6 +282,10 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     @Override
     protected void onStop() {
         started = false;
+        // The questions of Android for a permission have no Activity of their own on most phones.
+        if (asksNotify || microphone.isRequesting()) lock.expect();
+        lock.stopped(isChangingConfigurations());
+        showLock();
         // Before the connection forgets which requests wait.
         if (!isChangingConfigurations()) harness.appShown(false);
         showHarness();
@@ -164,6 +298,11 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putLong(STATE_FRONT, pages.frontId());
+        state.putString(STATE_LINK, arrivals.waitingLink());
+        SharedText share = arrivals.waiting();
+        if (share == null) return;
+        state.putString(STATE_SHARE, share.text);
+        state.putBoolean(STATE_SHARE_CUT, share.cut);
     }
 
     @Override
@@ -185,7 +324,9 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
         boolean released = event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled();
-        if (dock != null && dock.isPanel()) {
+        if (locked) {
+            if (released) moveTaskToBack(true);
+        } else if (dock != null && dock.isPanel()) {
             if (released) dock.onBack();
         } else if (layer.isFront()) {
             if (released) pages.back();
@@ -201,6 +342,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == FilePicker.REQUEST_CODE) {
             filePicker.onResult(resultCode, data);
+        } else if (requestCode == REQUEST_LOCK) {
+            onLockAnswer(resultCode == RESULT_OK);
         } else if (requestCode == REQUEST_SCAN && resultCode == RESULT_OK && data != null) {
             String text = data.getStringExtra(ScanActivity.EXTRA_TEXT);
             if (text != null) post(NativeBridge.ON_SCANNED, text);
@@ -213,6 +356,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         if (requestCode == MicrophoneGate.REQUEST_CODE || requestCode == MicrophoneGate.VOICE_REQUEST_CODE) {
             microphone.onResult();
         } else if (requestCode == REQUEST_NOTIFY) {
+            asksNotify = false;
             tellNotify();
         }
     }
@@ -284,6 +428,7 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
                 if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
                     // Android asks the user, or answers at once when the user has decided for good.
+                    asksNotify = true;
                     requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFY);
                 } else {
                     tellNotify();
@@ -342,6 +487,17 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
                 break;
             case Contract.OP_VOICE:
                 voice().handle(a);
+                break;
+            case Contract.OP_LOCK:
+                askLock(a);
+                break;
+            case Contract.OP_SHARE_INTO: {
+                SharedText text = arrivals.takeShare();
+                if (text != null) harness.addText(id, a, text.text);
+                break;
+            }
+            case Contract.OP_SHARE_DONE:
+                arrivals.endShare();
                 break;
             default:
                 throw new IllegalArgumentException("Unknown request " + op);
@@ -434,6 +590,8 @@ public final class MainActivity extends Activity implements NativeBridge.Host, W
         if (harness != null) harness.foreground(started && !web);
         // A web page has its own microphone button.
         if (web && voice != null) voice.handle("cancel");
+        // The lock screen stays in front. The page comes when the app is opened.
+        if (locked) return;
         // The Blood surface is docked by translation; it is never hidden, so pages stay visible beside
         // panels and the one surface survives every Home <-> page transition.
         if (dock != null) {

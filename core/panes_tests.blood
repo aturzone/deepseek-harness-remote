@@ -1,0 +1,116 @@
+/// Tests of the two panes of a wide window.
+namespace remote
+
+priv const TABLET: (f32, f32) = (1280.0, 800.0)
+
+priv fn row_of(w: ui.Scene<Msg>, group: str, id: str) -> ui.Rect {
+    let list = ui.key("app").child("remote").child("scroll").child("center").child("column")
+    w.rect_of(list.child("group-$group").child("card").child("session-$id")) ?? ui.Rect.zero()
+}
+
+test "two panes need the room for both" {
+    let m = listed_model(LISTED)
+    for (size, scale, two) in [
+        ((360.0f32, 740.0f32), 1.0f32, false), ((400.0, 860.0), 1.0, false), ((860.0, 400.0), 1.0, false), ((800.0, 1280.0), 1.0, false)
+        ((840.0, 600.0), 1.0, true), ((839.0, 600.0), 1.0, false), ((1280.0, 800.0), 1.0, true), ((1280.0, 800.0), 2.0, true), ((1000.0, 700.0), 2.0, false)
+    ] {
+        m.window_w = size.0
+        m.window_h = size.1
+        m.set_text_scale(font_table(scale))
+        assert (m.list_pane() > 0.0) == two
+        if two { assert m.list_pane() >= 320.0 && m.list_pane() <= 420.0 }
+    }
+    m.set_text_scale(font_table(1.0))
+    m.window_w = 860.0
+    // The insets take from the room.
+    m.insets.left = 40.0
+    assert m.list_pane() == 0.0
+    m.insets.left = 0.0
+    assert m.list_pane() > 0.0
+    for screen in [Screen.Home, .Form, .SignIn, .Help] {
+        m.screen = screen
+        assert m.list_pane() == 0.0
+    }
+    m.screen = .Session
+    m.panel = 1
+    assert m.list_pane() == 0.0
+}
+
+test "a session opens beside the list, and another one takes its place" {
+    let m = listed_model(LISTED)
+    m.requests.clear()
+    let w = draw_at(mut m, TABLET.0, TABLET.1)
+    let app = ui.key("app")
+    let detail = w.rect_of(app.child("detail").child("title")) ?? ui.Rect.zero()
+    assert detail.x >= m.list_pane() && w.rect_of(app.child("session")) is .None
+    tap(mut w, mut m, row_of(w, "Needs you", "s1"))
+    assert m.screen == .Session && m.chat.id == "s1" && m.beside
+    frame(mut w, mut m, 400_000_000)
+    // The list stays, and does not enter again. The header of the session starts behind it.
+    let title = w.rect_of(page_id().child("bar").child("text").child("title")) ?? ui.Rect.zero()
+    assert title.x > m.list_pane() && row_of(w, "Needs you", "s1").w > 200.0
+    assert w.rect_of(app.child("detail")) is .None
+    tap(mut w, mut m, row_of(w, "Running", "s2"))
+    assert m.chat.id == "s2" && m.screen == .Session && m.shows_session("s2") && !m.shows_session("s1")
+    assert pushed(m.requests, .CloseChat { id: 1, session: "s1" }) && pushed(m.requests, .OpenChat { id: 1, session: "s2" })
+    // Back closes the session and keeps the list, then leaves the server.
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Remote && !m.chat.on
+    let _ = send(mut w, mut m, .Back)
+    assert m.screen == .Home
+}
+
+test "the list leads back to the servers from beside a session" {
+    let m = shown(LIVE, FULL)
+    let w = draw_at(mut m, TABLET.0, TABLET.1)
+    tap(mut w, mut m, w.rect_of(ui.key("app").child("remote").child("bar").child("back")) ?? ui.Rect.zero())
+    assert m.screen == .Home && !m.chat.on && !m.remote.on
+}
+
+test "a phone keeps one pane and its names" {
+    let m = shown(LIVE, FULL)
+    let w = draw_at(mut m, 400.0, 860.0)
+    assert w.rect_of(ui.key("app").child("remote")) is .None && w.rect_of(ui.key("app").child("divider")) is .None
+    let page = w.rect_of(page_id()) ?? ui.Rect.zero()
+    assert page.x == 0.0 && page.w == 400.0
+}
+
+test "a wide window that turns narrow keeps the open session" {
+    let m = shown(LIVE, FULL)
+    let w = draw_at(mut m, TABLET.0, TABLET.1)
+    assert w.rect_of(ui.key("app").child("remote")) is .Some(_)
+    let v = draw_at(mut m, 800.0, 1280.0)
+    assert v.rect_of(ui.key("app").child("remote")) is .None && v.rect_of(page_id()) is .Some(_) && m.chat.id == "s1"
+}
+
+test "both panes stay inside the insets, with no cut text or weak color" {
+    let found = ""
+    for look in 0..LOOKS {
+        for size in [(840.0f32, 600.0f32), (1000.0, 700.0), (1280.0, 800.0), (1600.0, 1000.0)] {
+            for scale in [1.0f32, 1.3, 2.0] {
+                for open in [false, true] {
+                    let m = if open { shown(RUNNING, FULL) } else { listed_model(LISTED) }
+                    in_look(mut m, look)
+                    m.insets.left = 24.0
+                    m.insets.top = 24.0
+                    m.insets.bottom = 24.0
+                    found.push(findings("panes", mut m, size, scale))
+                    if m.list_pane() == 0.0 { continue }
+                    let w = draw_at(mut m, size.0, size.1)
+                    let list = ui.key("app").child("remote")
+                    for name in ["back", "refresh", "more"] {
+                        let r = w.rect_of(list.child("bar").child(name)) ?? ui.Rect.zero()
+                        assert r.h >= 48.0 && r.x >= 24.0 && r.y >= 24.0 && r.x + r.w <= 24.0 + m.list_pane()
+                    }
+                    if open {
+                        for name in ["back", "more"] {
+                            let r = w.rect_of(page_id().child("bar").child(name)) ?? ui.Rect.zero()
+                            assert r.h >= 48.0 && r.x >= 24.0 + m.list_pane() && r.x + r.w <= size.0
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert found == ""
+}

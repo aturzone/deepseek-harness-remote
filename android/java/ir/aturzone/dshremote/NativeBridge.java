@@ -29,6 +29,7 @@ final class NativeBridge {
     private static final int READ_SERVERS = 1;
     private static final int READ_VERSION = 2;
     private static final int READ_WEB_VERSION = 3;
+    private static final int READ_LOCK = 8;
 
     /** Codes of the events that Android posts to Blood. */
     static final int ON_SCANNED = 1;
@@ -47,6 +48,9 @@ final class NativeBridge {
     /** Runs requests on the main thread. */
     interface Host {
         void onRequest(int op, long id, String a, String b);
+
+        /** The app lock can have changed with the settings. */
+        void onLockSetting();
     }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -62,7 +66,7 @@ final class NativeBridge {
         host = receiver;
         CookieFiles.of(app);
         Store.get(app).mirrorBook(Store.savedBook(app));
-        useHiddenTitles(Store.savedBook(app));
+        useHiddenTitles(Store.parseBook(Store.savedBook(app)));
         WidgetUpdater.get(app).start();
     }
 
@@ -77,7 +81,14 @@ final class NativeBridge {
         if (op == SAVE) {
             preferences().edit().putString(KEY_BOOK, first).apply();
             Store.get(app).mirrorBook(first);
-            useHiddenTitles(first);
+            Store.ParsedBook book = Store.parseBook(first);
+            useHiddenTitles(book);
+            LockState lock = AppLock.of(app);
+            if (!book.valid || book.lock == lock.enabled()) return;
+            lock.setEnabled(book.lock);
+            MAIN.post(() -> {
+                if (host != null) host.onLockSetting();
+            });
             return;
         }
         MAIN.post(() -> {
@@ -99,6 +110,9 @@ final class NativeBridge {
                 PackageInfo provider = WebView.getCurrentWebViewPackage();
                 value = provider == null ? null : provider.versionName;
                 break;
+            case READ_LOCK:
+                value = AppLock.of(app).locked() ? "locked" : "open";
+                break;
             default:
                 value = null;
         }
@@ -106,8 +120,8 @@ final class NativeBridge {
     }
 
     /** Give the widgets the choice of the user. A Book from before the choice existed changes nothing. */
-    private static void useHiddenTitles(String book) {
-        Boolean hide = Store.parseBook(book).hideTitles;
+    private static void useHiddenTitles(Store.ParsedBook book) {
+        Boolean hide = book.titlesHidden();
         if (hide != null && hide != Settings.get(app).widgetHideTitles()) Settings.get(app).setWidgetHideTitles(hide);
     }
 

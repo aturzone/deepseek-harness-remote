@@ -74,7 +74,7 @@ java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$P
 for test in CookieJarTest DshHttpTest DshSocketTest DshLoginTest DshClientTest DshTlsTest DshSessionStreamTest ChatDecodeTest ChatRoomTest ChatCacheTest AskRoomTest JsonTest \
     SessionMergeTest RowsCodecTest HomePageTest HarnessSessionTest DshAdapterTest \
     WidgetSnapshotTest WidgetRendererTest WidgetSyncTest WidgetFetchTest MarkBitmapTest LinksTest VoiceEventsTest VoiceModelsTest VoiceQueueTest \
-    HarnessProfileTest HarnessWarmTest HarnessNoticesTest; do
+    HarnessProfileTest HarnessWarmTest HarnessNoticesTest LockStateTest ShareTest; do
   java -ea -classpath "$WORK/classes:$WORK/tests:$ZXING:$PLATFORM/android.jar" "$PACKAGE.$test"
 done
 java -classpath "$WORK/classes:$WORK/tests" "$PACKAGE.StoreSchemaSql" > "$WORK/schema.json"

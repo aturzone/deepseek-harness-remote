@@ -43,9 +43,13 @@ const OP_PROMPT_REMOVE: u32 = 38
 const OP_DRAFT: u32 = 39
 const OP_PREWARM: u32 = 40
 const OP_NOTIFY: u32 = 41
+const OP_LOCK: u32 = 42
+const OP_SHARE_INTO: u32 = 43
+const OP_SHARE_DONE: u32 = 44
 const READ_SERVERS: u32 = 1
 const READ_VERSION: u32 = 2
 const READ_WEB_VERSION: u32 = 3
+const READ_LOCK: u32 = 8
 
 struct State {
     model: remote.Model
@@ -78,6 +82,8 @@ pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
 pub fn open(snapshot: [u8]) -> u64 needs { Bridge } {
     let model = remote.Model {}
     model.load(read(READ_SERVERS))
+    // Without an answer the app stays locked.
+    if read(READ_LOCK) == "open" { model.locked = false }
     model.version = read(READ_VERSION)
     model.web_version = read(READ_WEB_VERSION)
     if snapshot.len() > 0 { model.restore(std.text.from_utf8_lossy(snapshot)) } else { model.start() }
@@ -154,6 +160,7 @@ priv fn State.tick(mut s: State, handle: u64) -> bool needs { ui.WindowHost } {
 }
 
 priv fn State.has_editor(s: State) -> bool {
+    if s.model.locked { return false }
     let id = s.surface.inner.window.focused()
     id == remote.address_field() || id == remote.name_field() || id == remote.user_field() || id == remote.password_field()
         || id == remote.composer_field() || s.is_reply(id)
@@ -204,7 +211,7 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             s.surface.inner.window.invalidate()
         }
         ui.android.EV_SUBMIT => {
-            if text.len() < 16 { return }
+            if text.len() < 16 || s.model.locked { return }
             let id = std.bytes.load_u64_le(text, 0)
             let revision = std.bytes.load_u64_le(text, 8)
             if s.submitted(id, revision) is .Some(msg) { ui.dispatch(mut s.surface.inner.window, mut s.model, msg) }
@@ -216,6 +223,7 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
         }
         ui.android.EV_ACCESS_ACTION => {
             if s.surface.scroll_page(ev) || ev.mods != ui.android.SET_TEXT { return }
+            if s.model.locked { return }
             let id = ui.engine.a11y_event_id(ev)
             let value = std.text.from_utf8_lossy(text)
             let end = value.len()
@@ -237,6 +245,7 @@ priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) {
             s.surface.inner.window.invalidate()
         }
         ui.android.EV_EDIT => {
+            if s.model.locked { return }
             if s.model.address.receive(remote.address_field(), ev, text) {
                 s.model.problem = .None
                 s.surface.inner.window.invalidate()
@@ -357,6 +366,9 @@ priv fn send(r: remote.Request) needs { Bridge } {
         .OpenWeb { id, base } => Bridge.request(OP_OPEN_WEB, id, std.bytes.of_str(base), none)
         .Prewarm { id, base } => Bridge.request(OP_PREWARM, id, std.bytes.of_str(base), none)
         .AllowNotices => Bridge.request(OP_NOTIFY, 0, none, none)
+        .Lock { why } => Bridge.request(OP_LOCK, 0, std.bytes.of_str(why), none)
+        .ShareInto { id, session } => Bridge.request(OP_SHARE_INTO, id, std.bytes.of_str(session), none)
+        .ShareDone => Bridge.request(OP_SHARE_DONE, 0, none, none)
         .Bars { light } => Bridge.request(OP_BARS, if light { 1 } else { 0 }, none, none)
     }
 }
@@ -372,6 +384,7 @@ pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
 pub fn editor(handle: u64, mut out: [u8]) -> u64 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
     defer { std.hot.box_put<State>(handle, move s) }
+    if s.model.locked { return 0u64 }
     let id = s.surface.inner.window.focused()
     let len = out.len()
     if id == remote.address_field() { return s.model.address.write(s.surface, id, mut out[0..len]) }

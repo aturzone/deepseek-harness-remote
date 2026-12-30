@@ -367,9 +367,12 @@ final class Store {
         final boolean notify;
         /** Whether session titles are hidden outside the app, or null when the user never chose. */
         final Boolean hideTitles;
+        /** The app asks for the screen lock of the phone. */
+        final boolean lock;
 
         ParsedBook(boolean valid, List<BookServer> servers, long active, long nextId, int appearance, boolean notify,
-                Boolean hideTitles) {
+                Boolean hideTitles, boolean lock) {
+            this.lock = lock;
             this.valid = valid;
             this.appearance = appearance;
             this.notify = notify;
@@ -378,6 +381,9 @@ final class Store {
             this.active = active;
             this.nextId = nextId;
         }
+
+        /** As {@link #hideTitles}. A locked app shows no titles outside of it either. */
+        Boolean titlesHidden() { return lock ? Boolean.TRUE : hideTitles; }
 
         /** The kind of a server. One that is not in the list has none that the app can connect to. */
         HarnessProfile harness(long serverId) {
@@ -403,15 +409,15 @@ final class Store {
     static ParsedBook parseBook(String bookJson) {
         List<BookServer> servers = new ArrayList<>();
         if (bookJson == null || bookJson.trim().isEmpty()) {
-            return new ParsedBook(true, servers, 0, 1, 0, false, null);
+            return new ParsedBook(true, servers, 0, 1, 0, false, null, false);
         }
         Object root;
         try {
             root = Json.parse(bookJson);
         } catch (Json.ParseException invalid) {
-            return new ParsedBook(false, servers, 0, 1, 0, false, null);
+            return new ParsedBook(false, servers, 0, 1, 0, false, null, false);
         }
-        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1, 0, false, null);
+        if (!(root instanceof Map)) return new ParsedBook(false, servers, 0, 1, 0, false, null, false);
         Map<?, ?> map = (Map<?, ?>) root;
         Set<Long> ids = new HashSet<>();
         Set<String> bases = new HashSet<>();
@@ -453,7 +459,8 @@ final class Store {
         return new ParsedBook(true, servers, active, nextId,
                 WidgetSnapshot.choice(Json.longValue(map.get("appearance"), 0)),
                 Json.booleanValue(map.get("notify"), false),
-                map.get("hide_titles") instanceof Boolean ? (Boolean) map.get("hide_titles") : null);
+                map.get("hide_titles") instanceof Boolean ? (Boolean) map.get("hide_titles") : null,
+                Json.booleanValue(map.get("lock"), false));
     }
 
     /** Mirror an encoded Book into the servers table on the writer thread. */
@@ -1189,6 +1196,20 @@ final class Store {
             }
             helper.getWritableDatabase().delete("drafts", "server_id=? AND session_id=?",
                     new String[] {Long.toString(serverId), sessionId});
+        });
+    }
+
+    /** Deliver the sessions of all native servers of a Book that can take a shared text, the current server first. */
+    void requestShareTargets(ParsedBook book, Consumer<String> callback) {
+        submit(() -> {
+            List<RowsCodec.Input> inputs = new ArrayList<>();
+            for (BookServer server : book.servers) {
+                if (!server.opensNative) continue;
+                RowsCodec.Input input = loadInput(helper.getWritableDatabase(), server.id);
+                inputs.add(server.id == book.active ? 0 : inputs.size(), input);
+            }
+            String rows = ShareTargets.build(inputs, System.currentTimeMillis(), TimeZone.getDefault());
+            main.post(() -> callback.accept(rows));
         });
     }
 

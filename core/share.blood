@@ -1,0 +1,186 @@
+/// The text that another app shared, and the sheet that asks which session gets it. Android keeps the
+/// whole text; Blood knows its size and its start. The text goes into the message field and is never sent
+/// by the app.
+namespace remote
+
+/// A session that can take the text, with its server.
+@derive(Eq)
+pub struct ShareRow {
+    pub server: u64
+    pub row: SessionRow
+}
+
+pub struct Share {
+    pub on: bool = false
+    /// Characters of the text.
+    pub size: u64 = 0
+    /// The text was longer than the app takes.
+    pub cut: bool = false
+    pub preview: str = ""
+    pub rows: Vec<ShareRow> = []
+    /// Android has read the saved sessions.
+    pub loaded: bool = false
+}
+
+/// The text of `ON_SHARE`.
+pub fn Share.parse(text: str) -> Option<Share> {
+    let f = std.text.splitn(text, "\n", 3)
+    if f.len() < 3 { return .None }
+    let size = std.text.parse_u64(f[0]) ?? 0
+    if size == 0 { return .None }
+    .Some(Share { on: true, size, cut: f[1] == "1", preview: f[2].clone() })
+}
+
+/// The sessions of `ON_SHARE_ROWS`, one in each line: server, session, workspace, state, time, title and
+/// words. Lines of another form are left out.
+pub fn share_rows(text: str) -> Vec<ShareRow> {
+    let out: Vec<ShareRow> = []
+    for line in std.text.split(text, "\n") {
+        let f = std.text.split(line, "\t")
+        if f.len() < 7 || f[1] == "" { continue }
+        let server = std.text.parse_u64(f[0]) ?? 0
+        if server == 0 { continue }
+        out.push(ShareRow {
+            server
+            row: SessionRow {
+                id: f[1].clone(), workspace: f[2].clone(), state: SessionState.from_code(f[3]), time: f[4].clone(), title: f[5].clone()
+                subtitle: f[6].clone()
+            }
+        })
+    }
+    out
+}
+
+/// Show the sheet for a shared text. It can arrive over any screen. Android has closed a web page before.
+fn Model.on_share(mut s: Model, share: Share, mut cmds: ui.Cmds<Msg>) {
+    s.leave_panel(mut cmds)
+    s.uncover(mut cmds)
+    // A page that still loads would cover the sheet.
+    if s.screen is .Connecting | .Failed {
+        s.sheet = .None
+        s.go_back(mut cmds)
+    }
+    cmds.focus(ui.Id.none())
+    s.share = Share { on: true, size: share.size, cut: share.cut, preview: share.preview.clone() }
+    s.sheet = .Share
+    s.fx.enter_sheet()
+}
+
+/// Forget the text, here and in Android.
+fn Model.end_share(mut s: Model) {
+    if !s.share.on { return }
+    s.share = Share {}
+    s.requests.push(.ShareDone)
+}
+
+/// An event of a server can close the sheet that is open. The one of a shared text stays, because only
+/// the user ends it.
+fn Model.keep_share(mut s: Model) { if s.share.on { s.sheet = .Share } }
+
+/// Open the chosen session and let Android put the text into its message field.
+fn Model.share_to(mut s: Model, server: u64, session: str, mut cmds: ui.Cmds<Msg>) {
+    if !s.share.on || session == "" { return }
+    let known = if s.server(server) is .Some(one) { s.profile(one.id).native } else { false }
+    if !known { return }
+    s.share = Share {}
+    s.open_session(server, session, mut cmds)
+    s.requests.push(.ShareInto { id: server, session: session.clone() })
+}
+
+/// Put the shared text behind what is in the message field already, and leave the rest to the user.
+fn Model.add_shared(mut s: Model, id: u64, session: str, text: str, mut cmds: ui.Cmds<Msg>) {
+    if text == "" || !s.chat.on || !s.remote.on || id != s.remote.id || session != s.chat.id { return }
+    let old = s.composer.value.clone()
+    s.write_message(if std.text.trim(old) == "" { text.clone() } else { "$old\n\n$text" })
+    s.message_typed()
+    s.fit_composer()
+    cmds.focus(composer_field())
+}
+
+priv fn size_text(s: Share) -> str {
+    let count = if s.size == 1 { "1 character" } else { "${s.size} characters" }
+    if s.cut { "The first $count of a longer text" } else { count }
+}
+
+/// Which session gets the text. Nothing is sent: the user reads the text in the message field first.
+fn share_sheet(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    sheet(s, mut v, "share-sheet") { mut v =>
+        v.row("heading", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            sheet_title(s, mut v, "Share to session")
+            s.icon_button(mut v, "close", "Close", .Close, 18.0, p.label_2, .CloseSheet)
+        }
+        sheet_scroll(s, mut v) { mut v =>
+            v.col("text-box", ui.Box { gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                let box = hub_card(mut v, p, ui.Insets.xy(14.0, 10.0))
+                v.col("text", ui.Box { gap: 2.0, style: box }) { mut v =>
+                    s.paragraph(mut v, "preview", clip(s.share.preview, 160), 14.0, 20.0, p.label_1, false)
+                    s.paragraph(mut v, "size", size_text(s.share), 12.0, 18.0, p.label_3, false)
+                }
+                s.paragraph(mut v, "hint", "It goes into the message field. Nothing is sent before you send it.", 13.0, 19.0, p.label_3, false)
+            }
+            v.spacer("gap", .Fill, .Fixed(10.0))
+            if s.share.rows.len() > 0 { share_list(s, mut v) } else { share_empty(s, mut v) }
+            v.spacer("end", .Fill, .Fixed(8.0))
+        }
+    }
+}
+
+priv fn share_list(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    let last: u64 = 0
+    for one in s.share.rows {
+        // The rows of a server come together, under its name.
+        if one.server != last {
+            last = one.server
+            let name = if s.server(one.server) is .Some(server) { server.name.clone() } else { "Server" }
+            v.row("server-${one.server}", ui.Box { pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 4.0 } }) { mut v =>
+                s.paragraph(mut v, "name", shorten(name, 60), 13.0, 20.0, p.label_3, false)
+                v.describe_heading()
+            }
+        }
+        share_row(s, mut v, one)
+    }
+}
+
+priv fn share_row(s: Model, mut v: ui.View<Msg>, one: ShareRow) {
+    let p = s.look()
+    let row = one.row
+    let st = v.style(ui.Style { pressed_bg: .Some(p.veil(A_PRESSED)), radius: R_CONTROL, squircle: true, transition: .Snap, pad: ui.Insets.xy(12.0, 8.0) })
+    v.row("to-${one.server}-${row.id}", ui.Box { min_h: 54.0, gap: 16.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.ShareTo { server: one.server, session: row.id.clone() })
+        v.describe_label(session_label(row))
+        v.describe_click_label("Put the text into this session")
+        state_mark(mut v, p, "state", row.state)
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            s.paragraph(mut v, "title", clip(row.title, 72), 15.0, 21.0, p.label_1, false)
+            if row.subtitle != "" { s.paragraph(mut v, "about", clip(row.subtitle, 60), 13.0, 18.0, state_ink(p, row.state), false) }
+        }
+        if row.time != "" { v.text("time", row.time, ink(mut v, p.label_3, s.font(12.0, 18.0, ui.FACE_REGULAR))) }
+    }
+}
+
+/// No session can take the text: say why, and what helps.
+priv fn share_empty(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    v.col("empty", ui.Box { gap: 10.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        if !s.share.loaded {
+            s.paragraph(mut v, "line", "Reading the saved sessions…", 14.0, 21.0, p.label_2, false)
+            v.describe_live_polite()
+            return
+        }
+        let line = if s.book.servers.is_empty() {
+            "Add a server first. Then share the text again."
+        } else {
+            "No session of a native server is saved on this phone. Open the server and start a session, then share the text again. The web view cannot take a shared text."
+        }
+        s.paragraph(mut v, "line", line, 14.0, 21.0, p.label_2, false)
+        v.describe_live_polite()
+        if s.current() is .Some(server) {
+            s.button(mut v, "open", "Open ${shorten(server.name, 24)}", .Some(.Forward), .Primary, .Open(server.id))
+        } else if s.book.servers.is_empty() {
+            s.button(mut v, "add", "Add server", .Some(.Plus), .Primary, .Add)
+        }
+        s.button(mut v, "home", "Close", .None, .Secondary, .CloseSheet)
+    }
+}

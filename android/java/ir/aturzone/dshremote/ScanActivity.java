@@ -91,6 +91,18 @@ public final class ScanActivity extends Activity
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        AppLock.of(this).started();
+    }
+
+    @Override
+    protected void onStop() {
+        AppLock.of(this).stopped(isChangingConfigurations());
+        super.onStop();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         started = true;

@@ -2,7 +2,7 @@
 
 DSH Remote is an Android app for using DeepSeek Harness (DSH) on your computer from your phone. It keeps a list of your DSH servers, signs in with the QR code or login link from DSH, and shows the full DSH interface.
 
-Version 0.0.11 is a preview. It is not an official DeepSeek product.
+Version 0.0.12 is a preview. It is not an official DeepSeek product.
 
 ## Features
 
@@ -12,13 +12,14 @@ Version 0.0.11 is a preview. It is not an official DeepSeek product.
 - A login link is opened once and never saved. Only the clean address (`scheme://host[:port]/path`) is kept.
 - The complete DSH interface, including file uploads, downloads, voice input and sign-in pages of an access proxy.
 - The pages of the last three servers stay open, so switching back is immediate.
-- Layouts for small phones, tablets and landscape. Follows the system font size and works with TalkBack.
+- Layouts for small phones, tablets and landscape; wide windows show the sessions and the open one side by side. Follows the system font size and has labels for TalkBack.
+- Optional app lock with the screen lock of the phone, and **Share to session** for text from other apps.
 
 ## Install
 
 You need an arm64 phone with Android 9 or later and Vulkan 1.1.
 
-1. Get `dsh-remote-0.0.11.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
+1. Get `dsh-remote-0.0.12.apk` from the [releases](https://github.com/aturzone/deepseek-harness-remote/releases), from the artifacts of a [CI run](https://github.com/aturzone/deepseek-harness-remote/actions), or [build it](#build).
 2. Compare its SHA-256 with the `.sha256` file next to it.
 3. Open the APK on the phone and allow the installation when Android asks.
 
@@ -58,6 +59,7 @@ The native Home, sign-in and session screens come in three appearances: **Obsidi
 | Appearance | Opens the appearance sheet. |
 | Motion | Follow the system (default), always on, or reduced. |
 | Hide session titles | Widgets and notifications show the state instead of the title. Off by default. |
+| App lock | Asks for the screen lock of the phone each time you come back. Off by default. |
 | Prepare at start | On by default. While the server list is open, the app reads the saved rows of the current native server and connects to it, so Home opens with its rows and usually live. |
 | Notifications | Off by default. Android 13 and later ask for permission when you turn it on. |
 | About and licenses | Version, licenses and links to the projects. |
@@ -75,6 +77,16 @@ The microphone button in the message field of a native session turns Persian or 
 ## Home-screen widgets
 
 **DSH server**, **DSH recent sessions** and **DSH quick actions** are in the widget picker of the launcher. They show the current server in the appearance of the app: its state, how many sessions need you, run, failed or are idle, and the newest sessions. A tap opens the server or the session; servers that use the web view open their page. **Refresh** reads a native server without opening the app. While the app is closed, Android updates the widgets about every 30 minutes. Session titles are visible on the home screen unless you turn on **Hide session titles** in the settings. How it works, limits and the test list for a phone are in [`docs/plans/WIDGETS.md`](docs/plans/WIDGETS.md).
+
+## App lock, sharing and tablets
+
+**App lock** asks for the PIN, pattern, password or fingerprint of the phone when the app starts and when you come back to it. Android checks it; the app never sees it. While the setting is on, the recent apps screen shows no content, and widgets and notifications hide session titles. Without a screen lock on the phone the setting cannot be turned on.
+
+**Share to session** in the Android share menu takes text from another app. You choose a saved session of a native server, and the text goes into its message field. You read it and send it yourself.
+
+A window of at least 840 × 480 dp shows the session list and the open session side by side. A phone keeps one screen at a time.
+
+How they work, limits and the test list for a phone are in [`docs/plans/N4.md`](docs/plans/N4.md). They have not been tested on a phone yet.
 
 ## Device test and login notes
 
@@ -119,7 +131,7 @@ You need Linux x86-64 with:
 
 ```sh
 scripts/check.sh       # check, lint and test the Blood code; test the page download script in Chrome
-scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.11.apk
+scripts/build-apk.sh   # test the Java code, then build, sign and verify dist/dsh-remote-0.0.12.apk
 ```
 
 The scripts download nothing. They look for the tools in the usual places; set `BLOOD`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME` or `JAVA_HOME` to choose others. There is no Gradle: the build calls `aapt2`, `javac`, `d8`, `zipalign` and `apksigner` directly. The same sources and tools give the same APK, byte for byte.
@@ -136,6 +148,8 @@ To update Blood, run `scripts/vendor-blood.sh /path/to/blood` and change the ver
 
 - The app has no analytics and contacts only the servers you add and the sites that DSH pages or sign-in pages load. A voice model comes from GitHub or Hugging Face, and only after you tap **Download**. WebView's metrics upload is turned off; its Safe Browsing check, which is part of Android System WebView, stays on.
 - Names and addresses are stored in the app's private preferences. Backups are disabled.
+- App lock keeps a person with your unlocked phone out of the app. It does not encrypt the saved data and does not protect a rooted phone.
+- Text shared from another app is limited to 20,000 characters, is not logged and is never sent by the app itself.
 - A page with an invalid certificate is refused, without a way to continue. Mixed content is blocked. WebView debugging and file access are off.
 - Unencrypted `http://` addresses are allowed for servers on a local network. The list shows the `http://` prefix for them. Use them only on networks you trust.
 - The microphone is used by voice typing after your tap, and by the page of the DSH server; both only after Android has asked you. Voice typing neither sends nor stores the sound. The camera is used only by the scanner.
@@ -154,6 +168,8 @@ To update Blood, run `scripts/vendor-blood.sh /path/to/blood` and change the ver
 - Cookies belong to a host, not a port. Two servers on different ports of one host share them.
 - Page history, but not the server list, is lost when Android ends the app in the background. The page that was open is loaded again.
 - Notifications stop about 30 seconds after you leave the app. There is no push and no background service.
+- On Android 9 to 12, screenshots of the app are refused while App lock is on.
+- **Share to session** takes text only, and lists only sessions that are saved on the phone.
 - Only arm64 is supported, which leaves out most emulators.
 - Blood 0.0.25 and its Android host are young. Report drawing or keyboard problems with the phone model and Android version.
 

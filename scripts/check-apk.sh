@@ -50,4 +50,8 @@ receivers="$(grep -A 3 'E: receiver' <<< "$manifest" | sed -n 's/.*:name([^)]*)=
 [[ "$receivers" == ".WidgetActions .WidgetRecent .WidgetRefresh .WidgetServer" ]] \
   || die "unexpected receivers: $receivers"
 [[ "$(grep -c ':exported([^)]*)=true' <<< "$manifest")" == 1 ]] || die "unexpected exported components"
+# Other apps can share plain text to it, and nothing else.
+actions="$(sed -n 's/.*:name([^)]*)="\(android\.intent\.action\.[A-Z_]*\)".*/\1/p' <<< "$manifest" | sort | xargs)"
+[[ "$actions" == "android.intent.action.MAIN android.intent.action.SEND" ]] || die "unexpected intent filters: $actions"
+[[ "$(grep -o ':mimeType([^)]*)="[^"]*"' <<< "$manifest" | sed 's/.*="//')" == 'text/plain"' ]] || die "unexpected shared types"
 grep -E "^(package|minSdkVersion|sdkVersion|targetSdkVersion|application-label:|launchable-activity|uses-permission|native-code)" <<< "$badging"

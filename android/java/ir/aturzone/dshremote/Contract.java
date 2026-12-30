@@ -21,7 +21,7 @@ package ir.aturzone.dshremote;
  * {@code id\nstate\nfailure\ntime of the last update}, {@link #ON_ROWS} is a {@link HomePage} page and {@link #ON_NAV_RESULT} is
  * {@code id\nfailure\nsession id}. {@link #ON_CHAT} is a page of {@link ChatRoom} and
  * {@link #ON_ASKS} one of {@link AskRoom}. {@link #ON_DRAFT} is {@code id\nsession id\nkind\ntext} for the composer; kind is
- * {@code r} for the text of an earlier start and {@code e} for a message to edit.
+ * {@code r} for the text of an earlier start, {@code e} for a message to edit and {@code s} for a shared text.
  * {@link #ON_LINK} is {@code action\nserver\nsession\nworkspace} of a home-screen widget, checked by {@link Links}; server is
  * 0 for the current one and an id is empty when the link has none. Failures are {@link HarnessFailure} numbers.
  *
@@ -66,6 +66,15 @@ final class Contract {
     static final int OP_PREWARM = 40;
     /** Ask for the permission to notify. {@link #ON_NOTIFY} answers. */
     static final int OP_NOTIFY = 41;
+    /**
+     * App lock: a = {@code open}, {@code on} or {@code off} asks for the screen lock of the phone, and
+     * {@code settings} opens the settings that have it. {@link #ON_LOCK} answers.
+     */
+    static final int OP_LOCK = 42;
+    /** The shared text goes to session a of server id. {@link #ON_DRAFT} of kind {@code s} brings it. */
+    static final int OP_SHARE_INTO = 43;
+    /** The user closed the sheet of the shared text. */
+    static final int OP_SHARE_DONE = 44;
 
     static final int ON_DOCK = 10;
     static final int ON_ROWS = 11;
@@ -88,10 +97,20 @@ final class Contract {
     static final int ON_DRAFT = 28;
     /** {@code on} or {@code off}. */
     static final int ON_NOTIFY = 29;
+    /**
+     * One word: {@code locked} or {@code open} when the state changed, {@code on} or {@code off} when the user
+     * confirmed the setting, {@code cancel}, {@code missing} (the phone has no screen lock) or {@code failed}.
+     */
+    static final int ON_LOCK = 30;
+    /** {@link SharedText#eventText}. */
+    static final int ON_SHARE = 31;
+    /** {@link ShareTargets}. */
+    static final int ON_SHARE_ROWS = 32;
 
     // Reads 1 to 3 belong to NativeBridge: book, version and web version.
     static final int Q_ROWS_CACHED = 4;
     static final int Q_SERVER_IMAGE = 5;
     static final int Q_SETTINGS = 6;
     static final int Q_UI_STATE = 7;
+    // Read 8 is the app lock, in NativeBridge.
 }

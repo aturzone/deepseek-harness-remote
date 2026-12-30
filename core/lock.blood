@@ -1,0 +1,91 @@
+/// The app lock. Android decides whether the app is open: it asks for the screen lock of the phone and
+/// posts the state. This file draws the only screen of a locked app and changes the setting.
+namespace remote
+
+/// What the lock screen says after a try.
+@derive(Copy, Eq, Show)
+pub enum LockNote {
+    None
+    /// The user left the question of the phone without an answer.
+    Cancel
+    /// The phone has no screen lock, so nobody can open the app.
+    Missing
+    Failed
+}
+
+fn LockNote.text(note: LockNote) -> str {
+    match note {
+        .None => "Use the screen lock of this phone to see your servers and sessions."
+        .Cancel => "Not unlocked. Try again when you are ready."
+        .Missing => "This phone has no screen lock. Set a PIN, a pattern or a password in the Android settings, then unlock the app with it."
+        .Failed => "Android could not ask for the screen lock. Try again."
+    }
+}
+
+/// Take in a word of `ON_LOCK`.
+fn Model.on_lock(mut s: Model, word: str, mut cmds: ui.Cmds<Msg>) {
+    match word {
+        "locked" => {
+            if s.locked { return }
+            s.locked = true
+            s.lock_note = .None
+            // The keyboard and the text in it go too. The fields keep what was typed.
+            cmds.focus(ui.Id.none())
+        }
+        "open" => {
+            if !s.locked { return }
+            s.locked = false
+            s.lock_note = .None
+            s.beside = false
+            s.fx.enter_screen()
+        }
+        "on" | "off" => {
+            let on = word == "on"
+            if s.book.lock == on { return }
+            s.book.set_switch(.Lock, on)
+            s.save()
+            s.notify(if on { "App lock is on" } else { "App lock is off" }, true, mut cmds)
+        }
+        "cancel" => { if s.locked { s.lock_note = .Cancel } }
+        "missing" => {
+            if s.locked { s.lock_note = .Missing } else {
+                s.notify("Set a screen lock in the Android settings first. App lock uses it.", false, mut cmds)
+            }
+        }
+        "failed" => {
+            if s.locked { s.lock_note = .Failed } else { s.notify("Android could not ask for the screen lock.", false, mut cmds) }
+        }
+        _ => ()
+    }
+}
+
+/// The mark of the app on a tile. The picture of the whale is white, so it gets a dark tile on paper.
+priv fn app_mark(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if p.light { p.mark } else { p.surface })), radius: 26.0, squircle: true
+        border_w: 1.0, border: .Some(p.veil(A_HAIRLINE))
+    })
+    v.row("mark-tile", ui.Box { w: .Fixed(88.0), h: .Fixed(88.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        s.mark(mut v, "mark", 52.0)
+    }
+    v.decorative()
+}
+
+/// The only content while the app is locked. It names no server and no session.
+fn lock_screen(s: Model, mut v: ui.View<Msg>) {
+    let p = s.look()
+    status(s, mut v, "lock", { mut v =>
+        app_mark(s, mut v)
+        v.spacer("mark-gap", .Fill, .Fixed(24.0))
+        status_title(s, mut v, "DSH Remote is locked")
+        v.spacer("title-gap", .Fill, .Fixed(6.0))
+        let color = match s.lock_note { .Missing | .Failed => p.failed, _ => p.label_2 }
+        s.paragraph(mut v, "line", s.lock_note.text(), 15.0, 23.0, color, true)
+        v.describe_live_polite()
+    }, { mut v =>
+        s.button(mut v, "unlock", "Unlock", .Some(.Shield), .Primary, .Unlock)
+        if s.lock_note is .Missing { s.button(mut v, "settings", s.fit_label("Open Android settings", "Settings"), .None, .Secondary, .LockSettings) }
+    })
+    v.describe_pane_title("App lock")
+}

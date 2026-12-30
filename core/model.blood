@@ -31,6 +31,8 @@ pub enum Sheet {
     Voice
     Settings
     About
+    /// Where the text goes that another app shared.
+    Share
 }
 
 /// Why a page could not be shown, or a request of the native client failed. The numbers are shared
@@ -155,7 +157,21 @@ pub enum Request {
     AllowNotices
     /// Voice typing, with a command of `VoiceMsg`.
     Voice { command: str }
+    /// Ask for the screen lock of the phone, for one of `LOCK_OPEN` and the others. `ON_LOCK` has the answer.
+    Lock { why: str }
+    /// Put the shared text that Android holds into the message field of a session. It comes back as an
+    /// `ON_DRAFT` of kind `s`, after the saved draft, and is never sent.
+    ShareInto { id: u64, session: str }
+    /// The user does not want the shared text any more.
+    ShareDone
 }
+
+/// The reasons of `Request.Lock`: open the app, turn the lock on or off, or show the security settings of
+/// Android, which asks nothing.
+pub const LOCK_OPEN: str = "open"
+pub const LOCK_ON: str = "on"
+pub const LOCK_OFF: str = "off"
+pub const LOCK_SETTINGS: str = "settings"
 
 /// Codes of the events that Android posts, shared with `NativeBridge.java`. The text of a page event is
 /// the server id, followed by a line with a failure code and one with a detail.
@@ -191,10 +207,17 @@ pub const ON_AUTH: i32 = 25
 pub const ON_CHAT: i32 = 26
 /// The text of an `AskPage`.
 pub const ON_ASKS: i32 = 27
-/// Server id, session id, `r` for a saved draft or `e` for a message to change, and the text.
+/// Server id, session id, `r` for a saved draft, `e` for a message to change or `s` for a shared text, and the text.
 pub const ON_DRAFT: i32 = 28
 /// `on` or `off`: whether Android lets the app show notifications.
 pub const ON_NOTIFY: i32 = 29
+/// One word: `locked` or `open` for the state of the lock, `on` or `off` after the user confirmed the
+/// change, and `cancel`, `missing` or `failed` when the phone did not confirm.
+pub const ON_LOCK: i32 = 30
+/// The size, `1` for a text that was cut, and the start of a shared text.
+pub const ON_SHARE: i32 = 31
+/// The sessions that can take the shared text, in the lines of `share_rows`.
+pub const ON_SHARE_ROWS: i32 = 32
 
 pub enum Msg {
     Open(u64)
@@ -216,6 +239,8 @@ pub enum Msg {
     Help
     /// The system Back gesture and the back buttons.
     Back
+    /// Leave the native client, also from a session beside the list.
+    ToServers
     Slow(u64)
     HideToast(u64)
     Scanned(str)
@@ -304,6 +329,16 @@ pub enum Msg {
     ShowChat
     ReloadChat
     CopyAnswer
+    /// A word of `ON_LOCK`.
+    LockIs(str)
+    Unlock
+    /// Open the security settings of Android, where the user can set a screen lock.
+    LockSettings
+    Shared(Share)
+    ShareRows(Vec<ShareRow>)
+    ShareTo { server: u64, session: str }
+    /// The shared text for the open session.
+    SharedText { id: u64, session: str, text: str }
 }
 
 /// Uploaded pictures and their sizes in points.
@@ -358,6 +393,10 @@ pub struct Model {
     pub web_version: str = ""
     pub requests: Vec<Request> = []
     pub voice: VoiceUi = VoiceUi {}
+    /// Nothing but the lock screen is drawn. Android decides this; see lock.blood.
+    pub locked: bool = false
+    pub lock_note: LockNote = .None
+    pub share: Share = Share {}
     /// 0 while Blood shows a screen; 1 while the left server drawer is drawn; 2 for the right quick panel.
     pub panel: u8 = 0
     /// Whether Android was told that the page is light.
@@ -365,6 +404,8 @@ pub struct Model {
     /// Window width in points, kept current by the host on EV_RESIZE.
     pub window_w: f32 = 360.0
     pub window_h: f32 = 640.0
+    /// The screen changed next to the list of a wide window, which stays as it is.
+    pub beside: bool = false
 }
 
 priv fn address_editor() -> ui.android.Editor {
@@ -385,7 +426,7 @@ fn field_editor() -> ui.android.Editor {
 }
 
 /// Whether Back closes something inside the app. Otherwise Android leaves the app.
-pub fn Model.can_go_back(s: Model) -> bool { !(s.sheet is .None) || !(s.screen is .Home) }
+pub fn Model.can_go_back(s: Model) -> bool { !s.locked && (!(s.sheet is .None) || !(s.screen is .Home)) }
 
 pub fn Model.is_live(s: Model, id: u64) -> bool {
     for l in s.live { if l == id { return true } }
@@ -436,13 +477,17 @@ pub fn Model.load(mut s: Model, json: str) {
             Book {}
         }
     }
+    // Android says later that the app is open already, for example after a rotation.
+    s.locked = s.book.lock
     s.paint_fields()
 }
 
 /// Colors of the screen that is drawn now. The screens around the web view and the panels over it
-/// keep the dark look; the appearance applies to the native client.
+/// keep the dark look; the appearance applies to the native client, the lock screen and the sheet for a
+/// shared text.
 pub fn Model.look(s: Model) -> Palette {
-    if s.panel == 0 && s.screen.is_native() { palette(s.book.appearance) } else { OBSIDIAN }
+    let native = s.locked || (s.panel == 0 && (s.sheet is .Share || s.screen.is_native()))
+    if native { palette(s.book.appearance) } else { OBSIDIAN }
 }
 
 /// Give the text fields of the native client the colors of the appearance. Android draws them.
@@ -456,7 +501,7 @@ fn Model.paint_fields(mut s: Model) {
 
 /// Tell Android when the page behind the system bars turns light or dark. The web pages are dark.
 priv fn Model.match_bars(mut s: Model) {
-    let light = s.look().light && !s.remote.web
+    let light = s.look().light && (s.locked || !s.remote.web)
     if light == s.light_bars { return }
     s.light_bars = light
     s.requests.push(.Bars { light })
@@ -476,14 +521,19 @@ fn Model.notify(mut s: Model, text: str, done: bool, mut cmds: ui.Cmds<Msg>) {
 /// Change the screen that the user sees, with its entrance.
 fn Model.show(mut s: Model, screen: Screen) {
     if s.screen == screen { return }
+    s.beside = s.stays_beside(screen)
     s.screen = screen
     s.fx.enter_screen()
-    if screen is .Remote { s.fx.enter_ring() }
+    if screen is .Remote && !s.beside { s.fx.enter_ring() }
 }
 
 /// Move the transitions to the frame at `now_ns`. Returns whether the screen must be drawn again.
 pub fn Model.advance(mut s: Model, now_ns: u64) -> bool {
     s.fx.icon_on = false
+    if s.locked {
+        let _ = s.fx.load(false, now_ns)
+        return s.fx.advance(now_ns)
+    }
     if s.panel == 0 && s.screen is .Home {
         if s.sheet is .None {
             if s.current() is .Some(_) { s.fx.icon_on = true }
@@ -494,7 +544,7 @@ pub fn Model.advance(mut s: Model, now_ns: u64) -> bool {
     }
     // The mark of an open session moves only while the session works.
     if s.panel == 0 && s.screen is .Session && s.sheet is .None && s.chat.running && s.remote.sync is .Live { s.fx.icon_on = true }
-    let waiting = s.panel == 0 && ((s.screen is .Remote && s.remote.waits()) || (s.screen is .Session && s.chat_waits()))
+    let waiting = s.panel == 0 && (((s.screen is .Remote || s.list_pane() > 0.0) && s.remote.waits()) || (s.screen is .Session && s.chat_waits()))
     let swept = s.fx.load(waiting, now_ns)
     s.fx.advance(now_ns) || swept
 }
@@ -598,8 +648,10 @@ priv fn Model.save_edit(mut s: Model, mut cmds: ui.Cmds<Msg>) -> Option<Problem>
     .None
 }
 
-priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.locked { return }
     if !(s.sheet is .None) {
+        s.end_share()
         s.sheet = if s.sheet is .About { .Settings } else { .None }
         return
     }
@@ -647,7 +699,7 @@ priv fn Model.go_back(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 
 /// Leave an open panel for a whole screen. The page under it gives way to the native screens when it
 /// was opened from them.
-priv fn Model.leave_panel(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+fn Model.leave_panel(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if s.panel == 0 { return }
     s.panel = 0
     s.requests.push(.Dock { side: "full" })
@@ -655,7 +707,7 @@ priv fn Model.leave_panel(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Close the page that covers the native screens.
-priv fn Model.uncover(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+fn Model.uncover(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if !s.remote.on || !s.remote.web { return }
     s.screen = s.remote.under
     s.requests.push(.Rows { id: s.remote.id, view: s.remote.view_text() })
@@ -664,6 +716,7 @@ priv fn Model.uncover(mut s: Model, mut cmds: ui.Cmds<Msg>) {
 
 /// Go where a home-screen widget points. It can arrive over any screen and over a page.
 priv fn Model.follow_link(mut s: Model, action: str, id: u64, session: str, mut cmds: ui.Cmds<Msg>) {
+    s.end_share()
     if action == "scan" {
         s.handle(.Scan, mut cmds)
         return
@@ -691,6 +744,7 @@ impl ui.App<Msg> for Model {
 
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         s.handle(msg, mut cmds)
+        s.keep_share()
         s.guard_dictation()
         s.match_bars()
     }
@@ -699,11 +753,14 @@ impl ui.App<Msg> for Model {
 priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Open(id) => {
+            s.end_share()
             s.leave_panel(mut cmds)
             s.sheet = .None
             s.enter_server(id, .None, mut cmds)
         }
         .Add => {
+            s.end_share()
+            s.sheet = .None
             s.leave_panel(mut cmds)
             s.leave_native(mut cmds)
             s.clear_form(mut cmds)
@@ -763,7 +820,10 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.sheet = .None
             if s.server(id) is .Some(server) { s.requests.push(.Browser { url: server.url.clone() }) }
         }
-        .CloseSheet => s.sheet = .None
+        .CloseSheet => {
+            s.end_share()
+            s.sheet = .None
+        }
         .Retry => {
             s.begin(s.target, mut cmds)
             s.requests.push(.Retry { id: s.target })
@@ -774,6 +834,11 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Help => s.show(.Help)
         .Back => s.go_back(mut cmds)
+        .ToServers => {
+            s.sheet = .None
+            if s.screen is .Session { s.go_back(mut cmds) }
+            s.go_back(mut cmds)
+        }
         .Slow(attempt) => { if attempt == s.attempt && s.screen is .Connecting { s.slow = true } }
         .HideToast(no) => { if no == s.toast_no { s.toast = "" } }
         .Scanned(text) => {
@@ -808,6 +873,7 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if !(s.screen is .Connecting) || s.target != id { s.begin(id, mut cmds) }
         }
         .PageShown(id) => {
+            s.end_share()
             if !s.is_live(id) { s.live.push(id) }
             if s.left_page(id) { s.cover() }
             // The page covers this app now, so the screen under it needs no entrance; Back leads to it.
@@ -963,6 +1029,16 @@ priv fn Model.handle(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.paint_fields()
             }
         }
+        .LockIs(word) => s.on_lock(word, mut cmds)
+        .Unlock => { if s.locked { s.requests.push(.Lock { why: LOCK_OPEN }) } }
+        .LockSettings => s.requests.push(.Lock { why: LOCK_SETTINGS })
+        .Shared(share) => s.on_share(share, mut cmds)
+        .ShareRows(rows) => {
+            s.share.rows = rows.clone()
+            s.share.loaded = true
+        }
+        .ShareTo { server, session } => s.share_to(server, session, mut cmds)
+        .SharedText { id, session, text } => s.add_shared(id, session, text, mut cmds)
     }
 }
 
@@ -975,12 +1051,17 @@ priv fn Model.open_sheet(mut s: Model, which: Sheet, mut cmds: ui.Cmds<Msg>) {
 /// Change a setting and save it. Android reads the saved ones, so nothing else has to be told.
 priv fn Model.flip(mut s: Model, which: Switch) {
     let on = !s.book.is_on(which)
+    if which is .Lock {
+        // The switch moves when the phone has confirmed who asks; see `Model.on_lock`.
+        s.requests.push(.Lock { why: if on { LOCK_ON } else { LOCK_OFF } })
+        return
+    }
     s.book.set_switch(which, on)
     s.save()
     match which {
         .Notify => { if on { s.requests.push(.AllowNotices) } }
         .Prewarm => { if on { s.prewarm() } else { s.requests.push(.Prewarm { id: 0, base: "" }) } }
-        .Titles => ()
+        .Titles | .Lock => ()
     }
 }
 
@@ -1024,7 +1105,8 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
         }
         ON_DRAFT => {
             let f = std.text.splitn(text, "\n", 4)
-            if f.len() < 4 || !(f[2] == "r" || f[2] == "e") { return .None }
+            if f.len() < 4 || !(f[2] == "r" || f[2] == "e" || f[2] == "s") { return .None }
+            if f[2] == "s" { return .Some(.SharedText { id: std.text.parse_u64(f[0]) ?? 0, session: f[1].clone(), text: f[3].clone() }) }
             return .Some(.DraftText { id: std.text.parse_u64(f[0]) ?? 0, session: f[1].clone(), edit: f[2] == "e", text: f[3].clone() })
         }
         ON_LINK => {
@@ -1034,6 +1116,12 @@ pub fn event_msg(code: i32, text: str) -> Option<Msg> {
             return .Some(.Link { action: f[0].clone(), id, session: f[2].clone() })
         }
         ON_NOTIFY => return .Some(.NoticesAllowed(text == "on"))
+        ON_LOCK => return .Some(.LockIs(text.clone()))
+        ON_SHARE => {
+            let .Some(share) = Share.parse(text) else { return .None }
+            return .Some(.Shared(share))
+        }
+        ON_SHARE_ROWS => return .Some(.ShareRows(share_rows(text)))
         ON_VOICE => return .Some(.VoiceState(text.clone()))
         ON_VOICE_TEXT => {
             let .Some((last, said)) = voice_text(text) else { return .None }

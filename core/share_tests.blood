@@ -1,0 +1,135 @@
+/// Tests of the text that another app shared.
+namespace remote
+
+priv const TARGETS: str = "1\ts1\tw1\ti\tnow\tFix the build\tNeeds approval · Harness\n1\ts3\t\t-\t1 d\tNotes\t\n2\tb1\t\tr\t2 min\tA session with a title that is longer than the row it is in, on purpose\tRunning\n"
+
+priv fn sheet_list() -> ui.Id { ui.key("app").child("share-sheet").child("place").child("panel").child("list") }
+
+fn share_event() -> str { "11\n0\nHello there" }
+
+/// Server 1 is online with its list, and server 2 is native too.
+priv fn ready(mut w: ui.Scene<Msg>, mut m: Model) {
+    m.book.servers[1].native = true
+    online(mut w, mut m)
+    let _ = post(mut w, mut m, ON_ROWS, LISTED)
+}
+
+test "a shared text opens the sheet, and nothing is sent" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    ready(mut w, mut m)
+    let out = post(mut w, mut m, ON_SHARE, share_event())
+    assert m.sheet == .Share && m.share.on && m.share.size == 11 && !m.share.cut && !m.share.loaded && out.is_empty()
+    let _ = post(mut w, mut m, ON_SHARE_ROWS, TARGETS)
+    assert m.share.loaded && m.share.rows.len() == 3 && m.share.rows[2].server == 2 && m.share.rows[0].row.state == .Input
+    let chosen = send(mut w, mut m, .ShareTo { server: 1, session: "s1" })
+    assert m.sheet is .None && !m.share.on && m.screen == .Session && m.chat.on && m.chat.id == "s1"
+    assert pushed(chosen, .OpenChat { id: 1, session: "s1" }) && pushed(chosen, .ShareInto { id: 1, session: "s1" })
+    assert !pushed(chosen, .ShareDone)
+    // The saved draft comes first, then the shared text behind it.
+    let _ = post(mut w, mut m, ON_DRAFT, "1\ns1\nr\nAn old draft")
+    let put = post(mut w, mut m, ON_DRAFT, "1\ns1\ns\nHello\nthere")
+    assert m.composer.value == "An old draft\n\nHello\nthere"
+    frame(mut w, mut m, 900_000_000)
+    assert w.focused() == composer_field()
+    assert pushed(put, .Draft { id: 1, session: "s1", text: m.composer.value.clone() })
+    for r in put { assert !(r is .Prompt { .. }) }
+    // A text for a session that is not open is not taken.
+    let _ = post(mut w, mut m, ON_DRAFT, "1\ns9\ns\nMore")
+    assert m.composer.value == "An old draft\n\nHello\nthere"
+}
+
+test "the text reaches a session of another server" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    ready(mut w, mut m)
+    let _ = post(mut w, mut m, ON_SHARE, share_event())
+    let _ = post(mut w, mut m, ON_SHARE_ROWS, TARGETS)
+    let out = send(mut w, mut m, .ShareTo { server: 2, session: "b1" })
+    assert m.remote.id == 2 && m.book.active == 2 && m.chat.id == "b1" && pushed(out, .ShareInto { id: 2, session: "b1" })
+    let _ = post(mut w, mut m, ON_DRAFT, "2\nb1\ns\nHello")
+    assert m.composer.value == "Hello"
+}
+
+test "only the user ends a shared text" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    ready(mut w, mut m)
+    for end in [Msg.CloseSheet, .Back, .Link { action: "open", id: 1, session: "s1" }, .Open(1), .Add] {
+        let _ = post(mut w, mut m, ON_SHARE, share_event())
+        // Events of the server do not close the sheet.
+        let _ = post(mut w, mut m, ON_NAV_RESULT, "1\n99\nnew")
+        let _ = post(mut w, mut m, ON_ROWS, LISTED)
+        assert m.sheet == .Share && m.share.on
+        assert pushed(send(mut w, mut m, end.clone()), .ShareDone) && !m.share.on && !(m.sheet is .Share)
+    }
+    // A server that was removed meanwhile is no target.
+    let _ = post(mut w, mut m, ON_SHARE, share_event())
+    assert send(mut w, mut m, .ShareTo { server: 77, session: "s1" }).is_empty() && m.share.on
+}
+
+test "a shared text leaves a panel and a page that loads" {
+    let m = flagged()
+    let w = scene_of(mut m)
+    ready(mut w, mut m)
+    let _ = send(mut w, mut m, .OpenWeb)
+    let _ = post(mut w, mut m, ON_PAGE_LOADING, "1")
+    let _ = post(mut w, mut m, ON_SHARE, share_event())
+    assert m.sheet == .Share && !(m.screen is .Connecting) && !m.remote.web
+    let n = flagged()
+    let v = scene_of(mut n)
+    let _ = send(mut v, mut n, .UseWeb(1))
+    assert n.screen == .Connecting
+    assert pushed(post(mut v, mut n, ON_SHARE, share_event()), .Cancel { id: 1 }) && n.screen == .Home && n.sheet == .Share
+    n.sheet = .None
+    n.share = Share {}
+    n.panel = 1
+    let _ = post(mut v, mut n, ON_SHARE, share_event())
+    assert n.panel == 0 && n.sheet == .Share
+}
+
+test "damaged share events are ignored" {
+    for text in ["", "5", "0\n0\n", "x\n0\ntext", "5\n0"] { assert event_msg(ON_SHARE, text) is .None }
+    assert share_rows("").is_empty()
+    assert share_rows("0\ts1\t\t-\t\tA\t\n1\t\t\t-\t\tA\t\n1\ts1\nx\ts1\t\t-\t\tA\t\n1\ts2\t\t-\t\tA\t\n").len() == 1
+    let cut = Share.parse("20000\n1\nText") ?? Share {}
+    assert cut.on && cut.cut && cut.size == 20000 && cut.preview == "Text"
+}
+
+test "the share sheet is in reach and readable in every window" {
+    let found = ""
+    for look in 0..LOOKS {
+        for size in SIZES {
+            for scale in [1.0f32, 1.3, 2.0] {
+                for state in 0..4 {
+                    let m = listed_model(LISTED)
+                    in_look(mut m, look)
+                    if state >= 2 { m.screen = .Home }
+                    m.sheet = .Share
+                    m.share = Share.parse("20000\n1\nA text with a long line and https://example.com/a/very/long/address/without/any/space/in/it\nand more") ?? Share {}
+                    m.share.loaded = state != 1
+                    if state == 0 || state == 2 { m.share.rows = share_rows(TARGETS) }
+                    if state == 3 { m.book = Book {} }
+                    found.push(findings("share $state", mut m, size, scale))
+                    let w = draw_at(mut m, size.0, size.1)
+                    let panel = ui.key("app").child("share-sheet").child("place").child("panel")
+                    assert inside(w, panel, size, 200.0) && inside(w, panel.child("heading").child("close"), size, 48.0)
+                    if state == 0 { assert (w.rect_of(sheet_list().child("to-2-b1")) ?? ui.Rect.zero()).h >= 48.0 }
+                    if state == 3 { assert (w.rect_of(sheet_list().child("empty").child("add")) ?? ui.Rect.zero()).h >= 48.0 }
+                }
+            }
+        }
+    }
+    assert found == ""
+}
+
+test "a row of the sheet takes the text when it is tapped" {
+    let m = listed_model(LISTED)
+    m.sheet = .Share
+    m.share = Share.parse(share_event()) ?? Share {}
+    m.share.rows = share_rows(TARGETS)
+    m.share.loaded = true
+    let w = draw_at(mut m, 400.0, 860.0)
+    tap(mut w, mut m, w.rect_of(sheet_list().child("to-1-s1")) ?? ui.Rect.zero())
+    assert m.screen == .Session && m.chat.id == "s1" && pushed(m.requests, .ShareInto { id: 1, session: "s1" })
+}

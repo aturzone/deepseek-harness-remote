@@ -14,6 +14,8 @@ import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 GUARDED = {
+    # AppLock.protectRecents uses this on Android 13 (API 33) and FLAG_SECURE before.
+    "android/app/Activity.setRecentsScreenshotEnabled(Z)V",
     # DownloadSink.SharedDownloads runs only on Android 10 (API 29) and later.
     "android/provider/MediaStore$Downloads",
     "android/provider/MediaStore$Downloads.EXTERNAL_CONTENT_URI",
