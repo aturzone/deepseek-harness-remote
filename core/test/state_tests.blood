@@ -1,0 +1,771 @@
+/// Settings, sources, sessions, compose, connect, routing and the app's boot and persistence flow.
+namespace openhub.test.state
+
+// --- Helpers
+
+priv fn encode_rows(rows: openhub.port.db.Rows) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(rows.columns.to_u16())
+    let count: u64 = if rows.columns == 0 { 0 } else { rows.values.len() / rows.columns }
+    out.push_u32_le(count.to_u32())
+    for value in rows.values {
+        match value {
+            .Null => out.push(0u8)
+            .Int { value: n } => {
+                out.push(1u8)
+                out.push_u64_le(n.to_u64())
+            }
+            .Text { value: text } => {
+                out.push(2u8)
+                out.push_u32_le(text.len().to_u32())
+                out.push_bytes(text)
+            }
+            .Blob { value: bytes } => {
+                out.push(3u8)
+                out.push_u32_le(bytes.len().to_u32())
+                out.push_bytes(bytes)
+            }
+        }
+    }
+    out
+}
+
+priv fn text_rows(pairs: Vec<(str, str)>) -> openhub.port.db.Rows {
+    let values: Vec<openhub.port.db.Value> = []
+    for pair in pairs {
+        values.push(openhub.port.db.Value.Text { value: pair.0.clone() })
+        values.push(openhub.port.db.Value.Text { value: pair.1.clone() })
+    }
+    openhub.port.db.Rows { columns: 2, values }
+}
+
+priv fn number_rows(n: i64) -> openhub.port.db.Rows {
+    let values: Vec<openhub.port.db.Value> = []
+    values.push(openhub.port.db.Value.Int { value: n })
+    openhub.port.db.Rows { columns: 1, values }
+}
+
+priv fn session(id: str, title: str, state: openhub.model.session.State, at: i64) -> openhub.model.session.Session {
+    openhub.model.session.Session { id: id.clone(), project: .None, title: title.clone(), state: state.clone(), unread: false, last_activity: .Some(at) }
+}
+
+priv fn block(id: str, text: str) -> openhub.model.block.Block {
+    openhub.model.block.Block {
+        id: id.clone()
+        author: openhub.model.block.Author.Agent
+        at: .Some(1000)
+        body: openhub.model.block.Body.Text { markdown: text.clone() }
+    }
+}
+
+priv fn has_ask(asks: Vec<openhub.state.source.Ask>, source: str, want: str) -> bool {
+    for ask in asks {
+        if ask.source != source { continue }
+        match ask.command {
+            .OpenSession(id) => if want == "open:$id" { return true }
+            .CloseSession(id) => if want == "close:$id" { return true }
+            .ReadHistory { session, cursor } => if want == "history:$session:$cursor" { return true }
+            .ReadOutput(output) => if want == "output:$output" { return true }
+            .Prompt { session, .. } => if want == "prompt:$session" { return true }
+            .Cancel(id) => if want == "cancel:$id" { return true }
+            .Probe(address) => if want == "probe:$address" { return true }
+            .SignIn(answer) => {
+                let name = match answer {
+                    .Start => "start"
+                    .Stop => "stop"
+                    .Check => "check"
+                    .Address(_) => "address"
+                    .Fields(_) => "fields"
+                }
+                if want == "signin:$name" { return true }
+            }
+            .WatchIndex => if want == "watch_index" { return true }
+            .WatchRequests => if want == "watch_requests" { return true }
+            .Answer { request, .. } => if want == "answer:$request" { return true }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn meta_payload(statement: openhub.port.db.Statement) -> Vec<u8> {
+    let list: Vec<openhub.port.db.Statement> = []
+    list.push(statement.clone())
+    openhub.port.db.many(list)
+}
+
+priv fn apply(mut a: openhub.app.headless.App, move msg: openhub.app.headless.Msg, now: i64) -> openhub.app.headless.Outcome {
+    openhub.app.headless.App.apply(mut a, msg, now, now)
+}
+
+// --- Settings
+
+test "settings start dark with neutral defaults and change only one mode" {
+    let s = openhub.state.settings.State {}
+    assert s.appearance == openhub.state.settings.Appearance.Dark
+    assert s.language == openhub.state.settings.Language.English
+    assert s.light is .None && s.dark is .None
+    assert s.scheme(true) == openhub.state.settings.Scheme.Dark
+    assert s.scheme(false) == openhub.state.settings.Scheme.Dark
+
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAppearance {
+        appearance: openhub.state.settings.Appearance.Light
+    })
+    assert c.len() == 1 && c[0] == openhub.state.settings.Change.Appearance { appearance: openhub.state.settings.Appearance.Light }
+    assert s.appearance == openhub.state.settings.Appearance.Light
+    assert s.scheme(false) == openhub.state.settings.Scheme.Light
+    assert openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAppearance {
+        appearance: openhub.state.settings.Appearance.Light
+    }).len() == 0
+
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAccent {
+        scheme: openhub.state.settings.Scheme.Light, rgb: 0xFF3366CCu32
+    })
+    assert c.len() == 1 && c[0] == openhub.state.settings.Change.Accent {
+        scheme: openhub.state.settings.Scheme.Light, rgb: 0x3366CCu32
+    }
+    assert s.accent(openhub.state.settings.Scheme.Light) == .Some(0x3366CCu32)
+    assert s.accent(openhub.state.settings.Scheme.Dark) is .None
+    assert openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAccent {
+        scheme: openhub.state.settings.Scheme.Light, rgb: 0x3366CCu32
+    }).len() == 0
+
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAccent {
+        scheme: openhub.state.settings.Scheme.Dark, rgb: 0xFFE100u32
+    })
+    assert c.len() == 1 && s.dark == .Some(0xFFE100u32) && s.light == .Some(0x3366CCu32)
+
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.ResetAccent { scheme: openhub.state.settings.Scheme.Light })
+    assert c.len() == 1 && c[0] == openhub.state.settings.Change.ClearAccent { scheme: openhub.state.settings.Scheme.Light }
+    assert s.light is .None && s.dark == .Some(0xFFE100u32)
+    assert openhub.state.settings.on(mut s, openhub.state.settings.Msg.ResetAccent {
+        scheme: openhub.state.settings.Scheme.Light
+    }).len() == 0
+
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetLanguage {
+        language: openhub.state.settings.Language.Persian
+    })
+    assert c.len() == 1 && s.language == openhub.state.settings.Language.Persian
+    assert openhub.state.settings.language_key(s.language) == "fa"
+    assert openhub.state.settings.parse_language("en") == .Some(openhub.state.settings.Language.English)
+    assert openhub.state.settings.parse_language("de") is .None
+    assert openhub.state.settings.parse_appearance("system") == .Some(openhub.state.settings.Appearance.System)
+    assert openhub.state.settings.parse_appearance("blue") is .None
+}
+
+// --- Sources
+
+test "a source keeps its state, capability and last failure" {
+    let s = openhub.state.source.State {}
+    let info = openhub.model.source.Source { id: "a", name: "Source A", adapter: "demo", sample: true }
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Add {
+        info: info.clone(), capabilities: openhub.model.capability.Capabilities {}
+    }, 100)
+    assert !openhub.state.source.on(mut s, openhub.state.source.Msg.Add {
+        info: info.clone(), capabilities: openhub.model.capability.Capabilities {}
+    }, 100)
+    assert s.sample_active() && !s.is_live("a")
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 500)
+    assert s.is_live("a") && s.entry("a") is .Some(e) && e.last_contact == .Some(500)
+    assert !openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 500)
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState {
+            state: openhub.model.source.State.Stale { since: 400 }
+        }
+    }, 900)
+    assert !s.is_live("a") && s.entry("a") is .Some(e) && e.last_contact == .Some(400)
+    let caps = openhub.model.capability.Capabilities { approvals: true, cancel: true }
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.CapabilityChanged { capabilities: caps }
+    }, 900)
+    assert !openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.CapabilityChanged { capabilities: caps }
+    }, 900)
+    assert s.entry("a") is .Some(e) && e.capabilities.approvals && e.capabilities.cancel
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.Failed { failure: openhub.model.failure.Failure.Unreachable }
+    }, 910)
+    assert s.entry("a") is .Some(e) && e.last_failure is .Some(f) && f == openhub.model.failure.Failure.Unreachable
+    assert openhub.state.source.on(mut s, openhub.state.source.Msg.Remove { source: "a" }, 920)
+    assert s.entries.len() == 0 && !s.sample_active()
+}
+
+// --- Sessions
+
+test "session index replaces, merges and orders by need and activity" {
+    let s = openhub.state.session.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    let projects: Vec<openhub.model.project.Project> = [
+        openhub.model.project.Project { id: "p", title: "Garden", last_activity: .Some(10) }
+    ]
+    let sessions: Vec<openhub.model.session.Session> = [
+        session("idle", "Idle", openhub.model.session.State.Idle, 100),
+        session("work", "Work", openhub.model.session.State.Working, 50),
+        session("need", "Need old", openhub.model.session.State.NeedsYou, 10),
+        session("need2", "Need new", openhub.model.session.State.NeedsYou, 20),
+    ]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "a", projects, sessions }, mut asks, 1000)
+    assert s.projects.len() == 1 && s.sessions.len() == 4
+    let ordered = s.ordered()
+    assert ordered[0].session.id == "need2" && ordered[1].session.id == "need"
+    assert ordered[2].session.id == "work" && ordered[3].session.id == "idle"
+    let same_projects: Vec<openhub.model.project.Project> = [
+        openhub.model.project.Project { id: "p", title: "Garden", last_activity: .Some(10) }
+    ]
+    let same_sessions: Vec<openhub.model.session.Session> = [
+        session("idle", "Idle", openhub.model.session.State.Idle, 100),
+        session("work", "Work", openhub.model.session.State.Working, 50),
+        session("need", "Need old", openhub.model.session.State.NeedsYou, 10),
+        session("need2", "Need new", openhub.model.session.State.NeedsYou, 20),
+    ]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot {
+        source: "a", projects: same_projects, sessions: same_sessions
+    }, mut asks, 1001)
+    let updated: Vec<openhub.model.session.Session> = [
+        session("need", "Need old", openhub.model.session.State.Idle, 5)
+    ]
+    let removed: Vec<str> = ["idle"]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexDelta {
+        source: "a", projects: [], sessions: updated, removed
+    }, mut asks, 1002)
+    assert s.sessions.len() == 3 && s.find_session("a", "idle") is .None
+    let ordered = s.ordered()
+    assert ordered[0].session.id == "need2" && ordered[1].session.id == "work" && ordered[2].session.id == "need"
+    let updated_again: Vec<openhub.model.session.Session> = [
+        session("need", "Need old", openhub.model.session.State.Idle, 5)
+    ]
+    let removed_again: Vec<str> = ["idle"]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.IndexDelta {
+        source: "a", projects: [], sessions: updated_again, removed: removed_again
+    }, mut asks, 1003)
+}
+
+test "a session opens once, merges blocks and asks again on a gap" {
+    let s = openhub.state.session.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 10)
+    assert asks.len() == 1 && has_ask(asks.clone(), "a", "open:s")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 11)
+
+    let blocks: Vec<openhub.model.block.Block> = [block("b1", "one")]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.SessionSnapshot {
+        source: "a", session: "s", blocks, earlier: .Some("p1"), running: false, queue: []
+    }, mut asks, 12)
+    let blocks: Vec<openhub.model.block.Block> = [block("b1", "one")]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.SessionSnapshot {
+        source: "a", session: "s", blocks, earlier: .Some("p1"), running: false, queue: []
+    }, mut asks, 13)
+    assert s.transcript("a", "s") is .Some(t) && t.loaded && t.blocks.len() == 1 && t.earlier == .Some("p1")
+
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAdded {
+        source: "a", session: "s", block: block("b2", "two")
+    }, mut asks, 14)
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAdded {
+        source: "a", session: "s", block: block("b2", "two")
+    }, mut asks, 15)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAdded {
+        source: "a", session: "s", block: block("b2", "TWO")
+    }, mut asks, 16)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAppended {
+        source: "a", session: "s", block: "b2", at: 3, text: "!"
+    }, mut asks, 17)
+    assert s.transcript("a", "s") is .Some(t) && t.blocks[1].body is .Text { markdown } && markdown == "TWO!"
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAppended {
+        source: "a", session: "s", block: "b2", at: 3, text: "!"
+    }, mut asks, 18)
+    assert s.transcript("a", "s") is .Some(t) && t.blocks[1].body is .Text { markdown } && markdown == "TWO!"
+
+    let before = asks.len()
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAppended {
+        source: "a", session: "s", block: "b2", at: 9, text: "?"
+    }, mut asks, 19)
+    assert asks.len() == before + 1 && has_ask(asks.clone(), "a", "open:s")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.BlockAppended {
+        source: "a", session: "s", block: "b2", at: 9, text: "?"
+    }, mut asks, 20)
+    assert s.transcript("a", "s") is .Some(t) && t.gap
+
+    let blocks: Vec<openhub.model.block.Block> = [block("b1", "one"), block("b2", "TWO!?")]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.SessionSnapshot {
+        source: "a", session: "s", blocks, earlier: .Some("p1"), running: true, queue: []
+    }, mut asks, 21)
+    assert s.transcript("a", "s") is .Some(t) && !t.gap && t.loaded && t.running
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.TurnState { source: "a", session: "s", running: false }, mut asks, 22)
+    assert s.transcript("a", "s") is .Some(t) && !t.running
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.TurnState {
+        source: "a", session: "s", running: false
+    }, mut asks, 23)
+
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.LoadHistory { source: "a", session: "s" }, mut asks, 24)
+    assert has_ask(asks.clone(), "a", "history:s:p1")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.LoadHistory {
+        source: "a", session: "s"
+    }, mut asks, 25)
+    let older: Vec<openhub.model.block.Block> = [block("b0", "zero"), block("b1", "one")]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.HistoryPage {
+        source: "a", session: "s", blocks: older, earlier: .Some("p0")
+    }, mut asks, 26)
+    assert s.transcript("a", "s") is .Some(t) && t.blocks.len() == 3 && t.blocks[0].id == "b0" && t.earlier == .Some("p0")
+    let older: Vec<openhub.model.block.Block> = [block("b0", "zero")]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.HistoryPage {
+        source: "a", session: "s", blocks: older, earlier: .Some("p0")
+    }, mut asks, 27)
+
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.OutputText {
+        source: "a", output: "full", text: "all"
+    }, mut asks, 28)
+    assert s.output("a", "full") == .Some("all")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.OutputText {
+        source: "a", output: "full", text: "all"
+    }, mut asks, 29)
+
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Close { source: "a", session: "s" }, mut asks, 30)
+    assert s.transcript("a", "s") is .None && has_ask(asks.clone(), "a", "close:s")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.Close {
+        source: "a", session: "s"
+    }, mut asks, 31)
+}
+
+test "queue state and gone sessions update the right source" {
+    let s = openhub.state.session.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    let sessions: Vec<openhub.model.session.Session> = [
+        session("x", "X", openhub.model.session.State.Working, 5),
+        session("y", "Y", openhub.model.session.State.Working, 6),
+    ]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot {
+        source: "a", projects: [], sessions
+    }, mut asks, 1)
+    let other: Vec<openhub.model.session.Session> = [session("x", "Other", openhub.model.session.State.Idle, 1)]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexDelta {
+        source: "b", projects: [], sessions: other, removed: []
+    }, mut asks, 2)
+    assert s.sessions.len() == 3
+    let gone: Vec<str> = ["x"]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexDelta {
+        source: "a", projects: [], sessions: [], removed: gone
+    }, mut asks, 3)
+    assert s.find_session("a", "x") is .None && s.find_session("b", "x") is .Some(_)
+
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "y" }, mut asks, 4)
+    let queue: Vec<openhub.adapter.contract.Queued> = [
+        openhub.adapter.contract.Queued { client_id: "c1", text: "later" }
+    ]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.QueueState {
+        source: "a", session: "y", queue
+    }, mut asks, 5)
+    assert s.transcript("a", "y") is .Some(t) && t.queue.len() == 1 && t.queue[0].client_id == "c1"
+    let queue: Vec<openhub.adapter.contract.Queued> = [
+        openhub.adapter.contract.Queued { client_id: "c1", text: "later" }
+    ]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.QueueState {
+        source: "a", session: "y", queue
+    }, mut asks, 6)
+}
+
+test "an index snapshot keeps open transcripts and replaces a source in place" {
+    let s = openhub.state.session.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    let a1: Vec<openhub.model.session.Session> = [
+        session("x", "X", openhub.model.session.State.Working, 10),
+        session("y", "Y", openhub.model.session.State.Idle, 5)
+    ]
+    let b1: Vec<openhub.model.session.Session> = [session("z", "Z", openhub.model.session.State.Idle, 1)]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "a", projects: [], sessions: a1 }, mut asks, 1)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "b", projects: [], sessions: b1 }, mut asks, 2)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "x" }, mut asks, 3)
+    let blocks: Vec<openhub.model.block.Block> = [block("b1", "kept")]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.SessionSnapshot {
+        source: "a", session: "x", blocks, earlier: .Some("p1"), running: false, queue: []
+    }, mut asks, 4)
+    assert s.transcript("a", "x") is .Some(t) && t.loaded && t.blocks.len() == 1
+
+    // Repeating a source's own snapshot, and the other source's snapshot, keeps the open transcript.
+    let same_a: Vec<openhub.model.session.Session> = [
+        session("x", "X", openhub.model.session.State.Working, 10),
+        session("y", "Y", openhub.model.session.State.Idle, 5)
+    ]
+    let same_b: Vec<openhub.model.session.Session> = [session("z", "Z", openhub.model.session.State.Idle, 1)]
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "a", projects: [], sessions: same_a }, mut asks, 5)
+    assert s.transcript("a", "x") is .Some(t) && t.loaded && t.blocks.len() == 1 && t.blocks[0].id == "b1"
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "b", projects: [], sessions: same_b }, mut asks, 6)
+    assert s.transcript("a", "x") is .Some(_)
+
+    // Dropping another session from a snapshot keeps the open one; dropping the open one eventually removes it.
+    let only_x: Vec<openhub.model.session.Session> = [session("x", "X", openhub.model.session.State.Working, 10)]
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "a", projects: [], sessions: only_x }, mut asks, 7)
+    assert s.transcript("a", "x") is .Some(t) && t.loaded && t.blocks.len() == 1
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.IndexSnapshot { source: "a", projects: [], sessions: [] }, mut asks, 8)
+    assert s.transcript("a", "x") is .None
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.OutputText { source: "a", output: "o", text: "one" }, mut asks, 9)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.OutputText { source: "b", output: "o", text: "two" }, mut asks, 10)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.RemoveSource { source: "a" }, mut asks, 11)
+    assert s.output("a", "o") is .None && s.output("b", "o") == .Some("two")
+}
+
+test "a failed open or history load can be retried" {
+    let s = openhub.state.session.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 1)
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 2)
+    assert asks.len() == 1
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.OpenFailed { source: "a", session: "s" }, mut asks, 3)
+    assert s.transcript("a", "s") is .Some(t) && t.gap && !t.opening
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 4)
+    assert asks.len() == 2 && has_ask(asks.clone(), "a", "open:s")
+    assert !openhub.state.session.on(mut s, openhub.state.session.Msg.Open { source: "a", session: "s" }, mut asks, 5)
+    let blocks: Vec<openhub.model.block.Block> = []
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.SessionSnapshot {
+        source: "a", session: "s", blocks, earlier: .Some("p1"), running: false, queue: []
+    }, mut asks, 6)
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.LoadHistory { source: "a", session: "s" }, mut asks, 7)
+    assert s.transcript("a", "s") is .Some(t) && t.loading_history
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.HistoryFailed { source: "a", session: "s" }, mut asks, 8)
+    assert s.transcript("a", "s") is .Some(t) && !t.loading_history && t.earlier == .Some("p1")
+    assert openhub.state.session.on(mut s, openhub.state.session.Msg.LoadHistory { source: "a", session: "s" }, mut asks, 9)
+    assert asks.len() == 4
+}
+
+// --- Compose
+
+test "a prompt carries a new client id and respects queue and cancel" {
+    let s = openhub.state.compose.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "s", text: "Hello" }, mut asks)
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "s", text: "Hello" }, mut asks)
+    assert s.draft("a", "s") == "Hello"
+    let none = openhub.model.capability.Capabilities {}
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit {
+        source: "a", session: "s", running: false, capabilities: none
+    }, mut asks)
+    assert asks.len() == 1 && asks[0].command is .Prompt { client_id, text, mode, .. }
+        && client_id == "c1" && text == "Hello" && mode == openhub.adapter.contract.Mode.Send
+    assert s.draft("a", "s") == ""
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit {
+        source: "a", session: "s", running: false, capabilities: none
+    }, mut asks)
+
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "s", text: "  " }, mut asks)
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit {
+        source: "a", session: "s", running: false, capabilities: none
+    }, mut asks)
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "s", text: "Next" }, mut asks)
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit {
+        source: "a", session: "s", running: true, capabilities: none
+    }, mut asks)
+    assert s.draft("a", "s") == "Next"
+    let can_queue = openhub.model.capability.Capabilities { queue: true }
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit {
+        source: "a", session: "s", running: true, capabilities: can_queue
+    }, mut asks)
+    assert asks.len() == 2 && asks[1].command is .Prompt { client_id, mode, .. }
+        && client_id == "c2" && mode == openhub.adapter.contract.Mode.Queue
+
+    let before = asks.len()
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Stop {
+        source: "a", session: "s", running: true, capabilities: none
+    }, mut asks)
+    assert asks.len() == before
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Stop {
+        source: "a", session: "s", running: false, capabilities: openhub.model.capability.Capabilities { cancel: true }
+    }, mut asks)
+    assert asks.len() == before
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Stop {
+        source: "a", session: "s", running: true, capabilities: openhub.model.capability.Capabilities { cancel: true }
+    }, mut asks)
+    assert asks.len() == before + 1 && has_ask(asks.clone(), "a", "cancel:s")
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "other", text: "new" }, mut asks)
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old" }, mut asks)
+    assert s.draft("a", "other") == "new"
+    let _ = openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "other", text: "" }, mut asks)
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old" }, mut asks)
+    assert s.draft("a", "other") == "old"
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.RemoveSource { source: "a" }, mut asks)
+    assert s.draft("a", "other") == ""
+}
+
+// --- Connect
+
+test "connect probes, waits for facts and keeps the failure" {
+    let s = openhub.state.connect.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert !openhub.state.connect.on(mut s, openhub.state.connect.Msg.Probe { source: "a" }, mut asks, 1)
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Edit { text: "  openhub.adapter.demo  " }, mut asks, 1)
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Probe { source: "a" }, mut asks, 2)
+    assert s.busy && has_ask(asks.clone(), "a", "probe:openhub.adapter.demo")
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.Found {
+            version: "1", capabilities: openhub.model.capability.Capabilities {}
+        }
+    }, mut asks, 3)
+    assert !s.busy && s.version == "1" && s.failure is .None
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.SignIn {
+        source: "a", answer: openhub.adapter.contract.SignInAnswer.Start
+    }, mut asks, 4)
+    assert s.busy && has_ask(asks.clone(), "a", "signin:start")
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SignIn { step: openhub.adapter.contract.SignInStep.Address }
+    }, mut asks, 5)
+    assert !s.busy && s.step is .Some(openhub.adapter.contract.SignInStep.Address)
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SignIn { step: openhub.adapter.contract.SignInStep.Done }
+    }, mut asks, 6)
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Ended {
+        source: "a", end: openhub.adapter.contract.End.Failed { failure: openhub.model.failure.Failure.NotThisServer }
+    }, mut asks, 7)
+    assert s.failure is .Some(f) && f == openhub.model.failure.Failure.NotThisServer
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Edit { text: "x" }, mut asks, 8)
+    assert s.failure is .None
+    assert openhub.state.connect.on(mut s, openhub.state.connect.Msg.Reset, mut asks, 9)
+    assert s.address == "" && s.source == "" && s.step is .None
+}
+
+// --- Routing
+
+test "back is one level up and a new process starts at Hub" {
+    let r = openhub.app.route.start()
+    assert r.valid() && r.current() == openhub.app.route.Screen.Hub && !r.can_back() && r.depth() == 1
+    assert !openhub.app.route.on(mut r, openhub.app.route.Msg.Back)
+    assert !openhub.app.route.on(mut r, openhub.app.route.Msg.Replace { screen: openhub.app.route.Screen.Settings })
+    assert r.valid() && r.current() == openhub.app.route.Screen.Hub && r.depth() == 1
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Settings })
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open {
+        screen: openhub.app.route.Screen.Session { source: "a", session: "s" }
+    })
+    assert r.depth() == 3 && r.can_back() && r.valid()
+    assert !openhub.app.route.on(mut r, openhub.app.route.Msg.Open {
+        screen: openhub.app.route.Screen.Session { source: "a", session: "s" }
+    })
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Back)
+    assert r.current() == openhub.app.route.Screen.Settings && r.depth() == 2
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Back)
+    assert r.current() == openhub.app.route.Screen.Hub && r.depth() == 1
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect })
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Hub })
+    assert r.depth() == 1 && r.current() == openhub.app.route.Screen.Hub
+    assert !openhub.app.route.on(mut r, openhub.app.route.Msg.Back)
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect })
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Replace { screen: openhub.app.route.Screen.Settings })
+    assert r.depth() == 2 && r.current() == openhub.app.route.Screen.Settings
+}
+
+// --- App boot and persistence
+
+test "boot reads the look settings before the first frame and reports damage" {
+    let a = openhub.app.headless.start()
+    assert !a.ready() && a.revision == 0 && a.route.valid() && a.mode() == openhub.ui.tokens.Mode.Dark
+    assert a.accent() == openhub.ui.tokens.ACCENT_DARK
+    let calls = openhub.app.headless.begin_boot(mut a)
+    assert calls.len() == 1 && calls[0].job == openhub.app.headless.DbJob.HasMeta
+    assert calls[0].payload == openhub.port.db.one(openhub.store.migrate.has_meta())
+    assert openhub.app.headless.begin_boot(mut a).len() == 0
+
+    let out = openhub.app.headless.boot_reply(mut a, .HasMeta, .Done { payload: encode_rows(number_rows(0)) }, 100)
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Migrate && out.db[0].op == openhub.port.frame.DB_MIGRATE
+    assert !a.ready()
+    let out = openhub.app.headless.boot_reply(mut a, .Migrate,
+        .Done { payload: encode_rows(number_rows(0)) }, 101)
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Look && out.db[0].op == openhub.port.frame.DB_QUERY
+    assert !a.ready()
+    let empty = openhub.port.db.Rows { columns: 2, values: [] }
+    assert openhub.app.headless.restore_look(empty) == .Some(openhub.state.settings.State {})
+    let rows = text_rows([
+        ("appearance".clone(), "light".clone()),
+        ("language".clone(), "fa".clone()),
+        ("accent.light".clone(), "#3366CC".clone()),
+        ("accent.dark".clone(), "#FFE100".clone()),
+    ])
+    let out = openhub.app.headless.boot_reply(mut a, .Look, .Done { payload: encode_rows(rows) }, 102)
+    assert out.changed && a.ready() && a.revision > 0 && a.route.valid()
+    assert a.hub.settings.appearance == openhub.state.settings.Appearance.Light
+    assert a.hub.settings.language == openhub.state.settings.Language.Persian
+    assert a.mode() == openhub.ui.tokens.Mode.Light && a.accent() == 0x3366CCu32
+    assert a.language() == openhub.text.format.Language.Persian
+    assert openhub.app.headless.boot_reply(mut a, .Look, .Done { payload: [] }, 103).changed == false
+}
+
+test "boot with no stored settings gives the dark neutral default" {
+    let a = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut a)
+    let out = openhub.app.headless.boot_reply(mut a, .HasMeta, .Done { payload: encode_rows(number_rows(1)) }, 10)
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Version
+    let out = openhub.app.headless.boot_reply(mut a, .Version, .Done {
+        payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64()))
+    }, 11)
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Look
+    let empty = openhub.port.db.Rows { columns: 2, values: [] }
+    assert openhub.app.headless.boot_reply(mut a, .Look, .Done { payload: encode_rows(empty) }, 12).changed
+    assert a.ready() && a.hub.settings == openhub.state.settings.State {}
+    assert a.mode() == openhub.ui.tokens.Mode.Dark && a.accent() == openhub.ui.tokens.ACCENT_DARK
+    assert a.language() == openhub.text.format.Language.English
+}
+
+test "damaged or newer storage fails boot or is set aside once" {
+    let a = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut a)
+    let out = openhub.app.headless.boot_reply(mut a, .HasMeta,
+        .Done { payload: encode_rows(number_rows(1)) }, 10)
+    assert out.db.len() == 1
+    let out = openhub.app.headless.boot_reply(mut a, .Version, .Done {
+        payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64() + 1))
+    }, 11)
+    assert out.changed && !a.ready() && a.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_UNSUPPORTED }
+
+    // A malformed look value sets the file aside once, migrates fresh, and succeeds with a notice state.
+    let b = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut b)
+    let out = openhub.app.headless.boot_reply(mut b, .HasMeta, .Done { payload: encode_rows(number_rows(0)) }, 10)
+    assert out.db.len() == 1
+    let _ = openhub.app.headless.boot_reply(mut b, .Migrate, .Done { payload: [] }, 11)
+    let rows = text_rows([("accent.dark".clone(), "not-a-colour".clone())])
+    let out = openhub.app.headless.boot_reply(mut b, .Look, .Done { payload: encode_rows(rows) }, 12)
+    assert !out.changed && b.boot == openhub.app.headless.Boot.WaitDiscard
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Discard && out.db[0].op == openhub.port.frame.DB_DISCARD
+    let out = openhub.app.headless.boot_reply(mut b, .Discard, .Done { payload: [] }, 13)
+    assert out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Migrate && b.boot == openhub.app.headless.Boot.WaitMigrate
+    let _ = openhub.app.headless.boot_reply(mut b, .Migrate, .Done { payload: [] }, 14)
+    let empty = openhub.port.db.Rows { columns: 2, values: [] }
+    assert openhub.app.headless.boot_reply(mut b, .Look, .Done { payload: encode_rows(empty) }, 15).changed
+    assert b.ready() && b.recovered && b.hub.settings == openhub.state.settings.State {}
+
+    // A second failure after the one recovery ends in Failed rather than looping.
+    let c = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut c)
+    let out = openhub.app.headless.boot_reply(mut c, .HasMeta, .Fail { code: openhub.port.frame.FAIL_CORRUPT }, 10)
+    assert !out.changed && out.db.len() == 1 && out.db[0].job == openhub.app.headless.DbJob.Discard
+    let out = openhub.app.headless.boot_reply(mut c, .Discard, .Fail { code: openhub.port.frame.FAIL_UNAVAILABLE }, 11)
+    assert out.changed && c.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_UNAVAILABLE }
+
+    // A migration failure keeps the old file and does not ask for a discard.
+    let d = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut d)
+    let _ = openhub.app.headless.boot_reply(mut d, .HasMeta, .Done { payload: encode_rows(number_rows(0)) }, 10)
+    let out = openhub.app.headless.boot_reply(mut d, .Migrate, .Fail { code: openhub.port.frame.FAIL_FULL }, 11)
+    assert out.changed && out.db.len() == 0 && d.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_FULL }
+
+    let e = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut e)
+    let _ = openhub.app.headless.boot_reply(mut e, .HasMeta, .Done { payload: encode_rows(number_rows(0)) }, 10)
+    let out = openhub.app.headless.boot_reply(mut e, .Migrate, .Fail { code: openhub.port.frame.FAIL_UNAVAILABLE }, 11)
+    assert out.changed && out.db.len() == 0 && e.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_UNAVAILABLE }
+
+    let f = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut f)
+    let _ = openhub.app.headless.boot_reply(mut f, .HasMeta, .Done { payload: encode_rows(number_rows(0)) }, 10)
+    let out = openhub.app.headless.boot_reply(mut f, .Migrate, .Fail { code: openhub.port.frame.FAIL_CORRUPT }, 11)
+    assert out.changed && out.db.len() == 0 && f.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_CORRUPT }
+
+    // A temporary open failure is not treated as damage: the file is left where it is.
+    let g = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut g)
+    let out = openhub.app.headless.boot_reply(mut g, .HasMeta, .Fail { code: openhub.port.frame.FAIL_UNAVAILABLE }, 10)
+    assert out.changed && out.db.len() == 0 && g.boot == openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_UNAVAILABLE }
+}
+
+priv fn ready_app() -> openhub.app.headless.App {
+    let a = openhub.app.headless.start()
+    let _ = openhub.app.headless.begin_boot(mut a)
+    let _ = openhub.app.headless.boot_reply(mut a, .HasMeta, .Done {
+        payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64()))
+    }, 1)
+    let _ = openhub.app.headless.boot_reply(mut a, .Version, .Done {
+        payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64()))
+    }, 2)
+    let _ = openhub.app.headless.boot_reply(mut a, .Look, .Done {
+        payload: encode_rows(openhub.port.db.Rows { columns: 2, values: [] })
+    }, 3)
+    a
+}
+
+test "a settings change produces the meta write or clear and only when it changes" {
+    let a = ready_app()
+    assert a.ready()
+    let before = a.revision
+    let out = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetAppearance {
+            appearance: openhub.state.settings.Appearance.Light
+        } }
+    }, 100)
+    assert out.changed && a.revision == before + 1 && out.db.len() == 1
+    assert out.db[0].job == openhub.app.headless.DbJob.Save && out.db[0].op == openhub.port.frame.DB_TX
+    let want = openhub.store.queries.write_meta(openhub.store.queries.META_APPEARANCE,
+        openhub.port.db.Value.Text { value: "light" })
+    assert out.db[0].payload == meta_payload(want)
+    assert a.mode() == openhub.ui.tokens.Mode.Light && a.accent() == openhub.ui.tokens.ACCENT_LIGHT
+
+    let out = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetAppearance {
+            appearance: openhub.state.settings.Appearance.Light
+        } }
+    }, 101)
+    assert !out.changed && out.db.len() == 0
+
+    let out = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetAccent {
+            scheme: openhub.state.settings.Scheme.Light, rgb: 0x3366CCu32
+        } }
+    }, 102)
+    assert out.changed && out.db.len() == 1 && a.accent() == 0x3366CCu32
+    let want = openhub.store.queries.write_meta(openhub.store.queries.META_ACCENT_LIGHT,
+        openhub.port.db.Value.Text { value: "#3366CC" })
+    assert out.db[0].payload == meta_payload(want)
+
+    // Dark is separate and still the neutral default.
+    let out = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetAppearance {
+            appearance: openhub.state.settings.Appearance.Dark
+        } }
+    }, 103)
+    assert a.mode() == openhub.ui.tokens.Mode.Dark && a.accent() == openhub.ui.tokens.ACCENT_DARK
+
+    let out = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.ResetAccent {
+            scheme: openhub.state.settings.Scheme.Light
+        } }
+    }, 104)
+    assert out.changed && out.db.len() == 1
+    let want = openhub.store.queries.clear_meta(openhub.store.queries.META_ACCENT_LIGHT)
+    assert out.db[0].payload == meta_payload(want)
+}
+
+test "system appearance follows the phone only in System mode" {
+    let a = ready_app()
+    let _ = apply(mut a, openhub.app.headless.Msg.Hub {
+        msg: openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetAppearance {
+            appearance: openhub.state.settings.Appearance.System
+        } }
+    }, 10)
+    let before = a.revision
+    let out = apply(mut a, openhub.app.headless.Msg.SystemDark { dark: true }, 11)
+    assert out.changed && a.revision == before + 1 && a.mode() == openhub.ui.tokens.Mode.Dark
+    assert a.accent() == openhub.ui.tokens.ACCENT_DARK
+    let out = apply(mut a, openhub.app.headless.Msg.SystemDark { dark: false }, 12)
+    assert out.changed && a.mode() == openhub.ui.tokens.Mode.Light && a.accent() == openhub.ui.tokens.ACCENT_LIGHT
+    let out = apply(mut a, openhub.app.headless.Msg.SystemDark { dark: false }, 13)
+    assert !out.changed
+
+    let b = ready_app() // Dark, not System
+    let before = b.revision
+    let out = apply(mut b, openhub.app.headless.Msg.SystemDark { dark: false }, 11)
+    assert !out.changed && b.revision == before && b.mode() == openhub.ui.tokens.Mode.Dark
+}
+
+test "routing is part of the app and a restart is a valid Hub" {
+    let a = ready_app()
+    let before = a.revision
+    let out = apply(mut a, openhub.app.headless.Msg.Route {
+        msg: openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Settings }
+    }, 10)
+    assert out.changed && a.revision == before + 1 && a.route.current() == openhub.app.route.Screen.Settings
+    let out = apply(mut a, openhub.app.headless.Msg.Route { msg: openhub.app.route.Msg.Back }, 11)
+    assert out.changed && a.route.current() == openhub.app.route.Screen.Hub
+    let out = apply(mut a, openhub.app.headless.Msg.Route { msg: openhub.app.route.Msg.Back }, 12)
+    assert !out.changed
+
+    let b = ready_app()
+    assert b.route.valid() && b.route.current() == openhub.app.route.Screen.Hub && b.ready()
+}

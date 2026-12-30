@@ -44,7 +44,7 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 core/
   app/        main.blood (root state, update, view), route.blood, headless.blood
   model/      source, project, session, block, request, capability, failure, mark,
-              item and stream (M4)
+              approval_gate, item and stream (M4)
   state/      hub, source, session, approval, outbox, compose, alert, settings, connect,
               items (M4), terminal (M5), files (M6), screen and voice (M7), channel (M8)
   adapter/    contract.blood, registry.blood, demo/, dsh/ (M1), opencode/ (M4), gateway/ (M5)
@@ -108,7 +108,7 @@ One versioned frame format in both directions:
 | Family | Ops |
 | --- | --- |
 | net | `http.start/chunk/done`, `ws.open/send/recv/close`, `sse.open/event/close`, `net.status` |
-| db | `db.exec`, `db.query`, `db.tx`, `db.migrate` |
+| db | `db.exec`, `db.query`, `db.tx`, `db.migrate`, `db.discard` |
 | vault | `vault.wrap`, `vault.unwrap`, `vault.random`, `vault.agree`, `vault.seal`, `vault.open` |
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
@@ -179,6 +179,7 @@ Settled in D-38. The payload version of every op is 1 today.
 | `db.query` | One statement | Columns u16, rows u32, then the values row by row |
 | `db.tx` | Number of statements u16, statements | Changed rows, u64 |
 | `db.migrate` | As `db.tx` | As `db.tx` |
+| `db.discard` | Empty | Empty; the damaged file and sidecars are moved aside |
 
 There is no floating-point value: a query that returns one ends in `fail`. The number of changed rows means something only after insert, update and delete.
 

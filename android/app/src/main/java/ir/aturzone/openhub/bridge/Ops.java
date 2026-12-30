@@ -21,6 +21,8 @@ public final class Ops {
     public static final int DB_TX = 18;
     /** DB_TX on a copy of the file, which replaces the file only on success. Done: changed rows, u64. */
     public static final int DB_MIGRATE = 19;
+    /** Moves a damaged database and its sidecars aside. No payload; Done: empty. */
+    public static final int DB_DISCARD = 20;
 
     private Ops() {}
 }

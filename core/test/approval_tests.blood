@@ -1,0 +1,404 @@
+/// Approval and question rules of SECURITY §7 and I-8, tested without a screen.
+namespace openhub.test.approval
+
+priv fn approval(id: str, complete: bool, output: Option<str>) -> openhub.model.request.Request {
+    let scopes: Vec<openhub.model.request.Scope> = [
+        openhub.model.request.Scope.Once, openhub.model.request.Scope.Session
+    ]
+    openhub.model.request.Request {
+        id: id.clone()
+        session: "s"
+        opened: .Some(1000)
+        kind: openhub.model.request.Kind.Approval {
+            action: "echo one !important"
+            folder: .Some("~/work")
+            scopes
+            complete
+            output: output.clone()
+        }
+    }
+}
+
+priv fn question() -> openhub.model.request.Request {
+    let fields: Vec<openhub.model.request.Field> = []
+    let options: Vec<str> = ["By name", "By month"]
+    fields.push(openhub.model.request.Field { id: "order", label: "Order?", kind: openhub.model.request.FieldKind.Choice, options })
+    fields.push(openhub.model.request.Field { id: "note", label: "Note?", kind: openhub.model.request.FieldKind.Text, options: [] })
+    openhub.model.request.Request { id: "q1", session: "s", opened: .Some(1000), kind: openhub.model.request.Kind.Question(fields) }
+}
+
+priv fn must_gate(s: openhub.state.approval.State, source: str, request: str) -> openhub.model.approval_gate.Gate {
+    let .Some(g) = s.gate(source, request) else {
+        assert false
+        return openhub.model.approval_gate.Gate {
+            seen: openhub.model.approval_gate.Seen.Full
+            live: false
+            stage: openhub.model.approval_gate.Stage.Closed
+        }
+    }
+    g
+}
+
+priv fn snapshot(mut s: openhub.state.approval.State, source: str, requests: Vec<openhub.model.request.Request>, now: i64) -> bool {
+    let asks: Vec<openhub.state.source.Ask> = []
+    openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestsSnapshot {
+        source: source.clone(), requests: requests.clone()
+    }, mut asks, now)
+}
+
+priv fn live(mut s: openhub.state.approval.State, source: str, on: bool, now: i64) {
+    let asks: Vec<openhub.state.source.Ask> = []
+    let _ = openhub.state.approval.on(mut s, openhub.state.approval.Msg.SourceLive { source: source.clone(), live: on }, mut asks, now)
+}
+
+priv fn appeared(mut s: openhub.state.approval.State, source: str, request: str, now: i64) -> bool {
+    let asks: Vec<openhub.state.source.Ask> = []
+    openhub.state.approval.on(mut s, openhub.state.approval.Msg.Appeared { source: source.clone(), request: request.clone() }, mut asks, now)
+}
+
+test "Allow needs the card shown, the end shown, a live source and an open request" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let list: Vec<openhub.model.request.Request> = [approval("ask", true, .None)]
+    assert snapshot(mut s, "a", list, 1000)
+    let asks: Vec<openhub.state.source.Ask> = []
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    // Before the card appeared, no tap counts.
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 2000)
+    assert appeared(mut s, "a", "ask", 2000)
+    let gate = must_gate(s, "a", "ask")
+    assert gate.seen == openhub.model.approval_gate.Seen.Partly && !gate.can_allow() && gate.can_deny() && gate.offers_allow()
+
+    // Shown cannot arrive through a covered window.
+    let _ = openhub.state.approval.on(mut s, openhub.state.approval.Msg.Covered { covered: true }, mut asks, 2050)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: true
+    }, mut asks, 2060)
+    let _ = openhub.state.approval.on(mut s, openhub.state.approval.Msg.Covered { covered: false }, mut asks, 2100)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 2500)
+    assert asks.len() == 0 && s.entry("a", "ask") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Open
+
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: false
+    }, mut asks, 2600)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: true
+    }, mut asks, 2600)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: true
+    }, mut asks, 2601)
+    let gate = must_gate(s, "a", "ask")
+    assert gate.seen == openhub.model.approval_gate.Seen.Full && gate.can_allow()
+    // Showing the end changes the card; taps wait 400 ms again.
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 2999)
+
+    let wrong = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Always }
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: wrong
+    }, mut asks, 3000)
+    assert s.entry("a", "ask") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Open
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow
+    }, mut asks, 3001)
+    assert asks.len() == 1 && asks[0].source == "a" && asks[0].command is .Answer { request, decision }
+        && request == "ask" && decision == openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    let gate = must_gate(s, "a", "ask")
+    assert gate.stage == openhub.model.approval_gate.Stage.Sending && !gate.can_allow() && !gate.can_deny()
+    let deny = openhub.model.request.Decision.Deny
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: deny.clone()
+    }, mut asks, 4000)
+    assert asks.len() == 1
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.AnswerFailed {
+        source: "a", request: "ask"
+    }, mut asks, 4001)
+    assert s.entry("a", "ask") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Open
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: deny.clone()
+    }, mut asks, 4300)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: deny
+    }, mut asks, 4401)
+    assert asks.len() == 2 && asks[1].command is .Answer { decision, .. } && decision == openhub.model.request.Decision.Deny
+}
+
+test "a cut approval loads its full text, waits for the end and ignores repeated originals" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let original = approval("cut", false, .Some("full-1"))
+    let list: Vec<openhub.model.request.Request> = [original.clone()]
+    assert snapshot(mut s, "a", list, 1000)
+    assert appeared(mut s, "a", "cut", 1500)
+    let gate = must_gate(s, "a", "cut")
+    assert gate.seen == openhub.model.approval_gate.Seen.Cut && gate.offers_allow() && !gate.can_allow() && gate.can_load()
+    assert s.can_read_full("a", "cut") && !s.is_loading("a", "cut")
+
+    let asks: Vec<openhub.state.source.Ask> = []
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "cut", decision: allow.clone()
+    }, mut asks, 2000)
+    assert asks.len() == 0
+
+    // Show all also waits after the card appears.
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.ReadFull {
+        source: "a", request: "cut"
+    }, mut asks, 1899)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.ReadFull {
+        source: "a", request: "cut"
+    }, mut asks, 1900)
+    assert asks.len() == 1 && asks[0].command is .ReadOutput { output } && output == "full-1"
+    assert s.is_loading("a", "cut") && !s.can_read_full("a", "cut")
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.ReadFull {
+        source: "a", request: "cut"
+    }, mut asks, 2001)
+    assert asks.len() == 1
+
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.OutputLoaded {
+        source: "a", output: "full-1", text: "echo one full-command --write"
+    }, mut asks, 2500)
+    assert s.entry("a", "cut") is .Some(e) && e.request.kind is .Approval { complete, .. } && !complete
+        && e.request.kind is .Approval { action, .. } && action == "echo one !important"
+        && e.complete() && e.action() == "echo one full-command --write"
+        && e.load == openhub.state.approval.Load.Loaded && !e.end_shown
+    let gate = must_gate(s, "a", "cut")
+    assert gate.seen == openhub.model.approval_gate.Seen.Partly && !gate.can_allow()
+
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "cut", decision: allow.clone()
+    }, mut asks, 3000)
+    assert asks.len() == 1
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "cut", end: true
+    }, mut asks, 3000)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "cut", decision: allow.clone()
+    }, mut asks, 3399)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "cut", decision: allow
+    }, mut asks, 3401)
+    assert asks.len() == 2 && asks[1].command is .Answer { request, .. } && request == "cut"
+
+    // A repeated original from the source must not undo the full text or reopen Sending.
+    let repeated: Vec<openhub.model.request.Request> = [original.clone()]
+    assert !snapshot(mut s, "a", repeated, 3500)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestOpened {
+        source: "a", request: original
+    }, mut asks, 3501)
+    assert s.entry("a", "cut") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Sending
+        && e.complete() && e.action() == "echo one full-command --write"
+}
+
+test "a cut approval whose text cannot be read offers only Deny" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let list: Vec<openhub.model.request.Request> = [approval("lost", false, .Some("full-2"))]
+    assert snapshot(mut s, "a", list, 1000)
+    assert appeared(mut s, "a", "lost", 1100)
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.ReadFull {
+        source: "a", request: "lost"
+    }, mut asks, 1500)
+    assert asks.len() == 1
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.LoadFailed {
+        source: "a", output: "full-2"
+    }, mut asks, 1600)
+    let gate = must_gate(s, "a", "lost")
+    assert gate.seen == openhub.model.approval_gate.Seen.Unavailable && !gate.offers_allow() && !gate.can_allow()
+    assert !gate.can_load() && !s.can_read_full("a", "lost")
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.ReadFull {
+        source: "a", request: "lost"
+    }, mut asks, 1700)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "lost", end: true
+    }, mut asks, 1701)
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "lost", decision: allow
+    }, mut asks, 5000)
+    assert asks.len() == 1
+    let deny = openhub.model.request.Decision.Deny
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "lost", decision: deny.clone()
+    }, mut asks, 1999)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "lost", decision: deny
+    }, mut asks, 2000)
+    assert asks.len() == 2 && asks[1].command is .Answer { request, decision: .Deny } && request == "lost"
+}
+
+test "taps wait on a steady clock, ignore a covered window and need a live source" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let list: Vec<openhub.model.request.Request> = [approval("ask", true, .None)]
+    assert snapshot(mut s, "a", list, 5000)
+    assert appeared(mut s, "a", "ask", 5000)
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: true
+    }, mut asks, 5000)
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 5399)
+    assert asks.len() == 0
+
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Covered { covered: true }, mut asks, 6000)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Shown {
+        source: "a", request: "ask", end: true
+    }, mut asks, 6100)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 7000)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Covered { covered: false }, mut asks, 8000)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 8200)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 8400)
+    assert asks.len() == 1
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.AnswerFailed {
+        source: "a", request: "ask"
+    }, mut asks, 8500)
+
+    live(mut s, "a", false, 9000)
+    let gate = must_gate(s, "a", "ask")
+    assert !gate.live && !gate.can_allow() && !gate.can_deny()
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 10000)
+    live(mut s, "a", true, 11000)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow.clone()
+    }, mut asks, 11300)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "ask", decision: allow
+    }, mut asks, 11400)
+    assert asks.len() == 2
+}
+
+test "a request answered elsewhere closes, a gone request closes, and snapshots remove open ones" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let list: Vec<openhub.model.request.Request> = [approval("a1", true, .None), approval("a2", true, .None)]
+    assert snapshot(mut s, "a", list, 1000)
+    let asks: Vec<openhub.state.source.Ask> = []
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestClosed {
+        source: "a", request: "a1", by: openhub.model.request.ClosedBy.AnotherClient
+    }, mut asks, 2000)
+    assert s.entry("a", "a1") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Closed
+        && e.closed_by == .Some(openhub.model.request.ClosedBy.AnotherClient)
+    let gate = must_gate(s, "a", "a1")
+    assert !gate.can_allow() && !gate.can_deny() && !gate.shows_answers()
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestClosed {
+        source: "a", request: "a1", by: openhub.model.request.ClosedBy.AnotherClient
+    }, mut asks, 2001)
+    let deny = openhub.model.request.Decision.Deny
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "a1", decision: deny.clone()
+    }, mut asks, 5000)
+    assert asks.len() == 0
+
+    let only: Vec<openhub.model.request.Request> = [approval("a2", true, .None)]
+    assert !snapshot(mut s, "a", only, 6000) // closed a1 is kept, open a2 is unchanged
+    assert s.find("a", "a1") is .Some(_) && s.find("a", "a2") is .Some(_)
+    assert snapshot(mut s, "a", [], 7000)
+    assert s.find("a", "a2") is .None
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Answer {
+        source: "a", request: "a2", decision: deny
+    }, mut asks, 8000)
+    assert asks.len() == 0
+
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestOpened {
+        source: "a", request: approval("a3", true, .None)
+    }, mut asks, 9000)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestOpened {
+        source: "a", request: approval("a3", true, .None)
+    }, mut asks, 9001)
+    assert s.entry("a", "a3") is .Some(e) && e.changed_at == 9000 && !e.appeared
+    assert appeared(mut s, "a", "a3", 9100)
+    let changed = openhub.model.request.Request {
+        id: "a3"
+        session: "s"
+        opened: .Some(1000)
+        kind: openhub.model.request.Kind.Approval {
+            action: "echo changed"
+            folder: .Some("~/work")
+            scopes: [openhub.model.request.Scope.Once]
+            complete: true
+            output: .None
+        }
+    }
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.RequestOpened {
+        source: "a", request: changed
+    }, mut asks, 9200)
+    assert s.entry("a", "a3") is .Some(e) && e.changed_at == 9200 && e.appeared
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Gone {
+        source: "a", request: "a3"
+    }, mut asks, 9500)
+    assert s.entry("a", "a3") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Closed && e.closed_by is .None
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Gone {
+        source: "a", request: "a3"
+    }, mut asks, 9501)
+}
+
+test "a question keeps a draft and sends only complete valid answers" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 100)
+    let list: Vec<openhub.model.request.Request> = [question()]
+    assert snapshot(mut s, "a", list, 1000)
+    assert appeared(mut s, "a", "q1", 1100)
+    assert s.is_question("a", "q1")
+    let asks: Vec<openhub.state.source.Ask> = []
+
+    let order: Vec<str> = ["By month"]
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Draft {
+        source: "a", request: "q1", field: "order", values: order
+    }, mut asks, 1200)
+    let order: Vec<str> = ["By month"]
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.Draft {
+        source: "a", request: "q1", field: "order", values: order
+    }, mut asks, 1201)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.SubmitQuestion {
+        source: "a", request: "q1"
+    }, mut asks, 5000)
+    assert asks.len() == 0
+    let note: Vec<str> = ["Keep it short"]
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Draft {
+        source: "a", request: "q1", field: "note", values: note
+    }, mut asks, 5100)
+    let bad: Vec<str> = ["Not an option"]
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Draft {
+        source: "a", request: "q1", field: "order", values: bad
+    }, mut asks, 5200)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.SubmitQuestion {
+        source: "a", request: "q1"
+    }, mut asks, 5300)
+    let order: Vec<str> = ["By name"]
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.Draft {
+        source: "a", request: "q1", field: "order", values: order
+    }, mut asks, 5400)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.SubmitQuestion {
+        source: "a", request: "q1"
+    }, mut asks, 5500)
+    assert asks.len() == 1 && asks[0].command is .Answer { request, decision }
+        && request == "q1" && decision is .Answers { answers } && answers.len() == 2
+    assert s.entry("a", "q1") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Sending
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.AnswerFailed {
+        source: "a", request: "q1"
+    }, mut asks, 5600)
+    assert !openhub.state.approval.on(mut s, openhub.state.approval.Msg.SubmitQuestion {
+        source: "a", request: "q1"
+    }, mut asks, 5900)
+    assert openhub.state.approval.on(mut s, openhub.state.approval.Msg.SubmitQuestion {
+        source: "a", request: "q1"
+    }, mut asks, 6000)
+    assert asks.len() == 2
+}

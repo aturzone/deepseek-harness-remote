@@ -1,0 +1,426 @@
+/// Open requests, and the rules that make Allow deliberate (I-8, SECURITY §7).
+///
+/// The card and the reducer read the same gate. A request can change stage; the end of an action counts
+/// as seen only after the screen reports that the card appeared and that the end was shown. Taps arrive
+/// with a steady monotonic time, so the 400 ms wait is not affected by a clock change. A repeated request
+/// is compared with the source's original request, never with the loaded full text.
+namespace openhub.state.approval
+
+@derive(Copy, Eq)
+pub enum Load {
+    None
+    Asked
+    Loaded
+    Failed
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub source: str
+    /// The request exactly as the source sent it.
+    pub request: openhub.model.request.Request
+    pub stage: openhub.model.approval_gate.Stage = openhub.model.approval_gate.Stage.Open
+    pub closed_by: Option<openhub.model.request.ClosedBy> = Option.None
+    pub load: Load = Load.None
+    /// The full action fetched by Show all. The original request stays unchanged for repeat checks.
+    pub full_text: Option<str> = Option.None
+    /// Whether the end of the complete action has been on screen since it arrived.
+    pub end_shown: bool = false
+    /// Whether the card has been on screen. The 400 ms wait starts here.
+    pub appeared: bool = false
+    /// Steady monotonic milliseconds when this card appeared or its content or answers changed.
+    pub changed_at: i64 = 0
+    /// Draft answers of a question.
+    pub draft: Vec<openhub.model.request.Answer> = []
+}
+
+@derive(Eq)
+pub struct State {
+    pub entries: Vec<Entry> = []
+    /// Sources that are live now. Only a live source can be answered.
+    pub live_sources: Vec<str> = []
+    /// Another window covers the app.
+    pub covered: bool = false
+}
+
+pub enum Msg {
+    SourceLive { source: str, live: bool }
+    Covered { covered: bool }
+    RequestsSnapshot { source: str, requests: Vec<openhub.model.request.Request> }
+    RequestOpened { source: str, request: openhub.model.request.Request }
+    RequestClosed { source: str, request: str, by: openhub.model.request.ClosedBy }
+    /// The source says this request is no longer there, without a closer.
+    Gone { source: str, request: str }
+    /// The card is now on screen.
+    Appeared { source: str, request: str }
+    OutputLoaded { source: str, output: str, text: str }
+    LoadFailed { source: str, output: str }
+    ReadFull { source: str, request: str }
+    Shown { source: str, request: str, end: bool }
+    Answer { source: str, request: str, decision: openhub.model.request.Decision }
+    AnswerFailed { source: str, request: str }
+    Draft { source: str, request: str, field: str, values: Vec<str> }
+    SubmitQuestion { source: str, request: str }
+    RemoveSource { source: str }
+}
+
+pub const TAP_WAIT_MS: i64 = 400
+
+// --- Queries
+
+pub fn State.is_live(s: State, source: str) -> bool {
+    for id in s.live_sources {
+        if id == source { return true }
+    }
+    false
+}
+
+pub fn State.find(s: State, source: str, request: str) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].source == source && s.entries[i].request.id == request { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.entry(s: State, source: str, request: str) -> Option<Entry> {
+    let .Some(i) = s.find(source, request) else { return .None }
+    .Some(s.entries[i].clone())
+}
+
+pub fn Entry.complete(e: Entry) -> bool {
+    if e.full_text is .Some(_) { return true }
+    match e.request.kind {
+        .Approval { complete, .. } => complete,
+        _ => true
+    }
+}
+
+/// The action to draw: the loaded full text once it exists, otherwise the source's text.
+pub fn Entry.action(e: Entry) -> str {
+    if e.full_text is .Some(text) { return text.clone() }
+    match e.request.kind {
+        .Approval { action, .. } => action.clone(),
+        _ => ""
+    }
+}
+
+pub fn State.gate(s: State, source: str, request: str) -> Option<openhub.model.approval_gate.Gate> {
+    let .Some(i) = s.find(source, request) else { return .None }
+    .Some(gate_of(s.entries[i], s.is_live(source)))
+}
+
+/// The gate of one card. A question has no Allow, so callers use this for approvals only.
+pub fn gate_of(e: Entry, live: bool) -> openhub.model.approval_gate.Gate {
+    let complete = true
+    let has_output = false
+    match e.request.kind {
+        .Approval { complete: whole, output, .. } => {
+            complete = whole || e.full_text is .Some(_)
+            has_output = output is .Some(_)
+        }
+        _ => ()
+    }
+    let could_load = has_output && e.load != Load.Failed
+    openhub.model.approval_gate.Gate {
+        seen: openhub.model.approval_gate.seen(complete, could_load, e.end_shown)
+        live
+        stage: e.stage
+    }
+}
+
+/// Whether the Show all action should be offered right now.
+pub fn State.can_read_full(s: State, source: str, request: str) -> bool {
+    let .Some(i) = s.find(source, request) else { return false }
+    let e = s.entries[i]
+    if !e.appeared || e.load != Load.None || s.covered { return false }
+    let g = gate_of(e, s.is_live(source))
+    g.can_load()
+}
+
+pub fn State.is_loading(s: State, source: str, request: str) -> bool {
+    let .Some(i) = s.find(source, request) else { return false }
+    s.entries[i].load == Load.Asked
+}
+
+pub fn State.is_question(s: State, source: str, request: str) -> bool {
+    let .Some(i) = s.find(source, request) else { return false }
+    s.entries[i].request.kind is .Question { .. }
+}
+
+// --- Reducer
+
+/// Appends adapter commands to `out`. `now` is steady monotonic milliseconds. Returns whether
+/// anything visible changed.
+pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, now: i64) -> bool {
+    match msg {
+        .SourceLive { source, live } => set_live(mut s, source, live, now)
+        .Covered { covered } => {
+            if s.covered == covered { return false }
+            s.covered = covered
+            // A card that was covered while the finger was on its way is treated as a new tap target.
+            if !covered {
+                for i in 0..s.entries.len() {
+                    if s.entries[i].appeared { s.entries[i].changed_at = now }
+                }
+            }
+            true
+        }
+        .RequestsSnapshot { source, requests } => snapshot(mut s, source, requests, now)
+        .RequestOpened { source, request } => open_request(mut s, source, request, now)
+        .RequestClosed { source, request, by } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage == openhub.model.approval_gate.Stage.Closed
+                && s.entries[i].closed_by is .Some(old) && old == by { return false }
+            s.entries[i].stage = openhub.model.approval_gate.Stage.Closed
+            s.entries[i].closed_by = .Some(by)
+            s.entries[i].changed_at = now
+            true
+        }
+        .Gone { source, request } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage == openhub.model.approval_gate.Stage.Closed { return false }
+            s.entries[i].stage = openhub.model.approval_gate.Stage.Closed
+            s.entries[i].closed_by = .None
+            s.entries[i].changed_at = now
+            true
+        }
+        .Appeared { source, request } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            let changed = !s.entries[i].appeared || s.entries[i].changed_at != now
+            s.entries[i].appeared = true
+            s.entries[i].changed_at = now
+            changed
+        }
+        .OutputLoaded { source, output, text } => {
+            let changed = false
+            for i in 0..s.entries.len() {
+                if s.entries[i].source != source || s.entries[i].load != Load.Asked { continue }
+                if !has_output(s.entries[i].request, output) { continue }
+                s.entries[i].full_text = .Some(text.clone())
+                s.entries[i].load = Load.Loaded
+                s.entries[i].end_shown = false
+                s.entries[i].changed_at = now
+                changed = true
+            }
+            changed
+        }
+        .LoadFailed { source, output } => {
+            let changed = false
+            for i in 0..s.entries.len() {
+                if s.entries[i].source != source || s.entries[i].load != Load.Asked { continue }
+                if !has_output(s.entries[i].request, output) { continue }
+                s.entries[i].full_text = .None
+                s.entries[i].load = Load.Failed
+                s.entries[i].end_shown = false
+                s.entries[i].changed_at = now
+                changed = true
+            }
+            changed
+        }
+        .ReadFull { source, request } => {
+            if !s.can_read_full(source, request) { return false }
+            let .Some(i) = s.find(source, request) else { return false }
+            if now - s.entries[i].changed_at < TAP_WAIT_MS { return false }
+            let .Some(output) = output_of(s.entries[i].request) else { return false }
+            s.entries[i].load = Load.Asked
+            s.entries[i].full_text = .None
+            s.entries[i].end_shown = false
+            s.entries[i].changed_at = now
+            out.push(openhub.state.source.Ask {
+                source: source.clone()
+                command: openhub.adapter.contract.Command.ReadOutput(output)
+            })
+            true
+        }
+        .Shown { source, request, end } => {
+            if !end || s.covered { return false }
+            let .Some(i) = s.find(source, request) else { return false }
+            if !s.entries[i].appeared || s.entries[i].stage == openhub.model.approval_gate.Stage.Closed { return false }
+            if !s.entries[i].complete() { return false }
+            if s.entries[i].end_shown { return false }
+            s.entries[i].end_shown = true
+            // Allow becomes available now; the card changed, so taps wait again.
+            s.entries[i].changed_at = now
+            true
+        }
+        .Answer { source, request, decision } => answer(mut s, source, request, decision, now, mut out)
+        .AnswerFailed { source, request } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage != openhub.model.approval_gate.Stage.Sending { return false }
+            s.entries[i].stage = openhub.model.approval_gate.Stage.Open
+            s.entries[i].changed_at = now
+            true
+        }
+        .Draft { source, request, field, values } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage != openhub.model.approval_gate.Stage.Open || !s.is_live(source) { return false }
+            if !(s.entries[i].request.kind is .Question { .. }) { return false }
+            let old = answer_at(s.entries[i].draft, field)
+            if old is .Some(had) && had.values == values { return false }
+            replace_answer(mut s.entries[i].draft, field, values)
+            true
+        }
+        .SubmitQuestion { source, request } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage != openhub.model.approval_gate.Stage.Open || !s.is_live(source) || s.covered
+                || !s.entries[i].appeared {
+                return false
+            }
+            let decision = openhub.model.request.Decision.Answers(s.entries[i].draft.clone())
+            if !s.entries[i].request.accepts(decision.clone()) { return false }
+            if now - s.entries[i].changed_at < TAP_WAIT_MS { return false }
+            s.entries[i].stage = openhub.model.approval_gate.Stage.Sending
+            s.entries[i].changed_at = now
+            out.push(openhub.state.source.Ask {
+                source: source.clone()
+                command: openhub.adapter.contract.Command.Answer { request: request.clone(), decision: decision.clone() }
+            })
+            true
+        }
+        .RemoveSource { source } => {
+            let before = s.entries.len()
+            s.entries.retain { e => e.source != source }
+            let had_live = s.live_sources.contains(source)
+            s.live_sources.retain { id => id != source }
+            s.entries.len() != before || had_live
+        }
+    }
+}
+
+fn set_live(mut s: State, source: str, live: bool, now: i64) -> bool {
+    let at = s.live_sources.contains(source)
+    if at == live { return false }
+    if live {
+        s.live_sources.push(source.clone())
+    } else {
+        s.live_sources.retain { id => id != source }
+    }
+    for i in 0..s.entries.len() {
+        if s.entries[i].source == source && s.entries[i].appeared { s.entries[i].changed_at = now }
+    }
+    true
+}
+
+fn snapshot(mut s: State, source: str, requests: Vec<openhub.model.request.Request>, now: i64) -> bool {
+    let changed = false
+    let wanted: Vec<str> = []
+    for r in requests { wanted.push(r.id.clone()) }
+    let keep: Vec<Entry> = []
+    for entry in s.entries.clone() {
+        let same_source = entry.source == source
+        let listed = wanted.contains(entry.request.id)
+        let is_open = entry.stage != openhub.model.approval_gate.Stage.Closed
+        if same_source && is_open && !listed {
+            changed = true
+            continue
+        }
+        keep.push(entry.clone())
+    }
+    s.entries = keep
+    for request in requests {
+        let .Some(i) = s.find(source, request.id) else {
+            s.entries.push(Entry { source: source.clone(), request: request.clone(), changed_at: now })
+            changed = true
+            continue
+        }
+        if s.entries[i].request == request {
+            if s.entries[i].stage == openhub.model.approval_gate.Stage.Closed {
+                let was = s.entries[i].appeared
+                s.entries[i].stage = openhub.model.approval_gate.Stage.Open
+                s.entries[i].closed_by = .None
+                s.entries[i].load = Load.None
+                s.entries[i].full_text = .None
+                s.entries[i].end_shown = false
+                s.entries[i].draft = []
+                s.entries[i].appeared = was
+                s.entries[i].changed_at = now
+                changed = true
+            }
+            continue
+        }
+        let was = s.entries[i].appeared
+        s.entries[i].request = request.clone()
+        s.entries[i].stage = openhub.model.approval_gate.Stage.Open
+        s.entries[i].closed_by = .None
+        s.entries[i].load = Load.None
+        s.entries[i].full_text = .None
+        s.entries[i].end_shown = false
+        s.entries[i].draft = []
+        s.entries[i].appeared = was
+        s.entries[i].changed_at = now
+        changed = true
+    }
+    changed
+}
+
+fn open_request(mut s: State, source: str, request: openhub.model.request.Request, now: i64) -> bool {
+    let .Some(i) = s.find(source, request.id) else {
+        s.entries.push(Entry { source: source.clone(), request: request.clone(), changed_at: now })
+        return true
+    }
+    // The original request is kept; a duplicate arrival is harmless even after the text was loaded.
+    if s.entries[i].request == request { return false }
+    let was = s.entries[i].appeared
+    s.entries[i].request = request.clone()
+    s.entries[i].stage = openhub.model.approval_gate.Stage.Open
+    s.entries[i].closed_by = .None
+    s.entries[i].load = Load.None
+    s.entries[i].full_text = .None
+    s.entries[i].end_shown = false
+    s.entries[i].draft = []
+    s.entries[i].appeared = was
+    s.entries[i].changed_at = now
+    true
+}
+
+fn answer(mut s: State, source: str, request: str, decision: openhub.model.request.Decision, now: i64, mut out: Vec<openhub.state.source.Ask>) -> bool {
+    let .Some(i) = s.find(source, request.clone()) else { return false }
+    if !s.entries[i].appeared || s.covered { return false }
+    if now - s.entries[i].changed_at < TAP_WAIT_MS { return false }
+    let g = gate_of(s.entries[i], s.is_live(source))
+    let allowed = match decision {
+        .Allow { .. } => g.can_allow()
+        .Deny => g.can_deny()
+        .Answers { .. } => false
+    }
+    if !allowed { return false }
+    if !s.entries[i].request.accepts(decision.clone()) { return false }
+    s.entries[i].stage = openhub.model.approval_gate.Stage.Sending
+    s.entries[i].changed_at = now
+    out.push(openhub.state.source.Ask {
+        source: source.clone()
+        command: openhub.adapter.contract.Command.Answer { request: request.clone(), decision: decision.clone() }
+    })
+    true
+}
+
+fn has_output(r: openhub.model.request.Request, want: str) -> bool {
+    match r.kind {
+        .Approval { output, .. } => output is .Some(out) && out == want,
+        _ => false
+    }
+}
+
+fn output_of(r: openhub.model.request.Request) -> Option<str> {
+    match r.kind {
+        .Approval { output, .. } => output.clone(),
+        _ => .None
+    }
+}
+
+fn answer_at(list: Vec<openhub.model.request.Answer>, field: str) -> Option<openhub.model.request.Answer> {
+    for a in list {
+        if a.field == field { return .Some(a.clone()) }
+    }
+    .None
+}
+
+fn replace_answer(mut list: Vec<openhub.model.request.Answer>, field: str, values: Vec<str>) {
+    for i in 0..list.len() {
+        if list[i].field == field {
+            list[i] = openhub.model.request.Answer { field: field.clone(), values: values.clone() }
+            return
+        }
+    }
+    list.push(openhub.model.request.Answer { field: field.clone(), values: values.clone() })
+}

@@ -1,0 +1,370 @@
+/// The tree of product state. Each domain has its own reducer; this one routes messages, keeps the
+/// revision that changes only when something visible changes, and turns asks into commands for the app.
+namespace openhub.state.hub
+
+pub enum Command {
+    Ask { ask: openhub.state.source.Ask }
+    Setting { change: openhub.state.settings.Change }
+}
+
+pub enum Msg {
+    AddSource { info: openhub.model.source.Source, capabilities: openhub.model.capability.Capabilities }
+    RemoveSource { source: str }
+    Fact { source: str, fact: openhub.adapter.contract.Fact }
+    Settings { msg: openhub.state.settings.Msg }
+    OpenSession { source: str, session: str }
+    OpenFailed { source: str, session: str }
+    CloseSession { source: str, session: str }
+    LoadHistory { source: str, session: str }
+    HistoryFailed { source: str, session: str }
+    ShowAll { source: str, request: str }
+    Appeared { source: str, request: str }
+    Answer { source: str, request: str, decision: openhub.model.request.Decision }
+    AnswerFailed { source: str, request: str }
+    RequestClosed { source: str, request: str, by: openhub.model.request.ClosedBy }
+    RequestGone { source: str, request: str }
+    Shown { source: str, request: str, end: bool }
+    OutputFailed { source: str, output: str }
+    Covered { covered: bool }
+    QuestionDraft { source: str, request: str, field: str, values: Vec<str> }
+    SubmitQuestion { source: str, request: str }
+    ComposeSet { source: str, session: str, text: str }
+    ComposeRestore { source: str, session: str, text: str }
+    Send { source: str, session: str }
+    Stop { source: str, session: str }
+    Connect { msg: openhub.state.connect.Msg }
+    ConnectEnded { source: str, end: openhub.adapter.contract.End }
+}
+
+@derive(Eq)
+pub struct State {
+    pub settings: openhub.state.settings.State = openhub.state.settings.State {}
+    pub sources: openhub.state.source.State = openhub.state.source.State {}
+    pub sessions: openhub.state.session.State = openhub.state.session.State {}
+    pub approvals: openhub.state.approval.State = openhub.state.approval.State {}
+    pub compose: openhub.state.compose.State = openhub.state.compose.State {}
+    pub connect: openhub.state.connect.State = openhub.state.connect.State {}
+    /// Increases once for each message that changed something visible.
+    pub revision: u64 = 0
+}
+
+// --- Queries
+
+pub fn State.live(s: State, source: str) -> bool { s.sources.is_live(source) }
+
+pub fn State.gate(s: State, source: str, request: str) -> Option<openhub.model.approval_gate.Gate> {
+    s.approvals.gate(source, request)
+}
+
+pub fn State.any_sample(s: State) -> bool { s.sources.sample_active() }
+
+/// Replaces settings with what was read from the database before the first frame.
+pub fn State.restore_settings(mut s: State, value: openhub.state.settings.State) -> bool {
+    if s.settings == value { return false }
+    s.settings = value
+    s.revision += 1
+    true
+}
+
+pub fn State.capabilities(s: State, source: str) -> openhub.model.capability.Capabilities {
+    let .Some(entry) = s.sources.entry(source) else { return openhub.model.capability.Capabilities {} }
+    entry.capabilities
+}
+
+// --- Reducer
+
+/// Runs one message and returns its commands. `now` is Unix milliseconds for data times; `steady`
+/// is monotonic milliseconds for tap waits.
+pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
+    let changed = false
+    let asks: Vec<openhub.state.source.Ask> = []
+    let changes: Vec<openhub.state.settings.Change> = []
+
+    match msg {
+        .AddSource { info, capabilities } => {
+            let id = info.id.clone()
+            if openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Add { info, capabilities }, now) {
+                changed = true
+                asks.push(openhub.state.source.Ask { source: id.clone(), command: openhub.adapter.contract.Command.WatchIndex })
+                let watch_requests = openhub.adapter.contract.Command.WatchRequests
+                if openhub.adapter.contract.allows(capabilities, watch_requests.clone()) {
+                    asks.push(openhub.state.source.Ask {
+                        source: id
+                        command: openhub.adapter.contract.Command.WatchRequests
+                    })
+                }
+            }
+        }
+        .RemoveSource { source } => {
+            let a = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Remove { source: source.clone() }, now)
+            let b = openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.RemoveSource {
+                source: source.clone()
+            }, mut asks, steady)
+            let c = openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.RemoveSource {
+                source: source.clone()
+            }, mut asks, now)
+            let d = openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.RemoveSource {
+                source: source.clone()
+            }, mut asks)
+            let e = if s.connect.source == source {
+                openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Reset, mut asks, now)
+            } else {
+                false
+            }
+            changed = a || b || c || d || e
+        }
+        .Fact { source, fact } => {
+            let changed_fact = apply_fact(mut s, source, fact, mut asks, now, steady)
+            if changed_fact { changed = true }
+        }
+        .Settings { msg } => {
+            let before = s.settings
+            let got = openhub.state.settings.on(mut s.settings, move msg)
+            if s.settings != before {
+                changed = true
+                for change in got { changes.push(change) }
+            }
+        }
+        .OpenSession { source, session } => {
+            if openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.Open { source, session }, mut asks, now) {
+                changed = true
+            }
+        }
+        .OpenFailed { source, session } => {
+            if openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.OpenFailed { source, session }, mut asks, now) {
+                changed = true
+            }
+        }
+        .CloseSession { source, session } => {
+            if openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.Close { source, session }, mut asks, now) {
+                changed = true
+            }
+        }
+        .LoadHistory { source, session } => {
+            if s.capabilities(source.clone()).history
+                && openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.LoadHistory { source, session }, mut asks, now) {
+                changed = true
+            }
+        }
+        .HistoryFailed { source, session } => {
+            if openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.HistoryFailed { source, session }, mut asks, now) {
+                changed = true
+            }
+        }
+        .ShowAll { source, request } => {
+            if s.capabilities(source.clone()).output
+                && openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.ReadFull { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .Appeared { source, request } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Appeared { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .Answer { source, request, decision } => {
+            let capabilities = s.capabilities(source.clone())
+            let probe = openhub.adapter.contract.Command.Answer { request: request.clone(), decision: decision.clone() }
+            if openhub.adapter.contract.allows(capabilities, probe)
+                && openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Answer {
+                    source, request, decision
+                }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .AnswerFailed { source, request } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.AnswerFailed { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .RequestClosed { source, request, by } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.RequestClosed {
+                source, request, by
+            }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .RequestGone { source, request } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Gone { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .Shown { source, request, end } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Shown { source, request, end }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .OutputFailed { source, output } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.LoadFailed { source, output }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .Covered { covered } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Covered { covered }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .QuestionDraft { source, request, field, values } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Draft {
+                source, request, field, values
+            }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .SubmitQuestion { source, request } => {
+            if s.capabilities(source.clone()).questions
+                && openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.SubmitQuestion { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .ComposeSet { source, session, text } => {
+            if openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Set { source, session, text }, mut asks) {
+                changed = true
+            }
+        }
+        .ComposeRestore { source, session, text } => {
+            if openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Restore { source, session, text }, mut asks) {
+                changed = true
+            }
+        }
+        .Send { source, session } => {
+            if s.sources.is_live(source.clone()) {
+                let running = s.sessions.running(source.clone(), session.clone())
+                let capabilities = s.capabilities(source.clone())
+                if openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Submit {
+                    source, session, running, capabilities
+                }, mut asks) {
+                    changed = true
+                }
+            }
+        }
+        .Stop { source, session } => {
+            if s.sources.is_live(source.clone()) {
+                let running = s.sessions.running(source.clone(), session.clone())
+                let capabilities = s.capabilities(source.clone())
+                if openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Stop {
+                    source, session, running, capabilities
+                }, mut asks) {
+                    changed = true
+                }
+            }
+        }
+        .Connect { msg } => {
+            if openhub.state.connect.on(mut s.connect, msg, mut asks, now) { changed = true }
+        }
+        .ConnectEnded { source, end } => {
+            if openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Ended { source, end }, mut asks, now) {
+                changed = true
+            }
+        }
+    }
+
+    let out: Vec<Command> = []
+    for ask in asks {
+        let capabilities = s.capabilities(ask.source.clone())
+        if openhub.adapter.contract.allows(capabilities, ask.command.clone()) {
+            out.push(Command.Ask { ask: ask.clone() })
+        }
+    }
+    for change in changes { out.push(Command.Setting { change }) }
+    if changed { s.revision += 1 }
+    out
+}
+
+// --- Facts
+
+fn apply_fact(
+    mut s: State, source: str, move fact: openhub.adapter.contract.Fact, mut asks: Vec<openhub.state.source.Ask>,
+    now: i64, steady: i64,
+) -> bool {
+    if s.sources.find(source.clone()) is .None { return false }
+    match fact {
+        .SourceState { state } => {
+            let changed = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {
+                source: source.clone()
+                fact: openhub.adapter.contract.Fact.SourceState { state }
+            }, now)
+            let live = s.sources.is_live(source.clone())
+            let live_changed = openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.SourceLive {
+                source: source.clone(), live
+            }, mut asks, steady)
+            changed || live_changed
+        }
+        .Found { version, capabilities } => {
+            let a = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {
+                source: source.clone()
+                fact: openhub.adapter.contract.Fact.Found { version: version.clone(), capabilities }
+            }, now)
+            let b = openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Fact {
+                source: source.clone()
+                fact: openhub.adapter.contract.Fact.Found { version, capabilities }
+            }, mut asks, now)
+            a || b
+        }
+        .CapabilityChanged { capabilities } => openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {
+            source: source.clone()
+            fact: openhub.adapter.contract.Fact.CapabilityChanged { capabilities }
+        }, now),
+        .SignIn { step } => openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Fact {
+            source: source.clone()
+            fact: openhub.adapter.contract.Fact.SignIn { step }
+        }, mut asks, now),
+        .IndexSnapshot { projects, sessions } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.IndexSnapshot {
+            source: source.clone(), projects, sessions
+        }, mut asks, now),
+        .IndexDelta { projects, sessions, removed } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.IndexDelta {
+            source: source.clone(), projects, sessions, removed
+        }, mut asks, now),
+        .RequestsSnapshot { requests } => openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.RequestsSnapshot {
+            source: source.clone(), requests
+        }, mut asks, steady),
+        .RequestOpened { request } => openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.RequestOpened {
+            source: source.clone(), request
+        }, mut asks, steady),
+        .RequestClosed { request, by } => openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.RequestClosed {
+            source: source.clone(), request, by
+        }, mut asks, steady),
+        .SessionSnapshot { session, blocks, earlier, running, queue } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.SessionSnapshot {
+            source: source.clone(), session, blocks, earlier, running, queue
+        }, mut asks, now),
+        .HistoryPage { session, blocks, earlier } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.HistoryPage {
+            source: source.clone(), session, blocks, earlier
+        }, mut asks, now),
+        .BlockAdded { session, block } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.BlockAdded {
+            source: source.clone(), session, block
+        }, mut asks, now),
+        .BlockAppended { session, block, at, text } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.BlockAppended {
+            source: source.clone(), session, block, at, text
+        }, mut asks, now),
+        .BlockReplaced { session, block } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.BlockReplaced {
+            source: source.clone(), session, block
+        }, mut asks, now),
+        .TurnState { session, running } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.TurnState {
+            source: source.clone(), session, running
+        }, mut asks, now),
+        .QueueState { session, queue } => openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.QueueState {
+            source: source.clone(), session, queue
+        }, mut asks, now),
+        .OutputText { output, text } => {
+            let a = openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.OutputText {
+                source: source.clone(), output: output.clone(), text: text.clone()
+            }, mut asks, now)
+            let b = openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.OutputLoaded {
+                source: source.clone(), output, text
+            }, mut asks, steady)
+            a || b
+        }
+        .Ended { .. } => false,
+        .Failed { failure } => {
+            let a = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {
+                source: source.clone()
+                fact: openhub.adapter.contract.Fact.Failed { failure: failure.clone() }
+            }, now)
+            let b = openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Fact {
+                source: source.clone()
+                fact: openhub.adapter.contract.Fact.Failed { failure }
+            }, mut asks, now)
+            a || b
+        }
+    }
+}

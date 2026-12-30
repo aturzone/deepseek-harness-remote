@@ -1,0 +1,118 @@
+/// Sources the phone knows, their connection state and what each adapter can do.
+///
+/// Adapter calls carry the source id, so no other layer has to pair a command with a source.
+namespace openhub.state.source
+
+/// One call for an adapter. The app gives it a call id when it runs.
+pub struct Ask {
+    pub source: str
+    pub command: openhub.adapter.contract.Command
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub id: str
+    pub name: str
+    pub adapter: str
+    /// Its content is made up by the sample adapter. Screens and widgets say so (I-10).
+    pub sample: bool = false
+    pub state: openhub.model.source.State = openhub.model.source.State.Idle
+    pub capabilities: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities {}
+    pub version: str = ""
+    /// Unix milliseconds of the last contact. Stale keeps when it was last reached.
+    pub last_contact: Option<i64> = Option.None
+    /// A failure outside a call, kept for a notice.
+    pub last_failure: Option<openhub.model.failure.Failure> = Option.None
+}
+
+@derive(Eq)
+pub struct State {
+    pub entries: Vec<Entry> = []
+}
+
+pub enum Msg {
+    Add { info: openhub.model.source.Source, capabilities: openhub.model.capability.Capabilities }
+    Remove { source: str }
+    Fact { source: str, fact: openhub.adapter.contract.Fact }
+}
+
+pub fn State.find(s: State, id: str) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.is_live(s: State, id: str) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.entries[i].state == openhub.model.source.State.Live
+}
+
+pub fn State.sample_active(s: State) -> bool {
+    for entry in s.entries {
+        if entry.sample { return true }
+    }
+    false
+}
+
+pub fn State.entry(s: State, id: str) -> Option<Entry> {
+    let .Some(i) = s.find(id) else { return .None }
+    .Some(s.entries[i].clone())
+}
+
+/// True when the source was not known yet. Adding twice changes nothing.
+pub fn State.add(mut s: State, info: openhub.model.source.Source, capabilities: openhub.model.capability.Capabilities) -> bool {
+    if s.find(info.id) is .Some(_) { return false }
+    s.entries.push(Entry {
+        id: info.id.clone()
+        name: info.name.clone()
+        adapter: info.adapter.clone()
+        sample: info.sample
+        capabilities
+    })
+    true
+}
+
+/// The reducer. Returns whether anything visible changed.
+pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
+    match msg {
+        .Add { info, capabilities } => s.add(info, capabilities)
+        .Remove { source } => {
+            let .Some(i) = s.find(source) else { return false }
+            let _ = s.entries.remove(i) catch { NotFound {} => return false }
+            true
+        }
+        .Fact { source, fact } => {
+            let .Some(i) = s.find(source) else { return false }
+            match fact {
+                .SourceState { state } => {
+                    if s.entries[i].state == state { return false }
+                    if state is .Live { s.entries[i].last_contact = .Some(now) }
+                    if state is .Stale { since } { s.entries[i].last_contact = .Some(since) }
+                    if state is .Refused { failure } { s.entries[i].last_failure = .Some(failure.clone()) }
+                    s.entries[i].state = state
+                    true
+                }
+                .Found { version, capabilities } => {
+                    let changed = s.entries[i].version != version || s.entries[i].capabilities != capabilities
+                    if changed {
+                        s.entries[i].version = version
+                        s.entries[i].capabilities = capabilities
+                    }
+                    changed
+                }
+                .CapabilityChanged { capabilities } => {
+                    if s.entries[i].capabilities == capabilities { return false }
+                    s.entries[i].capabilities = capabilities
+                    true
+                }
+                .Failed { failure } => {
+                    if s.entries[i].last_failure is .Some(old) && old == failure { return false }
+                    s.entries[i].last_failure = .Some(failure)
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}

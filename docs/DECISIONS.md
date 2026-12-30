@@ -800,7 +800,7 @@ The reducer must also refuse a disabled action, because the flag only describes 
 **Limits.**
 
 - Writing a frame back into Blood goes through `BloodView.postEvent`, so answers reach Blood only while the view is attached. Headless use (B7, M3) needs its own path.
-- No op sets a damaged database aside yet, as ARCHITECTURE §12 requires. Java reports `CORRUPT` and never deletes the file. The op comes in B5, with the code that opens the database at start.
+- No op sets a damaged database aside yet, as ARCHITECTURE §12 requires. Java reports `CORRUPT` and never deletes the file. **Settled in B5 by D-41:** `db.discard` (op 20) moves the damaged file and its sidecars aside; the app asks for it once when boot cannot read the file.
 - `Db.java` was not run when this record was written. Its behaviour on a phone is **[U]**.
 
 **Verification, 2026-12-30.** Executor ran the full `tools/check` on the host: guards and their self-tests pass, Java host tests 43/43 pass, Blood tests 33/33 pass under the VM engine (no host `clang`; `--engine vm`), SQL of `core/store` prepares 20 statements on SQLite 3.46.1, debug APK builds (3,228,709 bytes) and passes APK inspection. The debug APK was installed and the B0 screen opens on the phone. `Db.java` on Android (WAL, migration rename, query cancel, error mapping) has not yet been exercised on the phone. The 4 MiB body limit test is covered by the Java hosts tests because the Blood VM byte cap is below it.
@@ -845,7 +845,7 @@ The reducer must also refuse a disabled action, because the flag only describes 
 | `accent_text` | The accent moved towards `ink` in steps of 1/256, by the smallest step found that gives 4.5:1 on all three surfaces | The user's colour stays recognisable |
 | Look of a component | One value `Look`: colours, scaled type sizes, direction, reduced motion. It is in an extra file, `core/ui/look.blood` | Tokens, type, motion and shape stay plain numbers and can be tested without the UI toolkit |
 | Buttons | One file, `components/action.blood`, makes them all. A button without a message is the disabled one | A disabled button has nothing to send. The reducer still refuses (D-36) |
-| Approval | `components/approval_gate.blood` decides; the card ignores a message the gate does not allow | I-8 holds even if a screen passes the wrong message |
+| Approval | `model/approval_gate.blood` decides; the card ignores a message the gate does not allow | I-8 holds even if a screen passes the wrong message |
 | Full text unavailable | Allow is absent | M0-EXECUTION §6: only Deny is offered |
 | Notch | A shape in the colour of `ground` over the corner | The first fallback order of DESIGN §2 that needs no upstream change. S-1 has no result, so the edges are unproven |
 | Body of the Hub mark | `quiet`, not `ink` | The default accent equals `ink`, and the tile would not stand out |
@@ -867,6 +867,49 @@ The reducer must also refuse a disabled action, because the flag only describes 
 - Phone (Xiaomi 2209116AG `sweet`, Android 13, serial `f4a68da10013`): the debug APK was installed through File Manager. The B0 screen, now built from `Island`, `action`, typography and the default dark palette, showed the title, counter and Tap button; one tap changed the counter to 11. Light, Persian, RTL and a custom accent were not shown on the phone because the mode, language and accent controls arrive in B6; the component frames cover those layouts without paint or real fonts.
 
 **Relation to the gates.** S-6 and S-4 stay open and block M0 as before. No gate changes.
+
+### D-41 State tree, app flow and stored appearance
+
+**Decision.** 2026-12-30, architect, in batch B5. Settles the state layout and the start path that B6 screens use.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| Tree and reducers | `core/state/hub.blood` owns the root `State` and its `on(mut s, move msg, now, steady) -> Vec<Command>`. Domain reducers (`settings`, `source`, `session`, `approval`, `compose`, `connect`) are pure helpers that append asks or setting changes and return whether visible state changed | One pure tree, one revision that rises only for a visible change, and no I/O in state. `now` is Unix milliseconds for data times; `steady` is monotonic milliseconds for tap waits |
+| Commands | `Command.Ask` carries a source id and one contract command; `Command.Setting` carries one settings change | The app allocates call ids and turns a setting change into `meta` statements; state never touches ports or storage |
+| Approval gate file | `approval_gate.blood` moves from `ui/components/` to `core/model/` | State may use model, and UI may use model; state cannot import UI and UI must not import state. The card and the reducer share one gate |
+| Approval memory | Each card keeps the source’s original request, its stage, closed-by, load state, optional fetched full text, whether the card appeared, whether the end was shown, steady `changed_at`, and question draft. `Appeared` starts the 400 ms wait; showing the end resets it; a covered window blocks Show all, `Shown` and answers; a missing request closes with `Gone` | Allow requires complete text, a live source, an open request, and the end actually shown (I-8). Taps wait 400 ms after the card appears or changes; the steady clock cannot be moved by the user. Comparing the original request keeps duplicate events and snapshots harmless after loading |
+| Cut approvals | Show all (after the card appeared and 400 ms) asks `ReadOutput`; `OutputLoaded` stores the full text apart from the original request and marks the card complete; a failed or unavailable read leaves only Deny | A loaded text is not yet a shown text. No path can allow before the full end was on screen, and a repeated cut request cannot erase `full_text` |
+| Settings | Appearance `Dark`/`Light`/`System`, language `en`/`fa`, and an optional accent per mode. `None` is the neutral default in `tokens.blood` | Defaults stay out of state and no colour literal enters `state/settings.blood` (I-11, I-16). A reset clears the key |
+| Storage | One query, `store/queries.read_look`, returns the four `meta` keys. Writable keys are `appearance`, `language`, `accent.light`, `accent.dark`; a reset uses `clear_meta` | The mode and colours are read before the first frame; only user-set values are stored (D-30, D-31) |
+| Start | `app/headless.blood` runs `has_meta` → `version` → `migrate` if needed → `read_look` → `Ready`. `main.blood` draws no frame before `Ready`; the first frame uses the stored palette. Other host events, including the surface resize, are still routed while booting, so the first frame has the real viewport | A replaced mode or colour is never shown first. A bad or newer file ends in `Boot.Failed` instead of a default screen |
+| Damaged file | New op `db.discard` = 20 moves `openhub.db` and its `-wal`/`-shm` sidecars aside under `.damaged[.n]`. Only a `CORRUPT` read during `has_meta`/`version`/`look`, or an unreadable look value, asks for one discard; then the app migrates a fresh file and `App.recovered` records that the user must be told. A temporary open failure (`UNAVAILABLE`), a failed migration, a newer schema or a second failure ends in `Boot.Failed` without moving the file | Satisfies ARCHITECTURE §12 and the limit D-38 left to B5: the old file is kept, never deleted; healthy data is not discarded for an I/O error; Blood decides when and Java only moves files. B6 draws the notice |
+| Clock | `port/clock.blood` declares the `HostClock` extern service; `bridge.c` implements `openhub_clock_wall_ms` with `clock_gettime`. The view samples it once at start and advances `wall_ms` by steady host elapsed time; tap waits use the steady host nanoseconds directly | Exported Blood functions may not require `std.sys.Clock`; the C function is a platform time read with no product logic or allocation. A user clock change cannot stall adapters or shorten the 400 ms wait |
+| Sample adapter in the app | `registry.blood` exposes `sample_fixture`, `sample_sources`, `runtime` and a `Runtime` wrapper; every demo line ends in `// demo only`. `main.blood` never names the demo adapter | `tools/build release` strips the same lines and the app compiles and runs empty in release. The default sample fixture is `needs_you` |
+| Adapter scheduling | Adapter calls run on the view thread. `wake_in` becomes one `ui.Cmds.after` timer per source with a generation; a late or replaced timer does nothing. A failed/aborted open, history read or prompt maps back to `OpenFailed`, `HistoryFailed` (retryable) or `ComposeRestore`; an unavailable answer becomes `RequestGone` | No polling and no timer when nothing waits (I-12). Failures unlock retry instead of leaving loading flags or losing the draft. The bridge's next wake delay is reported by `Surface.view_requests` |
+| Bridge traffic | `Model` builds DB frames into an outbox; `blood_android_event` drains it with `Bridge.send`. Every DB request is tracked by call id and job. A failed send during boot ends in `Boot.Failed`; a failed save sets `Model.save_failed`. A single-frame save answer takes a direct path that never enters `ui.dispatch` or marks the scene. Hub checks `contract.allows` before every adapter command and only invalidates/draws for an external frame that changed the revision | The same frame codec and DB protocol as B2; boot, migration, recovery and saves use one path. No unoffered command is sent and a save reply causes no frame (I-12) |
+| B5 screen | A temporary list of up to eight sessions on `ground` with title, Sample data and state words; B6 replaces it | Proves boot, DB, adapter, state and drawing on the phone without pretending it is a finished screen |
+
+**Limits.**
+
+- No Settings UI exists yet; the phone run never wrote `meta`. Host tests prove the write, reset and reload statements and the stored settings restore. Accent messages are saved on every `SetAccent`; B6's slider must send `SetAccent` on release, not on every drag tick.
+- A `Boot.Failed` or recovered state is not drawn with a notice yet; `main.blood` leaves the launch window or the fresh Hub. B6 adds the notice using `App.recovered` and `Boot.Failed`. Both are tested in the state machine; `db.discard` is not exercised on the phone.
+- `core/app/main.blood` (outbox, call matching, wake generations and end mapping) is not in the host test package; host tests cover the state, bridge codecs and demo adapter separately, and the phone run covers boot and drawing. A failed settings save is remembered in `Model.save_failed` for the B6 notice.
+- Removing a source clears its rows, requests, transcripts and drafts in `hub.State` and later facts from it are ignored; the runtime list in `main.blood` is only populated for the seeded sample and will need removal wiring when B6/M1 adds source management.
+- `blood_android_snapshot` returns 0. Activity recreation reboots to Hub and re-reads DB; an open session is not kept across recreation until B6. A process restart starts at Hub and is valid.
+- Accessibility tree (`blood_android_reader`) returns 0; B6 uses the S-5 path. No text input exists in B5.
+- App startup reads look settings only. Sources/projects/sessions in `openhub.db` are not loaded into the app in M0; the sample sources come from the registry and real DSH persistence starts in M1. The schema, statements and SQL checks exist.
+- S-3 threads was not run; reducers, adapters and drawing share the view thread for now, as the architecture fallback allows.
+- Image goldens remain not run, as in D-40.
+
+**Verification.** 2026-12-30, executor.
+
+- `tools/check`: passed. 14 guards and their self-tests, Java host tests 43/43, Blood VM tests 131/131 (including the B5 state/app tests and the sample fixture loaded through `hub`), component frames 9/9, SQL 21 statements, APK inspection for debug and release. Image goldens not run, with the reason in D-40.
+- `tools/build debug`: 4,211,749 bytes, SHA-256 `e7b6522b5457dcb90a1717930b36e937822ed3da3b197b26f8f069d1b3d7adc3`.
+- `tools/build sample`: 2,061,349 bytes, SHA-256 `9f10418750c58efc9f2a383a53a02d79823fe37f2352ad3f7e82cc164b00411f`. `tools/build release`: 1,885,221 bytes, SHA-256 `d0351ea50db9294849b8e0890ce53f1764d14af5677cc4c61e8ae618e4bfc460`.
+- Demo check: a copy of the sample APK named `openhub-0.0.14-release.apk` was passed to `tools/guard/_apk.py`; it failed with `D-26 the demo adapter is in a release build: lib/arm64-v8a/libopenhub.so` (exit 1). The real release has no demo files and passed inspection.
+- Phone (Xiaomi 2209116AG `sweet`, Android 13, serial `f4a68da10013`): debug APK installed through File Manager. With app data cleared, a fresh start created `openhub.db` through `has_meta` → migration → `read_look` and drew the temporary list in dark mode while the phone's own appearance is light: title, `Sample data`, sessions in needs-you → working → new-reply → failed order with source names and state words. `force-stop` and reopen drew the same list from the existing database. No phone run has written a custom mode or accent yet; that needs the B6 Settings screen. The first frame waits for the look query; host tests cover stored mode, language and accent values, their writes and resets. `db.discard` and the recovery notice were not run on the phone; host tests cover the recovery flow.
+
+**Relation to the gates.** S-6, S-4 and S-1 stay open and block M0 as before. B5 continues under D-35; no gate changes.
 
 ## 3. Open items for the owner
 

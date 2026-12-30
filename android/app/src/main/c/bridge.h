@@ -16,3 +16,6 @@ bool openhub_bridge_init(uint64_t java_vm);
 // Copy one frame to Java. Call on a thread the JVM knows, as BloodView's render thread is.
 // False when the size is out of bounds, the thread is unknown, or Java threw.
 bool openhub_bridge_send(const uint8_t *frame, size_t len);
+
+// Wall-clock milliseconds since the Unix epoch, for openhub.port.clock.HostClock.
+int64_t openhub_clock_wall_ms(void);

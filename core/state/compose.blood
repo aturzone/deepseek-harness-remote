@@ -1,0 +1,120 @@
+/// The draft of a prompt and the one action that sends, queues or stops it.
+///
+/// Sending asks for a capability before it produces a command: a source without `queue` never receives a
+/// queued prompt, and one without `cancel` never receives a stop. A prompt carries a client id chosen here.
+namespace openhub.state.compose
+
+@derive(Eq)
+pub struct Draft {
+    pub source: str
+    pub session: str
+    pub text: str
+}
+
+@derive(Eq)
+pub struct State {
+    pub drafts: Vec<Draft> = []
+    pub next_client: u64 = 0
+}
+
+pub enum Msg {
+    Set { source: str, session: str, text: str }
+    Submit {
+        source: str
+        session: str
+        running: bool
+        capabilities: openhub.model.capability.Capabilities
+    }
+    Stop {
+        source: str
+        session: str
+        running: bool
+        capabilities: openhub.model.capability.Capabilities
+    }
+    /// Put a prompt back after its source refused it, unless the user has typed something new.
+    Restore { source: str, session: str, text: str }
+    RemoveSource { source: str }
+}
+
+pub fn State.find(s: State, source: str, session: str) -> Option<u64> {
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].source == source && s.drafts[i].session == session { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.draft(s: State, source: str, session: str) -> str {
+    let .Some(i) = s.find(source, session) else { return "" }
+    s.drafts[i].text.clone()
+}
+
+pub fn State.next_client_id(mut s: State) -> str {
+    let id = "c${s.next_client + 1u64}"
+    s.next_client += 1
+    id
+}
+
+pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -> bool {
+    match msg {
+        .Set { source, session, text } => {
+            let .Some(i) = s.find(source, session) else {
+                if text.len() == 0 { return false }
+                s.drafts.push(Draft { source, session, text })
+                return true
+            }
+            if s.drafts[i].text == text { return false }
+            if text.len() == 0 {
+                drop_draft(mut s, i)
+            } else {
+                s.drafts[i].text = text
+            }
+            true
+        }
+        .Submit { source, session, running, capabilities } => {
+            let text = s.draft(source, session)
+            if text.trim().len() == 0 { return false }
+            if running && !capabilities.queue { return false }
+            let mode = if running { openhub.adapter.contract.Mode.Queue } else { openhub.adapter.contract.Mode.Send }
+            let client_id = s.next_client_id()
+            out.push(openhub.state.source.Ask {
+                source: source.clone()
+                command: openhub.adapter.contract.Command.Prompt {
+                    client_id
+                    session: session.clone()
+                    text
+                    mode
+                }
+            })
+            let .Some(i) = s.find(source, session) else { return true }
+            drop_draft(mut s, i)
+            true
+        }
+        .Stop { source, session, running, capabilities } => {
+            if !running || !capabilities.cancel { return false }
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.Cancel(session)
+            })
+            false
+        }
+        .Restore { source, session, text } => {
+            if text.len() == 0 { return false }
+            if s.draft(source.clone(), session.clone()).len() > 0 { return false }
+            if s.find(source.clone(), session.clone()) is .Some(i) {
+                s.drafts[i].text = text
+            } else {
+                s.drafts.push(Draft { source, session, text })
+            }
+            true
+        }
+        .RemoveSource { source } => {
+            let before = s.drafts.len()
+            s.drafts.retain { d => d.source != source }
+            s.drafts.len() != before
+        }
+    }
+}
+
+priv fn drop_draft(mut s: State, i: u64) {
+    let _ = s.drafts.remove(i) catch { NotFound {} => return }
+}

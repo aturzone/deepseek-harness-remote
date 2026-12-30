@@ -59,6 +59,7 @@ public final class Db implements Router.Worker {
             case Ops.DB_QUERY:
             case Ops.DB_TX:
             case Ops.DB_MIGRATE:
+            case Ops.DB_DISCARD:
                 thread.execute(() -> run(message, request));
                 return true;
             default:
@@ -94,6 +95,7 @@ public final class Db implements Router.Worker {
 
     private byte[] answer(Message message, Requests.Request request) throws IOException {
         if (message.op == Ops.DB_QUERY) return query(DbCodec.statement(message.payload), request);
+        if (message.op == Ops.DB_DISCARD) return discard();
         long changes;
         if (message.op == Ops.DB_EXEC) {
             DbCodec.Statement statement = DbCodec.statement(message.payload);
@@ -104,6 +106,30 @@ public final class Db implements Router.Worker {
                     ? transaction(open(), statements, request) : migrate(statements, request);
         }
         return DbCodec.changes(changes);
+    }
+
+    /** Keeps the damaged file and its write-ahead sidecars under a new name; the next open starts fresh. */
+    private byte[] discard() throws IOException {
+        close();
+        File file = file();
+        File wal = new File(file.getPath() + "-wal");
+        File shm = new File(file.getPath() + "-shm");
+        if (!file.exists() && !wal.exists() && !shm.exists()) return new byte[0];
+        int n = 1;
+        File target = new File(file.getPath() + ".damaged");
+        while (target.exists() || new File(target.getPath() + "-wal").exists()
+                || new File(target.getPath() + "-shm").exists()) {
+            n++;
+            target = new File(file.getPath() + ".damaged." + n);
+        }
+        move(file, target);
+        move(wal, new File(target.getPath() + "-wal"));
+        move(shm, new File(target.getPath() + "-shm"));
+        return new byte[0];
+    }
+
+    private static void move(File from, File to) throws IOException {
+        if (from.exists()) Files.move(from.toPath(), to.toPath());
     }
 
     private byte[] query(DbCodec.Statement statement, Requests.Request request) throws IOException {

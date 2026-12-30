@@ -1,0 +1,360 @@
+/// Routing through the state tree, revisions, capabilities, and the sample adapter feeding the same
+/// reducers as the app.
+namespace openhub.test.hub
+
+priv fn session(id: str, state: openhub.model.session.State) -> openhub.model.session.Session {
+    openhub.model.session.Session {
+        id: id.clone(), project: .None, title: "Session $id", state: state.clone(), unread: false,
+        last_activity: .Some(100)
+    }
+}
+
+priv fn approval(id: str, complete: bool, output: Option<str>) -> openhub.model.request.Request {
+    let scopes: Vec<openhub.model.request.Scope> = [openhub.model.request.Scope.Once]
+    openhub.model.request.Request {
+        id: id.clone()
+        session: "s"
+        opened: .Some(100)
+        kind: openhub.model.request.Kind.Approval {
+            action: "echo one"
+            folder: .Some("~/work")
+            scopes
+            complete
+            output: output.clone()
+        }
+    }
+}
+
+priv fn fire(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg, now: i64) -> Vec<openhub.state.hub.Command> {
+    openhub.state.hub.on(mut h, move msg, now, now)
+}
+
+priv fn asks_of(cmds: Vec<openhub.state.hub.Command>) -> Vec<openhub.state.source.Ask> {
+    let out: Vec<openhub.state.source.Ask> = []
+    for cmd in cmds {
+        match cmd {
+            .Ask { ask } => out.push(ask.clone())
+            .Setting { .. } => ()
+        }
+    }
+    out
+}
+
+priv fn changes_of(cmds: Vec<openhub.state.hub.Command>) -> Vec<openhub.state.settings.Change> {
+    let out: Vec<openhub.state.settings.Change> = []
+    for cmd in cmds {
+        match cmd {
+            .Setting { change } => out.push(change.clone())
+            .Ask { .. } => ()
+        }
+    }
+    out
+}
+
+priv fn has_ask(cmds: Vec<openhub.state.hub.Command>, want: str) -> bool {
+    for ask in asks_of(cmds) {
+        let name = match ask.command {
+            .WatchIndex => "watch_index"
+            .WatchRequests => "watch_requests"
+            .OpenSession(_) => "open"
+            .CloseSession(_) => "close"
+            .ReadHistory { .. } => "history"
+            .ReadOutput(_) => "read_output"
+            .Prompt { .. } => "prompt"
+            .Cancel(_) => "cancel"
+            .Probe(_) => "probe"
+            .SignIn(_) => "sign_in"
+            .Answer { .. } => "answer"
+            _ => "other"
+        }
+        if name == want { return true }
+    }
+    false
+}
+
+// --- Sample adapter integration
+
+priv fn send_commands(
+    mut h: openhub.state.hub.State, mut rt: openhub.adapter.registry.Runtime, mut queue: Vec<openhub.state.source.Ask>,
+    now: i64,
+) -> u64 {
+    let call: u64 = 0
+    while queue.len() > 0 {
+        let ask = queue.remove(0) catch { NotFound {} => break }
+        call += 1
+        let reply = rt.run(call, ask.command, now + call.to_i64())
+        for event in reply.events {
+            let cmds = fire(mut h, openhub.state.hub.Msg.Fact {
+                source: event.source.clone(), fact: event.fact.clone()
+            }, now + call.to_i64())
+            for next in asks_of(cmds) { queue.push(next.clone()) }
+        }
+    }
+    call
+}
+
+priv fn register(
+    mut h: openhub.state.hub.State, fixture: str, info: openhub.model.source.Source, now: i64,
+) {
+    let caps = openhub.model.capability.Capabilities {}
+    let .Some(descriptor) = openhub.adapter.registry.find(info.adapter) else { return }
+    caps = descriptor.capabilities
+    let cmds = fire(mut h, openhub.state.hub.Msg.AddSource { info: info.clone(), capabilities: caps }, now)
+    let rt = openhub.adapter.registry.runtime(fixture, info.id)
+    let queue = asks_of(cmds)
+    let _ = send_commands(mut h, mut rt, mut queue, now)
+}
+
+priv fn load_demo() -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    let fixture = openhub.adapter.registry.sample_fixture()
+    for info in openhub.adapter.registry.sample_sources(fixture) {
+        register(mut h, fixture, info, 1800000000000)
+    }
+    h
+}
+
+priv fn source(id: str) -> openhub.model.source.Source {
+    openhub.model.source.Source { id: id.clone(), name: "Source $id", adapter: "demo", sample: true }
+}
+
+test "the sample fixture fills the state through the same reducers" {
+    let h = load_demo()
+    assert h.any_sample() && h.live("studio") && h.live("laptop")
+    assert h.sessions.sessions.len() == 8
+    let ordered = h.sessions.ordered()
+    assert ordered[0].session.id == "water" && ordered[1].session.id == "labels" && ordered[2].session.id == "menu"
+    assert h.approvals.entries.len() == 3
+    assert h.approvals.entry("studio", "water-1") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Open && !e.appeared
+    assert h.approvals.entry("laptop", "menu-1") is .Some(e) && h.approvals.is_question("laptop", "menu-1")
+    assert h.approvals.is_live("studio") && h.approvals.is_live("laptop")
+
+    // The same messages from the same start give the same state and revision.
+    let again = load_demo()
+    assert again == h
+}
+
+test "registering a source asks for requests only when it has them" {
+    let h = openhub.state.hub.State {}
+    let caps = openhub.model.capability.Capabilities { approvals: true, questions: true }
+    let cmds = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: caps }, 100)
+    assert cmds.len() == 2 && has_ask(cmds.clone(), "watch_index") && has_ask(cmds.clone(), "watch_requests")
+    let rev = h.revision
+    let none = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: caps }, 101)
+    assert none.len() == 0 && h.revision == rev
+
+    let c = openhub.state.hub.State {}
+    let cmds = fire(mut c, openhub.state.hub.Msg.AddSource {
+        info: source("b"), capabilities: openhub.model.capability.Capabilities {}
+    }, 100)
+    assert cmds.len() == 1 && has_ask(cmds, "watch_index")
+}
+
+test "repeated facts change nothing, liveness reaches approvals, and late facts after removal do nothing" {
+    let h = openhub.state.hub.State {}
+    let _ = fire(mut h, openhub.state.hub.Msg.AddSource {
+        info: source("a"), capabilities: openhub.model.capability.Capabilities { approvals: true }
+    }, 100)
+    let rev = h.revision
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 200)
+    assert h.live("a") && h.approvals.is_live("a") && h.revision == rev + 1
+    let rev = h.revision
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 201)
+    assert h.revision == rev
+
+    let r = approval("ask", true, .None)
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: r.clone() }
+    }, 300)
+    let rev = h.revision
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: r.clone() }
+    }, 301)
+    assert h.revision == rev
+    assert h.approvals.entry("a", "ask") is .Some(e) && e.changed_at == 300 && !e.appeared
+    assert h.gate("a", "ask") is .Some(g) && !g.can_allow() && g.can_deny()
+
+    // Removal clears the source's sessions, requests and drafts; later facts from it are ignored.
+    let sessions: Vec<openhub.model.session.Session> = [session("s", openhub.model.session.State.Working)]
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.IndexSnapshot { projects: [], sessions }
+    }, 400)
+    let _ = fire(mut h, openhub.state.hub.Msg.ComposeSet { source: "a", session: "s", text: "draft" }, 401)
+    assert h.approvals.entries.len() == 1 && h.sessions.sessions.len() == 1 && h.compose.draft("a", "s") == "draft"
+    let _ = fire(mut h, openhub.state.hub.Msg.RemoveSource { source: "a" }, 500)
+    assert h.sources.entries.len() == 0 && h.approvals.entries.len() == 0 && h.sessions.sessions.len() == 0
+    assert h.compose.draft("a", "s") == "" && !h.approvals.is_live("a")
+    let rev = h.revision
+    let late = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: approval("late", true, .None) }
+    }, 600)
+    assert late.len() == 0 && h.revision == rev && h.approvals.entries.len() == 0
+}
+
+test "sessions, compose, approvals and settings go through the hub" {
+    let h = openhub.state.hub.State {}
+    let caps = openhub.model.capability.Capabilities {
+        history: true, output: true, cancel: true, queue: true, approvals: true, approval_scopes: true, questions: true
+    }
+    let _ = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: caps }, 100)
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 200)
+    let sessions: Vec<openhub.model.session.Session> = [session("s", openhub.model.session.State.Working)]
+    let projects: Vec<openhub.model.project.Project> = []
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.IndexSnapshot { projects, sessions }
+    }, 300)
+    assert h.sessions.ordered()[0].session.id == "s"
+
+    let cmds = fire(mut h, openhub.state.hub.Msg.OpenSession { source: "a", session: "s" }, 400)
+    assert has_ask(cmds, "open")
+    let blocks: Vec<openhub.model.block.Block> = []
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SessionSnapshot {
+            session: "s", blocks, earlier: .Some("p1"), running: true, queue: []
+        }
+    }, 401)
+    assert h.sessions.running("a", "s")
+
+    let _ = fire(mut h, openhub.state.hub.Msg.ComposeSet { source: "a", session: "s", text: "Hello" }, 500)
+    assert h.compose.draft("a", "s") == "Hello"
+    let cmds = fire(mut h, openhub.state.hub.Msg.Send { source: "a", session: "s" }, 501)
+    let sent = asks_of(cmds)
+    assert sent.len() == 1 && sent[0].command is .Prompt { mode, text, .. }
+        && mode == openhub.adapter.contract.Mode.Queue && text == "Hello"
+    assert h.compose.draft("a", "s") == ""
+    let rev = h.revision
+    let cmds = fire(mut h, openhub.state.hub.Msg.Stop { source: "a", session: "s" }, 502)
+    assert has_ask(cmds, "cancel") && h.revision == rev
+
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: approval("ask", true, .None) }
+    }, 1000)
+    let _ = fire(mut h, openhub.state.hub.Msg.Appeared { source: "a", request: "ask" }, 1100)
+    let _ = fire(mut h, openhub.state.hub.Msg.Shown { source: "a", request: "ask", end: true }, 1200)
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    let cmds = fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: allow.clone() }, 1599)
+    assert cmds.len() == 0
+    let cmds = fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: allow.clone() }, 1600)
+    assert has_ask(cmds, "answer") && h.approvals.entry("a", "ask") is .Some(e)
+        && e.stage == openhub.model.approval_gate.Stage.Sending
+    let cmds = fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: allow }, 1601)
+    assert cmds.len() == 0
+    let _ = fire(mut h, openhub.state.hub.Msg.AnswerFailed { source: "a", request: "ask" }, 1700)
+    let deny = openhub.model.request.Decision.Deny
+    assert fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: deny.clone() }, 2099).len() == 0
+    assert has_ask(fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: deny }, 2100), "answer")
+
+    let original = approval("cut", false, .Some("out"))
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: original.clone() }
+    }, 2000)
+    let _ = fire(mut h, openhub.state.hub.Msg.Appeared { source: "a", request: "cut" }, 2100)
+    let cmds = fire(mut h, openhub.state.hub.Msg.ShowAll { source: "a", request: "cut" }, 2499)
+    assert cmds.len() == 0
+    let cmds = fire(mut h, openhub.state.hub.Msg.ShowAll { source: "a", request: "cut" }, 2500)
+    assert has_ask(cmds, "read_output")
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.OutputText { output: "out", text: "echo full" }
+    }, 2600)
+    assert h.approvals.entry("a", "cut") is .Some(e) && e.request.kind is .Approval { complete, action, .. }
+        && !complete && action == "echo one" && e.complete() && e.action() == "echo full"
+    assert h.sessions.output("a", "out") == .Some("echo full")
+    let _ = fire(mut h, openhub.state.hub.Msg.Shown { source: "a", request: "cut", end: true }, 2700)
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    let cmds = fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "cut", decision: allow }, 3100)
+    assert has_ask(cmds, "answer")
+    // Repeating the cut original, as event or snapshot, must not undo the loaded text or reopen Sending.
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: original.clone() }
+    }, 3200)
+    let list: Vec<openhub.model.request.Request> = [original]
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestsSnapshot { requests: list }
+    }, 3300)
+    assert h.approvals.entry("a", "cut") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Sending
+        && e.complete() && e.action() == "echo full"
+
+    let cmds = fire(mut h, openhub.state.hub.Msg.Settings {
+        msg: openhub.state.settings.Msg.SetAppearance { appearance: openhub.state.settings.Appearance.Light }
+    }, 4000)
+    let changes = changes_of(cmds)
+    assert changes.len() == 1 && changes[0] == openhub.state.settings.Change.Appearance {
+        appearance: openhub.state.settings.Appearance.Light
+    }
+    assert h.settings.appearance == openhub.state.settings.Appearance.Light
+    let rev = h.revision
+    let cmds = fire(mut h, openhub.state.hub.Msg.Settings {
+        msg: openhub.state.settings.Msg.SetAppearance { appearance: openhub.state.settings.Appearance.Light }
+    }, 4001)
+    assert cmds.len() == 0 && h.revision == rev
+}
+
+test "capabilities guard every command, covered cards ignore taps, and connect keeps failures" {
+    let h = openhub.state.hub.State {}
+    let none = openhub.model.capability.Capabilities {}
+    let _ = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: none }, 100)
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 200)
+    // History and output are not capabilities of this source.
+    let blocks: Vec<openhub.model.block.Block> = []
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SessionSnapshot {
+            session: "s", blocks, earlier: .Some("p1"), running: false, queue: []
+        }
+    }, 300)
+    let cmds = fire(mut h, openhub.state.hub.Msg.LoadHistory { source: "a", session: "s" }, 301)
+    assert cmds.len() == 0 && h.sessions.transcript("a", "s") is .Some(t) && !t.loading_history
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: approval("cut", false, .Some("out")) }
+    }, 400)
+    let _ = fire(mut h, openhub.state.hub.Msg.Appeared { source: "a", request: "cut" }, 500)
+    let cmds = fire(mut h, openhub.state.hub.Msg.ShowAll { source: "a", request: "cut" }, 1000)
+    assert cmds.len() == 0 && h.approvals.entry("a", "cut") is .Some(e) && e.load == openhub.state.approval.Load.None
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.RequestOpened { request: approval("ask", true, .None) }
+    }, 1100)
+    let _ = fire(mut h, openhub.state.hub.Msg.Appeared { source: "a", request: "ask" }, 1200)
+    let _ = fire(mut h, openhub.state.hub.Msg.Shown { source: "a", request: "ask", end: true }, 1300)
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    let cmds = fire(mut h, openhub.state.hub.Msg.Answer { source: "a", request: "ask", decision: allow.clone() }, 1800)
+    assert cmds.len() == 0 && h.approvals.entry("a", "ask") is .Some(e) && e.stage == openhub.model.approval_gate.Stage.Open
+
+    // A source with approvals: covered card ignores Show all, Shown and Answer.
+    let h2 = openhub.state.hub.State {}
+    let caps = openhub.model.capability.Capabilities { approvals: true, output: true }
+    let _ = fire(mut h2, openhub.state.hub.Msg.AddSource { info: source("b"), capabilities: caps }, 100)
+    let _ = fire(mut h2, openhub.state.hub.Msg.Fact {
+        source: "b", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 200)
+    let _ = fire(mut h2, openhub.state.hub.Msg.Fact {
+        source: "b", fact: openhub.adapter.contract.Fact.RequestOpened { request: approval("ask", true, .None) }
+    }, 300)
+    let _ = fire(mut h2, openhub.state.hub.Msg.Appeared { source: "b", request: "ask" }, 400)
+    let _ = fire(mut h2, openhub.state.hub.Msg.Covered { covered: true }, 500)
+    assert fire(mut h2, openhub.state.hub.Msg.Shown { source: "b", request: "ask", end: true }, 1000).len() == 0
+    assert fire(mut h2, openhub.state.hub.Msg.Answer { source: "b", request: "ask", decision: allow.clone() }, 1500).len() == 0
+    let _ = fire(mut h2, openhub.state.hub.Msg.Covered { covered: false }, 1600)
+    let _ = fire(mut h2, openhub.state.hub.Msg.Shown { source: "b", request: "ask", end: true }, 2000)
+    assert fire(mut h2, openhub.state.hub.Msg.Answer { source: "b", request: "ask", decision: allow.clone() }, 2399).len() == 0
+    assert has_ask(fire(mut h2, openhub.state.hub.Msg.Answer { source: "b", request: "ask", decision: allow }, 2400), "answer")
+
+    let cmds = fire(mut h2, openhub.state.hub.Msg.Connect {
+        msg: openhub.state.connect.Msg.Edit { text: "openhub.adapter.demo".clone() }
+    }, 3000)
+    assert cmds.len() == 0
+    let cmds = fire(mut h2, openhub.state.hub.Msg.Connect {
+        msg: openhub.state.connect.Msg.Probe { source: "b" }
+    }, 3001)
+    assert has_ask(cmds, "probe")
+    let _ = fire(mut h2, openhub.state.hub.Msg.ConnectEnded {
+        source: "b", end: openhub.adapter.contract.End.Failed { failure: openhub.model.failure.Failure.Unreachable }
+    }, 3002)
+    assert h2.connect.failure is .Some(f) && f == openhub.model.failure.Failure.Unreachable
+}

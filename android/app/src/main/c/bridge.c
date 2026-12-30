@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include <jni.h>
+#include <time.h>
 
 static JavaVM *machine;
 static jclass bridge_class;
@@ -42,4 +43,10 @@ bool openhub_bridge_send(const uint8_t *frame, size_t len) {
     if (threw) (*env)->ExceptionClear(env);
     if (copy != NULL) (*env)->DeleteLocalRef(env, copy);
     return copy != NULL && !threw;
+}
+
+int64_t openhub_clock_wall_ms(void) {
+    struct timespec now = {0, 0};
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }

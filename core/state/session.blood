@@ -1,0 +1,422 @@
+/// Session index and the transcript of the open session.
+///
+/// Index entries carry their source, because a session id is unique only within its source. Transcript
+/// events that change an open session update the same state; a gap asks for the session to be opened again.
+namespace openhub.state.session
+
+@derive(Eq)
+pub struct ProjectEntry {
+    pub source: str
+    pub project: openhub.model.project.Project
+}
+
+@derive(Eq)
+pub struct SessionEntry {
+    pub source: str
+    pub session: openhub.model.session.Session
+}
+
+@derive(Eq)
+pub struct Transcript {
+    pub source: str
+    pub session: str
+    pub blocks: Vec<openhub.model.block.Block> = []
+    /// Cursor of the page before these blocks.
+    pub earlier: Option<str> = Option.None
+    pub running: bool = false
+    pub queue: Vec<openhub.adapter.contract.Queued> = []
+    /// A snapshot has arrived since Open.
+    pub loaded: bool = false
+    /// A piece of streamed text did not fit, or named an unknown block.
+    pub gap: bool = false
+    pub opening: bool = false
+    pub loading_history: bool = false
+}
+
+@derive(Eq)
+pub struct Output {
+    pub source: str
+    pub output: str
+    pub text: str
+}
+
+@derive(Eq)
+pub struct State {
+    pub projects: Vec<ProjectEntry> = []
+    pub sessions: Vec<SessionEntry> = []
+    pub transcripts: Vec<Transcript> = []
+    pub outputs: Vec<Output> = []
+}
+
+pub enum Msg {
+    IndexSnapshot { source: str, projects: Vec<openhub.model.project.Project>, sessions: Vec<openhub.model.session.Session> }
+    IndexDelta {
+        source: str
+        projects: Vec<openhub.model.project.Project>
+        sessions: Vec<openhub.model.session.Session>
+        removed: Vec<str>
+    }
+    SessionSnapshot {
+        source: str
+        session: str
+        blocks: Vec<openhub.model.block.Block>
+        earlier: Option<str>
+        running: bool
+        queue: Vec<openhub.adapter.contract.Queued>
+    }
+    HistoryPage { source: str, session: str, blocks: Vec<openhub.model.block.Block>, earlier: Option<str> }
+    BlockAdded { source: str, session: str, block: openhub.model.block.Block }
+    BlockAppended { source: str, session: str, block: str, at: u64, text: str }
+    BlockReplaced { source: str, session: str, block: openhub.model.block.Block }
+    TurnState { source: str, session: str, running: bool }
+    QueueState { source: str, session: str, queue: Vec<openhub.adapter.contract.Queued> }
+    OutputText { source: str, output: str, text: str }
+    Open { source: str, session: str }
+    OpenFailed { source: str, session: str }
+    Close { source: str, session: str }
+    LoadHistory { source: str, session: str }
+    HistoryFailed { source: str, session: str }
+    RemoveSource { source: str }
+}
+
+// --- Queries
+
+pub fn State.find_project(s: State, source: str, id: str) -> Option<u64> {
+    for i in 0..s.projects.len() {
+        if s.projects[i].source == source && s.projects[i].project.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.find_session(s: State, source: str, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].source == source && s.sessions[i].session.id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.find_transcript(s: State, source: str, session: str) -> Option<u64> {
+    for i in 0..s.transcripts.len() {
+        if s.transcripts[i].source == source && s.transcripts[i].session == session { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.transcript(s: State, source: str, session: str) -> Option<Transcript> {
+    let .Some(i) = s.find_transcript(source, session) else { return .None }
+    .Some(s.transcripts[i].clone())
+}
+
+pub fn State.running(s: State, source: str, session: str) -> bool {
+    let .Some(i) = s.find_transcript(source, session) else { return false }
+    s.transcripts[i].running
+}
+
+pub fn State.output(s: State, source: str, output: str) -> Option<str> {
+    for item in s.outputs {
+        if item.source == source && item.output == output { return .Some(item.text.clone()) }
+    }
+    .None
+}
+
+/// Needs you -> working -> queued -> new replies -> failed -> quiet. Newer activity first.
+pub fn State.ordered(s: State) -> Vec<SessionEntry> {
+    let out = s.sessions.clone()
+    out.sort_by(|a: SessionEntry, b: SessionEntry| -> std.Ordering {
+        let ra = a.session.state.rank()
+        let rb = b.session.state.rank()
+        if ra < rb { return std.Ordering.Less }
+        if ra > rb { return std.Ordering.Greater }
+        let aa = a.session.last_activity
+        let ab = b.session.last_activity
+        if aa is .Some(va) && ab is .Some(vb) {
+            if va > vb { return std.Ordering.Less }
+            if va < vb { return std.Ordering.Greater }
+        } else if aa is .Some(_) {
+            return std.Ordering.Less
+        } else if ab is .Some(_) {
+            return std.Ordering.Greater
+        }
+        if a.source < b.source { return std.Ordering.Less }
+        if a.source > b.source { return std.Ordering.Greater }
+        if a.session.id < b.session.id { return std.Ordering.Less }
+        if a.session.id > b.session.id { return std.Ordering.Greater }
+        std.Ordering.Equal
+    })
+    out
+}
+
+// --- Reducer
+
+/// Appends every command its work needs to `out`. Returns whether the state changed.
+pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, now: i64) -> bool {
+    let _ = now
+    match msg {
+        .IndexSnapshot { source, projects, sessions } => {
+            let old_p = s.projects.clone()
+            let old_s = s.sessions.clone()
+            let old_t = s.transcripts.len()
+            let old_ids: Vec<str> = []
+            for entry in old_s.clone() {
+                if entry.source == source { old_ids.push(entry.session.id.clone()) }
+            }
+            let new_ids: Vec<str> = []
+            for item in sessions.clone() { new_ids.push(item.id.clone()) }
+            for id in old_ids {
+                if !new_ids.contains(id) {
+                    s.transcripts.retain { t => !(t.source == source && t.session == id) }
+                }
+            }
+            s.projects = replace_projects(old_p, source, projects)
+            s.sessions = replace_sessions(old_s, source, sessions)
+            s.projects != old_p || s.sessions != old_s || s.transcripts.len() != old_t
+        }
+        .IndexDelta { source, projects, sessions, removed } => {
+            let changed = false
+            for project in projects {
+                if put_project(mut s, source, project.clone()) { changed = true }
+            }
+            for session in sessions {
+                if put_session(mut s, source, session.clone()) { changed = true }
+            }
+            for id in removed {
+                if remove_session(mut s, source, id) { changed = true }
+            }
+            changed
+        }
+        .SessionSnapshot { source, session, blocks, earlier, running, queue } => {
+            let t = find_or_make(mut s, source.clone(), session.clone())
+            let old = s.transcripts[t].clone()
+            s.transcripts[t].blocks = blocks
+            s.transcripts[t].earlier = earlier
+            s.transcripts[t].running = running
+            s.transcripts[t].queue = queue
+            s.transcripts[t].loaded = true
+            s.transcripts[t].gap = false
+            s.transcripts[t].opening = false
+            s.transcripts[t].loading_history = false
+            old.blocks != s.transcripts[t].blocks || old.earlier != s.transcripts[t].earlier
+                || old.running != s.transcripts[t].running || old.queue != s.transcripts[t].queue
+                || !old.loaded || old.gap || old.opening || old.loading_history
+        }
+        .HistoryPage { source, session, blocks, earlier } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            let old_len = s.transcripts[t].blocks.len()
+            let old_earlier = s.transcripts[t].earlier.clone()
+            let old_loading = s.transcripts[t].loading_history
+            let older: Vec<openhub.model.block.Block> = []
+            for block in blocks {
+                if openhub.model.block.position(s.transcripts[t].blocks, block.id) is .None
+                    && openhub.model.block.position(older, block.id) is .None {
+                    older.push(block.clone())
+                }
+            }
+            if older.len() > 0 {
+                let current = s.transcripts[t].blocks.clone()
+                s.transcripts[t].blocks = older
+                for block in current { s.transcripts[t].blocks.push(block.clone()) }
+            }
+            s.transcripts[t].earlier = earlier.clone()
+            s.transcripts[t].loading_history = false
+            old_earlier != earlier || old_loading || s.transcripts[t].blocks.len() != old_len
+        }
+        .BlockAdded { source, session, block } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            put_block_changed(mut s, t, move block)
+        }
+        .BlockReplaced { source, session, block } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            put_block_changed(mut s, t, move block)
+        }
+        .BlockAppended { source, session, block, at, text } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            match openhub.model.block.append(mut s.transcripts[t].blocks, block, at, text) {
+                .Added => true
+                .Repeated => false
+                .Gap => {
+                    if s.transcripts[t].gap { return false }
+                    s.transcripts[t].gap = true
+                    s.transcripts[t].opening = true
+                    out.push(openhub.state.source.Ask {
+                        source: source.clone()
+                        command: openhub.adapter.contract.Command.OpenSession(session.clone())
+                    })
+                    true
+                }
+            }
+        }
+        .TurnState { source, session, running } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            if s.transcripts[t].running == running { return false }
+            s.transcripts[t].running = running
+            true
+        }
+        .QueueState { source, session, queue } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            if s.transcripts[t].queue == queue { return false }
+            s.transcripts[t].queue = queue
+            true
+        }
+        .OutputText { source, output, text } => {
+            for i in 0..s.outputs.len() {
+                if s.outputs[i].source == source && s.outputs[i].output == output {
+                    if s.outputs[i].text == text { return false }
+                    s.outputs[i].text = text
+                    return true
+                }
+            }
+            s.outputs.push(Output { source, output, text })
+            true
+        }
+        .Open { source, session } => {
+            if s.find_transcript(source.clone(), session.clone()) is .Some(i) {
+                if s.transcripts[i].loaded && !s.transcripts[i].gap { return false }
+                if s.transcripts[i].opening { return false }
+                s.transcripts[i].opening = true
+                out.push(openhub.state.source.Ask {
+                    source
+                    command: openhub.adapter.contract.Command.OpenSession(session)
+                })
+                return true
+            }
+            s.transcripts.push(Transcript { source: source.clone(), session: session.clone(), opening: true })
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.OpenSession(session)
+            })
+            true
+        }
+        .OpenFailed { source, session } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            let changed = s.transcripts[t].opening || !s.transcripts[t].gap
+            s.transcripts[t].opening = false
+            s.transcripts[t].gap = true
+            changed
+        }
+        .Close { source, session } => {
+            let .Some(t) = s.find_transcript(source.clone(), session.clone()) else { return false }
+            let _ = s.transcripts.remove(t) catch { NotFound {} => return false }
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.CloseSession(session)
+            })
+            true
+        }
+        .LoadHistory { source, session } => {
+            let .Some(t) = s.find_transcript(source.clone(), session.clone()) else { return false }
+            if s.transcripts[t].loading_history { return false }
+            let .Some(cursor) = s.transcripts[t].earlier.clone() else { return false }
+            s.transcripts[t].loading_history = true
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.ReadHistory { session, cursor }
+            })
+            true
+        }
+        .HistoryFailed { source, session } => {
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            if !s.transcripts[t].loading_history { return false }
+            s.transcripts[t].loading_history = false
+            true
+        }
+        .RemoveSource { source } => {
+            let before = s.projects.len() + s.sessions.len() + s.transcripts.len() + s.outputs.len()
+            s.projects.retain { e => e.source != source }
+            s.sessions.retain { e => e.source != source }
+            s.transcripts.retain { t => t.source != source }
+            s.outputs.retain { o => o.source != source }
+            s.projects.len() + s.sessions.len() + s.transcripts.len() + s.outputs.len() != before
+        }
+    }
+}
+
+priv fn replace_projects(old: Vec<ProjectEntry>, source: str, fresh: Vec<openhub.model.project.Project>) -> Vec<ProjectEntry> {
+    let out: Vec<ProjectEntry> = []
+    let placed = false
+    for entry in old {
+        if entry.source == source {
+            if !placed {
+                for project in fresh.clone() {
+                    out.push(ProjectEntry { source: source.clone(), project: project.clone() })
+                }
+                placed = true
+            }
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !placed {
+        for project in fresh { out.push(ProjectEntry { source: source.clone(), project: project.clone() }) }
+    }
+    out
+}
+
+priv fn replace_sessions(old: Vec<SessionEntry>, source: str, fresh: Vec<openhub.model.session.Session>) -> Vec<SessionEntry> {
+    let out: Vec<SessionEntry> = []
+    let placed = false
+    for entry in old {
+        if entry.source == source {
+            if !placed {
+                for session in fresh.clone() {
+                    out.push(SessionEntry { source: source.clone(), session: session.clone() })
+                }
+                placed = true
+            }
+        } else {
+            out.push(entry.clone())
+        }
+    }
+    if !placed {
+        for session in fresh { out.push(SessionEntry { source: source.clone(), session: session.clone() }) }
+    }
+    out
+}
+
+priv fn put_project(mut s: State, source: str, move project: openhub.model.project.Project) -> bool {
+    let .Some(i) = s.find_project(source, project.id) else {
+        s.projects.push(ProjectEntry { source: source.clone(), project: project.clone() })
+        return true
+    }
+    if s.projects[i].project == project { return false }
+    s.projects[i].project = move project
+    true
+}
+
+priv fn put_session(mut s: State, source: str, move session: openhub.model.session.Session) -> bool {
+    let .Some(i) = s.find_session(source, session.id) else {
+        s.sessions.push(SessionEntry { source: source.clone(), session: session.clone() })
+        return true
+    }
+    if s.sessions[i].session == session { return false }
+    s.sessions[i].session = move session
+    true
+}
+
+priv fn remove_session(mut s: State, source: str, id: str) -> bool {
+    let changed = false
+    let .Some(i) = s.find_session(source, id) else { return false }
+    let _ = s.sessions.remove(i) catch { NotFound {} => return false }
+    changed = true
+    let had = s.find_transcript(source, id)
+    if had is .Some(t) {
+        let _ = s.transcripts.remove(t) catch { NotFound {} => return changed }
+        changed = true
+    }
+    changed
+}
+
+priv fn find_or_make(mut s: State, source: str, session: str) -> u64 {
+    if s.find_transcript(source, session) is .Some(i) { return i }
+    s.transcripts.push(Transcript { source: source.clone(), session: session.clone() })
+    s.transcripts.len() - 1
+}
+
+priv fn put_block_changed(mut s: State, t: u64, move block: openhub.model.block.Block) -> bool {
+    let .Some(i) = openhub.model.block.position(s.transcripts[t].blocks, block.id) else {
+        s.transcripts[t].blocks.push(move block)
+        return true
+    }
+    if s.transcripts[t].blocks[i] == block { return false }
+    s.transcripts[t].blocks[i] = move block
+    true
+}

@@ -1,0 +1,362 @@
+/// The app state machine without a surface. `main.blood` wraps it with a `ui.android.Surface`, fonts and
+/// the bridge; tests and headless entry points drive the same reducers here.
+///
+/// The first frame is drawn only after the look settings have been read from `meta` (or their absence has
+/// been confirmed), so no replaced mode or colour is ever shown first.
+namespace openhub.app.headless
+
+@derive(Eq)
+pub enum Boot {
+    Start
+    WaitMeta
+    WaitVersion
+    WaitMigrate
+    WaitLook
+    WaitDiscard
+    Ready
+    Failed { code: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum DbJob {
+    HasMeta
+    Version
+    Migrate
+    Look
+    Discard
+    /// Saving settings changed by the user. Its end changes no visible state.
+    Save
+}
+
+pub struct DbCall {
+    pub job: DbJob
+    pub op: u32
+    pub payload: Vec<u8>
+}
+
+pub enum DbResult {
+    Done { payload: Vec<u8> }
+    Fail { code: u32 }
+}
+
+pub struct Outcome {
+    pub changed: bool
+    pub asks: Vec<openhub.state.source.Ask>
+    pub db: Vec<DbCall>
+}
+
+pub struct App {
+    pub hub: openhub.state.hub.State = openhub.state.hub.State {}
+    pub route: openhub.app.route.Route = openhub.app.route.start()
+    pub boot: Boot = Boot.Start
+    /// What the phone reports. Only the System appearance follows it.
+    pub system_dark: bool = false
+    /// The damaged database was moved aside and a fresh one was made. B6 tells the user.
+    pub recovered: bool = false
+    pub revision: u64 = 0
+    priv tried_recovery: bool = false
+}
+
+pub enum Msg {
+    Hub { msg: openhub.state.hub.Msg }
+    Route { msg: openhub.app.route.Msg }
+    SystemDark { dark: bool }
+}
+
+pub fn start() -> App { App {} }
+
+pub fn App.ready(a: App) -> bool { a.boot == Boot.Ready }
+
+/// The first database request: ask whether `meta` exists. Empty after it was sent.
+pub fn begin_boot(mut a: App) -> Vec<DbCall> {
+    let out: Vec<DbCall> = []
+    if a.boot != Boot.Start { return out }
+    a.boot = Boot.WaitMeta
+    out.push(DbCall {
+        job: DbJob.HasMeta
+        op: openhub.port.frame.DB_QUERY
+        payload: openhub.port.db.one(openhub.store.migrate.has_meta())
+    })
+    out
+}
+
+/// A failure reading the existing file is tried once with a discard op; any other failure ends boot.
+/// Returns true when boot ended in Failed, and pushes the Discard call when recovery started.
+priv fn recover_into(mut a: App, code: u32, mut calls: Vec<DbCall>) -> bool {
+    let recoverable = code == openhub.port.frame.FAIL_CORRUPT
+    if recoverable && !a.tried_recovery {
+        a.tried_recovery = true
+        a.boot = Boot.WaitDiscard
+        calls.push(DbCall { job: DbJob.Discard, op: openhub.port.frame.DB_DISCARD, payload: [] })
+        return false
+    }
+    a.boot = Boot.Failed { code }
+    true
+}
+
+/// Applies the end of a boot query and returns any next query. `Save` is handled by the bridge layer.
+pub fn boot_reply(mut a: App, job: DbJob, result: DbResult, now: i64) -> Outcome {
+    let _ = now
+    let changed = false
+    let calls: Vec<DbCall> = []
+    match job {
+        .HasMeta => {
+            if a.boot != Boot.WaitMeta { return Outcome { changed: false, asks: [], db: [] } }
+            match result {
+                .Fail { code } => changed = recover_into(mut a, code, mut calls)
+                .Done { payload } => {
+                    let .Some(rows) = openhub.port.db.rows(payload) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    let .Some(count) = openhub.store.migrate.number(rows) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    if count == 0 {
+                        a.boot = Boot.WaitMigrate
+                        calls.push(migrate_call(0))
+                    } else if count == 1 {
+                        a.boot = Boot.WaitVersion
+                        calls.push(DbCall {
+                            job: DbJob.Version
+                            op: openhub.port.frame.DB_QUERY
+                            payload: openhub.port.db.one(openhub.store.migrate.version())
+                        })
+                    } else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                    }
+                }
+            }
+        }
+        .Version => {
+            if a.boot != Boot.WaitVersion { return Outcome { changed: false, asks: [], db: [] } }
+            match result {
+                .Fail { code } => changed = recover_into(mut a, code, mut calls)
+                .Done { payload } => {
+                    let .Some(rows) = openhub.port.db.rows(payload) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    let .Some(version) = openhub.store.migrate.number(rows) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    match openhub.store.migrate.plan(version) {
+                        .Current => {
+                            a.boot = Boot.WaitLook
+                            calls.push(look_call())
+                        }
+                        .Migrate { statements } => {
+                            a.boot = Boot.WaitMigrate
+                            calls.push(DbCall {
+                                job: DbJob.Migrate
+                                op: openhub.port.frame.DB_MIGRATE
+                                payload: openhub.port.db.many(statements)
+                            })
+                        }
+                        .Newer => changed = recover_into(mut a, openhub.port.frame.FAIL_UNSUPPORTED, mut calls),
+                    }
+                }
+            }
+        }
+        .Migrate => {
+            if a.boot != Boot.WaitMigrate { return Outcome { changed: false, asks: [], db: [] } }
+            match result {
+                .Fail { code } => {
+                    a.boot = Boot.Failed { code }
+                    changed = true
+                }
+                .Done { payload } => {
+                    let _ = payload
+                    a.boot = Boot.WaitLook
+                    calls.push(look_call())
+                }
+            }
+        }
+        .Look => {
+            if a.boot != Boot.WaitLook { return Outcome { changed: false, asks: [], db: [] } }
+            match result {
+                .Fail { code } => changed = recover_into(mut a, code, mut calls)
+                .Done { payload } => {
+                    let .Some(rows) = openhub.port.db.rows(payload) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    let .Some(loaded) = restore_look(rows) else {
+                        changed = recover_into(mut a, openhub.port.frame.FAIL_CORRUPT, mut calls)
+                        return Outcome { changed, asks: [], db: calls }
+                    }
+                    let _ = a.hub.restore_settings(loaded)
+                    a.boot = Boot.Ready
+                    changed = true
+                }
+            }
+        }
+        .Discard => {
+            if a.boot != Boot.WaitDiscard { return Outcome { changed: false, asks: [], db: [] } }
+            match result {
+                .Fail { code } => {
+                    a.boot = Boot.Failed { code }
+                    changed = true
+                }
+                .Done { payload } => {
+                    let _ = payload
+                    a.recovered = true
+                    a.boot = Boot.WaitMigrate
+                    calls.push(migrate_call(0))
+                }
+            }
+        }
+        .Save => ()
+    }
+    if changed { a.revision += 1 }
+    Outcome { changed, asks: [], db: calls }
+}
+
+priv fn migrate_call(from: u64) -> DbCall {
+    let statements: Vec<openhub.port.db.Statement> = []
+    match openhub.store.migrate.plan(from) {
+        .Migrate { statements: list } => {
+            return DbCall {
+                job: DbJob.Migrate
+                op: openhub.port.frame.DB_MIGRATE
+                payload: openhub.port.db.many(list)
+            }
+        }
+        _ => ()
+    }
+    DbCall { job: DbJob.Migrate, op: openhub.port.frame.DB_MIGRATE, payload: openhub.port.db.many(statements) }
+}
+
+priv fn look_call() -> DbCall {
+    DbCall {
+        job: DbJob.Look
+        op: openhub.port.frame.DB_QUERY
+        payload: openhub.port.db.one(openhub.store.queries.read_look())
+    }
+}
+
+/// Reads the rows of `read_look()` into settings. A missing key keeps its default; a value that is not
+/// understood is damage, not a reason to show a default the user may have replaced.
+pub fn restore_look(rows: openhub.port.db.Rows) -> Option<openhub.state.settings.State> {
+    if rows.columns != 2 || rows.values.len() % 2 != 0 { return .None }
+    let state = openhub.state.settings.State {}
+    let i: u64 = 0
+    while i < rows.values.len() {
+        let key_value = rows.values[i].clone()
+        let text_value = rows.values[i + 1u64].clone()
+        let .Text { value: key } = key_value else { return .None }
+        let .Text { value: text } = text_value else { return .None }
+        if key == openhub.store.queries.META_APPEARANCE {
+            let .Some(a) = openhub.state.settings.parse_appearance(text) else { return .None }
+            state.appearance = a
+        } else if key == openhub.store.queries.META_LANGUAGE {
+            let .Some(l) = openhub.state.settings.parse_language(text) else { return .None }
+            state.language = l
+        } else if key == openhub.store.queries.META_ACCENT_LIGHT {
+            let .Some(rgb) = openhub.ui.tokens.parse_hex(text) else { return .None }
+            state.light = .Some(rgb)
+        } else if key == openhub.store.queries.META_ACCENT_DARK {
+            let .Some(rgb) = openhub.ui.tokens.parse_hex(text) else { return .None }
+            state.dark = .Some(rgb)
+        }
+        i += 2
+    }
+    .Some(state)
+}
+
+// --- Messages
+
+pub fn App.apply(mut a: App, move msg: Msg, now: i64, steady: i64) -> Outcome {
+    let changed = false
+    let asks: Vec<openhub.state.source.Ask> = []
+    let db: Vec<DbCall> = []
+    match msg {
+        .Route { msg } => {
+            if openhub.app.route.on(mut a.route, move msg) { changed = true }
+        }
+        .SystemDark { dark } => {
+            if a.system_dark != dark {
+                let visible = a.hub.settings.appearance == openhub.state.settings.Appearance.System
+                a.system_dark = dark
+                if visible { changed = true }
+            }
+        }
+        .Hub { msg } => {
+            let before = a.hub.revision
+            let commands = openhub.state.hub.on(mut a.hub, move msg, now, steady)
+            if a.hub.revision != before { changed = true }
+            let statements: Vec<openhub.port.db.Statement> = []
+            for command in commands {
+                match command {
+                    .Ask { ask } => asks.push(ask.clone())
+                    .Setting { change } => statements.push(setting_statement(change))
+                }
+            }
+            if statements.len() > 0 {
+                db.push(DbCall {
+                    job: DbJob.Save
+                    op: openhub.port.frame.DB_TX
+                    payload: openhub.port.db.many(statements)
+                })
+            }
+        }
+    }
+    if changed { a.revision += 1 }
+    Outcome { changed, asks, db }
+}
+
+priv fn setting_statement(change: openhub.state.settings.Change) -> openhub.port.db.Statement {
+    match change {
+        .Appearance { appearance } => openhub.store.queries.write_meta(
+            openhub.store.queries.META_APPEARANCE,
+            openhub.port.db.Value.Text { value: openhub.state.settings.appearance_key(appearance) },
+        )
+        .Language { language } => openhub.store.queries.write_meta(
+            openhub.store.queries.META_LANGUAGE,
+            openhub.port.db.Value.Text { value: openhub.state.settings.language_key(language) },
+        )
+        .Accent { scheme, rgb } => openhub.store.queries.write_meta(
+            setting_key(scheme),
+            openhub.port.db.Value.Text { value: openhub.ui.tokens.hex(rgb) },
+        )
+        .ClearAccent { scheme } => openhub.store.queries.clear_meta(setting_key(scheme))
+    }
+}
+
+priv fn setting_key(scheme: openhub.state.settings.Scheme) -> str {
+    if scheme == openhub.state.settings.Scheme.Light {
+        openhub.store.queries.META_ACCENT_LIGHT
+    } else {
+        openhub.store.queries.META_ACCENT_DARK
+    }
+}
+
+// --- Look helpers for the view
+
+pub fn App.mode(a: App) -> openhub.ui.tokens.Mode {
+    match a.hub.settings.scheme(a.system_dark) {
+        .Light => openhub.ui.tokens.Mode.Light
+        .Dark => openhub.ui.tokens.Mode.Dark
+    }
+}
+
+pub fn App.accent(a: App) -> u32 {
+    let scheme = a.hub.settings.scheme(a.system_dark)
+    match openhub.state.settings.State.accent(a.hub.settings, scheme) {
+        .Some(rgb) => rgb
+        .None => {
+            let mode = a.mode()
+            openhub.ui.tokens.default_accent(mode)
+        }
+    }
+}
+
+pub fn App.language(a: App) -> openhub.text.format.Language {
+    if a.hub.settings.language == openhub.state.settings.Language.Persian {
+        openhub.text.format.Language.Persian
+    } else {
+        openhub.text.format.Language.English
+    }
+}

@@ -1,5 +1,5 @@
-/// Entry points that Blood's Android view calls, and the B0 screen: one island with a tap counter.
-/// All exports run on the view's own thread.
+/// Android entry points for the view. The app state machine lives in core/app/headless.blood; this file
+/// adds the surface, fonts, the bridge calls and a minimal screen until B6 draws the real screens.
 namespace openhub.app
 
 // The C symbols stay beside the exports that Android calls. What the frames mean is in core/port/.
@@ -9,40 +9,363 @@ extern service Bridge {
     fn send(frame: [u8]) -> bool = "openhub_bridge_send"
 }
 
-@derive(Copy, Eq)
-pub enum Msg { Tap }
+pub enum Msg {
+    External { bytes: Vec<u8> }
+    Wake { source: str, generation: u64 }
+}
+
+priv enum CallKind {
+    Other
+    ReadOutput { output: str }
+    Answer { request: str }
+    Connect
+    Open { session: str }
+    History { session: str }
+    Prompt { session: str, text: str }
+}
+
+priv struct PendingCall {
+    call: u64
+    source: str
+    kind: CallKind
+}
+
+priv struct DbPending {
+    id: u64
+    job: openhub.app.headless.DbJob
+}
+
+priv struct SourceRuntime {
+    source: str
+    runtime: openhub.adapter.registry.Runtime
+    generation: u64 = 0
+    due_ms: Option<i64> = Option.None
+}
 
 pub struct Model {
-    pub taps: u64 = 0
-    /// Dark until the user chooses otherwise (D-31). B6 sets it from the stored appearance.
-    pub mode: openhub.ui.tokens.Mode = openhub.ui.tokens.DEFAULT_MODE
-    /// The colours of `mode` with the default accent. They are computed when one of the two changes.
-    pub colors: openhub.ui.tokens.Palette = openhub.ui.tokens.default_palette()
+    pub app: openhub.app.headless.App = openhub.app.headless.start()
+    pub host_ns: u64 = 0
+    pub wall_ms: i64 = 0
+    priv base_wall_ms: i64 = 0
+    priv base_host_ns: u64 = 0
+    pub reduce_motion: bool = false
     pub insets: ui.android.Insets = ui.android.Insets.zero()
-    /// The sp-to-dp curve of the system.
     pub text_scale: Vec<u8> = []
+    priv frames: openhub.port.frame.Joiner = openhub.port.frame.Joiner.new()
+    priv calls: openhub.port.frame.Calls = openhub.port.frame.Calls.starting_at(0)
+    priv started: bool = false
+    priv seeded: bool = false
+    priv runtimes: Vec<SourceRuntime> = []
+    priv next_adapter_call: u64 = 0
+    priv pending: Vec<PendingCall> = []
+    priv db_pending: Vec<DbPending> = []
+    priv outbox: Vec<Vec<u8>> = []
+    priv rejected: u64 = 0
+    pub save_failed: bool = false
 }
 
 impl ui.App<Msg> for Model {
-    fn draw(s: Model, mut v: ui.View<Msg>) { draw_counter(s, mut v) }
+    fn draw(s: Model, mut v: ui.View<Msg>) { draw_app(s, mut v) }
 
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
-        match msg { .Tap => { s.taps += 1 } }
+        match msg {
+            .External { bytes } => s.receive_external(bytes, mut cmds)
+            .Wake { source, generation } => s.wake(source, generation, mut cmds)
+        }
     }
 }
 
-priv fn look_of(s: Model) -> openhub.ui.look.Look {
-    openhub.ui.look.Look {
-        colors: s.colors
-        sizes: openhub.ui.typography.Sizes.scaled(|sp| ui.android.scaled_size(s.text_scale.view_of(), sp))
+// --- Time
+
+priv fn Model.mono_ms(s: Model) -> i64 { (s.host_ns / 1_000_000u64).to_i64() }
+
+priv fn Model.start(mut s: Model, now_ns: u64, wall_ms: i64) {
+    if s.started { return }
+    s.started = true
+    s.host_ns = now_ns
+    s.base_wall_ms = wall_ms
+    s.base_host_ns = now_ns
+    s.wall_ms = wall_ms
+    s.calls = openhub.port.frame.Calls.starting_at(now_ns)
+    let first = openhub.app.headless.begin_boot(mut s.app)
+    s.enqueue_db(first)
+}
+
+// --- Bridge requests
+
+priv fn Model.enqueue_db(mut s: Model, calls: Vec<openhub.app.headless.DbCall>) {
+    for i in 0..calls.len() {
+        let job = calls[i].job
+        let op = calls[i].op
+        let payload = calls[i].payload.clone()
+        s.send_db(job, op, payload)
     }
 }
 
-// The words are English until B5 has the language of the app.
-priv fn draw_counter(s: Model, mut v: ui.View<Msg>) {
-    let look = look_of(s)
-    let colors = look.colors
-    let words = openhub.text.en.words()
+priv fn Model.send_db(mut s: Model, job: openhub.app.headless.DbJob, op: u32, payload: Vec<u8>) {
+    let id = s.calls.begin()
+    s.db_pending.push(DbPending { id, job })
+    let .Some(frames) = openhub.port.frame.encode(op, id, payload) else {
+        s.rejected += 1
+        if !s.app.ready() {
+            s.app.boot = openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_TOO_LARGE }
+            s.app.revision += 1
+        } else {
+            s.save_failed = true
+        }
+        return
+    }
+    for i in 0..frames.len() { s.outbox.push(frames[i].clone()) }
+}
+
+priv fn Model.take_db(mut s: Model, id: u64) -> Option<openhub.app.headless.DbJob> {
+    for i in 0..s.db_pending.len() {
+        if s.db_pending[i].id == id {
+            let job = s.db_pending[i].job
+            let _ = s.db_pending.remove(i) catch { NotFound {} => return .None }
+            return .Some(job)
+        }
+    }
+    .None
+}
+
+// --- Messages from Java and timers
+
+/// A DB save answer changes no visible state. It is handled without the scene dispatcher so it cannot
+/// mark the scene for a frame (I-12). A single frame with a known Save id is enough to recognise it.
+priv fn Model.is_save_reply(s: Model, bytes: [u8]) -> bool {
+    if bytes.len() < 16u64 || bytes.len() > 16u64 + openhub.port.frame.MAX_PAYLOAD { return false }
+    let word = std.bytes.load_u32_le(bytes, 4u64)
+    let op = word & 0xFFFFu32
+    let more = (word >> 31u32) == 1u32
+    if more || (op != openhub.port.frame.SYSTEM_DONE && op != openhub.port.frame.SYSTEM_FAIL) { return false }
+    let id = std.bytes.load_u64_le(bytes, 8u64)
+    for i in 0..s.db_pending.len() {
+        if s.db_pending[i].id == id && s.db_pending[i].job == openhub.app.headless.DbJob.Save { return true }
+    }
+    false
+}
+
+priv fn Model.absorb_save_reply(mut s: Model, bytes: Vec<u8>) {
+    let .Some(message) = s.frames.accept(bytes) else { return }
+    let id = message.id
+    let .Some(end) = s.calls.end(message) else {
+        s.rejected += 1
+        return
+    }
+    let _ = s.take_db(id)
+    match end {
+        .Done { .. } => s.save_failed = false
+        .Fail { .. } => s.save_failed = true
+    }
+}
+
+pub fn Model.receive_external(mut s: Model, bytes: Vec<u8>, mut cmds: ui.Cmds<Msg>) {
+    let .Some(message) = s.frames.accept(bytes) else { return }
+    if message.id == 0 {
+        let .Some(event) = openhub.port.system.read(message) else {
+            s.rejected += 1
+            return
+        }
+        match event {
+            .Theme { dark } => {
+                let out = openhub.app.headless.App.apply(
+                    mut s.app, openhub.app.headless.Msg.SystemDark { dark }, s.wall_ms, s.mono_ms()
+                )
+                s.process_outcome(out, mut cmds)
+            }
+        }
+        return
+    }
+    let id = message.id
+    let .Some(end) = s.calls.end(message) else {
+        s.rejected += 1
+        return
+    }
+    let .Some(job) = s.take_db(id) else {
+        s.rejected += 1
+        return
+    }
+    match job {
+        .Save => {
+            match end {
+                .Done { .. } => s.save_failed = false
+                .Fail { .. } => s.save_failed = true
+            }
+        }
+        _ => {
+            let result = match end {
+                .Done { payload } => openhub.app.headless.DbResult.Done { payload }
+                .Fail { code } => openhub.app.headless.DbResult.Fail { code }
+            }
+            let out = openhub.app.headless.boot_reply(mut s.app, job, result, s.wall_ms)
+            s.enqueue_db(out.db)
+            if s.app.ready() && !s.seeded { s.seed_samples(mut cmds) }
+        }
+    }
+}
+
+priv fn Model.wake(mut s: Model, source: str, generation: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ri) = s.runtime_index(source) else { return }
+    if s.runtimes[ri].generation != generation || s.runtimes[ri].due_ms is .None { return }
+    s.runtimes[ri].due_ms = .None
+    let reply = openhub.adapter.registry.Runtime.wake(mut s.runtimes[ri].runtime, s.wall_ms)
+    s.schedule_wake(ri, reply.wake_in, mut cmds)
+    for i in 0..reply.events.len() {
+        let event = reply.events[i].clone()
+        s.ingest(event, mut cmds)
+    }
+}
+
+priv fn Model.runtime_index(s: Model, source: str) -> Option<u64> {
+    for i in 0..s.runtimes.len() {
+        if s.runtimes[i].source == source { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Model.schedule_wake(mut s: Model, ri: u64, wake_in: Option<i64>, mut cmds: ui.Cmds<Msg>) {
+    match wake_in {
+        .Some(ms) => {
+            let wait = if ms < 0i64 { 0i64 } else { ms }
+            let due = s.mono_ms() + wait
+            let same = s.runtimes[ri].due_ms is .Some(old) && old == due && s.runtimes[ri].generation > 0
+            if same { return }
+            s.runtimes[ri].generation += 1
+            let generation = s.runtimes[ri].generation
+            s.runtimes[ri].due_ms = .Some(due)
+            let source = s.runtimes[ri].source.clone()
+            cmds.after(std.time.millis(wait), Msg.Wake { source, generation })
+        }
+        .None => {
+            if s.runtimes[ri].due_ms is .Some(_) {
+                s.runtimes[ri].generation += 1
+                s.runtimes[ri].due_ms = .None
+            }
+        }
+    }
+}
+
+// --- App outcomes and adapter calls
+
+priv fn Model.process_outcome(mut s: Model, out: openhub.app.headless.Outcome, mut cmds: ui.Cmds<Msg>) {
+    s.enqueue_db(out.db)
+    for i in 0..out.asks.len() {
+        let ask = out.asks[i].clone()
+        s.run_ask(ask, mut cmds)
+    }
+}
+
+priv fn Model.dispatch_hub(mut s: Model, msg: openhub.state.hub.Msg, mut cmds: ui.Cmds<Msg>) {
+    let out = openhub.app.headless.App.apply(
+        mut s.app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, s.wall_ms, s.mono_ms()
+    )
+    s.process_outcome(out, mut cmds)
+}
+
+priv fn Model.run_ask(mut s: Model, ask: openhub.state.source.Ask, mut cmds: ui.Cmds<Msg>) {
+    let .Some(ri) = s.runtime_index(ask.source.clone()) else { return }
+    s.next_adapter_call += 1
+    let call = s.next_adapter_call
+    let kind = match ask.command.clone() {
+        .ReadOutput { output } => CallKind.ReadOutput { output }
+        .Answer { request, .. } => CallKind.Answer { request }
+        .Probe { .. } => CallKind.Connect
+        .SignIn { .. } => CallKind.Connect
+        .OpenSession(session) => CallKind.Open { session }
+        .ReadHistory { session, .. } => CallKind.History { session }
+        .Prompt { session, text, .. } => CallKind.Prompt { session, text }
+        _ => CallKind.Other
+    }
+    s.pending.push(PendingCall { call, source: ask.source.clone(), kind })
+    let reply = openhub.adapter.registry.Runtime.run(mut s.runtimes[ri].runtime, call, ask.command.clone(), s.wall_ms)
+    s.schedule_wake(ri, reply.wake_in, mut cmds)
+    for i in 0..reply.events.len() {
+        let event = reply.events[i].clone()
+        s.ingest(event, mut cmds)
+    }
+}
+
+priv fn Model.ingest(mut s: Model, event: openhub.adapter.contract.Event, mut cmds: ui.Cmds<Msg>) {
+    let owned = event.clone()
+    let source = owned.source.clone()
+    match owned.fact {
+        .Ended { call, end } => s.finish_pending(call, end, source, mut cmds)
+        fact => {
+            let out = openhub.app.headless.App.apply(mut s.app, openhub.app.headless.Msg.Hub {
+                msg: openhub.state.hub.Msg.Fact { source, fact }
+            }, s.wall_ms, s.mono_ms())
+            s.process_outcome(out, mut cmds)
+        }
+    }
+}
+
+priv fn Model.finish_pending(mut s: Model, call: u64, end: openhub.adapter.contract.End, source: str, mut cmds: ui.Cmds<Msg>) {
+    let idx = s.pending_index(call)
+    let .Some(i) = idx else { return }
+    let pending = s.pending.remove(i) catch { NotFound {} => return }
+    match pending.kind {
+        .Other => ()
+        .ReadOutput { output } => s.dispatch_hub(openhub.state.hub.Msg.OutputFailed { source: source.clone(), output }, mut cmds)
+        .Answer { request } => {
+            match end {
+                .Done => ()
+                .Unavailable => s.dispatch_hub(openhub.state.hub.Msg.RequestGone { source: source.clone(), request }, mut cmds)
+                _ => s.dispatch_hub(openhub.state.hub.Msg.AnswerFailed { source: source.clone(), request }, mut cmds)
+            }
+        }
+        .Connect => s.dispatch_hub(openhub.state.hub.Msg.ConnectEnded { source: source.clone(), end: end.clone() }, mut cmds)
+        .Open { session } => {
+            if !(end is .Done) { s.dispatch_hub(openhub.state.hub.Msg.OpenFailed { source: source.clone(), session }, mut cmds) }
+        }
+        .History { session } => {
+            if !(end is .Done) { s.dispatch_hub(openhub.state.hub.Msg.HistoryFailed { source: source.clone(), session }, mut cmds) }
+        }
+        .Prompt { session, text } => {
+            if !(end is .Done) {
+                s.dispatch_hub(openhub.state.hub.Msg.ComposeRestore { source: source.clone(), session, text }, mut cmds)
+            }
+        }
+    }
+}
+
+priv fn Model.pending_index(s: Model, call: u64) -> Option<u64> {
+    for i in 0..s.pending.len() {
+        if s.pending[i].call == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Model.seed_samples(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.seeded || !s.app.ready() { return }
+    s.seeded = true
+    let fixture = openhub.adapter.registry.sample_fixture()
+    if fixture.len() == 0 { return }
+    let sources = openhub.adapter.registry.sample_sources(fixture)
+    for i in 0..sources.len() {
+        let info = sources[i].clone()
+        let caps = match openhub.adapter.registry.find(info.adapter.clone()) {
+            .Some(descriptor) => descriptor.capabilities
+            .None => openhub.model.capability.Capabilities {}
+        }
+        let rt = openhub.adapter.registry.runtime(fixture, info.id.clone())
+        s.runtimes.push(SourceRuntime { source: info.id.clone(), runtime: rt })
+        s.dispatch_hub(openhub.state.hub.Msg.AddSource { info, capabilities: caps }, mut cmds)
+    }
+}
+
+// --- Drawing (a minimal B5 view; B6 replaces it with the real screens)
+
+priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
+    let ready = s.app.ready()
+    let mode = if ready { s.app.mode() } else { openhub.ui.tokens.Mode.Dark }
+    let accent = if ready { s.app.accent() } else { openhub.ui.tokens.ACCENT_DARK }
+    let colors = openhub.ui.tokens.palette(mode, accent)
+    let lang = if ready { s.app.language() } else { openhub.text.format.Language.English }
+    let rtl = lang == openhub.text.format.Language.Persian
+    let sizes = openhub.ui.typography.Sizes.scaled(|sp| ui.android.scaled_size(s.text_scale.view_of(), sp))
+    let look = openhub.ui.look.Look { colors, sizes, rtl, reduced: s.reduce_motion }
+    let words = openhub.text.format.words(lang)
     let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(colors.ground)) })
     let margin = openhub.ui.tokens.SCREEN_MARGIN
     let safe = ui.Insets {
@@ -51,36 +374,71 @@ priv fn draw_counter(s: Model, mut v: ui.View<Msg>) {
         right: s.insets.right + margin
         bottom: s.insets.bottom + margin
     }
-    v.col("screen", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: safe, style: ground }) { mut v =>
-        let island = v.style(look.surface(colors.island, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_24))
-        let box = ui.Box {
-            max_w: openhub.ui.tokens.ISLAND_MAX_W, gap: openhub.ui.tokens.SPACE_16, align: .Center, style: island,
+    let screen = v.open_col("screen", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: safe, style: ground
+    })
+    if ready {
+        let island_style = v.style(look.surface(colors.island, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_24))
+        let island = v.open_col("island", ui.Box {
+            w: .Fill, max_w: openhub.ui.tokens.ISLAND_MAX_W, gap: openhub.ui.tokens.SPACE_12, style: island_style
+        })
+        let title_style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, colors.ink)
+        v.text("title", words.app_name, title_style)
+        v.describe_heading()
+        if s.app.hub.any_sample() {
+            let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, colors.quiet)
+            v.text("sample", words.sample_data, note)
         }
-        v.col("island", box) { mut v =>
-            let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, colors.ink)
-            v.text("title", words.app_name, title)
-            v.describe_heading()
-            let count = s.taps
-            let figure = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Figure, colors.ink)
-            v.text("count", "$count", figure)
-            let label = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, colors.quiet)
-            v.text("label", words.taps, label)
-            let accent = openhub.ui.components.action.Tone.Accent
-            openhub.ui.components.action.draw(
-                look, mut v, "tap", words.tap, accent, openhub.ui.tokens.TARGET_DECISION, .Some(Msg.Tap),
-            )
+        let entries = s.app.hub.sessions.ordered()
+        let shown: u64 = if entries.len() > 8u64 { 8u64 } else { entries.len() }
+        if entries.len() == 0 && s.app.hub.sources.entries.len() == 0 {
+            let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, colors.quiet)
+            v.text("empty", words.source_idle.clone(), note)
         }
+        for i in 0..shown {
+            let entry = entries[i].clone()
+            let source_name: str = ""
+            if s.app.hub.sources.entry(entry.source.clone()) is .Some(src) { source_name = src.name.clone() }
+            let row_words = openhub.ui.components.row.Words {
+                title: entry.session.title.clone()
+                note: source_name
+                value: state_word(entry.session.state.clone(), words, lang)
+                signal: state_signal(entry.session.state.clone())
+                selected: false
+            }
+            openhub.ui.components.row.draw(look, mut v, "row$i", row_words, Option.None, |mut _v| {})
+        }
+        v.end(move island)
+    }
+    v.end(move screen)
+}
+
+priv fn state_word(state: openhub.model.session.State, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> str {
+    match state {
+        .NeedsYou => words.session_needs_you.clone()
+        .Working => words.session_working.clone()
+        .Queued { count } => openhub.text.format.count(lang, count, words.session_queued_one, words.session_queued_many)
+        .NewReply => words.session_new_reply.clone()
+        .Failed => words.session_failed.clone()
+        .Idle => words.session_idle.clone()
     }
 }
 
-struct State {
+priv fn state_signal(state: openhub.model.session.State) -> openhub.ui.tokens.Signal {
+    match state {
+        .NeedsYou => openhub.ui.tokens.Signal.Needs
+        .Failed => openhub.ui.tokens.Signal.Failed
+        .Working | .Queued { .. } | .NewReply => openhub.ui.tokens.Signal.Live
+        .Idle => openhub.ui.tokens.Signal.Quiet
+    }
+}
+
+// --- Android view state
+
+struct ViewState {
     model: Model
     surface: ui.android.Surface<Msg>
     fonts_bound: bool = false
-    /// Joins the frames from Java and counts the damaged ones.
-    frames: openhub.port.frame.Joiner
-    /// Whole messages from Java that were not understood.
-    rejected: u64 = 0
 }
 
 @export("JNI_OnLoad")
@@ -90,44 +448,100 @@ pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
     Bridge.register(vm)
 }
 
-/// `snapshot` is what `snapshot` wrote before Android recreated the view, or empty.
 @export("blood_android_open")
 pub fn open(snapshot: [u8]) -> u64 {
-    let taps: u64 = if snapshot.len() == 8 { std.bytes.load_u64_le(snapshot, 0) } else { 0 }
-    std.hot.box_new<State>(State {
-        model: Model { taps }
-        surface: ui.android.Surface.new<Msg>(64u64, ui.tokens.Theme.Dark)
-        frames: openhub.port.frame.Joiner.new()
+    let _ = snapshot
+    std.hot.box_new<ViewState>(ViewState {
+        model: Model {}
+        surface: ui.android.Surface.new<Msg>(128u64, ui.tokens.Theme.Dark)
     })
 }
 
 @export("blood_android_close")
-pub fn close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<ViewState>(handle) }
 
 @export("blood_android_event")
 pub fn event(
     handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8],
-) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, Bridge } {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
-    defer { std.hot.box_put<State>(handle, move s) }
+) -> u32 needs { ui.WindowHost, ui.AndroidViewHost, Bridge, openhub.port.clock.HostClock } {
+    let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<ViewState>(handle, move s) }
     if !s.fonts_bound {
-        // Before anything is measured. A font that cannot be read leaves the system face in place.
         s.fonts_bound = true
         bind_fonts(handle)
     }
+    let wall = openhub.port.clock.HostClock.wall_ms()
+    s.model.host_ns = now_ns
+    s.model.reduce_motion = reduce_motion
     s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
-    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
-    let before = s.model.taps
-    if kind == ui.engine.EV_TICK {
-        ui.android.route(mut s.surface.inner.window, mut s.model, ev)
-        s.surface.frame(s.model, handle)
+    if !s.model.started {
+        s.model.start(now_ns, wall)
     } else {
-        s.handle(ev, text)
+        let elapsed_ns = if now_ns > s.model.base_host_ns { now_ns - s.model.base_host_ns } else { 0u64 }
+        s.model.wall_ms = s.model.base_wall_ms + (elapsed_ns / 1_000_000u64).to_i64()
     }
-    let flags = s.surface.view_requests(handle, 0u32, s.model.taps != before)
-    // One frame after input, so a change is always shown. Nothing is requested while idle.
-    if kind != ui.engine.EV_TICK && kind != ui.android.EV_DISPLAY_RATE { flags = flags | ui.android.REQ_WANTS_FRAME }
-    flags
+
+    let before_rev = s.model.app.revision
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    if kind == ui.android.EV_EXTERNAL {
+        if s.model.is_save_reply(text) {
+            let bytes = text.to_vec()
+            s.model.absorb_save_reply(bytes)
+        } else {
+            ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.External { bytes: text.to_vec() })
+        }
+    } else if kind == ui.android.EV_EDGES {
+        if system_edges_decode(text) is .Some(edges) {
+            s.model.insets = edges
+            s.surface.inner.window.invalidate()
+        }
+    } else if kind == ui.android.EV_TEXT_SCALE {
+        s.model.text_scale = text.to_vec()
+        s.surface.inner.window.invalidate()
+    } else if kind == ui.engine.EV_TICK {
+        if s.model.app.ready() {
+            ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+            s.flush_outbox()
+            s.surface.frame(s.model, handle)
+        }
+    } else {
+        ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+    }
+
+    s.flush_outbox()
+    if !s.model.app.ready() { return 0u32 }
+    let dirty = s.model.app.revision != before_rev
+    let flags = s.surface.view_requests(handle, 0u32, dirty)
+    let out = flags
+    if kind == ui.android.EV_EXTERNAL && s.model.app.ready() && s.model.app.revision != before_rev {
+        s.surface.inner.window.invalidate()
+        out = out | ui.android.REQ_WANTS_FRAME
+    } else if (kind == ui.android.EV_EDGES || kind == ui.android.EV_TEXT_SCALE) && s.model.app.ready() {
+        out = out | ui.android.REQ_WANTS_FRAME
+    }
+    out
+}
+
+/// Edge insets from Android arrive as one packed value and are decoded by `ui.android.Edges`.
+/// Kept as a small helper so this file has no raw payload logic.
+pub fn system_edges_decode(text: [u8]) -> Option<ui.android.Insets> {
+    let .Some(edges) = ui.android.Edges.decode(text) else { return .None }
+    .Some(edges.combined())
+}
+
+priv fn ViewState.flush_outbox(mut s: ViewState) needs { Bridge } {
+    while s.model.outbox.len() > 0 {
+        let frame = s.model.outbox.remove(0) catch { NotFound {} => break }
+        if !Bridge.send(frame) {
+            s.model.rejected += 1
+            if !s.model.app.ready() {
+                s.model.app.boot = openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_INTERNAL }
+                s.model.app.revision += 1
+            } else {
+                s.model.save_failed = true
+            }
+        }
+    }
 }
 
 priv fn bind_fonts(handle: u64) needs { ui.WindowHost } {
@@ -141,57 +555,23 @@ priv fn bind_font(handle: u64, weight: openhub.ui.typography.Weight) needs { ui.
     let _ = ui.android.font(handle, openhub.ui.look.face(weight), openhub.ui.typography.font_file(weight), 0, false)
 }
 
-priv fn State.handle(mut s: State, ev: ui.engine.HostEvent, text: [u8]) needs { Bridge } {
-    match ev.kind {
-        ui.android.EV_EXTERNAL => {
-            let .Some(message) = s.frames.accept(text) else { return }
-            let .Some(event) = openhub.port.system.read(message) else {
-                s.rejected += 1
-                return
-            }
-            match event {
-                .Theme(system_dark) => {
-                    // Only the System appearance follows this, and B6 adds that choice (D-31).
-                    let _ = system_dark
-                    // The bars match what is drawn, not the system.
-                    let _ = Bridge.send(openhub.port.system.bars(s.model.mode == openhub.ui.tokens.Mode.Light))
-                }
-            }
-        }
-        ui.android.EV_EDGES => {
-            let .Some(edges) = ui.android.Edges.decode(text) else { return }
-            s.model.insets = edges.combined()
-            s.surface.inner.window.invalidate()
-        }
-        ui.android.EV_TEXT_SCALE => {
-            s.model.text_scale = text.to_vec()
-            s.surface.inner.window.invalidate()
-        }
-        _ => ui.android.route(mut s.surface.inner.window, mut s.model, ev)
-    }
-}
-
+/// No serialized state yet; a process restarts at Hub with the stored settings. B6 adds the current route.
 @export("blood_android_snapshot")
 pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
-    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u64 }
-    defer { std.hot.box_put<State>(handle, move s) }
-    let taps = s.model.taps
-    if out.len() >= 8 {
-        for i in 0u64..8u64 { out[i] = ((taps >> (i * 8)) & 0xFF).to_u8() }
-    }
-    8u64
+    let _ = (handle, out)
+    0u64
 }
 
 /// No text field exists yet.
 @export("blood_android_editor")
 pub fn editor(handle: u64, mut out: [u8]) -> u64 {
-    let _ = handle
+    let _ = (handle, out)
     0u64
 }
 
-/// TalkBack has no tree yet: spike S-5 decides how it is built.
+/// TalkBack projection arrives with B6.
 @export("blood_android_reader")
 pub fn reader(handle: u64, mut out: [u8]) -> u64 {
-    let _ = handle
+    let _ = (handle, out)
     0u64
 }

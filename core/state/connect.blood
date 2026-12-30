@@ -1,0 +1,114 @@
+/// Connecting and signing in to one source: an address, the sign-in steps an adapter sends, and its failure.
+namespace openhub.state.connect
+
+@derive(Eq)
+pub struct State {
+    pub address: str = ""
+    pub source: str = ""
+    pub version: str = ""
+    pub step: Option<openhub.adapter.contract.SignInStep> = Option.None
+    pub failure: Option<openhub.model.failure.Failure> = Option.None
+    /// A probe or sign-in call is waiting for its end.
+    pub busy: bool = false
+}
+
+pub enum Msg {
+    Edit { text: str }
+    Probe { source: str }
+    SignIn { source: str, answer: openhub.adapter.contract.SignInAnswer }
+    Fact { source: str, fact: openhub.adapter.contract.Fact }
+    Ended { source: str, end: openhub.adapter.contract.End }
+    Reset
+}
+
+pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, now: i64) -> bool {
+    let _ = now
+    match msg {
+        .Edit { text } => {
+            let changed = s.address != text || s.failure is .Some(_)
+            s.address = text
+            s.failure = .None
+            changed
+        }
+        .Probe { source } => {
+            let address = s.address.trim()
+            if address.len() == 0 { return false }
+            s.source = source.clone()
+            s.version = ""
+            s.step = .None
+            s.failure = .None
+            s.busy = true
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.Probe(address)
+            })
+            true
+        }
+        .SignIn { source, answer } => {
+            let stopping = answer is .Stop
+            if stopping {
+                s.step = .None
+                s.failure = .None
+            }
+            s.source = source.clone()
+            s.busy = true
+            out.push(openhub.state.source.Ask {
+                source
+                command: openhub.adapter.contract.Command.SignIn(answer)
+            })
+            true
+        }
+        .Fact { source, fact } => {
+            if s.source != source { return false }
+            match fact {
+                .Found { version, .. } => {
+                    let changed = s.version != version || s.busy || s.failure is .Some(_)
+                    s.source = source
+                    s.version = version
+                    s.busy = false
+                    s.failure = .None
+                    changed
+                }
+                .SignIn { step } => {
+                    let next = Option.Some(step.clone())
+                    let changed = s.step != next || s.busy || s.failure is .Some(_)
+                    s.step = next
+                    s.busy = false
+                    s.failure = .None
+                    changed
+                }
+                .Failed { failure } => {
+                    if s.failure is .Some(old) && old == failure && !s.busy { return false }
+                    s.failure = .Some(failure)
+                    s.busy = false
+                    true
+                }
+                _ => false
+            }
+        }
+        .Ended { source, end } => {
+            if s.source != source { return false }
+            let was_busy = s.busy
+            s.busy = false
+            match end {
+                .Failed { failure } => {
+                    if s.failure is .Some(old) && old == failure { return was_busy }
+                    s.failure = .Some(failure)
+                    true
+                }
+                _ => was_busy
+            }
+        }
+        .Reset => {
+            let changed = s.address != "" || s.source != "" || s.version != "" || s.step is .Some(_)
+                || s.failure is .Some(_) || s.busy
+            s.address = ""
+            s.source = ""
+            s.version = ""
+            s.step = .None
+            s.failure = .None
+            s.busy = false
+            changed
+        }
+    }
+}
