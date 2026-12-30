@@ -1,0 +1,143 @@
+/// core/text/: digits, plurals, ages, dates, hidden characters and Markdown. That both tables have the same
+/// keys is proven by the compiler and by tools/guard/text, which also compares the placeholders.
+namespace openhub.test.text
+
+priv fn en() -> openhub.text.format.Language { openhub.text.format.Language.English }
+
+priv fn fa() -> openhub.text.format.Language { openhub.text.format.Language.Persian }
+
+// --- Numbers
+
+test "numbers follow the language" {
+    assert openhub.text.format.number(en(), 0) == "0"
+    assert openhub.text.format.number(en(), 999) == "999"
+    assert openhub.text.format.number(en(), 1024) == "1,024"
+    assert openhub.text.format.number(en(), 1234567) == "1,234,567"
+    assert openhub.text.format.number(fa(), 0) == "۰"
+    assert openhub.text.format.number(fa(), 1024) == "۱٬۰۲۴"
+}
+
+test "only digits change" {
+    assert openhub.text.format.digits(fa(), "نسخهٔ 0.0.14") == "نسخهٔ ۰.۰.۱۴"
+    assert openhub.text.format.digits(en(), "0.0.14") == "0.0.14"
+}
+
+test "plurals follow the language" {
+    let e = openhub.text.format.words(en())
+    let p = openhub.text.format.words(fa())
+    assert openhub.text.format.count(en(), 0, e.requests_one, e.requests_many) == "0 requests need you"
+    assert openhub.text.format.count(en(), 1, e.requests_one, e.requests_many) == "1 request needs you"
+    assert openhub.text.format.count(en(), 2, e.requests_one, e.requests_many) == "2 requests need you"
+    assert openhub.text.format.count(fa(), 1, p.steps_one, p.steps_many) == "۱ گام"
+    assert openhub.text.format.count(fa(), 12, p.steps_one, p.steps_many) == "۱۲ گام"
+}
+
+// --- Time
+
+test "ages are rounded down" {
+    assert openhub.text.format.age(en(), -5) == "just now"
+    assert openhub.text.format.age(en(), 59999) == "just now"
+    assert openhub.text.format.age(en(), 60000) == "1 minute ago"
+    assert openhub.text.format.age(en(), 3599999) == "59 minutes ago"
+    assert openhub.text.format.age(en(), 10800000) == "3 hours ago"
+    assert openhub.text.format.age(en(), 86400000) == "1 day ago"
+    assert openhub.text.format.age(fa(), 10800000) == "۳ ساعت پیش"
+}
+
+priv fn same_day(a: openhub.text.format.Day, year: u64, month: u64, day: u64) -> bool {
+    a.year == year && a.month == month && a.day == day
+}
+
+test "Gregorian days" {
+    assert same_day(openhub.text.format.gregorian(0), 1970, 1, 1)
+    // 29 February 2024 and the day after it.
+    assert same_day(openhub.text.format.gregorian(19782), 2024, 2, 29)
+    assert same_day(openhub.text.format.gregorian(19783), 2024, 3, 1)
+    assert same_day(openhub.text.format.gregorian(20817), 2026, 12, 30)
+}
+
+test "Solar Hijri days" {
+    assert same_day(openhub.text.format.solar_hijri(0), 1348, 10, 11)
+    // 1403 is a leap year: its last day is 30 Esfand, and the next is Nowruz.
+    assert same_day(openhub.text.format.solar_hijri(20167), 1403, 12, 30)
+    assert same_day(openhub.text.format.solar_hijri(20168), 1404, 1, 1)
+    assert same_day(openhub.text.format.solar_hijri(20817), 1405, 10, 9)
+}
+
+test "dates and times use the calendar, the digits and the time zone" {
+    // 30 December 2026, 21:00 UTC. Tehran is 210 minutes ahead, so it is the next day there.
+    let at: i64 = 1798664400000
+    assert openhub.text.format.date(en(), at, 0) == "30 December 2026"
+    assert openhub.text.format.date(en(), at, 210) == "31 December 2026"
+    assert openhub.text.format.date(fa(), at, 0) == "۹ دی ۱۴۰۵"
+    assert openhub.text.format.time(en(), at, 0) == "21:00"
+    assert openhub.text.format.time(fa(), at, 210) == "۰۰:۳۰"
+}
+
+// --- Exact text
+
+test "hidden characters of an action are shown" {
+    assert openhub.text.format.reveal("echo a\u{202E}b") == "echo a⟨U+202E⟩b"
+    assert openhub.text.format.reveal("a\u{200B}b") == "a⟨U+200B⟩b"
+    assert openhub.text.format.reveal("a\nb") == "a⏎\nb"
+    assert openhub.text.format.reveal("a\tb") == "a⟨U+0009⟩b"
+    assert openhub.text.format.reveal("a\u{E0041}") == "a⟨U+E0041⟩"
+    assert openhub.text.format.has_hidden("a\u{2066}b")
+}
+
+test "an ordinary action is not changed" {
+    let action = "git commit -m \"سلام é 日本\" && ls ~/notes"
+    assert openhub.text.format.reveal(action) == action
+    assert !openhub.text.format.has_hidden(action)
+}
+
+// --- Markdown
+
+test "the parts of a reply" {
+    let parts = openhub.text.markdown.parse("# Plan\n\nFirst line\nsecond line\n\n- one\n  - two\n3. three\n> said\n---")
+    assert parts.len() == 7
+    assert parts[0] is .Heading { level, .. } && level == 1
+    assert parts[1] is .Paragraph(spans) && spans.len() == 1 && spans[0].text == "First line\nsecond line"
+    assert parts[2] is .Item { depth, number, .. } && depth == 0 && number.is_none()
+    assert parts[3] is .Item { depth, .. } && depth == 1
+    assert parts[4] is .Item { number, .. } && number == .Some(3)
+    assert parts[5] is .Quote(spans) && spans[0].text == "said"
+    assert parts[6] is .Rule
+}
+
+test "code is kept exactly" {
+    let parts = openhub.text.markdown.parse("Look:\r\n```sh\r\n  echo **1**\r\n\r\n# no heading\r\n```\r\nDone")
+    assert parts.len() == 3
+    assert parts[1] is .Code { language, text } && language == "sh" && text == "  echo **1**\n\n# no heading"
+}
+
+test "an open fence is code while the text grows" {
+    let parts = openhub.text.markdown.parse("```\none\n``")
+    assert parts.len() == 1
+    assert parts[0] is .Code { text, .. } && text == "one\n``"
+}
+
+test "marks inside a line" {
+    let spans = openhub.text.markdown.spans("a **b** *c* `d*` [e](https://example.test) f")
+    assert spans.len() == 9
+    assert spans[1].text == "b" && spans[1].style == openhub.text.markdown.Style.Strong
+    assert spans[3].text == "c" && spans[3].style == openhub.text.markdown.Style.Emphasis
+    assert spans[5].text == "d*" && spans[5].style == openhub.text.markdown.Style.Code
+    assert spans[7].text == "e" && spans[7].style == openhub.text.markdown.Style.Link("https://example.test")
+    assert spans[8].text == " f"
+}
+
+test "what is not a mark stays as text" {
+    for text in ["2 * 3 * 4", "a **b", "snake_case_name", "a [b] c", "`", "<b>x</b>", "سلام *دنیا"] {
+        let spans = openhub.text.markdown.spans(text)
+        assert spans.len() == 1
+        assert spans[0].text == text
+        assert spans[0].style == openhub.text.markdown.Style.Plain
+    }
+    assert openhub.text.markdown.plain("\\*a\\*") == "*a*"
+}
+
+test "plain text for a row" {
+    assert openhub.text.markdown.plain("## Done\n\n- **one** `two`\n\n```\nx\n```") == "Done\none two\nx"
+    assert openhub.text.markdown.plain("") == ""
+}

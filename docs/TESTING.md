@@ -30,7 +30,8 @@ The contract suite includes: repeated events are harmless; a gap ends in the sam
 **How the host suites run.** Work files go to the ignored `build/test/`.
 
 - Java: `tools/check` compiles the classes without Android together with `android/app/src/test/` and runs `HostTests` (D-28). `android.jar` is not on the class path.
-- Blood: `tools/check` copies `core/port`, `core/store` and `core/test` into a package of their own, adds one test per shared vector and runs `blood test`. A batch that brings another tested layer adds it to the copy.
+- Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy.
+- Contract: `core/test/contract_suite.blood` knows only the contract. The test file of each adapter opens the adapter on its own fixtures and calls the `check_` functions. The suite cannot see whether a caller asks for capabilities; it tests `allows`, which the reducers of B5 must use.
 - SQL: `tools/guard/_sql.py` runs the schema of `core/store/` and prepares every other statement on the SQLite of the host's Python, which is newer than Android's.
 - Not covered on the host: `Bridge.java`, `bridge.c` and `Db.java`, which means write-ahead logging, the replacement of the file in a migration, cancelling a running query and the mapping of SQLite errors. They need a phone.
 
@@ -50,6 +51,19 @@ fixtures/<id>/<case>/
 - Push fixtures use fixed test keys: valid box, wrong `ref`, wrong tag, replay, silent box and empty body.
 - Test keys and certificates are generated at run time or clearly marked as test data; `.gitignore` already excludes key files.
 - Useful legacy Java cases on branch `old` are ported to `fixtures/dsh/` as data, not code.
+
+**Demo cases.** `fixtures/demo/` is written by hand and is the only source of the sample data. `tools/demo_data.py` turns it into Blood for the staged copies of `tools/build` and `tools/check`; the result is never committed.
+
+| File | Content |
+| --- | --- |
+| `meta.toml` | Also `[[source]]` with `id`, `name` and `adapter`, and `run`: the steps of the replay, such as `studio watch_index`, `studio prompt talk c1 send Hello` or `wait 500` |
+| `in.jsonl` | One frame per line. `type`; `on`, the command that starts it (default `watch_index`); `at`, milliseconds after that command (default 0); `source` (default all); `ago` for times in the past |
+| `expect.jsonl` | One neutral event per line as JSON. The replay starts at 1800000000000. A field that is `None` may be left out |
+
+- Frame types: `state`, `project`, `session`, `gone`, `request`, `close`, `block`, `append`, `turn`, `earlier`, `history`, `output`, `sign_in`, `found`, `failed` and `many`. `core/adapter/demo/frame.blood` reads their fields.
+- Values of `on`: `watch_index`, `watch_requests`, `open:ID`, `history:ID:CURSOR`, `output:ID`, `prompt:ID`, `answer:ID`, `probe`, `probe:NAME` and `sign_in:N`.
+- Control, direction and zero-width characters are written as JSON escapes, so that a reader sees them.
+- `session_1000` has no `expect.jsonl`, because it is made from a seed. Its `checked_by` names the test that covers it.
 
 ## 4. Goldens
 

@@ -1,0 +1,119 @@
+/// Something an agent waits for: permission for one action, or answers to questions.
+namespace openhub.model.request
+
+/// How far an allowed action reaches.
+@derive(Copy, Eq, std.Json)
+pub enum Scope { Once, Session, Always }
+
+@derive(Copy, Eq, std.Json)
+pub enum FieldKind { Text, Choice, Choices }
+
+@derive(Eq, std.Json)
+pub struct Field {
+    pub id: str
+    /// The question, in the words of the agent.
+    pub label: str
+    pub kind: FieldKind
+    /// Empty for `Text`.
+    pub options: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+pub enum Kind {
+    Approval {
+        /// Exactly what the source sent, hidden characters included. It is never trimmed or repaired (I-8).
+        action: str
+        folder: Option<str>
+        scopes: Vec<Scope>
+        /// False when any part of `action` was cut. Allow then waits for the full text.
+        complete: bool
+        /// Where the full text is read, when the source keeps it.
+        output: Option<str>
+    }
+    Question { fields: Vec<Field> }
+}
+
+@derive(Eq, std.Json)
+pub struct Request {
+    /// Unique within its source.
+    pub id: str
+    pub session: str
+    /// Unix milliseconds.
+    pub opened: Option<i64>
+    pub kind: Kind
+}
+
+@derive(Eq)
+pub struct Answer {
+    pub field: str
+    pub values: Vec<str>
+}
+
+@derive(Eq)
+pub enum Decision {
+    Allow { scope: Scope }
+    Deny
+    Answers { answers: Vec<Answer> }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ClosedBy { ThisPhone, AnotherClient, Harness }
+
+/// Whether the decision is of the right kind and was offered. It says nothing about whether the user has
+/// seen the full text; that is the rule of the approval reducer.
+pub fn Request.accepts(r: Request, decision: Decision) -> bool {
+    match r.kind {
+        .Approval { scopes, .. } => match decision {
+            .Allow(scope) => offers(scopes, scope)
+            .Deny => true
+            .Answers { .. } => false
+        }
+        .Question(fields) => match decision {
+            .Answers(answers) => all_answered(fields, answers)
+            _ => false
+        }
+    }
+}
+
+priv fn offers(scopes: Vec<Scope>, wanted: Scope) -> bool {
+    for scope in scopes {
+        if scope == wanted { return true }
+    }
+    false
+}
+
+/// Every field has an answer, and a choice was one of its options.
+priv fn all_answered(fields: Vec<Field>, answers: Vec<Answer>) -> bool {
+    for field in fields {
+        let found = false
+        for answer in answers {
+            if answer.field == field.id && fits(field, answer) { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn fits(field: Field, answer: Answer) -> bool {
+    if answer.values.len() == 0 { return false }
+    if field.kind == FieldKind.Choices || answer.values.len() == 1 {
+        if field.kind == FieldKind.Text { return true }
+        for value in answer.values {
+            if !field.options.contains(value) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Replaces the request with the same id, or adds it. True when it was known.
+pub fn put(mut requests: Vec<Request>, move request: Request) -> bool {
+    for i in 0..requests.len() {
+        if requests[i].id == request.id {
+            requests[i] = move request
+            return true
+        }
+    }
+    requests.push(move request)
+    false
+}

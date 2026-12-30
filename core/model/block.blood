@@ -1,0 +1,100 @@
+/// One piece of a transcript.
+///
+/// M0 has the kinds its screens draw. Diff, Table, Image, File and Tasks of ADAPTERS §3 come with the
+/// milestone that draws them; until then an adapter sends `Unknown` with a readable summary.
+namespace openhub.model.block
+
+@derive(Copy, Eq, std.Json)
+pub enum Author { User, Agent }
+
+@derive(Copy, Eq, std.Json)
+pub enum StepKind { Read, Edit, Run, Search, Web, Tool, Skill, Hook, Agent, Browser, Screen, Other }
+
+@derive(Copy, Eq, std.Json)
+pub enum StepState { Running, Done, Failed }
+
+@derive(Eq, std.Json)
+pub enum Body {
+    /// Markdown; core/text/markdown.blood reads it.
+    Text { markdown: str }
+    /// Shown exactly as received.
+    Code { language: str, text: str }
+    Step {
+        title: str
+        kind: StepKind
+        state: StepState
+        /// What supplied the tool, such as a server or a plugin.
+        origin: Option<str>
+        /// Id of the step that started this one, for the work of a subagent.
+        parent: Option<str>
+        /// Unix milliseconds.
+        started: Option<i64>
+        /// Milliseconds. None while it runs.
+        duration: Option<u64>
+        /// Where the full result is read.
+        output: Option<str>
+    }
+    /// The place of a request in the transcript. The request itself comes with `RequestOpened`.
+    Request { request: str }
+    /// A message about the session, not from the agent.
+    Notice { text: str, failed: bool }
+    /// A kind this version does not know. Never dropped.
+    Unknown { summary: str }
+}
+
+@derive(Eq, std.Json)
+pub struct Block {
+    /// Unique within its session and stable.
+    pub id: str
+    pub author: Author
+    /// Unix milliseconds.
+    pub at: Option<i64>
+    pub body: Body
+}
+
+pub fn position(blocks: Vec<Block>, id: str) -> Option<u64> {
+    for i in 0..blocks.len() {
+        if blocks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Replaces the block with the same id, or adds it at the end. True when it was known.
+pub fn put(mut blocks: Vec<Block>, move block: Block) -> bool {
+    let .Some(i) = position(blocks, block.id) else {
+        blocks.push(move block)
+        return false
+    }
+    blocks[i] = move block
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Joined {
+    Added
+    /// The text was already there. Nothing changed.
+    Repeated
+    /// Text before it is missing, or the block is not known as text. The session must be read again.
+    Gap
+}
+
+/// Adds a piece of streamed text. `at` is the length in bytes of the text before it, which makes a
+/// repeated piece harmless and a lost one visible.
+pub fn append(mut blocks: Vec<Block>, id: str, at: u64, more: str) -> Joined {
+    let .Some(i) = position(blocks, id) else { return .Gap }
+    // Taken out and put back, so that a long reply is not copied for every piece.
+    let old = std.mem.replace(mut blocks[i].body, Body.Unknown(""))
+    match move old {
+        .Text { markdown } => {
+            let whole = move markdown
+            let size = whole.len()
+            if size == at { whole.push(more) }
+            blocks[i].body = Body.Text(move whole)
+            if size == at { Joined.Added } else if at + more.len() <= size { Joined.Repeated } else { Joined.Gap }
+        }
+        other => {
+            blocks[i].body = move other
+            Joined.Gap
+        }
+    }
+}

@@ -12,7 +12,16 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 
 ## 2. Contract
 
-`core/adapter/contract.blood`. Names are fixed; exact Blood signatures are settled in M0 on the pinned toolchain.
+`core/adapter/contract.blood` holds the signatures (D-39). An adapter is a state machine without I/O:
+
+```text
+run(call, command, now) -> Reply      wake(now) -> Reply      Reply { events, wake_in }
+```
+
+- `call` is an id chosen by the app. Every call gets exactly one `Ended(call, end)`, after its results. `end` is `Done`, `Cancelled`, `Unsupported`, `Unavailable` or `Failed(failure)`. `abort(call)` gives up on one.
+- `wake_in` asks for one `wake` after that time. Without it no timer runs (I-12).
+- A command or event enters the code together with the first adapter that implements it. In M0 these are the commands from `probe` to `answer` below except `lookup`, and `cancel`; `mode` is send or queue. `recognise` is a plain function that the registry calls.
+- How an adapter hands requests to `core/port/net.blood` and receives bytes is added in M1.
 
 | Command | Required | Purpose |
 | --- | --- | --- |
@@ -33,9 +42,12 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 | `list_files`, `read_file`, `send_file` | if `files` | Files in folders the host allows |
 | `register_push(route)` / `revoke_push(route)` | if `push` | Closed-app alerts |
 
-Events: `SourceState`, `IndexSnapshot`, `IndexDelta`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `ContextUsage`, `ItemsSnapshot`, `ItemChanged`, `StreamData`, `StreamClosed`, `CapabilityChanged`, `Failed(failure)`.
+Events in M0: `SourceState`, `Found(version, capabilities)`, `CapabilityChanged`, `SignIn(step)`, `IndexSnapshot`, `IndexDelta`, `RequestsSnapshot`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `HistoryPage`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `OutputText`, `Ended`, `Failed(failure)`. Later, with their capability: `ContextUsage`, `ItemsSnapshot`, `ItemChanged`, `StreamData`, `StreamClosed`.
 
 - Events carry the source id and a stable item id. A repeated event is harmless.
+- `BlockAppended` carries `at`, the length in bytes of the text before it. A repeated piece is recognised, and a missing one shows as a gap; the session is then opened again.
+- A snapshot replaces what was known. Watching or opening again always gives a new one, which is how a gap is repaired.
+- `Failed` is a failure outside a call.
 - `RequestClosed(by)` says whether this phone, another client or the harness closed it.
 
 ### Sign-in steps
@@ -63,6 +75,8 @@ Slots and keys, rather than values, let a descriptor follow D-04 without breakin
 | `Item` | One managed thing; see §13 |
 | `Request` | `Approval(action, folder, scopes, complete)` or `Question(fields)` |
 | `SessionState` | `needs_you`, `working`, `queued(n)`, `new_reply`, `failed`, `idle` |
+
+`Diff`, `Table`, `Image`, `File` and `Tasks` enter `core/model/block.blood` with the milestone that draws them. Until then an adapter sends `Unknown` with a readable summary (D-39).
 
 `Approval.complete` is false when any part of the action was cut. The card then loads `read_output` and keeps Allow disabled until the full text has been shown (I-8). If the full text cannot be loaded, only Deny is offered.
 

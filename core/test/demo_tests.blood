@@ -1,0 +1,257 @@
+/// The sample adapter: the shared contract suite, and the replay of fixtures/demo/.
+///
+/// tools/check runs a copy of this file. tools/demo_data.py appends one test for each case, which sends the
+/// `run` steps of its meta.toml to a `Run` and compares the events with expect.jsonl.
+namespace openhub.test.contract
+
+/// The time at which every replay starts.
+pub const START: i64 = 1800000000000
+
+// --- Replay
+
+pub struct Run {
+    names: Vec<str>
+    adapters: Vec<openhub.adapter.demo.State>
+    /// When each adapter wants to be woken.
+    wakes: Vec<Option<i64>>
+    now: i64
+    call: u64
+    events: Vec<openhub.adapter.contract.Event>
+}
+
+pub fn replay(name: str) -> Run {
+    let r = Run { names: [], adapters: [], wakes: [], now: START, call: 0, events: [] }
+    let lines = openhub.adapter.demo.data.lines(name)
+    for source in openhub.adapter.demo.data.sources(name) {
+        r.names.push(source.id.clone())
+        r.adapters.push(openhub.adapter.demo.open(source.id, lines))
+        r.wakes.push(.None)
+    }
+    assert r.names.len() > 0
+    r
+}
+
+priv fn Run.keep(mut r: Run, i: u64, reply: openhub.adapter.contract.Reply) {
+    for event in reply.events { r.events.push(event.clone()) }
+    let wake: Option<i64> = match reply.wake_in {
+        .Some(ms) => .Some(r.now + ms)
+        .None => .None
+    }
+    r.wakes[i] = wake
+}
+
+priv fn Run.index(r: Run, source: str) -> u64 {
+    for i in 0..r.names.len() {
+        if r.names[i] == source { return i }
+    }
+    r.names.len()
+}
+
+pub fn Run.send(mut r: Run, source: str, move command: openhub.adapter.contract.Command) {
+    let i = r.index(source)
+    assert i < r.names.len()
+    r.call += 1
+    let call = r.call
+    let now = r.now
+    let reply = openhub.adapter.contract.Adapter.run(mut r.adapters[i], call, move command, now)
+    r.keep(i, reply)
+}
+
+/// Lets the time pass and wakes each adapter at the moment it asked for.
+pub fn Run.wait(mut r: Run, ms: i64) {
+    let until = r.now + ms
+    loop {
+        let best: Option<u64> = .None
+        let at = until
+        for i in 0..r.wakes.len() {
+            if r.wakes[i] is .Some(wake) && (wake < at || (wake == at && best.is_none())) {
+                best = .Some(i)
+                at = wake
+            }
+        }
+        let .Some(i) = best else { break }
+        r.now = at
+        let reply = openhub.adapter.contract.Adapter.wake(mut r.adapters[i], at)
+        r.keep(i, reply)
+    }
+    r.now = until
+}
+
+/// Compares as JSON, so that a difference can be read in the report.
+pub fn Run.check(r: Run, want: Vec<str>) {
+    for i in 0..want.len() {
+        let wanted: Option<openhub.adapter.contract.Event> = try {
+            .Some(std.json.decode<openhub.adapter.contract.Event>(want[i])?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(event) = wanted else {
+            // This line of expect.jsonl is not an event.
+            assert want[i] == ""
+            return
+        }
+        if i >= r.events.len() {
+            assert "nothing" == std.json.encode(event)
+            return
+        }
+        assert std.json.encode(r.events[i]) == std.json.encode(event)
+    }
+    assert r.events.len() == want.len()
+}
+
+/// `order=By name;note=Keep it`
+pub fn answers(text: str) -> openhub.model.request.Decision {
+    let list: Vec<openhub.model.request.Answer> = []
+    for part in text.split(";") {
+        let cut = part.find("=") ?? part.len()
+        assert cut < part.len()
+        let values: Vec<str> = []
+        values.push(part[cut + 1..part.len()].clone())
+        list.push(openhub.model.request.Answer { field: part[0..cut].clone(), values })
+    }
+    openhub.model.request.Decision.Answers(list)
+}
+
+// --- The shared suite
+
+priv fn studio(name: str) -> openhub.adapter.demo.State {
+    openhub.adapter.demo.open("studio", openhub.adapter.demo.data.lines(name))
+}
+
+/// Watches everything, opens the session and sends two prompts at once.
+priv fn conversation() -> Vec<openhub.adapter.contract.Command> {
+    let c: Vec<openhub.adapter.contract.Command> = []
+    c.push(openhub.adapter.contract.Command.WatchIndex)
+    c.push(openhub.adapter.contract.Command.WatchRequests)
+    c.push(openhub.adapter.contract.Command.OpenSession("talk"))
+    c.push(openhub.adapter.contract.Command.Prompt {
+        client_id: "c1", session: "talk", text: "First", mode: openhub.adapter.contract.Mode.Send
+    })
+    c.push(openhub.adapter.contract.Command.Prompt {
+        client_id: "c2", session: "talk", text: "Second", mode: openhub.adapter.contract.Mode.Queue
+    })
+    c
+}
+
+test "demo: every call ends once and repeated events are harmless" {
+    let a = studio("stream")
+    let now = START
+    let events = drive(mut a, conversation(), 1, mut now)
+    check_ends(events, 1, 5)
+    check_repeats(events)
+    let b = board(events)
+    assert !b.running
+    assert b.queue.len() == 0
+    // Two prompts and two replies, which do not write into the same block.
+    assert b.blocks.len() == 4
+}
+
+test "demo: a gap ends in the same state as no gap" {
+    // Lost before the transcript, before the first reply and after it.
+    let cuts: Vec<u64> = [3, 12, 20]
+    for kept in cuts {
+        let a = studio("stream")
+        check_gap(mut a, conversation(), "talk", kept)
+    }
+}
+
+test "demo: a cancelled call ends once" {
+    let a = studio("approval_cut")
+    check_abort(mut a, openhub.adapter.contract.Command.ReadOutput("full-1"))
+}
+
+test "demo: a cut approval says so" {
+    let a = studio("approval_cut")
+    let now = START
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(openhub.adapter.contract.Command.WatchRequests)
+    check_cut(drive(mut a, commands, 1, mut now))
+}
+
+test "demo: an answer that was not offered changes nothing" {
+    let a = studio("approval_exact")
+    let now = START
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(openhub.adapter.contract.Command.WatchRequests)
+    commands.push(openhub.adapter.contract.Command.Answer {
+        request: "ask-1"
+        decision: openhub.model.request.Decision.Allow(openhub.model.request.Scope.Always)
+    })
+    let events = drive(mut a, commands, 1, mut now)
+    check_end(events, 2, openhub.adapter.contract.End.Unsupported)
+    assert board(events).requests.len() == 1
+}
+
+// --- What the fixtures do not show
+
+test "demo: a session that is not listed cannot be opened" {
+    let a = studio("empty")
+    let now = START
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(openhub.adapter.contract.Command.OpenSession("nowhere"))
+    check_end(drive(mut a, commands, 1, mut now), 1, openhub.adapter.contract.End.Unavailable)
+}
+
+test "demo: it recognises only its own address" {
+    assert openhub.adapter.demo.about.recognise("openhub.adapter.demo")
+    assert openhub.adapter.demo.about.recognise(" openhub.adapter.demo/offline ")
+    assert !openhub.adapter.demo.about.recognise("openhub.adapter.demolition")
+    assert !openhub.adapter.demo.about.recognise("https://example.test")
+    let a = studio("empty")
+    let now = START
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(openhub.adapter.contract.Command.Probe("https://example.test"))
+    let events = drive(mut a, commands, 1, mut now)
+    check_end(events, 1, openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.NotThisServer))
+}
+
+test "demo: the long session opens with 1,000 blocks" {
+    let r = replay("session_1000")
+    r.send("studio", openhub.adapter.contract.Command.WatchIndex)
+    r.send("studio", openhub.adapter.contract.Command.OpenSession("long"))
+    let found: u64 = 0
+    for event in r.events {
+        if event.fact is .SessionSnapshot { blocks, .. } {
+            found += 1
+            assert blocks.len() == 1000
+            assert blocks[0].id == "m1"
+            assert blocks[999].id == "m1000"
+        }
+    }
+    assert found == 1
+}
+
+test "demo: a seed always gives the same blocks" {
+    let one = openhub.adapter.demo.sample.blocks(50, 7, START)
+    assert one == openhub.adapter.demo.sample.blocks(50, 7, START)
+    assert one != openhub.adapter.demo.sample.blocks(50, 8, START)
+}
+
+test "every case is marked as sample data and names a known adapter" {
+    for name in openhub.adapter.demo.data.names() {
+        for source in openhub.adapter.demo.data.sources(name) {
+            assert source.sample
+            assert openhub.adapter.registry.find(source.adapter).is_some()
+        }
+    }
+}
+
+// --- Registry
+
+test "descriptors are complete and different" {
+    let all = openhub.adapter.registry.descriptors()
+    assert all.len() >= 2
+    for i in 0..all.len() {
+        assert all[i].id.len() > 0 && all[i].name.len() > 0
+        assert all[i].mark.is_valid()
+        assert all[i].mark_color >= 1 && all[i].mark_color <= openhub.model.mark.SLOTS
+        for j in 0..i {
+            assert all[i].id != all[j].id
+            assert all[i].mark != all[j].mark
+            assert all[i].mark_color != all[j].mark_color
+        }
+    }
+    assert openhub.adapter.registry.find("nobody").is_none()
+    assert openhub.adapter.registry.recognise("openhub.adapter.demo").len() == 1
+    assert openhub.adapter.registry.recognise("something else").len() == 0
+}

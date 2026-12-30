@@ -1,0 +1,160 @@
+/// The suite that every adapter passes (docs/TESTING.md §2). It knows only the contract: a test file of an
+/// adapter opens the adapter on its own fixtures and calls the `check_` functions.
+///
+/// Those test files share this namespace, because `test` is a keyword of Blood and awkward in a path.
+namespace openhub.test.contract
+
+/// What a phone knows after some events, for one session. It merges by id, as the reducers of B5 will.
+@derive(Eq)
+pub struct Board {
+    pub projects: Vec<openhub.model.project.Project> = []
+    pub sessions: Vec<openhub.model.session.Session> = []
+    pub requests: Vec<openhub.model.request.Request> = []
+    pub blocks: Vec<openhub.model.block.Block> = []
+    pub running: bool = false
+    pub queue: Vec<openhub.adapter.contract.Queued> = []
+    /// A piece of text did not fit the text before it.
+    pub gap: bool = false
+}
+
+pub fn Board.take(mut b: Board, event: openhub.adapter.contract.Event) {
+    match event.fact {
+        .IndexSnapshot { projects, sessions } => {
+            b.projects = projects.clone()
+            b.sessions = sessions.clone()
+        }
+        .IndexDelta { projects, sessions, removed } => {
+            for project in projects { let _ = openhub.model.project.put(mut b.projects, project.clone()) }
+            for session in sessions { let _ = openhub.model.session.put(mut b.sessions, session.clone()) }
+            for id in removed { b.sessions.retain { known => known.id != id } }
+        }
+        .RequestsSnapshot(requests) => { b.requests = requests.clone() }
+        .RequestOpened(request) => { let _ = openhub.model.request.put(mut b.requests, request.clone()) }
+        .RequestClosed { request, .. } => { b.requests.retain { known => known.id != request } }
+        .SessionSnapshot { blocks, running, queue, .. } => {
+            b.blocks = blocks.clone()
+            b.running = running
+            b.queue = queue.clone()
+        }
+        .BlockAdded { block, .. } => { let _ = openhub.model.block.put(mut b.blocks, block.clone()) }
+        .BlockReplaced { block, .. } => { let _ = openhub.model.block.put(mut b.blocks, block.clone()) }
+        .BlockAppended { block, at, text, .. } => {
+            if openhub.model.block.append(mut b.blocks, block, at, text) == openhub.model.block.Joined.Gap { b.gap = true }
+        }
+        .TurnState { running, .. } => { b.running = running }
+        .QueueState { queue, .. } => { b.queue = queue.clone() }
+        _ => ()
+    }
+}
+
+pub fn board(events: Vec<openhub.adapter.contract.Event>) -> Board {
+    let b = Board {}
+    for event in events { b.take(event) }
+    b
+}
+
+/// Sends the commands with the call ids from `first`, then wakes the adapter until nothing waits. `now`
+/// moves with it.
+pub fn drive<A: openhub.adapter.contract.Adapter>(mut a: A, commands: Vec<openhub.adapter.contract.Command>, first: u64, mut now: i64) -> Vec<openhub.adapter.contract.Event> {
+    let events: Vec<openhub.adapter.contract.Event> = []
+    let wait: Option<i64> = .None
+    for i in 0..commands.len() {
+        let reply = openhub.adapter.contract.Adapter.run(mut a, first + i, commands[i].clone(), now)
+        for event in reply.events { events.push(event.clone()) }
+        wait = reply.wake_in
+    }
+    let turns: u64 = 0
+    while wait is .Some(ms) {
+        turns += 1
+        // An adapter that always wants to be woken would draw power for ever.
+        assert turns < 10000
+        now += ms
+        let reply = openhub.adapter.contract.Adapter.wake(mut a, now)
+        for event in reply.events { events.push(event.clone()) }
+        wait = reply.wake_in
+    }
+    events
+}
+
+/// How the call ended, once for each `Ended`.
+pub fn ends(events: Vec<openhub.adapter.contract.Event>, wanted: u64) -> Vec<openhub.adapter.contract.End> {
+    let out: Vec<openhub.adapter.contract.End> = []
+    for event in events {
+        if event.fact is .Ended { call, end } && call == wanted { out.push(end.clone()) }
+    }
+    out
+}
+
+pub fn check_end(events: Vec<openhub.adapter.contract.Event>, call: u64, end: openhub.adapter.contract.End) {
+    let found = ends(events, call)
+    assert found.len() == 1
+    assert found[0] == end
+}
+
+/// Every call ends exactly once.
+pub fn check_ends(events: Vec<openhub.adapter.contract.Event>, first: u64, calls: u64) {
+    for i in 0..calls { assert ends(events, first + i).len() == 1 }
+}
+
+/// Every event may arrive twice.
+pub fn check_repeats(events: Vec<openhub.adapter.contract.Event>) {
+    let twice = Board {}
+    for event in events {
+        twice.take(event)
+        twice.take(event)
+    }
+    let once = board(events)
+    assert !once.gap
+    assert !twice.gap
+    assert twice == once
+}
+
+/// The phone loses every event after the first `kept`, then asks for everything again. It must end with
+/// what it would know without the gap.
+pub fn check_gap<A: openhub.adapter.contract.Adapter>(mut a: A, commands: Vec<openhub.adapter.contract.Command>, session: str, kept: u64) {
+    let now: i64 = 1800000000000
+    let events = drive(mut a, commands, 1, mut now)
+    assert events.len() > kept
+    let lossy = Board {}
+    for i in 0..kept { lossy.take(events[i]) }
+    let again: Vec<openhub.adapter.contract.Command> = []
+    again.push(openhub.adapter.contract.Command.WatchIndex)
+    again.push(openhub.adapter.contract.Command.WatchRequests)
+    again.push(openhub.adapter.contract.Command.OpenSession(session.clone()))
+    let repaired = drive(mut a, again, 1000, mut now)
+    for event in repaired { lossy.take(event) }
+    assert lossy == board(events)
+}
+
+/// A call that is given up before its result ends once, as cancelled, and gives nothing afterwards.
+/// `command` must be one whose result takes time.
+pub fn check_abort<A: openhub.adapter.contract.Adapter>(mut a: A, command: openhub.adapter.contract.Command) {
+    let now: i64 = 1800000000000
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(command.clone())
+    commands.push(openhub.adapter.contract.Command.Abort(1))
+    let events = drive(mut a, commands, 1, mut now)
+    check_end(events, 1, openhub.adapter.contract.End.Cancelled)
+    check_end(events, 2, openhub.adapter.contract.End.Done)
+    // The two ends and nothing else.
+    assert events.len() == 2
+    // Giving up again is harmless.
+    let more: Vec<openhub.adapter.contract.Command> = []
+    more.push(openhub.adapter.contract.Command.Abort(1))
+    let late = drive(mut a, more, 3, mut now)
+    assert ends(late, 1).len() == 0
+    check_ends(late, 3, 1)
+}
+
+/// The adapter reports at least one approval, and says of it that a part is missing.
+pub fn check_cut(events: Vec<openhub.adapter.contract.Event>) {
+    let found: u64 = 0
+    let b = board(events)
+    for request in b.requests {
+        if request.kind is .Approval { complete, .. } {
+            found += 1
+            assert !complete
+        }
+    }
+    assert found > 0
+}

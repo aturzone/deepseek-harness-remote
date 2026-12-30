@@ -1,0 +1,255 @@
+/// Numbers, plurals, dates and ages in the language of the app, and the shape of the word tables.
+///
+/// Digits follow the language of the app in interface text. Code, commands and anything else from a source
+/// keep the digits they came with (DESIGN §5), so none of these functions is used on them.
+namespace openhub.text.format
+
+@derive(Copy, Eq)
+pub enum Language { English, Persian }
+
+/// Every text of the interface. A key that one language lacks does not compile.
+pub struct Words {
+    pub app_name: str
+    pub taps: str
+    pub tap: str
+    /// Shown while a source with `sample` is active.
+    pub sample_data: str
+
+    pub source_idle: str
+    pub source_connecting: str
+    pub source_live: str
+    pub source_stale: str
+    pub source_needs_sign_in: str
+
+    pub session_needs_you: str
+    pub session_working: str
+    pub session_queued_one: str
+    pub session_queued_many: str
+    pub session_new_reply: str
+    pub session_failed: str
+    pub session_idle: str
+
+    pub requests_one: str
+    pub requests_many: str
+    pub steps_one: str
+    pub steps_many: str
+
+    pub failure_offline: str
+    pub failure_unreachable: str
+    pub failure_insecure: str
+    pub failure_certificate: str
+    pub failure_not_this_server: str
+    pub failure_gateway: str
+    pub failure_gateway_unsupported: str
+    pub failure_expired_sign_in: str
+    pub failure_expired_code: str
+    pub failure_forbidden: str
+    pub failure_incompatible: str
+    pub failure_rate_limited: str
+    pub failure_protocol: str
+
+    pub action_try_now: str
+    pub action_edit_address: str
+    pub action_explain: str
+    pub action_sign_in: str
+    pub action_scan_code: str
+    pub action_copy_report: str
+
+    pub age_now: str
+    pub age_minutes_one: str
+    pub age_minutes_many: str
+    pub age_hours_one: str
+    pub age_hours_many: str
+    pub age_days_one: str
+    pub age_days_many: str
+
+    pub date: str
+    /// Twelve names with `|` between them.
+    pub months: str
+}
+
+pub fn words(language: Language) -> Words {
+    match language {
+        .English => openhub.text.en.words()
+        .Persian => openhub.text.fa.words()
+    }
+}
+
+/// `key` is written with its braces: `fill(w.source_stale, "{age}", age)`.
+pub fn fill(template: str, key: str, value: str) -> str { template.replace(key, value) }
+
+// --- Numbers
+
+/// ASCII digits in the digits of the language. Everything else stays.
+pub fn digits(language: Language, text: str) -> str {
+    if language == Language.English { return text.clone() }
+    let out: str = ""
+    for c in text.chars() {
+        if c >= 48 && c <= 57 { out.push_scalar(c - 48 + 0x06F0) } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// With a separator between thousands: 1,024 and ۱٬۰۲۴. For counts, not for years or versions.
+pub fn number(language: Language, n: u64) -> str {
+    let plain = "$n"
+    let size = plain.len()
+    let grouped: str = ""
+    for i in 0..size {
+        if i > 0 && (size - i) % 3 == 0 {
+            grouped.push(if language == Language.Persian { "\u{66C}" } else { "," })
+        }
+        grouped.push(plain[i..i + 1])
+    }
+    digits(language, grouped)
+}
+
+/// Picks the form for `n` and fills its {n}.
+pub fn count(language: Language, n: u64, one: str, many: str) -> str {
+    let form = if n == 1 { one.clone() } else { many.clone() }
+    fill(form, "{n}", number(language, n))
+}
+
+// --- Time
+
+priv const MINUTE: i64 = 60000
+priv const HOUR: i64 = 3600000
+priv const DAY: i64 = 86400000
+
+/// How long ago, rounded down. `ms` below a minute, also a negative one, is "just now".
+pub fn age(language: Language, ms: i64) -> str {
+    let w = words(language)
+    if ms < MINUTE { return w.age_now.clone() }
+    if ms < HOUR { return count(language, (ms / MINUTE).to_u64(), w.age_minutes_one, w.age_minutes_many) }
+    if ms < DAY { return count(language, (ms / HOUR).to_u64(), w.age_hours_one, w.age_hours_many) }
+    count(language, (ms / DAY).to_u64(), w.age_days_one, w.age_days_many)
+}
+
+@derive(Copy, Eq)
+pub struct Day {
+    pub year: u64
+    /// 1 to 12.
+    pub month: u64
+    pub day: u64
+}
+
+/// The date of a Unix time in milliseconds: Gregorian in English, Solar Hijri in Persian. `offset` is the
+/// time zone in minutes. Times before 1970 count as its first day.
+pub fn date(language: Language, unix_ms: i64, offset: i64) -> str {
+    let days = day_number(unix_ms, offset)
+    let d = if language == Language.Persian { solar_hijri(days) } else { gregorian(days) }
+    let w = words(language)
+    let text = fill(w.date, "{day}", digits(language, "${d.day}"))
+    text = fill(text, "{month}", month_name(w, d.month))
+    fill(text, "{year}", digits(language, "${d.year}"))
+}
+
+/// Hours and minutes of the day, such as 14:30.
+pub fn time(language: Language, unix_ms: i64, offset: i64) -> str {
+    let local = unix_ms + offset * MINUTE
+    let minutes: i64 = if local < 0 { 0 } else { local % DAY / MINUTE }
+    digits(language, "${two(minutes / 60)}:${two(minutes % 60)}")
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn day_number(unix_ms: i64, offset: i64) -> u64 {
+    let local = unix_ms + offset * MINUTE
+    if local < 0 { 0 } else { (local / DAY).to_u64() }
+}
+
+priv fn month_name(w: Words, month: u64) -> str {
+    let at: u64 = 1
+    for name in w.months.split("|") {
+        if at == month { return name.clone() }
+        at += 1
+    }
+    ""
+}
+
+/// `days` since 1 January 1970. Counts years from March, so that a leap day is the last day of its year.
+pub fn gregorian(days: u64) -> Day {
+    let z = days + 719468
+    let era = z / 146097
+    let in_era = z % 146097
+    let year = (in_era - in_era / 1460 + in_era / 36524 - in_era / 146096) / 365
+    let in_year = in_era - (365 * year + year / 4 - year / 100)
+    let shifted = (5 * in_year + 2) / 153
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let next: u64 = if month <= 2 { 1 } else { 0 }
+    Day { year: era * 400 + year + next, month, day: in_year - (153 * shifted + 2) / 5 + 1 }
+}
+
+/// `days` since 1 January 1970, by the usual cycle of 8 leap years in 33. It agrees with the official
+/// calendar for the years this app can show.
+pub fn solar_hijri(days: u64) -> Day {
+    // 1595 years before year 0 is the start of a cycle; 1075195 is 1 January 1970 counted from there.
+    let left = days + 1075195
+    let year = left / 12053 * 33
+    left = left % 12053
+    year += left / 1461 * 4
+    left = left % 1461
+    if left > 365 {
+        year += (left - 1) / 365
+        left = (left - 1) % 365
+    }
+    let shown = year - 1595
+    // Six months of 31 days, then months of 30.
+    if left < 186 { return Day { year: shown, month: left / 31 + 1, day: left % 31 + 1 } }
+    Day { year: shown, month: (left - 186) / 30 + 7, day: (left - 186) % 30 + 1 }
+}
+
+// --- Exact text
+
+/// The action of an approval with every character visible that could hide or reorder a part of it (I-8).
+/// A line break becomes ⏎ before the break, other controls and invisible characters become ⟨U+202E⟩. The
+/// zero-width joiner and non-joiner are written out as well: a command needs neither.
+pub fn reveal(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c == 10 {
+            out.push("⏎\n")
+        } else if is_hidden(c) {
+            out.push("⟨U+")
+            out.push(hex(c))
+            out.push("⟩")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// Whether `reveal` changes the text.
+pub fn has_hidden(text: str) -> bool {
+    for c in text.chars() {
+        if c == 10 || is_hidden(c) { return true }
+    }
+    false
+}
+
+priv fn is_hidden(c: u32) -> bool {
+    // Controls, the soft hyphen, spaces that are not the usual one, zero-width and direction marks,
+    // line and paragraph separators, the byte order mark, fillers, variation selectors and tags.
+    if c < 32 || within(c, 0x7F, 0xA0) || c == 0xAD || c == 0x034F || c == 0x061C { return true }
+    if within(c, 0x115F, 0x1160) || c == 0x1680 || within(c, 0x17B4, 0x17B5) || within(c, 0x180B, 0x180F) { return true }
+    if within(c, 0x2000, 0x200F) || within(c, 0x2028, 0x202F) || within(c, 0x205F, 0x206F) { return true }
+    if c == 0x3000 || c == 0x3164 || within(c, 0xFE00, 0xFE0F) || c == 0xFEFF || c == 0xFFA0 { return true }
+    within(c, 0xFFF9, 0xFFFB) || within(c, 0xE0000, 0xE0FFF)
+}
+
+priv fn within(c: u32, first: u32, last: u32) -> bool { c >= first && c <= last }
+
+/// At least four digits, as Unicode writes them.
+priv fn hex(c: u32) -> str {
+    let table: str = "0123456789ABCDEF"
+    let out: str = ""
+    let shift: u32 = 20
+    loop {
+        let digit = ((c >> shift) & 0xFu32).to_u64()
+        if shift < 16 || out.len() > 0 || digit > 0 { out.push(table[digit..digit + 1]) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}

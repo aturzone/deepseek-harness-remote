@@ -1,0 +1,160 @@
+/// The neutral types of core/model/ and the rule of the contract about capabilities. `answers` is in
+/// demo_tests.blood.
+namespace openhub.test.contract
+
+test "a command needs its capability" {
+    let nothing = openhub.model.capability.Capabilities {}
+    let all = openhub.adapter.demo.about.capabilities()
+    let commands: Vec<openhub.adapter.contract.Command> = []
+    commands.push(openhub.adapter.contract.Command.WatchRequests)
+    commands.push(openhub.adapter.contract.Command.ReadHistory { session: "a", cursor: "b" })
+    commands.push(openhub.adapter.contract.Command.ReadOutput("a"))
+    commands.push(openhub.adapter.contract.Command.Cancel("a"))
+    commands.push(openhub.adapter.contract.Command.Prompt {
+        client_id: "c", session: "a", text: "t", mode: openhub.adapter.contract.Mode.Queue
+    })
+    commands.push(openhub.adapter.contract.Command.Answer { request: "r", decision: openhub.model.request.Decision.Deny })
+    for command in commands {
+        assert !openhub.adapter.contract.allows(nothing, command)
+        assert openhub.adapter.contract.allows(all, command)
+    }
+}
+
+test "a longer scope needs its own capability" {
+    let has = openhub.model.capability.Capabilities { approvals: true }
+    let once = openhub.model.request.Decision.Allow(openhub.model.request.Scope.Once)
+    let always = openhub.model.request.Decision.Allow(openhub.model.request.Scope.Always)
+    assert openhub.adapter.contract.allows(has, openhub.adapter.contract.Command.Answer { request: "r", decision: once })
+    assert !openhub.adapter.contract.allows(has, openhub.adapter.contract.Command.Answer { request: "r", decision: always })
+}
+
+test "session states keep their stored numbers" {
+    let all: Vec<openhub.model.session.State> = []
+    all.push(openhub.model.session.State.Idle)
+    all.push(openhub.model.session.State.NeedsYou)
+    all.push(openhub.model.session.State.Working)
+    all.push(openhub.model.session.State.NewReply)
+    all.push(openhub.model.session.State.Failed)
+    // These numbers are on phones. A change here needs a migration.
+    for i in 0..all.len() {
+        assert all[i].number() == i.to_i64()
+        assert openhub.model.session.state_from(i.to_i64()) is .Some(state) && state == all[i]
+    }
+    assert openhub.model.session.State.Queued(3).number() == 19
+    assert openhub.model.session.state_from(19) is .Some(state) && state == openhub.model.session.State.Queued(3)
+    assert openhub.model.session.state_from(-1).is_none()
+    assert openhub.model.session.state_from(5).is_none()
+}
+
+test "the order is needs you, working, new reply, failed, idle" {
+    assert openhub.model.session.State.NeedsYou.rank() < openhub.model.session.State.Working.rank()
+    assert openhub.model.session.State.Working.rank() < openhub.model.session.State.NewReply.rank()
+    assert openhub.model.session.State.NewReply.rank() < openhub.model.session.State.Failed.rank()
+    assert openhub.model.session.State.Failed.rank() < openhub.model.session.State.Idle.rank()
+}
+
+test "only stale data has an age" {
+    assert openhub.model.source.State.Stale(1000).age(4000) is .Some(age) && age == 3000
+    // The clock of the phone was set back.
+    assert openhub.model.source.State.Stale(4000).age(1000) is .Some(age) && age == 0
+    assert openhub.model.source.State.Live.age(4000).is_none()
+}
+
+test "capabilities survive storage" {
+    let some = openhub.model.capability.Capabilities { history: true, queue: true, questions: true }
+    let bytes = openhub.model.capability.encode(some)
+    assert openhub.model.capability.decode(bytes) == some
+    assert openhub.model.capability.decode(openhub.model.capability.encode(openhub.adapter.demo.about.capabilities())) == openhub.adapter.demo.about.capabilities()
+    // A flag of a later version is skipped.
+    bytes.push(200u8)
+    assert openhub.model.capability.decode(bytes) == some
+}
+
+test "unreadable capabilities are none" {
+    let nothing = openhub.model.capability.Capabilities {}
+    let empty: Vec<u8> = []
+    assert openhub.model.capability.decode(empty) == nothing
+    let later: Vec<u8> = []
+    later.push(2u8)
+    later.push(1u8)
+    assert openhub.model.capability.decode(later) == nothing
+}
+
+priv fn text_block(id: str, text: str) -> openhub.model.block.Block {
+    openhub.model.block.Block {
+        id: id.clone()
+        author: openhub.model.block.Author.Agent
+        at: .None
+        body: openhub.model.block.Body.Text(text.clone())
+    }
+}
+
+test "a block is added once and replaced after that" {
+    let blocks: Vec<openhub.model.block.Block> = []
+    assert !openhub.model.block.put(mut blocks, text_block("a", "one"))
+    assert !openhub.model.block.put(mut blocks, text_block("b", "two"))
+    assert openhub.model.block.put(mut blocks, text_block("a", "three"))
+    assert blocks.len() == 2
+    assert blocks[0] == text_block("a", "three")
+}
+
+test "streamed text joins once and shows a gap" {
+    let blocks: Vec<openhub.model.block.Block> = []
+    let _ = openhub.model.block.put(mut blocks, text_block("a", "سلام"))
+    // Four letters of two bytes.
+    assert openhub.model.block.append(mut blocks, "a", 8, " دنیا") == openhub.model.block.Joined.Added
+    assert openhub.model.block.append(mut blocks, "a", 8, " دنیا") == openhub.model.block.Joined.Repeated
+    assert openhub.model.block.append(mut blocks, "a", 40, "!") == openhub.model.block.Joined.Gap
+    assert openhub.model.block.append(mut blocks, "b", 0, "!") == openhub.model.block.Joined.Gap
+    assert blocks[0] == text_block("a", "سلام دنیا")
+}
+
+test "text is not added to a block of another kind" {
+    let notice = openhub.model.block.Block {
+        id: "n"
+        author: openhub.model.block.Author.Agent
+        at: .None
+        body: openhub.model.block.Body.Notice { text: "x", failed: true }
+    }
+    let blocks: Vec<openhub.model.block.Block> = []
+    let _ = openhub.model.block.put(mut blocks, notice.clone())
+    assert openhub.model.block.append(mut blocks, "n", 1, "y") == openhub.model.block.Joined.Gap
+    assert blocks[0] == notice
+}
+
+priv fn question() -> openhub.model.request.Request {
+    let options: Vec<str> = []
+    options.push("red")
+    options.push("blue")
+    let fields: Vec<openhub.model.request.Field> = []
+    fields.push(openhub.model.request.Field { id: "color", label: "Which?", kind: openhub.model.request.FieldKind.Choice, options })
+    fields.push(openhub.model.request.Field { id: "why", label: "Why?", kind: openhub.model.request.FieldKind.Text })
+    openhub.model.request.Request { id: "q", session: "s", opened: .None, kind: openhub.model.request.Kind.Question(fields) }
+}
+
+test "a question takes only complete and offered answers" {
+    let q = question()
+    assert q.accepts(answers("color=red;why=Because"))
+    assert !q.accepts(answers("color=green;why=Because"))
+    assert !q.accepts(answers("color=red"))
+    assert !q.accepts(openhub.model.request.Decision.Allow(openhub.model.request.Scope.Once))
+    assert !q.accepts(openhub.model.request.Decision.Deny)
+}
+
+test "each failure has its action" {
+    assert openhub.model.failure.Failure.Offline.action() == openhub.model.failure.Action.Wait
+    assert openhub.model.failure.Failure.Unreachable.action() == openhub.model.failure.Action.TryNow
+    assert openhub.model.failure.Failure.GatewaySignIn(true).action() == openhub.model.failure.Action.SignIn
+    assert openhub.model.failure.Failure.GatewaySignIn(false).action() == openhub.model.failure.Action.Explain
+    assert openhub.model.failure.Failure.ExpiredCode.action() == openhub.model.failure.Action.ScanCode
+    assert openhub.model.failure.Failure.Protocol("frame 1").action() == openhub.model.failure.Action.CopyReport
+}
+
+test "a mark must lie inside its square" {
+    let shapes: Vec<openhub.model.mark.Shape> = []
+    assert !openhub.model.mark.Mark { shapes: shapes.clone() }.is_valid()
+    shapes.push(openhub.model.mark.Shape.Dot { x: 100, y: 500, radius: 100 })
+    assert openhub.model.mark.Mark { shapes: shapes.clone() }.is_valid()
+    shapes.push(openhub.model.mark.Shape.Ring { x: 500, y: 500, radius: 490, width: 40 })
+    assert !openhub.model.mark.Mark { shapes }.is_valid()
+}

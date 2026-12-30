@@ -807,6 +807,34 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 **Relation to the gates.** B2 does not depend on S-6 or S-4 and continues under D-35. No gate changes.
 
+### D-39 Contract signatures and sample data
+
+**Decision.** 2026-12-30, architect, in batch B3. Settles the signatures that ADAPTERS §2 left to M0.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| Shape of an adapter | A state machine: `run(call, command, now)` and `wake(now)` give events and an optional `wake_in` | No I/O, no clock of its own and no thread, so every adapter can be replayed on the host. No timer runs when nothing waits (I-12) |
+| End of a command | One `Ended` per call id; `Abort(call)` gives up on one | The bridge has the same rule (D-38). The contract suite can count ends |
+| Open requests | `RequestsSnapshot`, then changes | After a gap, a request that was answered elsewhere must disappear |
+| Streamed text | `BlockAppended` has the byte length of the text before it | A repeated piece is harmless, and a lost piece is visible |
+| Stale | A time, not an age | An age in the state would have to change every second |
+| Block kinds | Text, Code, Step, Request, Notice, Unknown. Diff, Table, Image, File and Tasks come later | Nothing draws or sends them in M0; `Unknown` with a summary keeps them visible |
+| `steer`, `lookup`, items, streams | Not in the code yet | ADAPTERS §10: a flag enters with the first adapter that implements it |
+| Text tables | One struct `Words`; `en` and `fa` each fill it | A missing key does not compile. The guard still compares the placeholders |
+| Persian dates | Solar Hijri calendar, Persian digits | It is the calendar in daily use in Iran |
+| Sample data | `fixtures/demo/` only. `tools/demo_data.py` writes it as Blood into the staged copy | The app and the replay tests cannot differ, and nothing generated is committed |
+| Release without `demo` (D-26) | `tools/build release` removes the adapter, the tests and the registry lines that end in "demo only" | The code is absent rather than switched off |
+
+**Limits.**
+
+- Sending requests and receiving bytes is not part of the contract yet. It is added in M1 with the first network adapter.
+- The app uses the registry from B5 on. Until then no APK contains the adapter, so the `demo` check of the APK is shown by its self-test only.
+- The Solar Hijri conversion uses arithmetic, not a table of official calendars.
+
+**Verification, 2026-12-30.** Executor ran `tools/check`: guards and self-tests pass, Java host tests 43/43, Blood tests 87/87 under `--engine vm`, SQL of `core/store` 20 statements ok, debug APK builds (3,232,805 bytes) and passes APK inspection. The first run found only `.to_owned()` on `str`; changed to `.clone()` in `markdown.blood`, `format.blood` and `demo_tests.blood`. `tools/build sample` and `tools/build release` also build (both 1,651,749 bytes; release removes the demo files and the app does not reference the demo adapter until B5, so the binaries match today). No phone UI test for B3 yet (screens arrive in B6).
+
+**Relation to the gates.** B3 does not depend on S-6 or S-4 and continues under D-35. No gate changes.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

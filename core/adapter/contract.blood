@@ -1,0 +1,193 @@
+/// What every adapter understands and what it reports (ADAPTERS §2, D-39).
+///
+/// An adapter is a state machine without I/O. It gets a command or the time and answers with events. The
+/// app gives it a call id with each command; every call gets exactly one `Ended`.
+///
+/// Commands and events of a capability arrive here together with that capability.
+namespace openhub.adapter.contract
+
+// --- Commands
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Send
+    /// Wait until the running turn ends.
+    Queue
+}
+
+/// An answer to a sign-in step. It can hold a secret, so it has no text form and is never logged (I-9).
+pub enum SignInAnswer {
+    /// Begin again from the first step.
+    Start
+    Address { text: str }
+    Fields { values: Vec<FieldValue> }
+    /// Look again whether the other side has confirmed.
+    Check
+    Stop
+}
+
+pub struct FieldValue {
+    pub id: str
+    pub value: str
+}
+
+pub enum Command {
+    /// Confirm the kind and version of the server.
+    Probe { address: str }
+    SignIn { answer: SignInAnswer }
+    /// The index now, then every change of it.
+    WatchIndex
+    /// All open requests now, then every change of them.
+    WatchRequests
+    /// The transcript now, then every change of it until `CloseSession`.
+    OpenSession { session: str }
+    CloseSession { session: str }
+    ReadHistory { session: str, cursor: str }
+    /// The full text of a cut result or request.
+    ReadOutput { output: str }
+    /// `client_id` is chosen by the phone. The same id is never carried out twice.
+    Prompt { client_id: str, session: str, text: str, mode: Mode }
+    Answer { request: str, decision: openhub.model.request.Decision }
+    /// Stop the running turn.
+    Cancel { session: str }
+    /// Give up on a call that has not ended.
+    Abort { call: u64 }
+}
+
+/// Whether a source with these capabilities may get the command. The caller asks before it sends; an
+/// adapter ends any other command with `Unsupported`.
+pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> bool {
+    match command {
+        .WatchRequests => has.approvals || has.questions
+        .ReadHistory { .. } => has.history
+        .ReadOutput { .. } => has.output
+        .Prompt { mode, .. } => mode == Mode.Send || has.queue
+        .Answer { decision, .. } => match decision {
+            .Allow(scope) => has.approvals && (scope == openhub.model.request.Scope.Once || has.approval_scopes)
+            .Deny => has.approvals
+            .Answers { .. } => has.questions
+        }
+        .Cancel { .. } => has.cancel
+        _ => true
+    }
+}
+
+// --- Events
+
+@derive(Copy, Eq, std.Json)
+pub enum SignInKind { Text, User, Secret, Code }
+
+@derive(Eq, std.Json)
+pub struct SignInField {
+    pub id: str
+    pub kind: SignInKind
+}
+
+/// One step of signing in. The Connect screen draws all of them; an adapter cannot add a control.
+@derive(Eq, std.Json)
+pub enum SignInStep {
+    Address
+    Form { fields: Vec<SignInField> }
+    /// A code to confirm on the computer. `expires` is Unix milliseconds.
+    Code { display: str, expires: i64 }
+    Waiting
+    Done
+}
+
+@derive(Eq, std.Json)
+pub struct Queued {
+    pub client_id: str
+    pub text: str
+}
+
+@derive(Eq, std.Json)
+pub enum End {
+    Done
+    /// By `Abort`.
+    Cancelled
+    /// The source does not offer this, or not this way.
+    Unsupported
+    /// The thing asked for does not exist any more.
+    Unavailable
+    Failed { failure: openhub.model.failure.Failure }
+}
+
+/// Each one names the things it is about by stable id. Applying one twice changes nothing.
+@derive(Eq, std.Json)
+pub enum Fact {
+    SourceState { state: openhub.model.source.State }
+    /// The answer to `Probe`.
+    Found { version: str, capabilities: openhub.model.capability.Capabilities }
+    CapabilityChanged { capabilities: openhub.model.capability.Capabilities }
+    SignIn { step: SignInStep }
+    /// Everything there is. What is not in it is gone.
+    IndexSnapshot { projects: Vec<openhub.model.project.Project>, sessions: Vec<openhub.model.session.Session> }
+    /// New and changed ones, and the ids of sessions that are gone.
+    IndexDelta {
+        projects: Vec<openhub.model.project.Project>
+        sessions: Vec<openhub.model.session.Session>
+        removed: Vec<str>
+    }
+    /// Every open request. What is not in it is closed.
+    RequestsSnapshot { requests: Vec<openhub.model.request.Request> }
+    RequestOpened { request: openhub.model.request.Request }
+    RequestClosed { request: str, by: openhub.model.request.ClosedBy }
+    /// Replaces what is known of the session, except pages of `HistoryPage`.
+    SessionSnapshot {
+        session: str
+        blocks: Vec<openhub.model.block.Block>
+        /// Cursor of the page before these blocks.
+        earlier: Option<str>
+        running: bool
+        queue: Vec<Queued>
+    }
+    HistoryPage { session: str, blocks: Vec<openhub.model.block.Block>, earlier: Option<str> }
+    BlockAdded { session: str, block: openhub.model.block.Block }
+    /// More text for a text block. `at` is the length in bytes of the text before it.
+    BlockAppended { session: str, block: str, at: u64, text: str }
+    BlockReplaced { session: str, block: openhub.model.block.Block }
+    TurnState { session: str, running: bool }
+    /// All prompts that wait, in order.
+    QueueState { session: str, queue: Vec<Queued> }
+    OutputText { output: str, text: str }
+    /// The one end of a call. Results come before it.
+    Ended { call: u64, end: End }
+    /// Something went wrong outside a call.
+    Failed { failure: openhub.model.failure.Failure }
+}
+
+@derive(Eq, std.Json)
+pub struct Event {
+    /// Id of the source.
+    pub source: str
+    pub fact: Fact
+}
+
+// --- Adapter
+
+pub struct Reply {
+    /// In order.
+    pub events: Vec<Event>
+    /// Call `wake` after this many milliseconds. None: nothing is waiting, and no timer runs (I-12).
+    pub wake_in: Option<i64>
+}
+
+/// One source in use. `now` is Unix milliseconds and never goes back.
+pub trait Adapter {
+    fn run(mut a: Self, call: u64, move command: Command, now: i64) -> Reply;
+    fn wake(mut a: Self, now: i64) -> Reply;
+}
+
+/// What the app knows of an adapter before it is used.
+pub struct Descriptor {
+    pub id: str
+    /// A proper name. It is not translated.
+    pub name: str
+    pub mark: openhub.model.mark.Mark
+    /// 1 to `openhub.model.mark.SLOTS`. Used on the mark only and never to show a state.
+    pub mark_color: u8
+    /// Keys of core/text/.
+    pub hints: Vec<str>
+    /// Before the first probe, which can only narrow them.
+    pub capabilities: openhub.model.capability.Capabilities
+}

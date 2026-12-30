@@ -73,7 +73,7 @@ android/app/src/main/
   res/        launcher icon, widget host layouts, network security config
 gateway/      openhubd (M5)
 fixtures/     bridge/, demo/, dsh/, opencode/, gateway/, golden/
-tools/        build, check, guard/, toolchain.toml, fake/, measure/
+tools/        build, check, demo_data.py, guard/, toolchain.toml, fake/, measure/
 vendor/       blood/, tinyasr/
 assets/       fonts/, icons/
 ```
@@ -204,7 +204,7 @@ input ──► Msg ──► reducer ──► new state ──► frame (only 
 
 **Start.** Open the database → read sources, open requests and session index → draw the cached Hub with its age → connect sources in parallel. No screen waits for the network.
 
-**Source state.** `idle · connecting · live · stale(age) · needs_sign_in · refused(reason)`. Sources are independent; one failure never blocks Home. The first reconnect stays quiet for 5 s. Backoff runs from 1 s to 60 s with jitter and restarts at once when the network returns.
+**Source state.** `idle · connecting · live · stale(age) · needs_sign_in · refused(reason)`. `stale` stores the time of the last contact, and the age is computed when it is shown. Sources are independent; one failure never blocks Home. The first reconnect stays quiet for 5 s. Backoff runs from 1 s to 60 s with jitter and restarts at once when the network returns.
 
 **Stream gap.** Event streams are treated as volatile. After any gap the adapter re-reads state and merges by stable id. It never assumes that missed events will arrive.
 

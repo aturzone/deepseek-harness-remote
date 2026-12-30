@@ -1,0 +1,379 @@
+/// The format of fixtures/demo/<case>/in.jsonl: one JSON object for each line.
+///
+/// Every frame has `type`. `on` is the command that starts it (default `watch_index`), `at` the milliseconds
+/// after that command (default 0) and `source` the source it belongs to (default all). Times of things are
+/// written as `ago`, in milliseconds before the command. docs/TESTING.md §3 lists the types.
+namespace openhub.adapter.demo.frame
+
+pub struct Line {
+    pub at: i64
+    pub on: str
+    pub source: str
+    /// Position in the file, from 1.
+    pub number: u64
+    pub text: str
+}
+
+pub enum Body {
+    Status { state: openhub.model.source.State }
+    Project { project: openhub.model.project.Project }
+    Session { session: openhub.model.session.Session }
+    Gone { session: str }
+    Request { request: openhub.model.request.Request }
+    Close { request: str, by: openhub.model.request.ClosedBy }
+    Block { session: str, block: openhub.model.block.Block }
+    Append { session: str, block: str, text: str }
+    Turn { session: str, running: bool }
+    Earlier { session: str, cursor: str }
+    History { session: str, blocks: Vec<openhub.model.block.Block>, earlier: Option<str> }
+    Output { output: str, text: str }
+    SignIn { step: openhub.adapter.contract.SignInStep }
+    Found { version: str }
+    Failed { failure: openhub.model.failure.Failure }
+    /// A long session, made from a seed instead of written out.
+    Many { session: str, count: u64, seed: u64 }
+    /// Not JSON, or not a frame of this format.
+    Damaged
+}
+
+/// A damaged line starts with the index, so that it is noticed.
+pub fn head(text: str, number: u64) -> Line {
+    try {
+        read_head(text, number)?
+    } catch {
+        std.json.Bad { .. } => Line { at: 0, on: "watch_index", source: "", number, text: text.clone() }
+    }
+}
+
+priv fn read_head(text: str, number: u64) -> Line fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    // The whole line must be one value, not only the part that is read here.
+    let _ = c.raw()?
+    let at = c.u64_or("at", 0)?
+    Line {
+        at: at.to_i64()
+        on: c.str_or("on", "watch_index")?
+        source: c.str_or("source", "")?
+        number
+        text: text.clone()
+    }
+}
+
+/// `now` is the time of the command that started the frame.
+pub fn body(text: str, now: i64) -> Body {
+    try {
+        read_body(std.json.Cursor.new(text), now)?
+    } catch {
+        std.json.Bad { .. } => Body.Damaged
+    }
+}
+
+priv fn read_body(c: std.json.Cursor, now: i64) -> Body fails { std.json.Bad } {
+    let _ = c.raw()?
+    let name = c.field("type")?.as_str()?
+    if name == "state" { return Body.Status(read_state(c, now)?) }
+    if name == "project" { return Body.Project(read_project(c, now)?) }
+    if name == "session" { return Body.Session(read_session(c, now)?) }
+    if name == "gone" { return Body.Gone(word(c, "session")?) }
+    if name == "request" { return Body.Request(read_request(c, now)?) }
+    if name == "close" {
+        return Body.Close { request: word(c, "request")?, by: read_by(c)? }
+    }
+    if name == "block" {
+        return Body.Block { session: word(c, "session")?, block: read_block(c.field("block")?, now)? }
+    }
+    if name == "append" {
+        return Body.Append { session: word(c, "session")?, block: word(c, "block")?, text: word(c, "text")? }
+    }
+    if name == "turn" {
+        return Body.Turn { session: word(c, "session")?, running: c.field("running")?.as_bool()? }
+    }
+    if name == "earlier" {
+        return Body.Earlier { session: word(c, "session")?, cursor: word(c, "cursor")? }
+    }
+    if name == "history" {
+        return Body.History {
+            session: word(c, "session")?
+            blocks: read_blocks(c.field("blocks")?, now)?
+            earlier: c.opt_str("earlier")?
+        }
+    }
+    if name == "output" {
+        return Body.Output { output: word(c, "output")?, text: word(c, "text")? }
+    }
+    if name == "sign_in" { return Body.SignIn(read_step(c, now)?) }
+    if name == "found" { return Body.Found(word(c, "version")?) }
+    if name == "failed" { return Body.Failed(read_failure(c, now)?) }
+    if name == "many" {
+        return Body.Many {
+            session: word(c, "session")?
+            count: c.field("count")?.as_u64()?
+            seed: c.field("seed")?.as_u64()?
+        }
+    }
+    fail unknown("a frame type")
+}
+
+priv fn unknown(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: Option.None, expected: expected.clone(), found: std.json.Token.Str }
+}
+
+priv fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    c.field(key)?.as_str()?
+}
+
+priv fn moment(c: std.json.Cursor, now: i64) -> Option<i64> fails { std.json.Bad } {
+    match c.opt_i64("ago")? {
+        .Some(ago) => .Some(now - ago)
+        .None => .None
+    }
+}
+
+priv fn read_state(c: std.json.Cursor, now: i64) -> openhub.model.source.State fails { std.json.Bad } {
+    let state = word(c, "state")?
+    if state == "connecting" { return openhub.model.source.State.Connecting }
+    if state == "live" { return openhub.model.source.State.Live }
+    if state == "stale" { return openhub.model.source.State.Stale(now - c.field("ago")?.as_i64()?) }
+    if state == "needs_sign_in" { return openhub.model.source.State.NeedsSignIn }
+    if state == "refused" { return openhub.model.source.State.Refused(read_failure(c, now)?) }
+    fail unknown("a source state")
+}
+
+priv fn read_failure(c: std.json.Cursor, now: i64) -> openhub.model.failure.Failure fails { std.json.Bad } {
+    let name = word(c, "failure")?
+    if name == "offline" { return openhub.model.failure.Failure.Offline }
+    if name == "unreachable" { return openhub.model.failure.Failure.Unreachable }
+    if name == "insecure" { return openhub.model.failure.Failure.Insecure }
+    if name == "certificate" { return openhub.model.failure.Failure.Certificate(word(c, "reason")?) }
+    if name == "not_this_server" { return openhub.model.failure.Failure.NotThisServer }
+    if name == "gateway_sign_in" {
+        return openhub.model.failure.Failure.GatewaySignIn(c.bool_or("supported", false)?)
+    }
+    if name == "expired_sign_in" { return openhub.model.failure.Failure.ExpiredSignIn }
+    if name == "expired_code" { return openhub.model.failure.Failure.ExpiredCode }
+    if name == "forbidden" { return openhub.model.failure.Failure.Forbidden }
+    if name == "incompatible" {
+        return openhub.model.failure.Failure.Incompatible { found: word(c, "found")?, wanted: word(c, "wanted")? }
+    }
+    if name == "rate_limited" {
+        let until: Option<i64> = match c.opt_i64("wait")? {
+            .Some(wait) => .Some(now + wait)
+            .None => .None
+        }
+        return openhub.model.failure.Failure.RateLimited(until)
+    }
+    if name == "protocol" { return openhub.model.failure.Failure.Protocol(word(c, "detail")?) }
+    fail unknown("a failure")
+}
+
+priv fn read_project(c: std.json.Cursor, now: i64) -> openhub.model.project.Project fails { std.json.Bad } {
+    openhub.model.project.Project {
+        id: word(c, "id")?
+        title: word(c, "title")?
+        last_activity: moment(c, now)?
+    }
+}
+
+priv fn read_session(c: std.json.Cursor, now: i64) -> openhub.model.session.Session fails { std.json.Bad } {
+    openhub.model.session.Session {
+        id: word(c, "id")?
+        project: c.opt_str("project")?
+        title: word(c, "title")?
+        state: read_session_state(c)?
+        unread: c.bool_or("unread", false)?
+        last_activity: moment(c, now)?
+    }
+}
+
+priv fn read_session_state(c: std.json.Cursor) -> openhub.model.session.State fails { std.json.Bad } {
+    let state = word(c, "state")?
+    if state == "needs_you" { return openhub.model.session.State.NeedsYou }
+    if state == "working" { return openhub.model.session.State.Working }
+    if state == "queued" { return openhub.model.session.State.Queued(c.field("count")?.as_u64()?) }
+    if state == "new_reply" { return openhub.model.session.State.NewReply }
+    if state == "failed" { return openhub.model.session.State.Failed }
+    if state == "idle" { return openhub.model.session.State.Idle }
+    fail unknown("a session state")
+}
+
+priv fn read_by(c: std.json.Cursor) -> openhub.model.request.ClosedBy fails { std.json.Bad } {
+    let by = word(c, "by")?
+    if by == "another_client" { return openhub.model.request.ClosedBy.AnotherClient }
+    if by == "harness" { return openhub.model.request.ClosedBy.Harness }
+    fail unknown("who closed it")
+}
+
+/// An approval has `action`, a question has `fields`.
+priv fn read_request(c: std.json.Cursor, now: i64) -> openhub.model.request.Request fails { std.json.Bad } {
+    let id = word(c, "id")?
+    let session = word(c, "session")?
+    let opened = moment(c, now)?
+    if c.opt_field("fields")? is .Some(list) {
+        return openhub.model.request.Request {
+            id
+            session
+            opened
+            kind: openhub.model.request.Kind.Question(read_fields(list)?)
+        }
+    }
+    openhub.model.request.Request {
+        id
+        session
+        opened
+        kind: openhub.model.request.Kind.Approval {
+            action: word(c, "action")?
+            folder: c.opt_str("folder")?
+            scopes: read_scopes(c.field("scopes")?)?
+            // A source that does not say so has not promised the whole text.
+            complete: c.bool_or("complete", false)?
+            output: c.opt_str("output")?
+        }
+    }
+}
+
+priv fn read_scopes(list: std.json.Cursor) -> Vec<openhub.model.request.Scope> fails { std.json.Bad } {
+    let out: Vec<openhub.model.request.Scope> = []
+    for name in read_words(list)? {
+        if name == "once" {
+            out.push(openhub.model.request.Scope.Once)
+        } else if name == "session" {
+            out.push(openhub.model.request.Scope.Session)
+        } else if name == "always" {
+            out.push(openhub.model.request.Scope.Always)
+        } else {
+            fail unknown("a scope")
+        }
+    }
+    out
+}
+
+priv fn read_words(list: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let c = list
+    while c.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    out
+}
+
+priv fn read_fields(list: std.json.Cursor) -> Vec<openhub.model.request.Field> fails { std.json.Bad } {
+    let out: Vec<openhub.model.request.Field> = []
+    let c = list
+    while c.next_elem()? is .Some(item) {
+        let name = word(item, "kind")?
+        let kind = if name == "text" {
+            openhub.model.request.FieldKind.Text
+        } else if name == "choice" {
+            openhub.model.request.FieldKind.Choice
+        } else if name == "choices" {
+            openhub.model.request.FieldKind.Choices
+        } else {
+            fail unknown("a field kind")
+        }
+        let options: Vec<str> = []
+        if item.opt_field("options")? is .Some(choices) { options = read_words(choices)? }
+        out.push(openhub.model.request.Field { id: word(item, "id")?, label: word(item, "label")?, kind, options })
+    }
+    out
+}
+
+priv fn read_blocks(list: std.json.Cursor, now: i64) -> Vec<openhub.model.block.Block> fails { std.json.Bad } {
+    let out: Vec<openhub.model.block.Block> = []
+    let c = list
+    while c.next_elem()? is .Some(item) { out.push(read_block(item, now)?) }
+    out
+}
+
+priv fn read_block(c: std.json.Cursor, now: i64) -> openhub.model.block.Block fails { std.json.Bad } {
+    let user = c.bool_or("user", false)?
+    openhub.model.block.Block {
+        id: word(c, "id")?
+        author: if user { openhub.model.block.Author.User } else { openhub.model.block.Author.Agent }
+        at: moment(c, now)?
+        body: read_block_body(c, now)?
+    }
+}
+
+priv fn read_block_body(c: std.json.Cursor, now: i64) -> openhub.model.block.Body fails { std.json.Bad } {
+    let kind = word(c, "kind")?
+    if kind == "text" { return openhub.model.block.Body.Text(word(c, "text")?) }
+    if kind == "code" {
+        return openhub.model.block.Body.Code { language: c.str_or("language", "")?, text: word(c, "text")? }
+    }
+    if kind == "step" {
+        return openhub.model.block.Body.Step {
+            title: word(c, "title")?
+            kind: step_kind(c.str_or("tool", "other")?)
+            state: read_step_state(c)?
+            origin: c.opt_str("origin")?
+            parent: c.opt_str("parent")?
+            started: moment(c, now)?
+            duration: c.opt_u64("took")?
+            output: c.opt_str("output")?
+        }
+    }
+    if kind == "request" { return openhub.model.block.Body.Request(word(c, "request")?) }
+    if kind == "notice" {
+        return openhub.model.block.Body.Notice { text: word(c, "text")?, failed: c.bool_or("failed", false)? }
+    }
+    // A block that nobody foresaw is shown by its summary, or at least by the name of its kind.
+    openhub.model.block.Body.Unknown(c.str_or("summary", kind)?)
+}
+
+/// An unknown tool is a step like any other.
+priv fn step_kind(name: str) -> openhub.model.block.StepKind {
+    if name == "read" { return openhub.model.block.StepKind.Read }
+    if name == "edit" { return openhub.model.block.StepKind.Edit }
+    if name == "run" { return openhub.model.block.StepKind.Run }
+    if name == "search" { return openhub.model.block.StepKind.Search }
+    if name == "web" { return openhub.model.block.StepKind.Web }
+    if name == "tool" { return openhub.model.block.StepKind.Tool }
+    if name == "skill" { return openhub.model.block.StepKind.Skill }
+    if name == "hook" { return openhub.model.block.StepKind.Hook }
+    if name == "agent" { return openhub.model.block.StepKind.Agent }
+    if name == "browser" { return openhub.model.block.StepKind.Browser }
+    if name == "screen" { return openhub.model.block.StepKind.Screen }
+    openhub.model.block.StepKind.Other
+}
+
+priv fn read_step_state(c: std.json.Cursor) -> openhub.model.block.StepState fails { std.json.Bad } {
+    let state = word(c, "state")?
+    if state == "running" { return openhub.model.block.StepState.Running }
+    if state == "done" { return openhub.model.block.StepState.Done }
+    if state == "failed" { return openhub.model.block.StepState.Failed }
+    fail unknown("a step state")
+}
+
+priv fn read_step(c: std.json.Cursor, now: i64) -> openhub.adapter.contract.SignInStep fails { std.json.Bad } {
+    let step = word(c, "step")?
+    if step == "address" { return openhub.adapter.contract.SignInStep.Address }
+    if step == "form" { return openhub.adapter.contract.SignInStep.Form(read_form(c.field("fields")?)?) }
+    if step == "code" {
+        return openhub.adapter.contract.SignInStep.Code {
+            display: word(c, "display")?
+            expires: now + c.field("lives")?.as_i64()?
+        }
+    }
+    if step == "waiting" { return openhub.adapter.contract.SignInStep.Waiting }
+    if step == "done" { return openhub.adapter.contract.SignInStep.Done }
+    fail unknown("a sign-in step")
+}
+
+priv fn read_form(list: std.json.Cursor) -> Vec<openhub.adapter.contract.SignInField> fails { std.json.Bad } {
+    let out: Vec<openhub.adapter.contract.SignInField> = []
+    let c = list
+    while c.next_elem()? is .Some(item) {
+        let name = word(item, "kind")?
+        let kind = if name == "text" {
+            openhub.adapter.contract.SignInKind.Text
+        } else if name == "user" {
+            openhub.adapter.contract.SignInKind.User
+        } else if name == "secret" {
+            openhub.adapter.contract.SignInKind.Secret
+        } else if name == "code" {
+            openhub.adapter.contract.SignInKind.Code
+        } else {
+            fail unknown("a field kind")
+        }
+        out.push(openhub.adapter.contract.SignInField { id: word(item, "id")?, kind })
+    }
+    out
+}

@@ -1,0 +1,255 @@
+/// Turns the Markdown of a transcript into plain values that a component can draw.
+///
+/// It reads what agents write most: paragraphs, headings, lists, quotes, fenced code, rules, and inside a
+/// line strong, emphasis, code and links. Everything else stays readable as text. HTML is never interpreted
+/// (I-1), and an address is only data until the user opens it.
+///
+/// The text may still be growing. An open fence is code up to the end, and an open mark is plain text.
+namespace openhub.text.markdown
+
+@derive(Eq)
+pub enum Style {
+    Plain
+    Strong
+    Emphasis
+    /// Exactly as received.
+    Code
+    Link { address: str }
+}
+
+@derive(Eq)
+pub struct Span {
+    pub text: str
+    pub style: Style
+}
+
+@derive(Eq)
+pub enum Part {
+    Paragraph { spans: Vec<Span> }
+    Heading { level: u64, spans: Vec<Span> }
+    /// `number` is None for a bullet. `depth` starts at 0.
+    Item { depth: u64, number: Option<u64>, spans: Vec<Span> }
+    Quote { spans: Vec<Span> }
+    /// Exactly as received, without the fence lines.
+    Code { language: str, text: str }
+    Rule
+}
+
+pub fn parse(source: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let open: str = ""
+    let fence: str = ""
+    let language: str = ""
+    let code: str = ""
+    let lines_of_code: u64 = 0
+    let text = source.replace("\r\n", "\n")
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if fence.len() > 0 {
+            if closes(bare, fence) {
+                out.push(Part.Code { language: language.clone(), text: code.clone() })
+                fence = ""
+            } else {
+                if lines_of_code > 0 { code.push("\n") }
+                code.push(line)
+                lines_of_code += 1
+            }
+            continue
+        }
+        let ticks = fence_of(bare)
+        if ticks.len() > 0 {
+            end_paragraph(mut out, mut open)
+            language = first_word(bare[ticks.len()..bare.len()])
+            fence = ticks
+            code = ""
+            lines_of_code = 0
+            continue
+        }
+        if bare.len() == 0 {
+            end_paragraph(mut out, mut open)
+            continue
+        }
+        if read_line(line, bare) is .Some(part) {
+            end_paragraph(mut out, mut open)
+            out.push(part.clone())
+            continue
+        }
+        if open.len() > 0 { open.push("\n") }
+        open.push(bare)
+    }
+    if fence.len() > 0 { out.push(Part.Code { language, text: code }) }
+    end_paragraph(mut out, mut open)
+    out
+}
+
+/// The text without marks, for a row, a widget or a notification.
+pub fn plain(source: str) -> str {
+    let out: str = ""
+    for part in parse(source) {
+        let words: str = match part {
+            .Paragraph(spans) => joined(spans)
+            .Heading { spans, .. } => joined(spans)
+            .Item { spans, .. } => joined(spans)
+            .Quote(spans) => joined(spans)
+            .Code { text, .. } => text.clone()
+            .Rule => ""
+        }
+        if words.len() > 0 {
+            if out.len() > 0 { out.push("\n") }
+            out.push(words)
+        }
+    }
+    out
+}
+
+priv fn joined(spans: Vec<Span>) -> str {
+    let out: str = ""
+    for span in spans { out.push(span.text) }
+    out
+}
+
+// --- Lines
+
+priv fn end_paragraph(mut out: Vec<Part>, mut open: str) {
+    if open.len() == 0 { return }
+    out.push(Part.Paragraph(spans(open)))
+    open = ""
+}
+
+priv fn run_of(text: str, mark: u8) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && text.byte(n) == mark { n += 1 }
+    n
+}
+
+/// The marks that open a fence, or empty.
+priv fn fence_of(bare: str) -> str {
+    let ticks = run_of(bare, '`')
+    // Three marks with more of them later in the line are code inside a sentence.
+    if ticks >= 3 && !bare[ticks..bare.len()].contains("`") { return bare[0..ticks].clone() }
+    let waves = run_of(bare, '~')
+    if waves >= 3 { return bare[0..waves].clone() }
+    ""
+}
+
+priv fn closes(bare: str, fence: str) -> bool {
+    bare.len() >= fence.len() && run_of(bare, fence.byte(0)) == bare.len()
+}
+
+priv fn first_word(text: str) -> str {
+    let clean = text.trim()
+    let end = clean.find(" ") ?? clean.len()
+    clean[0..end].clone()
+}
+
+/// Headings, rules, quotes and list items. None for a line of a paragraph.
+priv fn read_line(line: str, bare: str) -> Option<Part> {
+    let level = run_of(bare, '#')
+    if level >= 1 && level <= 6 && level < bare.len() && bare.byte(level) == ' ' {
+        return .Some(Part.Heading { level, spans: spans(bare[level..bare.len()].trim()) })
+    }
+    let first = bare.byte(0)
+    if bare.len() >= 3 && (first == '-' || first == '*' || first == '_') && run_of(bare, first) == bare.len() {
+        return .Some(Part.Rule)
+    }
+    if first == '>' { return .Some(Part.Quote(spans(bare[1..bare.len()].trim()))) }
+    let depth = indent(line) / 2
+    if bare.len() >= 2 && (first == '-' || first == '*' || first == '+') && bare.byte(1) == ' ' {
+        return .Some(Part.Item { depth, number: .None, spans: spans(bare[2..bare.len()].trim()) })
+    }
+    let size: u64 = 0
+    let number: u64 = 0
+    // Nine digits at most, so the number cannot overflow.
+    while size < bare.len() && size < 9 && bare.byte(size) >= '0' && bare.byte(size) <= '9' {
+        number = number * 10 + (bare.byte(size) - '0').to_u64()
+        size += 1
+    }
+    if size > 0 && size + 1 < bare.len() && (bare.byte(size) == '.' || bare.byte(size) == ')') && bare.byte(size + 1) == ' ' {
+        return .Some(Part.Item { depth, number: .Some(number), spans: spans(bare[size + 2..bare.len()].trim()) })
+    }
+    .None
+}
+
+/// Spaces before the text. A tab counts as four.
+priv fn indent(line: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' {
+            n += 1
+        } else if line.byte(i) == '\t' {
+            n += 4
+        } else {
+            return n
+        }
+    }
+    n
+}
+
+// --- Inside a line
+
+/// Marks do not nest: the outer one wins and the inner ones stay as text.
+pub fn spans(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '\\' && at + 1 < text.len() && is_mark(text.byte(at + 1)) {
+            // The backslash goes, and the mark after it is plain text.
+            keep(mut out, text, from, at)
+            from = at + 1
+            at += 2
+        } else if (c == '`' || c == '*' || c == '[') && read_span(text, at) is .Some(next) {
+            keep(mut out, text, from, at)
+            at = next.end
+            from = at
+            out.push(next.span.clone())
+        } else {
+            at += 1
+        }
+    }
+    keep(mut out, text, from, text.len())
+    out
+}
+
+priv fn is_mark(c: u8) -> bool { c == '`' || c == '*' || c == '[' || c == ']' || c == '_' || c == '#' || c == '\\' }
+
+priv fn keep(mut out: Vec<Span>, text: str, from: u64, to: u64) {
+    if from < to { out.push(Span { text: text[from..to].clone(), style: Style.Plain }) }
+}
+
+priv struct Found {
+    span: Span
+    /// Just after the closing mark.
+    end: u64
+}
+
+priv fn read_span(text: str, at: u64) -> Option<Found> {
+    let size = text.len()
+    let c = text.byte(at)
+    if c == '`' {
+        let marks = run_of(text[at..size], '`')
+        let close = text.find_from(text[at..at + marks], at + marks) ?? size
+        if close == size || close == at + marks { return .None }
+        return found(text, at + marks, close, marks, Style.Code)
+    }
+    if c == '*' {
+        let marks: u64 = if text[at..size].starts_with("**") { 2 } else { 1 }
+        let from = at + marks
+        // "2 * 3" is not a mark.
+        if from >= size || text.byte(from) == ' ' || text.byte(from) == '*' { return .None }
+        let close = text.find_from(text[at..from], from) ?? size
+        if close == size || text.byte(close - 1) == ' ' { return .None }
+        return found(text, from, close, marks, if marks == 2 { Style.Strong } else { Style.Emphasis })
+    }
+    let middle = text.find_from("](", at + 1) ?? size
+    if middle == size || middle == at + 1 { return .None }
+    let end = text.find_from(")", middle + 2) ?? size
+    if end == size || end == middle + 2 { return .None }
+    let address = text[middle + 2..end].clone()
+    found(text, at + 1, middle, end + 1 - middle, Style.Link(address))
+}
+
+priv fn found(text: str, from: u64, to: u64, close: u64, move style: Style) -> Option<Found> {
+    .Some(Found { span: Span { text: text[from..to].clone(), style }, end: to + close })
+}

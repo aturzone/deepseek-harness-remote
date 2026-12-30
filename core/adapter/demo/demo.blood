@@ -1,0 +1,539 @@
+/// The sample adapter (D-08, D-26). It plays one case of fixtures/demo/ through the whole contract and
+/// never uses a port, so it cannot reach a network.
+///
+/// It keeps what a server would keep: the index, the open requests and the transcripts. A command starts the
+/// frames that name it. Watching or opening again answers from what is kept, which is how a gap is repaired.
+///
+/// tools/demo_data.py writes openhub.adapter.demo.data from the fixtures into the staged copy of core/, so
+/// that file is not in the repository.
+namespace openhub.adapter.demo
+
+pub const VERSION: str = "1"
+
+priv struct Talk {
+    session: str
+    blocks: Vec<openhub.model.block.Block>
+    earlier: Option<str>
+    running: bool
+    queue: Vec<openhub.adapter.contract.Queued>
+    /// Between `OpenSession` and `CloseSession`. Changes are kept but not reported while it is closed.
+    open: bool
+}
+
+@derive(Copy)
+priv enum Job {
+    /// Index into `lines`.
+    Play { line: u64 }
+    Finish
+}
+
+priv struct Due {
+    at: i64
+    /// When its command came.
+    base: i64
+    /// The call that ends after it, or 0.
+    call: u64
+    /// The session whose turn it belongs to, or empty.
+    turn: str
+    /// Put before the ids of blocks, so that two prompts do not write the same block.
+    prefix: str
+    job: Job
+}
+
+pub struct State {
+    priv source: str
+    priv lines: Vec<openhub.adapter.demo.frame.Line>
+    /// Commands that have started their frames.
+    priv started: Vec<str>
+    priv projects: Vec<openhub.model.project.Project>
+    priv sessions: Vec<openhub.model.session.Session>
+    priv requests: Vec<openhub.model.request.Request>
+    priv talks: Vec<Talk>
+    priv waiting: Vec<Due>
+    /// Client ids of accepted prompts.
+    priv sent: Vec<str>
+    priv sign_in: u64
+}
+
+/// The lines of one case, as they are in its in.jsonl. Lines of other sources are left out.
+pub fn open(source: str, lines: Vec<str>) -> State {
+    let own: Vec<openhub.adapter.demo.frame.Line> = []
+    for i in 0..lines.len() {
+        let line = openhub.adapter.demo.frame.head(lines[i], i + 1)
+        if line.source == "" || line.source == source { own.push(move line) }
+    }
+    State {
+        source: source.clone()
+        lines: own
+        started: []
+        projects: []
+        sessions: []
+        requests: []
+        talks: []
+        waiting: []
+        sent: []
+        sign_in: 0
+    }
+}
+
+impl openhub.adapter.contract.Adapter for State {
+    fn run(mut a: State, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
+        let out: Vec<openhub.adapter.contract.Event> = []
+        if openhub.adapter.contract.allows(openhub.adapter.demo.about.capabilities(), command) {
+            a.carry_out(call, command, now, mut out)
+        } else {
+            a.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+        }
+        openhub.adapter.contract.Reply { events: out, wake_in: a.next_wake(now) }
+    }
+
+    fn wake(mut a: State, now: i64) -> openhub.adapter.contract.Reply {
+        let out: Vec<openhub.adapter.contract.Event> = []
+        while a.first_due(now) is .Some(i) { a.play(i, now, mut out) }
+        openhub.adapter.contract.Reply { events: out, wake_in: a.next_wake(now) }
+    }
+}
+
+// --- Commands
+
+priv fn State.carry_out(mut s: State, call: u64, command: openhub.adapter.contract.Command, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    match command {
+        .Probe(address) => s.probe(call, address, now, mut out)
+        .SignIn(answer) => s.next_step(call, answer, now, mut out)
+        .WatchIndex => {
+            s.start_once("watch_index", now, mut out)
+            let projects = s.projects.clone()
+            let sessions = s.sessions.clone()
+            s.tell(openhub.adapter.contract.Fact.IndexSnapshot { projects, sessions }, mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .WatchRequests => {
+            s.start_once("watch_requests", now, mut out)
+            let requests = s.requests.clone()
+            s.tell(openhub.adapter.contract.Fact.RequestsSnapshot(move requests), mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .OpenSession(session) => {
+            if !s.knows(session) {
+                s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+                return
+            }
+            let t = s.talk(session)
+            s.talks[t].open = true
+            s.start_once("open:$session", now, mut out)
+            s.tell(s.transcript(t), mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .CloseSession(session) => {
+            let t = s.talk(session)
+            s.talks[t].open = false
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .ReadHistory { session, cursor } => s.read("history:$session:$cursor", call, now, mut out)
+        .ReadOutput(output) => s.read("output:$output", call, now, mut out)
+        .Prompt { client_id, session, text, mode } => {
+            // It cannot send into a running turn, so there both modes wait.
+            let _ = mode
+            s.accept_prompt(call, client_id, session, text, now, mut out)
+        }
+        .Answer { request, decision } => s.answer(call, request, decision, now, mut out)
+        .Cancel(session) => {
+            let t = s.talk(session)
+            if s.talks[t].running {
+                s.waiting.retain { d => d.turn != session }
+                s.end_turn(t, now, mut out)
+            }
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .Abort(target) => {
+            let open = s.is_waiting(target)
+            if open {
+                s.waiting.retain { d => d.call != target }
+                s.finish(target, openhub.adapter.contract.End.Cancelled, mut out)
+            }
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+    }
+}
+
+priv fn State.probe(mut s: State, call: u64, address: str, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    let clean = address.trim()
+    let on: str = ""
+    if clean == openhub.adapter.demo.about.ADDRESS {
+        on = "probe"
+    } else if openhub.adapter.demo.about.recognise(clean) {
+        let from = openhub.adapter.demo.about.ADDRESS.len() + 1
+        on = "probe:"
+        on.push(clean[from..clean.len()])
+    }
+    if on != "" && s.count(on) > 0 {
+        s.read(on, call, now, mut out)
+    } else if on == "probe" {
+        s.tell(found(VERSION), mut out)
+        s.finish(call, openhub.adapter.contract.End.Done, mut out)
+    } else {
+        s.finish(call, openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.NotThisServer), mut out)
+    }
+}
+
+priv fn found(version: str) -> openhub.adapter.contract.Fact {
+    openhub.adapter.contract.Fact.Found {
+        version: version.clone()
+        capabilities: openhub.adapter.demo.about.capabilities()
+    }
+}
+
+/// The steps of a case are numbered from 0. What the user typed is not looked at.
+priv fn State.next_step(mut s: State, call: u64, answer: openhub.adapter.contract.SignInAnswer, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    match answer {
+        .Stop => {
+            s.sign_in = 0
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            return
+        }
+        .Start => { s.sign_in = 0 }
+        _ => { s.sign_in += 1 }
+    }
+    let step = s.sign_in
+    s.read("sign_in:$step", call, now, mut out)
+}
+
+priv fn State.accept_prompt(mut s: State, call: u64, client_id: str, session: str, text: str, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    if !s.knows(session) {
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    if !s.sent.contains(client_id) {
+        s.sent.push(client_id.clone())
+        let t = s.talk(session)
+        if s.talks[t].running {
+            s.talks[t].queue.push(openhub.adapter.contract.Queued { client_id: client_id.clone(), text: text.clone() })
+            s.tell_queue(t, mut out)
+        } else {
+            s.begin_turn(t, client_id, text, now, mut out)
+        }
+    }
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+priv fn State.answer(mut s: State, call: u64, request: str, decision: openhub.model.request.Decision, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    let .Some(i) = s.open_request(request) else {
+        // Answered elsewhere in the meantime. The answer has no effect.
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    if !s.requests[i].accepts(decision) {
+        s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+        return
+    }
+    s.close(request, openhub.model.request.ClosedBy.ThisPhone, true, mut out)
+    let _ = s.start("answer:$request", 0, "", "", now, false, mut out)
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+// --- Turns
+
+priv fn State.begin_turn(mut s: State, t: u64, client_id: str, text: str, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    s.talks[t].running = true
+    let session = s.talks[t].session.clone()
+    s.put_block(session, openhub.model.block.Block {
+        id: client_id.clone()
+        author: openhub.model.block.Author.User
+        at: .Some(now)
+        body: openhub.model.block.Body.Text(text.clone())
+    }, false, mut out)
+    s.tell_turn(t, mut out)
+    // A session without a written reply ends its turn at once.
+    if s.start("prompt:$session", 0, session, "$client_id.", now, false, mut out) == 0 { s.end_turn(t, now, mut out) }
+}
+
+/// Also starts the next prompt of the queue.
+priv fn State.end_turn(mut s: State, t: u64, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    s.talks[t].running = false
+    s.tell_turn(t, mut out)
+    if s.talks[t].queue.len() == 0 { return }
+    let next = s.talks[t].queue.remove(0) catch { NotFound {} => return }
+    s.tell_queue(t, mut out)
+    s.begin_turn(t, next.client_id, next.text, now, mut out)
+}
+
+priv fn State.tell_turn(s: State, t: u64, mut out: Vec<openhub.adapter.contract.Event>) {
+    if !s.talks[t].open { return }
+    s.tell(openhub.adapter.contract.Fact.TurnState {
+        session: s.talks[t].session.clone()
+        running: s.talks[t].running
+    }, mut out)
+}
+
+priv fn State.tell_queue(s: State, t: u64, mut out: Vec<openhub.adapter.contract.Event>) {
+    if !s.talks[t].open { return }
+    s.tell(openhub.adapter.contract.Fact.QueueState {
+        session: s.talks[t].session.clone()
+        queue: s.talks[t].queue.clone()
+    }, mut out)
+}
+
+// --- Frames
+
+priv fn State.count(s: State, on: str) -> u64 {
+    let n: u64 = 0
+    for line in s.lines {
+        if line.on == on { n += 1 }
+    }
+    n
+}
+
+/// The first watch or open: frames without a delay become part of the snapshot that follows.
+priv fn State.start_once(mut s: State, on: str, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    if s.started.contains(on) { return }
+    s.started.push(on.clone())
+    let _ = s.start(on, 0, "", "", now, true, mut out)
+}
+
+/// Plays the frames of a command that have no delay and plans the others. The number of frames.
+priv fn State.start(mut s: State, on: str, call: u64, turn: str, prefix: str, now: i64, quiet: bool, mut out: Vec<openhub.adapter.contract.Event>) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.lines.len() {
+        if s.lines[i].on == on {
+            n += 1
+            let delay = s.lines[i].at
+            if delay > 0 {
+                s.waiting.push(Due {
+                    at: now + delay
+                    base: now
+                    call
+                    turn: turn.clone()
+                    prefix: prefix.clone()
+                    job: Job.Play(i)
+                })
+            } else if s.apply(i, now, now, prefix, quiet, mut out) is .Some(failure) {
+                s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+            }
+        }
+    }
+    n
+}
+
+/// A command whose frames are its whole result. It ends after the last of them, or with a failure.
+priv fn State.read(mut s: State, on: str, call: u64, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    let last = now
+    for i in 0..s.lines.len() {
+        if s.lines[i].on == on {
+            let at = now + s.lines[i].at
+            if at > last { last = at }
+            s.waiting.push(Due { at, base: now, call, turn: "", prefix: "", job: Job.Play(i) })
+        }
+    }
+    if s.count(on) == 0 {
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    s.waiting.push(Due { at: last, base: now, call, turn: "", prefix: "", job: Job.Finish })
+    while s.first_due(now) is .Some(i) { s.play(i, now, mut out) }
+}
+
+priv fn State.is_waiting(s: State, call: u64) -> bool {
+    for due in s.waiting {
+        if call != 0 && due.call == call { return true }
+    }
+    false
+}
+
+/// The earliest one that is due. Of two at the same time, the one that was planned first.
+priv fn State.first_due(s: State, now: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let at = now
+    for i in 0..s.waiting.len() {
+        let due = s.waiting[i].at
+        if due < at || (due == at && best.is_none()) {
+            best = .Some(i)
+            at = due
+        }
+    }
+    best
+}
+
+priv fn State.next_wake(s: State, now: i64) -> Option<i64> {
+    let next: Option<i64> = .None
+    for due in s.waiting {
+        let wait = if due.at > now { due.at - now } else { 0 }
+        if next is .Some(known) && known <= wait { continue }
+        next = .Some(wait)
+    }
+    next
+}
+
+priv fn State.play(mut s: State, i: u64, now: i64, mut out: Vec<openhub.adapter.contract.Event>) {
+    let due = s.waiting.remove(i) catch { NotFound {} => return }
+    match due.job {
+        .Finish => s.finish(due.call, openhub.adapter.contract.End.Done, mut out)
+        .Play(line) => {
+            if s.apply(line, due.base, now, due.prefix, false, mut out) is .Some(failure) {
+                if due.call == 0 {
+                    s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+                } else {
+                    let call = due.call
+                    s.waiting.retain { d => d.call != call }
+                    s.finish(call, openhub.adapter.contract.End.Failed(failure.clone()), mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Keeps what the frame says and reports it, unless `quiet`: then a snapshot follows. A failure is given
+/// back, because it ends a call if there is one.
+priv fn State.apply(mut s: State, line: u64, base: i64, now: i64, prefix: str, quiet: bool, mut out: Vec<openhub.adapter.contract.Event>) -> Option<openhub.model.failure.Failure> {
+    let number = s.lines[line].number
+    let body = openhub.adapter.demo.frame.body(s.lines[line].text, base)
+    match move body {
+        .Status { state } => s.tell(openhub.adapter.contract.Fact.SourceState(move state), mut out)
+        .Project { project } => {
+            let _ = openhub.model.project.put(mut s.projects, project.clone())
+            if !quiet {
+                let projects: Vec<openhub.model.project.Project> = []
+                projects.push(move project)
+                s.tell(openhub.adapter.contract.Fact.IndexDelta { projects, sessions: [], removed: [] }, mut out)
+            }
+        }
+        .Session { session } => {
+            let _ = openhub.model.session.put(mut s.sessions, session.clone())
+            if !quiet {
+                let sessions: Vec<openhub.model.session.Session> = []
+                sessions.push(move session)
+                s.tell(openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions, removed: [] }, mut out)
+            }
+        }
+        .Gone { session } => {
+            s.sessions.retain { known => known.id != session }
+            if !quiet {
+                let removed: Vec<str> = []
+                removed.push(move session)
+                s.tell(openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions: [], removed }, mut out)
+            }
+        }
+        .Request { request } => {
+            let _ = openhub.model.request.put(mut s.requests, request.clone())
+            if !quiet { s.tell(openhub.adapter.contract.Fact.RequestOpened(move request), mut out) }
+        }
+        .Close { request, by } => s.close(request, by, !quiet, mut out)
+        .Block { session, block } => {
+            let id = "$prefix${block.id}"
+            let named = openhub.model.block.Block { id, author: block.author, at: block.at, body: block.body.clone() }
+            s.put_block(session, move named, quiet, mut out)
+        }
+        .Append { session, block, text } => {
+            let t = s.talk(session)
+            let id = "$prefix$block"
+            let .Some(size) = text_size(s.talks[t].blocks, id) else { return .Some(broken(number)) }
+            let _ = openhub.model.block.append(mut s.talks[t].blocks, id, size, text)
+            if !quiet && s.talks[t].open {
+                s.tell(openhub.adapter.contract.Fact.BlockAppended { session, block: id, at: size, text }, mut out)
+            }
+        }
+        .Turn { session, running } => {
+            let t = s.talk(session)
+            if quiet {
+                s.talks[t].running = running
+            } else if running {
+                s.talks[t].running = true
+                s.tell_turn(t, mut out)
+            } else {
+                s.end_turn(t, now, mut out)
+            }
+        }
+        .Earlier { session, cursor } => {
+            let t = s.talk(session)
+            s.talks[t].earlier = .Some(move cursor)
+        }
+        .History { session, blocks, earlier } => {
+            s.tell(openhub.adapter.contract.Fact.HistoryPage { session, blocks, earlier }, mut out)
+        }
+        .Output { output, text } => s.tell(openhub.adapter.contract.Fact.OutputText { output, text }, mut out)
+        .SignIn { step } => s.tell(openhub.adapter.contract.Fact.SignIn(move step), mut out)
+        .Found { version } => s.tell(found(version), mut out)
+        .Failed { failure } => return .Some(move failure)
+        .Many { session, count, seed } => {
+            // Only written for `open`, where the snapshot follows.
+            let t = s.talk(session)
+            s.talks[t].blocks = openhub.adapter.demo.sample.blocks(count, seed, base)
+        }
+        .Damaged => return .Some(broken(number))
+    }
+    .None
+}
+
+/// Names the line and never quotes it.
+priv fn broken(number: u64) -> openhub.model.failure.Failure {
+    openhub.model.failure.Failure.Protocol("frame $number")
+}
+
+// --- What a server would keep
+
+priv fn State.knows(s: State, session: str) -> bool {
+    for known in s.sessions {
+        if known.id == session { return true }
+    }
+    false
+}
+
+/// Index of the transcript, which is made when it is missing.
+priv fn State.talk(mut s: State, session: str) -> u64 {
+    for i in 0..s.talks.len() {
+        if s.talks[i].session == session { return i }
+    }
+    s.talks.push(Talk { session: session.clone(), blocks: [], earlier: .None, running: false, queue: [], open: false })
+    s.talks.len() - 1
+}
+
+priv fn State.transcript(s: State, t: u64) -> openhub.adapter.contract.Fact {
+    openhub.adapter.contract.Fact.SessionSnapshot {
+        session: s.talks[t].session.clone()
+        blocks: s.talks[t].blocks.clone()
+        earlier: s.talks[t].earlier.clone()
+        running: s.talks[t].running
+        queue: s.talks[t].queue.clone()
+    }
+}
+
+priv fn State.put_block(mut s: State, session: str, move block: openhub.model.block.Block, quiet: bool, mut out: Vec<openhub.adapter.contract.Event>) {
+    let t = s.talk(session)
+    let known = openhub.model.block.put(mut s.talks[t].blocks, block.clone())
+    if quiet || !s.talks[t].open { return }
+    let name = session.clone()
+    if known {
+        s.tell(openhub.adapter.contract.Fact.BlockReplaced { session: name, block }, mut out)
+    } else {
+        s.tell(openhub.adapter.contract.Fact.BlockAdded { session: name, block }, mut out)
+    }
+}
+
+/// None when the block is missing or is not text.
+priv fn text_size(blocks: Vec<openhub.model.block.Block>, id: str) -> Option<u64> {
+    let .Some(i) = openhub.model.block.position(blocks, id) else { return .None }
+    match blocks[i].body {
+        .Text(markdown) => .Some(markdown.len())
+        _ => .None
+    }
+}
+
+priv fn State.open_request(s: State, id: str) -> Option<u64> {
+    for i in 0..s.requests.len() {
+        if s.requests[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.close(mut s: State, request: str, by: openhub.model.request.ClosedBy, report: bool, mut out: Vec<openhub.adapter.contract.Event>) {
+    if s.open_request(request).is_none() { return }
+    s.requests.retain { open => open.id != request }
+    if report { s.tell(openhub.adapter.contract.Fact.RequestClosed { request: request.clone(), by }, mut out) }
+}
+
+priv fn State.tell(s: State, move fact: openhub.adapter.contract.Fact, mut out: Vec<openhub.adapter.contract.Event>) {
+    out.push(openhub.adapter.contract.Event { source: s.source.clone(), fact })
+}
+
+priv fn State.finish(s: State, call: u64, move end: openhub.adapter.contract.End, mut out: Vec<openhub.adapter.contract.Event>) {
+    s.tell(openhub.adapter.contract.Fact.Ended { call, end }, mut out)
+}

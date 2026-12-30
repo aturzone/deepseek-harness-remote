@@ -182,7 +182,7 @@ Examples are written to a temporary folder by each guard's own test, because a c
 | `text` | Key only in `en`; placeholder missing in `fa`; `"Settings"` literal in a screen | Same keys and placeholders |
 | `manifest` | `INTERNET` or an exported service with no recorded reason | Launcher activity and widget provider, with reasons |
 
-`tools/check` also opens the built APK: no `.js`, `.html` or `.wasm`; no `android/webkit` reference in the dex; no class outside `ir.aturzone.openhub`, except the vendored `org.bloodlang.ui`; no `demo` in `release`; final manifest equal to the reviewed list, which is the source manifest that the `manifest` guard has passed. The `demo` check looks for the adapter's name in the APK; B3 must show that it fails on a build that contains the adapter.
+`tools/check` also opens the built APK: no `.js`, `.html` or `.wasm`; no `android/webkit` reference in the dex; no class outside `ir.aturzone.openhub`, except the vendored `org.bloodlang.ui`; no `demo` in `release`; final manifest equal to the reviewed list, which is the source manifest that the `manifest` guard has passed. The `demo` check looks for the adapter's name in the APK. The app first uses the adapter in B5, so B5 must show that the check fails on a build that contains it; until then only its self-test covers this (D-39).
 
 Blood has no import statement, so `imports` reads qualified names such as `openhub.state.hub` and requires each namespace to follow its folder. Until B4 creates `core/ui/tokens.blood`, `tokens` accepts the B0 placeholder values in `core/app/main.blood` (TESTING §6).
 
