@@ -178,7 +178,7 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 | Refresh | Periodic job, 15-minute platform minimum | Always, as a safety net |
 
 - The push wire format and its limits are in [ADAPTERS.md](ADAPTERS.md) §5.4.
-- Headless Blood (`core/app/headless.blood`) uses the same reducers without a surface. If the M0 spike fails, a new decision is needed before M3; rules must not move silently into Java.
+- Headless Blood (`core/app/headless.blood`) uses the same reducers without a surface. Spike S-2 verified this path from a service, without a GPU context (D-37); text measurement with the real font is still open. Rules must not move silently into Java.
 - Generic text for a push that cannot be opened is prepared by Blood in advance and stored, so Java still invents no wording.
 - Widgets: Blood produces a display list, `WidgetPainter` rasterises it, RemoteViews hosts the bitmap and tap regions (D-10). Every widget shows the time of its data and only opens the app.
 

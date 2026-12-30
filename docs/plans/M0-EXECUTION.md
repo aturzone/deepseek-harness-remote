@@ -132,6 +132,7 @@ Common rules:
 - **Record.** Time from start to display list, PSS, whether a Vulkan instance is created, behaviour with two entry points in one process.
 - **Pass.** 20 of 20 runs return the same list, no GPU context, no crash with the Activity open. Compare time with P-13 (100 ms), which is not a gate yet.
 - **Fail.** M0 paints the widget while the app is open and keeps the last bitmap with its time. A decision is needed before M3; no rule moves into Java.
+- **Result, 2026-12-30: pass.** 20 of 20 runs in both batches gave the same list, with no GPU context in the killed-app processes and no crash with the Activity open. From a killed app the list took 129 ms (median), already above P-13 before painting. Headless text uses fallback widths, not Vazirmatn. Details: [D-37](../DECISIONS.md).
 
 **Gate after the spikes:** six records in DECISIONS, ARCHITECTURE §6 and §9 and DESIGN §2 and §12 updated to match, owner decisions taken on every failure.
 

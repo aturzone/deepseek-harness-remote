@@ -703,6 +703,85 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 **Upstream issue.** None; the path works.
 
+### D-37 Spike S-2, headless: passed, widget layout still open
+
+**Result.** 2026-12-30. **S-2 passes.** Blood ran without a surface in 20 of 20 runs in both batches and always returned the same display list. The killed-app processes had no GPU context, and nothing crashed with the Activity open. Headless text uses fallback widths, not Vazirmatn, so this proves the runtime path and not a finished widget layout. M0 stays blocked by S-6 (D-33) and S-4 (D-34).
+
+**Question.** Can Blood run a reducer and return a display list from a service, with no Activity, surface or GPU context, also while a `BloodView` runs in the same process?
+
+**Setup.**
+
+| | |
+| --- | --- |
+| Blood | 0.0.25, commit `e0475d0ffc586c7e1efb039dbc48cfeaba661bdd` |
+| Device | Xiaomi 2209116AG (sweet), Android 13 (API 33), display at 60 Hz |
+| Build | `ir.aturzone.openhub.spike.s2`, APK SHA-256 `ce4f25e981c13c107fd7fc8f4f6f515b65a2d06c72a29fcaf10ad0eee9c9a02a` |
+| Scale | System font scale 0.86 |
+
+**Path used.** An export in the spike's own Blood code, with `vendor/blood` unmodified (I-14).
+
+| Step | API |
+| --- | --- |
+| Run the fixture | The same reducer as the view |
+| Surface without a host | `ui.android.Surface.new<Msg>(64, Theme.Dark)`, which holds a `ui.Scene` and `Window.headless` |
+| Size and time | Fixed `EV_RESIZE` (360 × 280 pt) and `EV_TICK` |
+| Layout | `surface.step(model, 0)`; handle 0 means no host, Activity, surface or renderer |
+| Display list | `surface.inner.shell.core.fb` (quads, runs, clips, text), copied to bytes; Java compares SHA-256 values |
+
+**What was run.** `Show list` once, then two batches of 20 runs, one after another. The spike is in the ignored `tmp/spikes/S-2/`. The raw records are in the ignored `reports/S-2/`: `open-1798645434.jsonl`, `killed-1798645457.jsonl` and `logcat.txt`.
+
+- **Open:** in the app's process, while the Activity was open and `BloodView` was redrawing.
+- **Killed:** each run in a new process that never had an Activity, chained through the services `:cold_a` and `:cold_b`. The app's process ended itself; no force stop was used.
+
+**Display list.** `Show list` and all 40 runs gave one hash, `fb5feea69eff480ae10fbcaebd662ba98cc26f32a50c389db039465f8e0194ef`. The list has 5 quads, 7 runs, 0 clips and 0 others. It shows the title "2 waiting for you", sessions 1 and 2 as "Needs you" and session 3 as "Done".
+
+**Numbers.** Triples are first / median / worst.
+
+| Measure | Open | Killed |
+| --- | --- | --- |
+| Runs, different lists, own check | 20/20, 1, OK | 20/20, 1, OK |
+| `process_ms`, process start until Java holds the list | – | **132 / 129 / 144** |
+| `entry_us`, service entry until Java holds the list | 4,396 / 1,358 / 4,396 | 15,183 / 13,854 / 28,028 |
+| `load_us`, loading the library | 1 / 1 / 2 | 15 / 15 / 80 |
+| `reduced_us`, reducer done | 112 / 11 / 112 | 889 / 976 / 2,450 |
+| `stepped_us`, layout done | 2,196 / 477 / 2,196 | 3,655 / 4,262 / 9,921 |
+| `blood_us`, list copied | 2,325 / 549 / 2,325 | 3,827 / 4,466 / 10,153 |
+| PSS before, KB | 76,577 | 9,388 |
+| PSS after each run, KB | 77,601 / 81,829 / 86,171 | 9,751 / 9,748 / 9,850 |
+| `vulkan_loads` | 1 | **0** |
+| `gpu_files`, before and after | 1, 1 | **0, 0** |
+| Vulkan libraries mapped before | `libvulkan.so`, `vulkan.adreno.so` | `libvulkan.so` |
+| `view_ticks` | 175 | – |
+
+`reduced_us`, `stepped_us` and `blood_us` count from the start of the same Blood call, so they are not added together.
+
+**No GPU context.**
+
+- **Killed batch: direct evidence.** The build stops if the library links or imports Vulkan, EGL or OpenGL, which leaves the host's `dlopen` as its only way in. That way was not taken (`vulkan_loads` 0), and the process held no GPU driver file (`gpu_files` 0). Both detectors work, because both read 1 in the open batch. `libvulkan.so` was already mapped before the run; a mapped library is not a context.
+- **Open batch: implied only.** `BloodView` has its own Vulkan instance there. The evidence is that the counter did not grow.
+
+**Two entry points in one process.** The headless runs and the redrawing view worked side by side without a crash. The log has no match for `fatal`, `headless trap` or `refused`. Whether the card still reacted to touch after the open batch was not recorded.
+
+**Comparison with P-13** (widget repaint ≤ 100 ms, a gate from M3). From a killed app, the median of 129 ms and the worst of 144 ms are **already above 100 ms**, and they are a lower limit because P-13 also includes painting in Java. Blood's own share is small, with a median of 4.5 ms; most of the time passes before the service is entered. With the process alive, the median is 1.4 ms before painting. S-2 does not fail on this, but P-13 is at risk for a cold start.
+
+**Not proven or not run.**
+
+- That headless and view threads may safely share the runtime. One clean batch does not show it; S-3 owns that question.
+- Two headless runs at the same time.
+- A start by broadcast, as a real widget gets, instead of a started service.
+- Painting the list.
+- Real font measurement and text layout. With handle 0, Blood uses fixed fallback widths, so widths, wrapping and cut-offs are not those of Vazirmatn.
+- A start after a reboot, low memory, Persian text and light mode.
+
+**Consequence.**
+
+1. The fallback in M0-EXECUTION §5, painting the widget only while the app is open and keeping the last bitmap, is **not needed**. D-10 stands, and headless Blood is available to widgets and background work.
+2. B7 must settle how widget text is measured before its layout is final.
+3. P-13 must be measured with painting, from a killed app, before M3. The budget does not change here.
+4. S-2 and S-5 are solved at spike level. Of the spikes run so far, only S-6 and S-4 block M0. S-3 and S-1 still have no result, and M0 acceptance needs all six.
+
+**Upstream issue.** None; the path works.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -727,7 +806,8 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Acceptance phone | Model, codename and Android version are as the owner gave them; not read from the device in this pass. |
 | ACP and native streams | Codex App Server over stdio JSONL, Claude Code stream JSON and several ACP launch commands are **[V]** second-hand from OpenBot's README. ACP method names and exact approval content are **[U]** until the M5 design gate. |
 | Blood threads, clearing secrets from memory | **[U]**; threads are the M0 spike S-3, secrets clearing is in SECURITY §4. Blood accessibility nodes are verified at spike level by S-5/D-36 through the native `BloodView` path; human TalkBack speech, double-tap and focus-after-change checks remain open. |
-| Blood on Android: headless run, notch rendering | Unproven; M0 spikes decide (ROADMAP §M0). |
+| Blood on Android: headless run | Verified at spike level by S-2 (D-37). Text measured with the real font, thread safety beside a view and a start by broadcast remain **[U]**. |
+| Blood on Android: notch rendering | Unproven; the M0 spike S-1 decides (ROADMAP §3). |
 | Blood on Android: frame pacing | Measured 2026-12-30 and failed; the root cause is **[U]** (D-33). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |
 | DSH protocol facts | Taken from the legacy plan, which read DSH source. The deployed DSH (0.3.0-rc.1) differs from the local source (0.4.1-alpha.1); verified against the real server in M1. |
