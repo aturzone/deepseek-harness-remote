@@ -14,7 +14,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 | Accent: neutral default, custom per mode, live, survives, resets | **Open: phone run; the widget part is blocked** | As above; the widget is part of this criterion |
 | A cut approval keeps Allow disabled | **Host tests; phone run open** | Cases `approval_cut` and `approval_cut_unavailable`, §4.6 |
 | Harness marks move in all states; Q-5 | **Open: owner** | Q-5 is still open for harness marks |
-| P-3, P-5, P-7, P-9 | **P-9 met on the host. P-3, P-5, P-7: not measured** | §3 and §4 |
+| P-3, P-5, P-7, P-9 | **P-9 met; P-3/P-7 provisional pass on Hub (on cable, warm); P-5 not run with probe; P-1 over M1 target (1,533 ms)** | `docs/acceptance/2027-01-01-wave4-qa.md` §5, `measure/PHONE-RESULTS.md` |
 | Six spikes recorded | **Open** | §1.1 |
 | Record names the phone and its rates | **Open** | Phone: Xiaomi 2209116AG (sweet), 60 and 120 Hz (D-23, D-33). `docs/acceptance/M0.md` does not exist |
 
