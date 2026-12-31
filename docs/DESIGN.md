@@ -296,6 +296,7 @@ Hub                                  Session
 | --- | --- |
 | First run | The mark, what is missing, one sentence, and the way in, docked. No tutorial |
 | Hub | Requests, sessions, sources. A row has the tile of its source, its title, and at its end the figure with its word. New session is docked in the sessions; without a source that can start one, Connect is docked in the sources |
+| Scan | A camera picture in one island, one sentence, and one way back to typing (D-81). The frame stands around the picture and nothing lies on it or moves. A code that was read is shown as an address and waits for a press |
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at its end, or at its top when a request waits there; a request that arrives brings the page to the top. Steps are grouped; errors and requests never fold. The title bar says what the agent does, with its figure |
 | New session | Source, if more than one can start a session; a folder known from its sessions, or the source's own choice; an optional name. Reached from Hub and from a source |

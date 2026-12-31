@@ -21,7 +21,7 @@ public final class DbCodecTest {
             String[] words = line.trim().split("\\s+");
             // The other families have their own tests, which also fail for a vector they do not know.
             boolean mine = words[0].equals("payload") && !words[1].startsWith("net_") && !words[1].startsWith("vault_")
-                    && !words[1].startsWith("file_");
+                    && !words[1].startsWith("file_") && !words[1].startsWith("camera_");
             if (mine) test("payload " + words[1], () -> payload(words[1], rest(words, 2)));
         }
         test("damaged statements are refused", () -> {

@@ -23,6 +23,7 @@ import ir.aturzone.openhub.bridge.Router;
 import ir.aturzone.openhub.files.Images;
 import ir.aturzone.openhub.files.Picker;
 import ir.aturzone.openhub.files.Saver;
+import ir.aturzone.openhub.media.Camera;
 import ir.aturzone.openhub.net.Http;
 import ir.aturzone.openhub.store.Db;
 import ir.aturzone.openhub.vault.Vault;
@@ -40,6 +41,7 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
     private BloodView view;
     private Picker picker;
     private Saver saver;
+    private Camera camera;
     private Network network;
     private boolean powerRegistered;
     /** A secret is on the screen, so a copy of it is one too. */
@@ -66,8 +68,9 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         });
         picker = new Picker(this);
         saver = new Saver(this);
+        camera = new Camera(this);
         network = new Network(this);
-        Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images(), new Links(this)));
+        Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images(), new Links(this), camera));
         setContentView(view);
     }
 
@@ -88,6 +91,7 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
     }
 
     @Override protected void onPause() {
+        camera.pause();
         network.leave();
         if (powerRegistered) {
             unregisterReceiver(powerReceiver);
@@ -106,6 +110,11 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         super.onActivityResult(code, result, data);
         picker.result(code, result, data);
         saver.result(code, result, data);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        camera.permission(code, results);
     }
 
     private void reportCovered(boolean covered) {

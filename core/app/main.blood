@@ -18,6 +18,7 @@ pub enum Msg {
     ScreenConnect { msg: openhub.screen.connect.Msg }
     ScreenSession { msg: openhub.screen.session.Msg }
     ScreenManage { msg: openhub.screen.manage.Msg }
+    ScreenScan { msg: openhub.screen.scan.Msg }
     EditorSubmit { id: u64 }
     ClockTick
 }
@@ -127,6 +128,7 @@ impl ui.App<Msg> for Model {
             .ScreenConnect { msg } => s.on_connect(msg, mut cmds)
             .ScreenSession { msg } => s.on_session(msg, mut cmds)
             .ScreenManage { msg } => s.on_manage(msg, mut cmds)
+            .ScreenScan { msg } => s.on_scan(msg, mut cmds)
             .EditorSubmit { id } => s.on_editor_submit(id, mut cmds)
             .ClockTick => {
                 s.clock_armed = false
@@ -263,6 +265,8 @@ priv fn Model.enter(mut s: Model) {
     let before = s.shown.clone()
     s.shown = .Some(screen.clone())
     if before is .Some(.Link { .. }) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Close }) }
+    // Whatever leads away from the scanner ends it, and with it the camera.
+    if before is .Some(.Scan) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Scan { msg: openhub.state.scan.Msg.Close }) }
     // A sign-in goes on while its page is open.
     if before is .Some(.Form { .. }) && !(screen is .Link { .. }) || (before is .Some(.Link { .. }) && !(screen is .Form { .. })) {
         let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Form { msg: openhub.state.editor.Msg.Close })
@@ -407,6 +411,8 @@ priv fn Model.leave(mut s: Model) {
     }
     // The page has opened, or the app has started again and no longer knows it.
     if s.app.route.current() is .Link { .. } && s.app.hub.link.address == "" { s.go(openhub.app.route.Msg.Back) }
+    // The same for a scanner: the code was taken, or the app has started again. The camera never starts by itself.
+    if s.app.route.current() is .Scan && s.app.hub.scan.stage == openhub.state.scan.Stage.Off { s.go(openhub.app.route.Msg.Back) }
     let screen = s.app.route.current()
     if screen is .Session { .. } { return }
     let (source, _) = screen.about()
@@ -1062,12 +1068,29 @@ priv fn Model.set_hsv(mut s: Model, scheme: openhub.state.settings.Scheme, color
     if scheme == openhub.state.settings.Scheme.Light { s.hsv_light = color } else { s.hsv_dark = color }
 }
 
+priv fn Model.scan(mut s: Model, move msg: openhub.state.scan.Msg) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Scan { msg }) }
+
+priv fn Model.on_scan(mut s: Model, msg: openhub.screen.scan.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Back => { let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds) }
+        .Start => s.scan(openhub.state.scan.Msg.Open)
+        .Settings => s.runner.open_settings()
+        .Light { on } => s.scan(openhub.state.scan.Msg.Light { on })
+        // `leave` goes back to the screen that shows how it goes on.
+        .Use => s.dispatch_hub(openhub.state.hub.Msg.UseScan { source: openhub.app.runner.CONNECTING.clone() }, mut cmds)
+    }
+}
+
 priv fn Model.on_connect(mut s: Model, msg: openhub.screen.connect.Msg, mut cmds: ui.Cmds<Msg>) {
     let source = if s.app.hub.connect.source.len() > 0 { s.app.hub.connect.source.clone() } else { "connect".clone() }
     match msg {
         .Back => {
             s.dispatch_hub(openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Reset }, mut cmds)
             let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+        .Scan => {
+            s.scan(openhub.state.scan.Msg.Open)
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Scan }, mut cmds)
         }
         .Probe => {
             s.dispatch_hub(openhub.state.hub.Msg.Connect {
@@ -1707,6 +1730,11 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
                 draw_connect_route(mut sv, s, look, words)
             })
         }
+        .Scan => {
+            v.scope("route", |move m| Msg.ScreenScan { msg: m }, |mut sv| {
+                openhub.screen.scan.draw(look, mut sv, s.app.hub.scan, words)
+            })
+        }
         .Session { source, session } => {
             v.scope("route", |move m| Msg.ScreenSession { msg: m }, |mut sv| {
                 draw_session_route(mut sv, s, source, session, look, words, lang)
@@ -1864,6 +1892,15 @@ priv fn ViewState.node_area(s: ViewState, id: ui.Id) -> Option<(ui.Rect, ui.Rect
     .Some((r, area))
 }
 
+/// Tells the phone where the last frame left room for the picture of the camera.
+priv fn ViewState.place_camera(mut s: ViewState) {
+    let place = openhub.port.camera.Place {}
+    if s.model.app.route.current() is .Scan && s.node_area(openhub.screen.fields.scan_picture()) is .Some((r, _)) {
+        place = openhub.port.camera.Place { x: r.x, y: r.y, w: r.w, h: r.h, corner: openhub.ui.tokens.RADIUS_TILE }
+    }
+    s.model.runner.place_camera(place)
+}
+
 /// Nothing is seen while it still fades in. Every frame of the fade asks again, and so does the last one.
 priv fn ViewState.opaque(s: ViewState, id: ui.Id) -> bool {
     let win = s.surface.inner.window
@@ -2019,7 +2056,7 @@ priv fn Model.update_bars(mut s: Model) {
 }
 
 /// A key, a password or a code that lets somebody in is on the screen (I-9).
-priv fn Model.is_secret(s: Model) -> bool {
+pub fn Model.is_secret(s: Model) -> bool {
     match s.app.route.current() {
         .Form { .. } => s.app.hub.editor.form is .Some(form) && form.is_secret()
         .Connect => {
@@ -2028,6 +2065,8 @@ priv fn Model.is_secret(s: Model) -> bool {
             // A link can have a code in it.
             secret || openhub.screen.common.shown_address(s.app.hub.connect.address) != s.app.hub.connect.address.trim()
         }
+        // The picture can hold the code of the computer.
+        .Scan => true
         _ => false
     }
 }
@@ -2213,6 +2252,7 @@ pub fn event(
                 s.model.update_secure()
                 if presented { s.surface.inner.window.invalidate() }
                 s.see_pictures()
+                s.place_camera()
                 // Only a message of the view can start a timer.
                 if s.model.runner.timers.len() > 0 { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
             }
@@ -2538,6 +2578,6 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         .Picture { .. } => openhub.screen.files.picture(look, mut sv, view, words)
         .Link { .. } => openhub.screen.link.draw(look, mut sv, view, words)
         // These have a message of their own (`draw_app`).
-        .Hub | .Connect | .Session { .. } | .Settings => ()
+        .Hub | .Connect | .Session { .. } | .Settings | .Scan => ()
     }
 }

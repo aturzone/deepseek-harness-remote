@@ -1,0 +1,157 @@
+/// Layout and messages of the scanner and of its way in on the Connect screen. Nothing is painted, and there is no camera.
+namespace openhub.test.ui.scanner
+
+priv struct Case {
+    look: openhub.ui.look.Look
+    scan: openhub.state.scan.State
+    words: openhub.text.format.Words
+}
+
+priv fn look(mode: openhub.ui.tokens.Mode, scale: f32, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    let l = openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode)), sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale), rtl, reduced
+    }
+    l.foot = 28.0
+    l
+}
+
+priv fn looks() -> Vec<openhub.ui.look.Look> {
+    [look(.Dark, 1.0, false, false), look(.Light, 1.0, true, false), look(.Dark, 2.0, false, true), look(.Light, 2.0, true, true)]
+}
+
+priv fn draw_scan(c: Case, mut v: ui.View<openhub.screen.scan.Msg>) {
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.scan.Msg>| { openhub.screen.scan.draw(c.look, mut sv, c.scan, c.words) })
+    v.end(move screen)
+}
+
+priv fn scan_at(l: openhub.ui.look.Look, move scan: openhub.state.scan.State, w: f32, h: f32) -> ui.Scene<openhub.screen.scan.Msg> {
+    let scene = ui.Scene.open<openhub.screen.scan.Msg>(256, w, h)
+    let shell = ui.FakeShell {}
+    let words = openhub.text.format.words(if l.rtl { .Persian } else { .English })
+    let _ = scene.step_with(Case { look: l, scan, words }, mut shell, ui.OutlineText { line: 22.0 }, draw_scan)
+    scene
+}
+
+priv fn rect<M>(w: ui.Scene<M>, id: ui.Id) -> ui.Rect {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return w.slab.laid.target[i] } }
+    ui.Rect.zero()
+}
+
+priv fn sends<M>(w: ui.Scene<M>, id: ui.Id) -> bool {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return d.msg[i] is .Some(_) } }
+    false
+}
+
+priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
+    let least = openhub.ui.tokens.TARGET - 0.01
+    for i in 0..w.slab.laid.target.len() {
+        let r = w.slab.laid.target[i]
+        if r.x < -0.01 || r.x + r.w > width + 0.01 { return false }
+        if w.slab.v.decl.msg[i] is .Some(_) && (r.w < least || r.h < least) { return false }
+    }
+    true
+}
+
+priv fn stages() -> Vec<openhub.state.scan.State> {
+    let out: Vec<openhub.state.scan.State> = []
+    let all: Vec<openhub.state.scan.Stage> = [.Starting, .Asking, .Live, .Paused, .Denied, .Blocked, .Missing, .Failed]
+    for stage in all { out.push(openhub.state.scan.State { stage, has_light: true, unknown: true }) }
+    for name in ["", "Studio"] {
+        out.push(openhub.state.scan.State { stage: .Found, code: "TEST-ONLY-code", reading: .Some(openhub.model.scan.Reading {
+            name: name.clone(), addresses: ["http://192.168.1.20:4096/TEST-ONLY-path", "https://a-very-long-name-of-a-computer.somewhere.example:8443"], secret: name != ""
+        }) })
+    }
+    out
+}
+
+priv fn deck() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck") }
+priv fn beside() -> ui.Id { ui.key("screen").child("route").child("halves").child("scroll").child("page").child("deck") }
+
+test "every state of the scanner fits upright, on its side and on a tablet, and has a way out" {
+    let sizes: Vec<(f32, f32)> = [(360.0, 640.0), (393.0, 873.0), (800.0, 360.0), (1280.0, 800.0)]
+    for l in looks() {
+        for size in sizes {
+            let (w, h) = size
+            for state in stages() {
+                let scene = scan_at(l, state.clone(), w, h)
+                assert sound(scene, w)
+                assert sends(scene, ui.key("screen").child("route").child("head").child("back").child("press"))
+                let picture = rect(scene, openhub.screen.fields.scan_picture())
+                if openhub.screen.scan.has_picture(state.stage) {
+                    // Large enough to aim with, and above the bar of the phone.
+                    assert picture.w > 150.0 && picture.h > 150.0 && picture.y > 0.0 && picture.y + picture.h <= h - l.foot
+                } else { assert picture.w == 0.0 }
+            }
+        }
+    }
+}
+
+test "nothing of the screen lies on the picture" {
+    for l in looks() {
+        for size in [(393.0f32, 873.0f32), (800.0f32, 360.0f32)] {
+            let (w, h) = size
+            let scene = scan_at(l, openhub.state.scan.State { stage: .Live, has_light: true, unknown: true }, w, h)
+            let p = rect(scene, openhub.screen.fields.scan_picture())
+            let words = rect(scene, ui.key("screen").child("route").child("halves").child("scroll"))
+            assert words.w > 0.0 && (words.y >= p.y + p.h || words.x >= p.x + p.w || words.x + words.w <= p.x)
+        }
+    }
+}
+
+test "the code itself is on no screen" {
+    for state in stages() {
+        let scene = scan_at(looks()[0], state.clone(), 393.0, 873.0)
+        let bytes = scene.slab.v.decl.bytes.clone()
+        let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "TEST-ONLY" }
+        assert !text.contains("TEST-ONLY")
+    }
+}
+
+test "each state offers what helps" {
+    let l = looks()[0]
+    let live = scan_at(l, openhub.state.scan.State { stage: .Live, has_light: true }, 393.0, 873.0)
+    assert sends(live, beside().child("light"))
+    let dark = scan_at(l, openhub.state.scan.State { stage: .Live }, 393.0, 873.0)
+    assert !sends(dark, beside().child("light"))
+    let blocked = scan_at(l, openhub.state.scan.State { stage: .Blocked }, 393.0, 873.0)
+    assert sends(blocked, deck().child("stopped").child("action")) && sends(blocked, deck().child("again")) && sends(blocked, deck().child("type"))
+    let found = scan_at(l, stages()[8].clone(), 393.0, 873.0)
+    assert sends(found, deck().child("use")) && sends(found, deck().child("again"))
+}
+
+test "a scanner at rest does not move" {
+    for state in stages() { assert !scan_at(looks()[2], state.clone(), 393.0, 873.0).slab.v.decl.drifting() && !scan_at(looks()[0], state.clone(), 393.0, 873.0).slab.v.decl.drifting() }
+}
+
+priv struct Door { look: openhub.ui.look.Look, connect: openhub.state.connect.State }
+
+priv fn draw_door(c: Door, mut v: ui.View<openhub.screen.connect.Msg>) {
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.connect.Msg>| {
+        openhub.screen.connect.draw(c.look, mut sv, openhub.screen.connect.View { connect: c.connect.clone(), lives: openhub.screen.common.Lives {} }, openhub.text.format.words(.English))
+    })
+    v.end(move screen)
+}
+
+priv fn door(move connect: openhub.state.connect.State) -> ui.Scene<openhub.screen.connect.Msg> {
+    let scene = ui.Scene.open<openhub.screen.connect.Msg>(256, 393.0, 873.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(Door { look: looks()[0], connect }, mut shell, ui.OutlineText { line: 22.0 }, draw_door)
+    scene
+}
+
+test "Connect offers the scanner whenever an address can be given" {
+    let tile = deck().child("step").child("bottom").child("corner").child("notch").child("seat").child("tile").child("press")
+    let scan = deck().child("ways").child("scan")
+    let start = door(openhub.state.connect.State {})
+    assert sends(start, scan) && !sends(start, tile)
+    assert sends(door(openhub.state.connect.State { address: "x", failure: .Some(.Unreachable) }), scan)
+    assert !sends(door(openhub.state.connect.State { address: "x", busy: true }), scan)
+    assert !sends(door(openhub.state.connect.State { address: "x", step: .Some(.Done) }), scan)
+    // A code that no longer works: the step itself offers a new one, and the way without a code stays.
+    let old = door(openhub.state.connect.State { address: "x", failure: .Some(.ExpiredCode) })
+    assert !sends(old, scan) && sends(old, tile) && sends(old, deck().child("ways").child("sign_in"))
+}

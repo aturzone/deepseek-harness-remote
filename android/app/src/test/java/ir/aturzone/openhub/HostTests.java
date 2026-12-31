@@ -5,6 +5,8 @@ import ir.aturzone.openhub.bridge.LinkCodecTest;
 import ir.aturzone.openhub.files.ImageCodecTest;
 import ir.aturzone.openhub.files.PickCodecTest;
 import ir.aturzone.openhub.files.SaveCodecTest;
+import ir.aturzone.openhub.media.QrReaderTest;
+import ir.aturzone.openhub.media.ScanCodecTest;
 import ir.aturzone.openhub.net.NetTest;
 import ir.aturzone.openhub.store.DbCodecTest;
 import ir.aturzone.openhub.vault.VaultCodecTest;
@@ -13,8 +15,8 @@ import java.nio.file.Path;
 import java.util.List;
 
 /**
- * Runs every host test without a test library (D-28). Argument: fixtures/bridge/vectors.txt. The exit
- * code is 1 when a test fails.
+ * Runs every host test without a test library (D-28). Arguments: fixtures/bridge/vectors.txt and
+ * fixtures/qr/codes.txt. The exit code is 1 when a test fails.
  */
 public final class HostTests {
     /** A test that may throw anything. */
@@ -37,6 +39,8 @@ public final class HostTests {
         ImageCodecTest.run();
         SaveCodecTest.run();
         LinkCodecTest.run();
+        ScanCodecTest.run(vectors);
+        QrReaderTest.run(Path.of(args[1]));
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0 || passed == 0) System.exit(1);
     }

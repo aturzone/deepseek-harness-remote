@@ -2,7 +2,7 @@
 ///
 /// The page is a column of ways in and ways out, in this order, and each is absent while it does not apply:
 ///
-///     ways       other means to bring an address here than typing it. None exists yet, so nothing is drawn (I-10)
+///     ways       other means to bring an address here than typing it: scanning a code, or signing in after an old code
 ///     step       the island: what is asked now, the address, the step, and the one next action, docked
 ///     another    another way to sign in to the same server
 ///     leave      ends the sign-in
@@ -23,6 +23,8 @@ pub enum Msg {
     Done
     EditAddress
     CopyReport
+    /// Opens the scanner.
+    Scan
 }
 
 pub struct View {
@@ -56,7 +58,23 @@ pub fn draw(
     let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
     let page = openhub.ui.system.layout.page_open(look, mut v)
     let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
-    // `ways` goes here (docs/DESIGN.md §9.3).
+    // Ways in beside the address: a code can be scanned while an address can be given, and after a code runs out the
+    // scan is the docked action while signing in stays here (docs/DESIGN.md §9.3).
+    if can_scan(view.connect) {
+        let ways = openhub.ui.system.layout.panel_open(look, mut v, "ways")
+        let said = openhub.ui.components.item_row.Words { title: words.scan_title.clone() }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "scan", said, .Icon { icon: openhub.ui.icon.Icon.Scan }, .Open, .Some(Msg.Scan),
+        )
+        v.end(move ways)
+    } else if wants_code(view.connect) {
+        let ways = openhub.ui.system.layout.panel_open(look, mut v, "ways")
+        let said = openhub.ui.components.item_row.Words { title: words.action_sign_in.clone() }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "sign_in", said, .Icon { icon: openhub.ui.icon.Icon.Key }, .Open, .Some(Msg.SignInStart),
+        )
+        v.end(move ways)
+    }
     let next = next_of(view, words)
     let island = v.open_col("step", openhub.ui.components.notch_island.shell(look, mut v))
     let body = v.open_col("body", openhub.ui.components.notch_island.inside(next is .Some(_)))
@@ -91,6 +109,16 @@ pub fn draw(
     v.end(move scroll)
 }
 
+/// Not while something runs or is done, and not twice when the step itself offers it.
+priv fn can_scan(connect: openhub.state.connect.State) -> bool {
+    if connect.busy || connect.step is .Some(.Done) { return false }
+    !wants_code(connect)
+}
+
+priv fn wants_code(connect: openhub.state.connect.State) -> bool {
+    !connect.busy && connect.step is .None && connect.failure is .Some(failure) && failure.action() == openhub.model.failure.Action.ScanCode
+}
+
 priv fn can_stop(connect: openhub.state.connect.State) -> bool {
     if connect.busy { return false }
     match connect.step {
@@ -117,7 +145,7 @@ priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
     }
     if connect.failure is .Some(failure) {
         if is_form(connect) && !(failure.action() is .EditAddress) { return .Some(form) }
-        return remedy(failure, words)
+        return remedy(failure, connect.step is .Some(_), words)
     }
     let typed = view.lives.find("connect.address").value.trim().len() > 0
     match connect.step {
@@ -152,13 +180,19 @@ priv fn is_filled(view: View) -> bool {
 }
 
 /// The one action of a failure. A failure that only explains has none, and nothing is docked.
-priv fn remedy(failure: openhub.model.failure.Failure, words: openhub.text.format.Words) -> Option<Next> {
+/// `signing`: a sign-in was on its way, and only a new one gives a new code.
+priv fn remedy(failure: openhub.model.failure.Failure, signing: bool, words: openhub.text.format.Words) -> Option<Next> {
     let open = openhub.ui.icon.Icon.Open
     match failure.action() {
         // Nothing here waits by itself, also not for the network.
         .TryNow | .Wait => .Some(Next { word: words.action_try_now.clone(), icon: openhub.ui.icon.Icon.Reload, msg: .Some(Msg.Probe) })
         .EditAddress => .Some(Next { word: words.action_edit_address.clone(), icon: open, msg: .Some(Msg.EditAddress) })
-        .SignIn | .ScanCode => .Some(Next { word: words.action_sign_in.clone(), icon: openhub.ui.icon.Icon.Key, msg: .Some(Msg.SignInStart) })
+        .ScanCode => if signing {
+            .Some(Next { word: words.action_sign_in.clone(), icon: openhub.ui.icon.Icon.Key, msg: .Some(Msg.SignInStart) })
+        } else {
+            .Some(Next { word: words.action_scan_code.clone(), icon: openhub.ui.icon.Icon.Scan, msg: .Some(Msg.Scan) })
+        }
+        .SignIn => .Some(Next { word: words.action_sign_in.clone(), icon: openhub.ui.icon.Icon.Key, msg: .Some(Msg.SignInStart) })
         .CopyReport => .Some(Next {
             word: words.action_copy_report.clone(), icon: openhub.ui.icon.Icon.Copy, msg: .Some(Msg.CopyReport)
         })

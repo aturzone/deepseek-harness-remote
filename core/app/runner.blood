@@ -66,6 +66,10 @@ priv enum Job {
     Save { source: str, session: str }
     /// A page on its way to the browser.
     Link
+    /// The camera, from its start to its end.
+    Scan
+    /// The settings of the phone on their way to the screen.
+    Settings
     Net { source: str, id: u64 }
     Random { source: str, id: u64 }
 }
@@ -165,6 +169,9 @@ pub struct Runner {
     priv save_generation: u64 = 0
     priv projects: Vec<openhub.store.queries.ProjectRow> = []
     priv sessions: Vec<openhub.store.queries.SessionRow> = []
+    /// What the open scan has been told.
+    priv placed: openhub.port.camera.Place = openhub.port.camera.Place {}
+    priv lit: bool = false
 }
 
 pub fn start() -> Runner { Runner {} }
@@ -233,6 +240,10 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
         r.answer(mut app, message, now)
         return
     }
+    if openhub.port.camera.is_event(message.op) {
+        r.camera_says(mut app, message, now)
+        return
+    }
     let id = message.id
     let .Some(end) = r.calls.end(message) else {
         r.rejected += 1
@@ -242,6 +253,14 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
     let .Some(job) = r.take(id) else { return }
     match job {
         .App(job) => r.app_ended(mut app, job, end, now)
+        .Settings => ()
+        .Scan => {
+            let why = match end {
+                .Done(_) => openhub.state.scan.Why.Paused
+                .Fail(code) => why_no_camera(code)
+            }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Scan { msg: openhub.state.scan.Msg.Ended { why } }, now)
+        }
         .Cache | .Forget => {
             if end is .Fail(_) { r.save_failed = true }
         }
@@ -452,7 +471,91 @@ pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: op
     }
     let before = app.hub.revision
     r.apply(mut app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, now)
+    r.hold_camera(app)
     app.hub.revision != before
+}
+
+// --- The camera
+
+priv fn why_no_camera(code: u32) -> openhub.state.scan.Why {
+    if code == openhub.port.frame.FAIL_CANCELLED { return .Paused }
+    if code == openhub.port.frame.FAIL_DENIED { return .Denied }
+    if code == openhub.port.frame.FAIL_BLOCKED { return .Blocked }
+    if code == openhub.port.frame.FAIL_MISSING { return .Missing }
+    .Failed
+}
+
+priv fn Runner.scan_id(r: Runner) -> Option<u64> {
+    for each in r.waiting { if each.job is .Scan { return .Some(each.id) } }
+    .None
+}
+
+/// The open scan, if there is one, and where its picture is. For the tests of the app.
+pub fn Runner.scans(r: Runner) -> Vec<u64> {
+    let .Some(id) = r.scan_id() else { return [] }
+    [id]
+}
+
+pub fn Runner.camera_place(r: Runner) -> openhub.port.camera.Place { r.placed }
+
+/// Starts and stops the camera as the state wants it. One scan at a time, and none without the state.
+priv fn Runner.hold_camera(mut r: Runner, app: openhub.app.headless.App) {
+    let scan = app.hub.scan
+    let wanted = scan.wants_camera()
+    match r.scan_id() {
+        .None => {
+            if !wanted { return }
+            r.placed = openhub.port.camera.Place {}
+            r.lit = false
+            let _ = r.send(openhub.port.frame.CAMERA_SCAN, openhub.port.camera.scan(scan.ask), Job.Scan)
+        }
+        .Some(id) => {
+            if !wanted {
+                r.outbox.push(openhub.port.frame.cancel(id))
+                let _ = r.take(id)
+                return
+            }
+            if scan.light == r.lit { return }
+            r.lit = scan.light
+            r.tell_camera(id, openhub.port.frame.CAMERA_TORCH, openhub.port.camera.scan(scan.light))
+        }
+    }
+}
+
+priv fn Runner.tell_camera(mut r: Runner, id: u64, op: u32, payload: Vec<u8>) {
+    for frame in openhub.port.frame.encode(op, id, payload) ?? [] { r.outbox.push(frame.clone()) }
+}
+
+/// Where the screen leaves room for the picture. The same place again is not sent.
+pub fn Runner.place_camera(mut r: Runner, place: openhub.port.camera.Place) {
+    let .Some(id) = r.scan_id() else { return }
+    if r.placed == place { return }
+    r.placed = place
+    r.tell_camera(id, openhub.port.frame.CAMERA_PLACE, openhub.port.camera.place(place))
+}
+
+priv fn Runner.camera_says(mut r: Runner, mut app: openhub.app.headless.App, message: openhub.port.frame.Message, now: Clock) {
+    // A scan that was cancelled can still have something to say. Nobody listens.
+    if r.scan_id() != .Some(message.id) { return }
+    let .Some(event) = openhub.port.camera.read(message) else {
+        r.rejected += 1
+        return
+    }
+    let msg = match event {
+        .Asking => openhub.state.scan.Msg.Asking
+        .Live { light } => openhub.state.scan.Msg.Live { light }
+        .Text { text } => {
+            let code = text ?? ""
+            openhub.state.scan.Msg.Seen { code: code.clone(), reading: openhub.adapter.registry.read_code(code) }
+        }
+    }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.Scan { msg }, now)
+}
+
+/// The page of this app in the settings of the phone. When the phone has none, the screen has already said where to look.
+pub fn Runner.open_settings(mut r: Runner) {
+    for each in r.waiting { if each.job is .Settings { return } }
+    let _ = r.send(openhub.port.frame.SYSTEM_SETTINGS, [], Job.Settings)
 }
 
 pub fn Runner.apply(mut r: Runner, mut app: openhub.app.headless.App, move msg: openhub.app.headless.Msg, now: Clock) {
