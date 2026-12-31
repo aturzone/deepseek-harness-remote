@@ -171,3 +171,47 @@ test "a key cannot be sent on a way that is not encrypted" {
     show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("m0.key")], secrets: ["m0.key"] }, 1100)
     assert h.can_send()
 }
+
+test "more rights are asked twice, whatever the source says about its form" {
+    let h = hub()
+    h.sources.entries[0].capabilities.rights = true
+    let rights = subject(.Rights, .Change)
+    let _ = tell(mut h, .Open { source: "s1", session: "x", subject: rights.clone() }, 10)
+    // This source has forgotten to ask.
+    show(mut h, openhub.model.form.Form { id: "f1", subject: rights.clone(), fields: [text("rights")], asks: false }, 20)
+    let _ = tell(mut h, .Draft { field: "rights", values: ["full"] }, 1000)
+    assert tell(mut h, .Press, 2000).len() == 0 && h.editor.stage == openhub.state.editor.Stage.Sure
+    // The finger of the first press is no second one.
+    assert tell(mut h, .Confirm, 2100).len() == 0
+    let sent = tell(mut h, .Confirm, 3000)
+    assert sent.len() == 1 && sent[0] is .SendForm { answers, .. } && answers[0].values == ["full"]
+}
+
+priv fn command(name: str, text: str, sure: bool) -> openhub.adapter.contract.Command {
+    openhub.adapter.contract.Command.RunCommand { session: "x", name: name.clone(), text: text.clone(), sure }
+}
+
+test "a typed command that gives more rights leaves the phone only when it was asked twice" {
+    let h = hub()
+    h.sources.entries[0].capabilities.commands = true
+    let gives = openhub.model.item.Item { kind: .Command, id: "allow", name: "allow", detail: "", state: .On, switchable: false, does: openhub.model.form.RIGHTS }
+    let other = openhub.model.item.Item { kind: .Command, id: "review", name: "review", detail: "", state: .On, switchable: false }
+    let _ = openhub.state.hub.on(mut h, .Fact { source: "s1", fact: .Items { items: [gives, other] } }, 1, 1)
+    assert asks(openhub.state.hub.on(mut h, .Act { source: "s1", command: command("allow", "full", false) }, 2, 2)).len() == 0
+    assert !h.catalog.busy("s1")
+    // Asking what holds now changes nothing.
+    assert asks(openhub.state.hub.on(mut h, .Act { source: "s1", command: command("allow", " ", false) }, 2, 2)).len() == 1
+    assert asks(openhub.state.hub.on(mut h, .Act { source: "s1", command: command("allow", "full", true) }, 2, 2)).len() == 1
+    assert asks(openhub.state.hub.on(mut h, .Act { source: "s1", command: command("review", "full", false) }, 2, 2)).len() == 1
+}
+
+test "a new session starts with everything that was chosen for it" {
+    let h = hub()
+    h.sources.entries[0].capabilities.create = true
+    h.sources.entries[0].capabilities.start_with = true
+    let sent = asks(openhub.state.hub.on(mut h, .Act { source: "s1", command: .Create {
+        client_id: "", folder: "/a", title: "T", model: "one/deep", agent: "plan", allowed: .Reading
+    } }, 2, 2))
+    assert sent.len() == 1 && sent[0] is .Create { client_id, folder, title, model, agent, allowed }
+        && client_id != "" && folder == "/a" && title == "T" && model == "one/deep" && agent == "plan" && allowed == .Reading
+}

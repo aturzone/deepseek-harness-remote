@@ -491,7 +491,7 @@ priv fn Model.read_screen(mut s: Model) {
         .Item { kind, id, .. } => {
             let figures = openhub.screen.item.is_figures(kind)
             if caps.items && !figures { s.read_once("items", source, openhub.adapter.contract.Command.ReadItems(session.clone())) }
-            if if figures { caps.statistics } else { caps.details } {
+            if if figures { caps.statistics } else { caps.details || (caps.job_output && kind == openhub.model.item.Kind.Process) } {
                 s.read_once("detail", source, openhub.adapter.contract.Command.ReadDetail { session: session.clone(), kind, id: id.clone() })
             }
         }
@@ -582,7 +582,8 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             s.emit(openhub.port.system.haptic(false))
         }
         .ShowAll { kind } => if !s.shown_all.contains(kind) { s.shown_all.push(kind) }
-        .Run => s.run_command()
+        .Run => s.run_command(false)
+        .Pin { on } => s.carry_out(source, openhub.adapter.contract.Command.Pin { session, on })
         .PickSource { source: other } => {
             if s.start_source != other { s.forget_start() }
             s.start_source = other.clone()
@@ -721,7 +722,7 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             let .Item { kind, id, .. } = s.app.route.current() else { return }
             for each in s.app.hub.catalog.items_of(source) {
                 if each.kind != kind || each.id != id { continue }
-                let mention = openhub.model.item.Mention { kind, id: id.clone(), name: each.name.clone() }
+                let mention = openhub.model.item.Mention { kind, id: id.clone(), name: each.name.clone(), named: each.named.clone() }
                 if s.apply_hub_quiet(openhub.state.hub.Msg.Mention { source: source.clone(), session: session.clone(), mention }) {
                     s.emit(openhub.port.system.haptic(false))
                 }
@@ -826,7 +827,15 @@ priv fn Model.confirmed(mut s: Model, what: openhub.screen.manage.Asked, source:
         .Compact => s.act(source, openhub.adapter.contract.Command.Compact(session.clone()))
         .Archive => {
             s.leaving = .Some((source.clone(), session.clone()))
-            s.act(source, openhub.adapter.contract.Command.Archive(session.clone()))
+            s.act(source, openhub.adapter.contract.Command.Archive { session: session.clone() })
+        }
+        .StopArchive => {
+            s.leaving = .Some((source.clone(), session.clone()))
+            s.act(source, openhub.adapter.contract.Command.Archive { session: session.clone(), stop: true })
+        }
+        .Rights => {
+            s.run_command(true)
+            return
         }
         .Delete => {
             s.leaving = .Some((source.clone(), session.clone()))
@@ -863,14 +872,19 @@ priv fn Model.confirmed(mut s: Model, what: openhub.screen.manage.Asked, source:
 }
 
 /// The command goes to the session, and so does the user, who sees there what it does.
-priv fn Model.run_command(mut s: Model) {
+/// One that gives an agent other rights asks first. `sure` is the answer.
+priv fn Model.run_command(mut s: Model, sure: bool) {
     let .Run { source, session, name } = s.app.route.current() else { return }
     if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+    if !sure && s.app.hub.gives_rights(source, name, s.note) {
+        s.asked = openhub.screen.manage.Asked.Rights
+        return
+    }
     let caps = s.app.hub.capabilities(source)
     let files: Vec<openhub.model.file.Upload> = if caps.uploads { s.app.hub.compose.files_of(source, session) } else { [] }
     let mode = s.app.hub.compose.mode(source, session, s.app.hub.sessions.running(source, session), caps) ?? openhub.adapter.contract.Mode.Queue
     if files.len() > 0 { s.handed = .Some((source.clone(), session.clone(), files.len())) }
-    s.act(source, openhub.adapter.contract.Command.RunCommand { session: session.clone(), name: name.clone(), text: s.note.trim().clone(), mode, files })
+    s.act(source, openhub.adapter.contract.Command.RunCommand { session: session.clone(), name: name.clone(), text: s.note.trim().clone(), mode, files, sure })
     s.emit(openhub.port.system.haptic(false))
     while s.app.route.can_back() {
         if s.app.route.current() is .Session { .. } { break }
@@ -1001,6 +1015,7 @@ priv fn Model.on_card(mut s: Model, msg: openhub.screen.request_card.Msg, mut cm
         .Explain { source, request, on } => {
             s.dispatch_hub(openhub.state.hub.Msg.DenyReason { source: source.clone(), request: request.clone(), text: if on { .Some("") } else { .None } }, mut cmds)
         }
+        .Keep { source, request } => s.carry_out(source, openhub.adapter.contract.Command.KeepOpen { request: request.clone() })
         .OpenLink { source, request, field } => {
             let .Some(entry) = s.app.hub.approvals.entry(source.clone(), request.clone()) else { return }
             if entry.request.kind is .Question { fields, .. } && field < fields.len() {
@@ -1207,6 +1222,7 @@ priv fn Model.on_session(mut s: Model, msg: openhub.screen.session.Msg, mut cmds
         .OpenDetails => {
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Details { source, session } }, mut cmds)
         }
+        .Retry => s.carry_out(source, openhub.adapter.contract.Command.Retry { session })
         .OpenCommands => {
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Commands { source, session } }, mut cmds)
         }

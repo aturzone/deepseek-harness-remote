@@ -1135,9 +1135,108 @@ Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 
 
 Verification (merged with D-49 DSH and 3-drawing marks): guards, Java 111/111, Blood 419/419, component frames 138/138, app frames 36/36, 57 SQL statements, debug, sample and release builds; the release has nothing of the sample adapter. Against an isolated OpenCode 2.7.0 without a network, a provider or a model: see `docs/coverage/opencode.md`. Image goldens were not run. Phone (Xiaomi `sweet`, Android 13, release APK): fresh no-demo start, password sign-in to isolated 2.7.0 through reverse port, real sessions listed, Source screen shows "On the computer" actions and both opt-ins ("Allow changes on this computer" and "Allow terminal and shell on this phone", both off). Still untested on phone: the new forms, key entry, file editing, worktree/automation flows, link opening, and full field typing.
 
+### D-53 More rights for an agent always take a second press
+
+2026-12-31. The owner decided Q-1 of the DSH audit: the phone may give a session more rights, never with one press.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Rule | A subject of `Thing.Rights` asks twice whatever the adapter says (`form.gives_rights`, `Form.asks_twice`), and the question names the effect in the words of the source for what was chosen | An adapter that forgets the mark cannot take the question away |
+| A typed command | An item whose `does` is `RIGHTS` (`/permission` of DSH) with text runs only with `sure`, which the state sets after its second press. The adapter refuses it otherwise with `Unsupported` | The rule held only for buttons before, so one line of text gave full access |
+| What is shown | `Fact.Standing` says which rights, goal and plan a session has. It is told when the session opens and whenever they change, also from another device | Rights that nobody sees cannot be judged |
+| For the next harness | `check_unproven`, `check_refusal` and `check_offers` in `core/test/contract_suite.blood`, used by both adapters | See D-54 |
+
+### D-54 What did not work is said as it was
+
+2026-12-31. Three lessons of the DSH audit became shared contract checks.
+
+| Lesson | Decision |
+| --- | --- |
+| A refusal keeps the words of the server | `Refused(words)`: one line, shortened, never stored. An answer that says "ok" and holds an error code (`schedule_not_found`) or a command of kind `error` is no success. A 5xx of the server is `Broken`, not a lost connection |
+| "Answered on another device" needs proof | `ClosedBy.Unknown` ("closed") when only an end was seen. DSH never says who answered, so it never claims it |
+| Every press that is offered works | `Item.acts` lists what one thing can do now, instead of a rule for its kind. `check_offers` opens the form of every offered act. A plugin that cannot be removed has no Remove, a goal whose rounds are used up has no Resume |
+| Send later | A capability of its own (`send_later`). DSH can send now but cannot take a message back into the queue |
+| Something still runs | `Failure.Active`; the archive then offers "Stop and archive" as a second press |
+
+### D-55 Capabilities follow the server
+
+2026-12-31. `about.capabilities()` says what the adapter can do; the running source says what is there.
+
+- A method that answers `404` is remembered for the connection. What depends on it goes from the capabilities, and `CapabilityChanged` tells the app. The control disappears; it does not fail.
+- Features that need an extra plugin (Q-5) are built only when a server as shipped answers. None of Git and worktree panels, connectors, plugin market, voice, computer use, app cast, live share and office preview does; all answer `404`. They are absent, not greyed out.
+- A stream that DSH does not have ends with `gateway/invocation-unavailable` and counts the same.
+
+### D-56 Plugins and servers from the phone
+
+2026-12-31. Q-2: switch and update behind D-50, install only with a warning of its own.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Opt-in | Every form for a plugin needs "Allow changes on this computer" (D-50), checked in the shared state | It is code on the computer |
+| What carries the connection | Offered is only what the server itself calls optional or removable and does not give a reason to leave alone. The base bundle has no act at all, and a form asked for it is refused with the words of the server | The phone would saw off its branch |
+| Install | Two forms: the package, which the server only looks at, then what was found with name and version. Only the second one installs, after a second press that says that it runs new code | SECURITY §14.4 |
+| Silence | Install and update may take 300 seconds without a byte | npm is slow |
+| MCP | `Check` and `Reload` have a capability of their own (`probes`). Adding a server is absent: only the `connectors` plugin can | D-55 |
+
+### D-57 Keys and accounts of DSH
+
+2026-12-31. Q-3 adopts D-51 without a change: a key goes from the field into one request, over an encrypted way or to this phone itself.
+
+- `credentials/describe` is read for one thing only: whether a key is set and where it is from (`file`, `environment`). No key and no part of one ever comes to the phone.
+- A key in the environment of the server cannot be removed from the phone, so Remove is not offered for it.
+- The DeepSeek account: state, balance and signing out. **Signing in is not possible from the phone:** the page returns to a loopback address of the computer.
+- `connectorAccounts/*` is empty as shipped and has no view.
+
+### D-58 Folders, order and the start of a session
+
+2026-12-31. Capability `folders`.
+
+- A folder of the server is an item (`Kind.Folder`) with Rename, Move, Archive all and Remove. Remove takes it off the list and deletes nothing.
+- Adding one walks through the folders of the computer and can make one. This needs D-50; giving a listed folder another name or place does not, because only the list changes.
+- `Fact.Choices` names the values of `Allowed` that this source has (`allowed`; empty means all). DSH has "as usual" and "read only".
+- Rights and model of a new session are set before the phone goes there. If that fails, the user is told and does not land in a session that may do more than was chosen.
+- Not built: moving one session to another place in its folder. The Hub sorts by need and time, so the order would not be seen.
+
+### D-59 Schedules, goals and questions with a limit
+
+2026-12-31.
+
+- A schedule is written with words such as "90 minutes" or a time and a zone. What cannot be read goes to the server as it is, because its reason is better than a guess. The time zone is never assumed: the phone does not send its own.
+- A change carries `expectedUpdatedAt`; a schedule changed meanwhile ends in `Changed`, and nothing is written. Goals carry `revision` the same way.
+- A question that waits only for a while shows the time left. "Keep open" takes the limit away. After the limit the answer still reaches the agent, as a message, and the card says so.
+
+### D-60 Settings of DSH stay on the computer
+
+2026-12-31. **Not built, against the plan P2-6.** Q-4 allows only a fixed list of safe names and forbids reading raw settings. The only way to read one is `settings/describe`, which returns every namespace at once, with the values of plugins that may hold keys. A list on the phone would hide them on the screen after they had already travelled. Rights, models, presets and plugins are managed through methods of their own. Owner question: open item Q-7 below.
+
+### D-61 More than one address for a source
+
+2026-12-31. Q-7. Capability `addresses`, subject `Source, Change`, in the Source screen as "Other addresses".
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Adding | The sign-in link of the server at the other address | **DSH signs a phone in for one address:** its cookie is refused at any other one (seen live) |
+| Proof | The page of the server first, without a credential. Then the link once. Then the list of sessions there must have one that is known here | Two computers look the same from outside, and an approval must never reach the wrong one. A server without any session cannot be proven and is refused |
+| Taking over | When the usual address does not answer, the next one is asked what it is, without a credential, and gets only its own cookie. The one that worked becomes the usual one | A stranger may have the address today |
+| End of a sign-in | Only the usual address can end it | Otherwise a stranger could |
+| Which source | A source that is kept already says itself where else it is; the runner does not merge it with another one | An address may belong to two entries |
+| Limits | It works while the source is connected. Signing in again keeps only the address of that sign-in | |
+
+OpenCode takes several addresses from its pairing code and has no such form yet.
+
+### D-62 Output, files and usage of DSH
+
+2026-12-31.
+
+- `job_output`: what a background job wrote is read up to now, its last 64 KiB, with "Read again". It does not follow by itself, so that nothing runs while nobody reads.
+- `Spent.priced` is false when the source knows no price. The phone then shows tokens and no cost, never "0" (I-10).
+- `Item.named` is what a message says to ask for a thing, when the server reads it out of the text. For DSH this is `/name` of a skill (seen live: anywhere in the message).
+- The size and name of a terminal change through the form of D-52. The size goes through a stream of its own, so it works without the picture. A terminal that another client controls refuses it.
+- A file or export above 16 MiB is stopped there and called too large, instead of being loaded and then lost.
+- Text search: 0.4 always; 0.3 only when its index is on, which it is not as shipped. The titles are searched either way.
 ### D-70 The mark of the product once in a view
 
-2026-12-31. The owner saw the logo twice on one screen and no order between the pages. D-53 to D-69 are kept for DSH, and D-80 onwards for scanning a code.
+2026-12-31. The owner saw the logo twice on one screen and no order between the pages. D-53 to D-62 belong to DSH, and D-80 to D-84 to scanning a code. The earlier D-49 numbering of the DSH plan is D-50 onwards on main.
 
 | Topic | Decision | Reason |
 | --- | --- | --- |
@@ -1188,7 +1287,7 @@ The figure in a row costs no further frame: it moves only while the mark in the 
 
 ### D-76 Connect is a column of ways
 
-2026-12-31. The deck of Connect holds `ways`, `step`, `another` and `leave`. `ways` does not exist while there is none, and nothing announces it (I-10). The step owns the address, and every way ends in the message that typing ends in, so that what a code holds is shown and checked like a typed address. DESIGN §9.3.
+2026-12-31. The deck of Connect holds `ways`, `step`, `another` and `leave`. `ways` does not exist while there is none, and nothing announces it (I-10). The step owns the address, and every way ends in the message that typing ends in, so that what a code holds is shown and checked like a typed address. DESIGN §9.3. After D-81 the scanner is its first way; when a code has run out, the scanner is the docked action and signing in stays in `ways`.
 
 ### D-77 to D-79
 
@@ -1249,7 +1348,6 @@ Verification of D-70 to D-76: see `reports/ui-ux/REPORT.md` beside this reposito
 ### D-84 Limits of scanning
 
 2026-12-31. No making of codes, no scanning from a saved picture, no other camera than the one at the back (or a plugged-in one), no zoom. The light is offered only when the camera has one and is off at first. None of this has been run on a phone yet: the camera, the question of the system, the orientation of the preview and the light need the owner's phone.
-
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -1259,6 +1357,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Q-3 | Name conflict: "OpenHub" may already be used by an Android GitHub client and a code-statistics site (unverified) | Keep the name; check before any store listing. |
 | Q-4 | The owner's own UnifiedPush distributor or ntfy server for push alerts | Link mode until one is configured. |
 | Q-5 | Harness personality: D-04 limits it to mark, mark colour and hints | Confirm at M0 acceptance, when marks can be seen moving. |
+| Q-7 | Settings of DSH (D-60): may the phone read the whole answer of `settings/describe` and show only safe names, although other values travel with it? | No. Settings stay on the computer. |
 
 ## 4. What these documents could not verify
 

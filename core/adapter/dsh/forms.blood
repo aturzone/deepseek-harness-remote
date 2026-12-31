@@ -1,0 +1,967 @@
+/// What can be filled in for the DeepSeek Harness: what is read for a form, which fields it has, and the call that carries
+/// it out. It is text to text; the adapter does the asking.
+namespace openhub.adapter.dsh.forms
+
+/// One remote call. `args` is a JSON object.
+@derive(Eq)
+pub struct Call {
+    pub method: str
+    pub args: str
+    /// The form can do without the answer.
+    pub spare: bool = false
+}
+
+/// The form that is on the screen, or on its way there.
+pub struct Held {
+    pub form: openhub.model.form.Form
+    pub session: str = ""
+    /// The folder of the session and the name that the server has for it.
+    pub folder: str = ""
+    pub place: str = ""
+    /// The goal of the session, as the server names it.
+    pub goal: str = ""
+    /// Answers to `reads`, in their order. Empty for one that did not come.
+    pub read: Vec<str> = []
+    pub left: u64 = 0
+    pub failed: Option<openhub.adapter.contract.End> = Option.None
+    /// Between two steps of one form: what was chosen in the last one. Never anything hidden (I-9).
+    pub step: str = ""
+    /// The answer that the last step has brought.
+    pub base: str = ""
+    /// The method of the call that is on its way.
+    pub sent: str = ""
+    /// The folders of the server, in its order.
+    pub places: Vec<openhub.model.item.Choice> = []
+    /// Nobody on the way to the server can read what is sent.
+    pub sealed: bool = false
+    /// Where this phone reaches the server, the one of now first.
+    pub doors: Vec<str> = []
+    pub now: i64 = 0
+}
+
+/// What came of a call that worked.
+pub enum Outcome {
+    Done
+    Failed { end: openhub.adapter.contract.End }
+    /// There is one more step. `Held` was changed for it.
+    Next
+    /// One more call without another question.
+    Then { call: Call }
+}
+
+// --- Pieces
+
+priv fn quote(text: str) -> str { openhub.adapter.dsh.api.quote(text) }
+priv fn get(c: std.json.Cursor, key: str) -> str { openhub.adapter.dsh.read.text(c, key) }
+
+/// Text that leads nobody astray: one line, and not more than a phone can show.
+priv fn short(text: str) -> str { openhub.adapter.dsh.read.short(text, 300) }
+
+priv fn typed(id: str, first: str, optional: bool) -> openhub.model.request.Field {
+    let out = openhub.model.request.Field { id: id.clone(), label: "", kind: openhub.model.request.FieldKind.Text, optional }
+    if first != "" { out.first = [first.clone()] }
+    out
+}
+
+priv fn flag(id: str, first: bool) -> openhub.model.request.Field {
+    openhub.model.request.Field { id: id.clone(), label: "", kind: openhub.model.request.FieldKind.Flag
+        first: [if first { openhub.model.request.YES.clone() } else { openhub.model.request.NO.clone() }] }
+}
+
+priv fn choice(id: str, options: Vec<str>, names: Vec<str>, notes: Vec<str>, first: str) -> openhub.model.request.Field {
+    let out = openhub.model.request.Field { id: id.clone(), label: "", kind: openhub.model.request.FieldKind.Choice, options: options.clone(), names: names.clone(), notes: notes.clone() }
+    if first != "" && options.contains(first) { out.first = [first.clone()] }
+    out
+}
+
+/// The field is only there when the other one has this value, or has another one.
+priv fn when(mut field: openhub.model.request.Field, other: str, value: str, equal: bool) {
+    field.conditions.push(openhub.model.request.Condition { field: other.clone(), value: value.clone(), equal })
+}
+
+/// The one answer of a field, or empty.
+pub fn one(answers: Vec<openhub.model.request.Answer>, id: str) -> str {
+    let all = openhub.model.request.values_of(answers, id)
+    if all.len() == 0 { "" } else { all[0].clone() }
+}
+
+/// An answer that did not come has nothing in it.
+priv fn json(text: str) -> str { if text == "" { "{}" } else { text.clone() } }
+
+// --- What an agent may do
+
+@derive(Eq)
+pub struct Preset {
+    pub id: str
+    pub name: str
+    pub note: str
+}
+
+pub fn presets(value: str) -> Vec<Preset> {
+    let out: Vec<Preset> = []
+    for each in openhub.adapter.dsh.read.elements(std.json.Cursor.new(json(value)), "options") {
+        let c = std.json.Cursor.new(each)
+        let id = get(c, "value")
+        if id == "" { continue }
+        let name = short(get(c, "name"))
+        out.push(Preset { id: id.clone(), name: if name == "" { id } else { name }, note: short(get(c, "description")) })
+    }
+    out
+}
+
+/// The current one of a session. "custom" is one that was put together by hand.
+pub fn current(projections: str) -> str {
+    let whole = json(projections)
+    let .Some(values) = openhub.adapter.dsh.read.child(std.json.Cursor.new(whole), "values") else { return "" }
+    let .Some(own) = openhub.adapter.dsh.read.child(values, "permissions") else { return "" }
+    get(own, "currentValue")
+}
+
+// --- Schedules
+
+/// What people write, in seconds. None when it is nothing of the kind.
+pub fn seconds(text: str) -> Option<i64> {
+    let words = std.text.ascii_lower_str(text.trim())
+    let digits: u64 = 0
+    while digits < words.len() && words.byte(digits) >= '0' && words.byte(digits) <= '9' { digits += 1 }
+    if digits == 0 || digits > 9 { return .None }
+    let count = std.text.parse_i64(words[0..digits]) catch { _ => return .None }
+    let unit = words[digits..words.len()].trim().clone()
+    let units: Vec<(str, i64)> = [
+        ("", 1), ("s", 1), ("sec", 1), ("second", 1), ("seconds", 1), ("m", 60), ("min", 60), ("minute", 60), ("minutes", 60)
+        ("h", 3600), ("hour", 3600), ("hours", 3600), ("d", 86400), ("day", 86400), ("days", 86400), ("w", 604800), ("week", 604800), ("weeks", 604800)
+    ]
+    for each in units { if each.0 == unit { return .Some(count * each.1) } }
+    .None
+}
+
+/// The same in the largest unit that fits.
+pub fn span(all: i64) -> str {
+    let units: Vec<(i64, str)> = [(86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")]
+    for each in units {
+        if all <= 0 || all % each.0 != 0 { continue }
+        let n = all / each.0
+        return if n == 1 { "1 ${each.1}" } else { "$n ${each.1}s" }
+    }
+    ""
+}
+
+/// The server wants hours, minutes and seconds with two digits each.
+priv fn clock(text: str) -> str {
+    let out = text.trim().clone()
+    let at = out.find(":") catch { NotFound {} => return out }
+    if at == 1 { out = "0$out" }
+    if out.len() == 5 { out = "$out:00" }
+    out
+}
+
+/// What it says when, for the server. Something that cannot be read goes there as it is, because the server says best
+/// what is wrong with it. Empty: it stays as it was.
+priv fn timing(answers: Vec<openhub.model.request.Answer>) -> str {
+    let kind = one(answers, "when")
+    let zone = quote(one(answers, "tz").trim())
+    let time = quote(clock(one(answers, "time")))
+    match kind {
+        "every" => {
+            let text = one(answers, "every")
+            let value = if seconds(text) is .Some(n) { "$n" } else { quote(text) }
+            "{\"kind\":\"every\",\"every_seconds\":$value}"
+        }
+        "daily" => "{\"kind\":\"daily\",\"daily\":{\"time\":$time,\"time_zone\":$zone}}"
+        "weekly" => {
+            let days = ""
+            for day in 1..8 { if openhub.model.request.values_of(answers, "weekdays").contains("$day") { days.push(if days == "" { "$day" } else { ",$day" }) } }
+            "{\"kind\":\"weekly\",\"weekly\":{\"time\":$time,\"time_zone\":$zone,\"weekdays\":[$days]}}"
+        }
+        "cron" => "{\"kind\":\"cron\",\"cron\":{\"expression\":${quote(one(answers, "cron").trim())},\"time_zone\":$zone}}"
+        "at" => {
+            let text = one(answers, "at").trim().clone()
+            if text.starts_with("in ") && seconds(text[3..text.len()]) is .Some(n) { return "{\"kind\":\"after\",\"after_seconds\":$n}" }
+            let own = one(answers, "tz_at").trim().clone()
+            if text.ends_with("Z") || own == "" { return "{\"kind\":\"at\",\"at\":${quote(text)}}" }
+            let cut = text.find("T") catch { NotFound {} => return "{\"kind\":\"at\",\"at\":${quote(text)}}" }
+            "{\"kind\":\"at\",\"at\":{\"date\":${quote(text[0..cut])},\"time\":${quote(clock(text[cut + 1..text.len()]))},\"time_zone\":${quote(own)}}}"
+        }
+        _ => ""
+    }
+}
+
+/// Which session gets the message. Empty: it stays as it was.
+priv fn target(held: Held, answers: Vec<openhub.model.request.Answer>) -> str {
+    let kind = one(answers, "to")
+    if kind == "session" { return "{\"kind\":\"session\",\"sessionId\":${quote(held.session)}}" }
+    if kind != "new" && kind != "new_once" { return "" }
+    let folder = one(answers, "folder")
+    let agent = one(answers, "as")
+    let create = if folder == "" { "" } else { "\"workspaceId\":${quote(folder)}" }
+    if agent != "" {
+        if create != "" { create.push(",") }
+        create.push("\"agentPreset\":${quote(agent)}")
+    }
+    "{\"kind\":${quote(kind)},\"create\":{$create}}"
+}
+
+/// The schedule with this name in the list of the server.
+priv fn schedule(list: str, id: str) -> str {
+    let text = json(list)
+    for row in openhub.adapter.dsh.read.items(std.json.Cursor.new(text)) { if get(std.json.Cursor.new(row), "id") == id { return row.clone() } }
+    ""
+}
+
+/// `row` is empty for a new one.
+priv fn schedule_fields(held: Held, row: str, mut out: openhub.model.form.Form) {
+    let whole = json(row)
+    let c = std.json.Cursor.new(whole)
+    let fresh = row == ""
+    let title = typed("title", get(c, "title"), false)
+    title.most = .Some(120)
+    out.fields.push(title)
+    out.fields.push(typed("do_prompt", get(c, "prompt"), false))
+    out.long = ["do_prompt"]
+    out.exact = ["every", "at", "cron", "tz", "tz_at", "time"]
+    let kind = get(c, "kind")
+    let kinds: Vec<str> = ["every", "at", "daily", "weekly", "cron"]
+    if kind == "rrule" { kinds.insert(0, "keep") catch { NotFound {} => () } }
+    out.fields.push(choice("when", kinds, [], [], if kind == "rrule" { "keep" } else if kind == "after" { "at" } else { kind }))
+    let every = typed("every", span(openhub.adapter.dsh.read.number(c, "everySeconds")), false)
+    when(mut every, "when", "every", true)
+    out.fields.push(every)
+    let at = typed("at", if kind == "at" || kind == "after" { get(c, "scheduledAt") } else { "" }, false)
+    when(mut at, "when", "at", true)
+    out.fields.push(at)
+    let hour = get(c, "time")
+    // The server adds seconds and parts of them.
+    if hour.len() >= 8 && (hour[5..hour.len()] == ":00" || hour[5..hour.len()] == ":00.000") { hour = hour[0..5].clone() }
+    let time = typed("time", hour, false)
+    for other in ["every", "at", "cron", "keep"] { when(mut time, "when", other, false) }
+    out.fields.push(time)
+    let days = choice("weekdays", ["1", "2", "3", "4", "5", "6", "7"], [], [], "")
+    days.kind = openhub.model.request.FieldKind.Choices
+    days.least = .Some(1)
+    if openhub.adapter.dsh.read.child(c, "weekdays") is .Some(list) { for day in openhub.adapter.dsh.read.items(list) { days.first.push(day.clone()) } }
+    when(mut days, "when", "weekly", true)
+    out.fields.push(days)
+    let cron = typed("cron", get(c, "expression"), false)
+    when(mut cron, "when", "cron", true)
+    out.fields.push(cron)
+    // This phone does not say where it is. The zone of a schedule that is there already is the best guess.
+    let zone = get(c, "timeZone")
+    if zone == "" {
+        let list = json(held.read[0])
+        for each in openhub.adapter.dsh.read.items(std.json.Cursor.new(list)) { if zone == "" { zone = get(std.json.Cursor.new(each), "timeZone") } }
+    }
+    let own = typed("tz", zone, false)
+    for other in ["every", "at", "keep"] { when(mut own, "when", other, false) }
+    out.fields.push(own)
+    // A moment can also be one that needs none.
+    let moment = typed("tz_at", zone, true)
+    when(mut moment, "when", "at", true)
+    out.fields.push(moment)
+
+    let to: Vec<str> = []
+    if !fresh { to.push("keep") }
+    if held.session != "" { to.push("session") }
+    to.push("new")
+    to.push("new_once")
+    out.fields.push(choice("to", to, [], [], if fresh { if held.session != "" { "session" } else { "" } } else { "keep" }))
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    for each in held.places { ids.push(each.id.clone()); names.push(each.name.clone()) }
+    let folder = choice("folder", ids, names, [], held.place)
+    let agents = openhub.adapter.dsh.extra.presets(json(held.read[1]))
+    let who: Vec<str> = []
+    let called: Vec<str> = []
+    for each in agents { who.push(each.id.clone()); called.push(each.name.clone()) }
+    let agent = choice("as", who, called, [], "")
+    agent.optional = true
+    for other in ["session", "keep"] {
+        when(mut folder, "to", other, false)
+        when(mut agent, "to", other, false)
+    }
+    if ids.len() > 0 { out.fields.push(folder) }
+    if who.len() > 0 { out.fields.push(agent) }
+}
+
+// --- Folders of the computer
+
+/// The folder that is looked at: up, down, or this one.
+priv fn folder_fields(listing: str, mut out: openhub.model.form.Form) {
+    let c = std.json.Cursor.new(listing)
+    let path = get(c, "path")
+    out.name = path.clone()
+    let options: Vec<str> = ["here"]
+    // An empty name: the option has words in the app, or is a path that says it by itself.
+    let names: Vec<str> = [""]
+    let crumbs = openhub.adapter.dsh.read.elements(c, "crumbs")
+    if crumbs.len() > 1 {
+        options.push(get(std.json.Cursor.new(crumbs[crumbs.len() - 2]), "path"))
+        names.push("")
+    }
+    for each in openhub.adapter.dsh.read.elements(c, "entries") {
+        let e = std.json.Cursor.new(each)
+        let to = get(e, "path")
+        if to == "" || openhub.adapter.dsh.read.flag(e, "hidden") || options.contains(to) || options.len() >= LISTED { continue }
+        options.push(to)
+        names.push(short(get(e, "name")))
+    }
+    out.fields.push(choice("into", options, names, [], "here"))
+    let by_hand = typed("typed", "", true)
+    when(mut by_hand, "into", "here", true)
+    out.fields.push(by_hand)
+    let fresh = typed("make", "", true)
+    when(mut fresh, "into", "here", true)
+    out.fields.push(fresh)
+    out.exact = ["typed", "make"]
+}
+
+/// Folders of one folder. A longer list is not for a phone; the path can be typed.
+priv const LISTED: u64 = 300
+
+// --- Plugins
+
+priv fn bundle(list: str, name: str) -> str {
+    let text = json(list)
+    for row in openhub.adapter.dsh.read.items(std.json.Cursor.new(text)) { if get(std.json.Cursor.new(row), "name") == name { return row.clone() } }
+    ""
+}
+
+/// What can be done with a plugin. Never anything with one that the server or this connection stands on: such a one is
+/// neither optional nor removable, or the server says why it is left alone.
+pub fn plugin_acts(row: str) -> Vec<openhub.model.form.Act> {
+    let c = std.json.Cursor.new(row)
+    let out: Vec<openhub.model.form.Act> = []
+    let (optional, removable) = (openhub.adapter.dsh.read.flag(c, "optional"), openhub.adapter.dsh.read.flag(c, "removable"))
+    if get(c, "readOnlyReason") != "" || !(optional || removable) { return out }
+    if get(c, "availability") != "missing" { out.push(openhub.model.form.Act.Use) }
+    if !(removable && openhub.adapter.dsh.read.flag(c, "installed")) { return out }
+    if openhub.adapter.dsh.read.child(c, "update") is .Some(_) { out.push(openhub.model.form.Act.Update) }
+    out.push(openhub.model.form.Act.Remove)
+    out
+}
+
+/// A change that did not happen is answered as a result. None when it did.
+priv fn unchanged(result: str) -> Option<openhub.adapter.contract.End> {
+    let text = json(result)
+    let c = std.json.Cursor.new(text)
+    let how = get(c, "application")
+    // The second starts to count when the server does.
+    if how == "applied" || how == "restart-required" { return .None }
+    let code = how.clone()
+    let words = ""
+    if openhub.adapter.dsh.read.child(c, "error") is .Some(error) {
+        code = get(error, "code")
+        words = get(error, "diagnostic")
+    }
+    .Some(openhub.adapter.contract.End.Failed(openhub.adapter.dsh.api.said(code, if words.trim() == "" { code } else { words })))
+}
+
+// --- Keys
+
+/// Where models come from with a key, and the name that the server has for the key.
+@derive(Eq)
+pub struct Keyed {
+    pub id: str
+    pub name: str
+    pub ref: str
+    /// The key has to be named in the settings too.
+    pub named: bool
+}
+
+pub const OFFICIAL: str = "deepseek-official"
+pub const ACCOUNT: str = "deepseek-account"
+priv const OFFICIAL_KEY: str = "DEEPSEEK_API_KEY"
+
+/// Only those with a plain key. A sign-in in a browser ends on the computer, where the phone cannot go.
+pub fn keyed(directory: str) -> Vec<Keyed> {
+    let out: Vec<Keyed> = [Keyed { id: OFFICIAL.clone(), name: "", ref: OFFICIAL_KEY.clone(), named: false }]
+    let text = json(directory)
+    for row in openhub.adapter.dsh.read.items(std.json.Cursor.new(text)) {
+        let c = std.json.Cursor.new(row)
+        let id = get(c, "provider")
+        let name = short(get(c, "displayName"))
+        if id == OFFICIAL { out[0].name = name; continue }
+        if id == "" || get(c, "settingsNs") != "llm-pi-ai" { continue }
+        let .Some(auth) = openhub.adapter.dsh.read.child(c, "nativeAuth") else { continue }
+        let .Some(env) = openhub.adapter.dsh.read.child(auth, "env") else { continue }
+        for ref in openhub.adapter.dsh.read.texts(env) {
+            if !ref.ends_with("_API_KEY") { continue }
+            out.push(Keyed { id: id.clone(), name: if name == "" { id.clone() } else { name.clone() }, ref: ref.clone(), named: true })
+            break
+        }
+    }
+    out
+}
+
+/// The one that the form is about. The first answer is the directory, unless it is the one that everybody has.
+priv fn subject_key(held: Held) -> Option<Keyed> {
+    let id = held.form.subject.id.clone()
+    if id == OFFICIAL { return .Some(keyed("")[0].clone()) }
+    if held.read.len() == 0 { return .None }
+    for each in keyed(held.read[0]) { if each.id == id { return .Some(each.clone()) } }
+    .None
+}
+
+priv fn describes(ref: str) -> Call { Call { method: "credentials/describe", args: "{\"refs\":[${quote(ref)}]}" } }
+
+/// What the server says about a key: where it is from, and empty when it has none. Never a part of the key.
+pub fn key_source(answer: str, ref: str) -> str {
+    let text = json(answer)
+    let .Some(own) = openhub.adapter.dsh.read.child(std.json.Cursor.new(text), ref) else { return "" }
+    if openhub.adapter.dsh.read.flag(own, "configured") { get(own, "source") } else { "" }
+}
+
+/// The server passes this on to the vendor. It says nothing about this phone or who holds it.
+pub const CLIENT: str = "{\"client\":{\"version\":\"0\",\"locale\":\"en\",\"timezoneOffsetSeconds\":0}}"
+
+// --- Devices
+
+priv fn device(list: str, id: str) -> str {
+    let text = json(list)
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(text), "devices") { if get(std.json.Cursor.new(row), "id") == id { return row.clone() } }
+    ""
+}
+
+priv fn waiting(list: str, id: str) -> str {
+    let text = json(list)
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(text), "requests") { if get(std.json.Cursor.new(row), "id") == id { return row.clone() } }
+    ""
+}
+
+pub fn device_name(row: str) -> str {
+    let c = std.json.Cursor.new(row)
+    let parts: Vec<str> = []
+    if openhub.adapter.dsh.read.child(c, "browser") is .Some(browser) { parts.push(get(browser, "name")) }
+    parts.push(get(c, "model"))
+    parts.push(get(c, "platform"))
+    let out = ""
+    for each in parts {
+        if each == "" { continue }
+        if out != "" { out.push(", ") }
+        out.push(each)
+    }
+    if out == "" { get(c, "kind") } else { short(out) }
+}
+
+// --- Before it is shown
+
+/// What has to be read first. None when the server has no such form.
+pub fn reads(held: Held) -> Option<Vec<Call>> {
+    let session = quote(held.session)
+    match held.form.subject.thing {
+        .Rights => {
+            if held.session == "" || held.form.subject.act != openhub.model.form.Act.Change { return .None }
+            .Some([
+                Call { method: "permissionPresets/catalog", args: "{}" }
+                Call { method: "session/projections", args: "{\"request\":{\"sessionId\":$session}}" }
+            ])
+        }
+        .Goal => {
+            let adds = held.form.subject.act == openhub.model.form.Act.Add
+            // A second one takes the place of nothing, and there is nothing to change without the first.
+            if held.session == "" || adds != (held.goal == "") { return .None }
+            .Some([])
+        }
+        .Automation => {
+            let list = Call { method: "schedule/catalog", args: "{}" }
+            match held.form.subject.act {
+                .Clear => .Some([])
+                .Remove => .Some([list])
+                .Add | .Change => .Some([list, Call { method: "agentPresets/list", args: "{}", spare: true }])
+                _ => .None
+            }
+        }
+        .Project => {
+            if held.form.subject.act != openhub.model.form.Act.Add { return .Some([]) }
+            if held.base != "" { return .Some([]) }
+            .Some([Call { method: "directoryPicker/list", args: if held.step == "" { "{}" } else { "{\"path\":${quote(held.step)}}" } }])
+        }
+        .Mcp => .Some([])
+        .Plugin => {
+            if held.form.subject.act == openhub.model.form.Act.Add { return .Some([]) }
+            .Some([Call { method: "pluginManager/listBundles", args: "{}" }])
+        }
+        .Provider => {
+            let id = held.form.subject.id.clone()
+            if held.form.subject.act == openhub.model.form.Act.Add {
+                return .Some([Call { method: "llm/listConfigurableProviders", args: "{}" }, Call { method: "llm/listProviders", args: "{}", spare: true }])
+            }
+            if id == ACCOUNT { return .Some([Call { method: "account/getState", args: "{}" }]) }
+            if id == OFFICIAL { return .Some([describes(OFFICIAL_KEY)]) }
+            .Some([Call { method: "llm/listConfigurableProviders", args: "{}" }])
+        }
+        .Device => .Some([if held.form.subject.act == openhub.model.form.Act.Admit { Call { method: "remoteConnection/pairingRequests", args: "{}" } } else {
+            Call { method: "deviceHub/list", args: "{}" }
+        }])
+        .Source => if held.form.subject.act == openhub.model.form.Act.Pair || held.form.subject.act == openhub.model.form.Act.Change { .Some([]) } else { .None }
+        .Terminal => .Some([Call { method: "terminal/list", args: "{\"sessionId\":$session}" }])
+        _ => .None
+    }
+}
+
+/// The stream of a terminal, through which it gets another size.
+pub const ATTACH: str = "terminal/attach"
+
+priv fn terminal(held: Held) -> str {
+    let text = json(if held.read.len() > 0 { held.read[0] } else { "" })
+    for row in openhub.adapter.dsh.read.items(std.json.Cursor.new(text)) { if get(std.json.Cursor.new(row), "id") == held.form.subject.id { return row.clone() } }
+    ""
+}
+
+/// What has to be read once the first answers are there.
+pub fn follows(held: Held) -> Option<Call> {
+    let subject = held.form.subject.clone()
+    if held.read.len() != 1 { return .None }
+    if subject.thing == openhub.model.form.Thing.Plugin && subject.act == openhub.model.form.Act.Update && refuses(held) is .None {
+        return .Some(Call { method: "pluginManager/listVersions", args: "{\"name\":${quote(subject.id)}}" })
+    }
+    if subject.thing == openhub.model.form.Thing.Provider && subject.act != openhub.model.form.Act.Add && subject.id != ACCOUNT && subject.id != OFFICIAL {
+        if subject_key(held) is .Some(own) { return .Some(describes(own.ref)) }
+    }
+    .None
+}
+
+/// Why there is no form although what it is about is there.
+pub fn refuses(held: Held) -> Option<openhub.adapter.contract.End> {
+    let subject = held.form.subject.clone()
+    match subject.thing {
+        .Plugin => {
+            if subject.act == openhub.model.form.Act.Add { return .None }
+            let row = bundle(held.read[0], subject.id)
+            if row == "" { return .Some(openhub.adapter.contract.End.Unavailable) }
+            if plugin_acts(row).contains(subject.act) { .None } else { .Some(openhub.adapter.contract.End.Unsupported) }
+        }
+        .Provider => {
+            if subject.act != openhub.model.form.Act.Remove || subject.id == ACCOUNT { return .None }
+            let .Some(own) = subject_key(held) else { return .None }
+            let source = key_source(held.read[held.read.len() - 1], own.ref)
+            // Only what the server keeps itself can be forgotten.
+            if source == "" { .Some(openhub.adapter.contract.End.Unavailable) } else if source != "file" { .Some(openhub.adapter.contract.End.Unsupported) } else { .None }
+        }
+        .Device => {
+            if subject.act == openhub.model.form.Act.Admit { return .None }
+            let list = json(held.read[0])
+            if get(std.json.Cursor.new(list), "currentDeviceId") == subject.id { .Some(openhub.adapter.contract.End.Unsupported) } else { .None }
+        }
+        // Whoever reads the link on the way is let in.
+        // The link goes to the place that is in it, by the rules of every sign-in.
+        .Source => if held.sealed || held.form.subject.act == openhub.model.form.Act.Change { .None } else { .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Insecure)) }
+        _ => .None
+    }
+}
+
+/// None: what it was about is not there any more.
+pub fn make(held: Held) -> Option<openhub.model.form.Form> {
+    let out = openhub.model.form.Form { id: held.form.id.clone(), subject: held.form.subject.clone() }
+    match held.form.subject.thing {
+        .Rights => {
+            let ids: Vec<str> = []
+            let names: Vec<str> = []
+            let notes: Vec<str> = []
+            for each in presets(held.read[0]) {
+                ids.push(each.id.clone())
+                names.push(each.name.clone())
+                notes.push(each.note.clone())
+            }
+            if ids.len() == 0 { return .None }
+            out.fields.push(choice("preset", ids, names, notes, current(held.read[1])))
+            out.asks = true
+        }
+        .Goal => {
+            let act = held.form.subject.act
+            let goal = json(held.goal)
+            let c = std.json.Cursor.new(goal)
+            if act == openhub.model.form.Act.Add || act == openhub.model.form.Act.Change {
+                out.fields.push(typed("goal", get(c, "objective"), false))
+                let most = openhub.adapter.dsh.read.number(c, "maxGoalRounds")
+                let rounds = typed("rounds", if most > 0 { "$most" } else { "" }, true)
+                rounds.format = .Some(openhub.model.request.Format.Whole)
+                rounds.low = "1"
+                out.fields.push(rounds)
+                out.long = ["goal"]
+            } else { out.about = get(c, "objective") }
+            out.asks = true
+        }
+        .Automation => {
+            out.asks = true
+            let act = held.form.subject.act
+            if act == openhub.model.form.Act.Clear { return .Some(out) }
+            let row = if act == openhub.model.form.Act.Add { "" } else { schedule(held.read[0], held.form.subject.id) }
+            if row == "" && act != openhub.model.form.Act.Add { return .None }
+            if act == openhub.model.form.Act.Remove { out.name = short(get(std.json.Cursor.new(row), "title")) } else { schedule_fields(held, row, mut out) }
+        }
+        .Project => {
+            let act = held.form.subject.act
+            if act == openhub.model.form.Act.Add {
+                folder_fields(json(if held.base == "" { held.read[0] } else { held.base }), mut out)
+                return .Some(out)
+            }
+            let ids: Vec<str> = []
+            let names: Vec<str> = []
+            for each in held.places {
+                if each.id == held.form.subject.id { out.name = each.name.clone(); continue }
+                ids.push(each.id.clone())
+                names.push(each.name.clone())
+            }
+            if out.name == "" { return .None }
+            match act {
+                .Change => out.fields.push(typed("title", out.name, false))
+                .Arrange => {
+                    if ids.len() == 0 { return .None }
+                    ids.push("end")
+                    names.push("")
+                    out.fields.push(choice("before", ids, names, [], ""))
+                }
+                .Clear | .Remove => out.asks = true
+                _ => return .None
+            }
+        }
+        .Mcp => {
+            out.name = held.form.subject.id.clone()
+            out.asks = true
+        }
+        .Plugin => {
+            out.asks = true
+            match held.form.subject.act {
+                .Add => {
+                    if held.step == "" {
+                        out.fields.push(typed("package", "", false))
+                        out.exact = ["package"]
+                        // Nothing is installed by this step.
+                        out.asks = false
+                        return .Some(out)
+                    }
+                    let found = json(held.base)
+                    let c = std.json.Cursor.new(found)
+                    out.name = short(if get(c, "name") == "" { held.step } else { get(c, "name") })
+                    let words = short(get(c, "description"))
+                    out.about = get(c, "version")
+                    if words != "" { out.about = if out.about == "" { words } else { "${out.about}\n$words" } }
+                }
+                .Use => {
+                    out.name = held.form.subject.id.clone()
+                    out.fields.push(flag("enabled", openhub.adapter.dsh.read.flag(std.json.Cursor.new(bundle(held.read[0], out.name)), "enabled")))
+                }
+                .Update => {
+                    out.name = held.form.subject.id.clone()
+                    let answer = json(held.read[1])
+                    let c = std.json.Cursor.new(answer)
+                    let installed = get(c, "installed")
+                    let options: Vec<str> = []
+                    let first = ""
+                    for each in openhub.adapter.dsh.read.elements(c, "versions") {
+                        let v = std.json.Cursor.new(each)
+                        let number = get(v, "version")
+                        // What is behind the installed one is no update.
+                        if number == installed { break }
+                        if number == "" || !openhub.adapter.dsh.read.flag(v, "bundle") || options.len() >= 20 { continue }
+                        options.push(number.clone())
+                        let latest = if openhub.adapter.dsh.read.child(v, "tags") is .Some(tags) { openhub.adapter.dsh.read.texts(tags).contains("latest") } else { false }
+                        if latest || (first == "" && !openhub.adapter.dsh.read.flag(v, "prerelease")) { first = number }
+                    }
+                    if options.len() == 0 { out.nothing = true } else { out.fields.push(choice("version", options, options, [], first)) }
+                }
+                _ => out.name = held.form.subject.id.clone()
+            }
+        }
+        .Provider => {
+            let act = held.form.subject.act
+            if held.form.subject.id == ACCOUNT {
+                let state = json(held.read[0])
+                if act != openhub.model.form.Act.Remove || get(std.json.Cursor.new(state), "status") != "credential-stored" { return .None }
+                out.asks = true
+                return .Some(out)
+            }
+            if act == openhub.model.form.Act.Remove {
+                let .Some(own) = subject_key(held) else { return .None }
+                out.name = if own.name == "" { own.ref.clone() } else { own.name.clone() }
+                out.asks = true
+                return .Some(out)
+            }
+            if act == openhub.model.form.Act.Add {
+                let there: Vec<str> = []
+                let list = json(held.read[1])
+                for row in openhub.adapter.dsh.read.items(std.json.Cursor.new(list)) { there.push(get(std.json.Cursor.new(row), "id")) }
+                let ids: Vec<str> = []
+                let names: Vec<str> = []
+                for each in keyed(held.read[0]) {
+                    if each.name == "" || there.contains(each.id) { continue }
+                    ids.push(each.id.clone())
+                    names.push(each.name.clone())
+                }
+                if ids.len() == 0 {
+                    out.nothing = true
+                    return .Some(out)
+                }
+                out.fields.push(choice("provider", ids, names, [], ""))
+            } else {
+                if act != openhub.model.form.Act.SignIn { return .None }
+                let .Some(own) = subject_key(held) else { return .None }
+                out.name = own.name.clone()
+            }
+            out.fields.push(typed("m1.key", "", false))
+            out.secrets = ["m1.key"]
+            out.exact = ["m1.key"]
+        }
+        .Device => {
+            out.asks = true
+            if held.form.subject.act == openhub.model.form.Act.Admit {
+                let row = waiting(held.read[0], held.form.subject.id)
+                if row == "" { return .None }
+                let c = std.json.Cursor.new(row)
+                out.name = short(get(c, "code"))
+                out.about = short("${get(c, "sourceIp")}, ${get(c, "authority")}")
+                out.expires = .Some(held.now + openhub.adapter.dsh.read.number(c, "expiresInMs"))
+                out.fields.push(choice("admit", ["allow", "deny"], [], [], ""))
+            } else {
+                let row = device(held.read[0], held.form.subject.id)
+                if row == "" { return .None }
+                out.name = device_name(row)
+            }
+        }
+        .Terminal => {
+            let row = json(terminal(held))
+            let c = std.json.Cursor.new(row)
+            if get(c, "state") != "running" { return .None }
+            let title = typed("title", get(c, "title"), false)
+            title.most = .Some(120)
+            out.fields.push(title)
+            for each in [("columns", "cols", "2", "1000"), ("rows", "rows", "2", "500")] {
+                let one = typed(each.0, "${openhub.adapter.dsh.read.number(c, each.1)}", false)
+                one.format = .Some(openhub.model.request.Format.Whole)
+                one.low = each.2.clone()
+                one.high = each.3.clone()
+                out.fields.push(one)
+            }
+            out.asks = true
+        }
+        .Source => {
+            if held.form.subject.act == openhub.model.form.Act.Change {
+                out.name = if held.doors.len() > 0 { held.doors[0].clone() } else { "" }
+                out.fields.push(typed("link", "", true))
+                out.exact = ["link"]
+                out.secrets = ["link"]
+                if held.doors.len() > 1 {
+                    let old = choice("forget", held.doors[1..held.doors.len()].to_vec(), [], [], "")
+                    old.kind = openhub.model.request.FieldKind.Choices
+                    old.optional = true
+                    out.fields.push(old)
+                }
+                out.asks = true
+                return .Some(out)
+            }
+            out.asks = true
+            if held.base != "" {
+                let c = std.json.Cursor.new(held.base)
+                out.code = get(c, "url")
+                out.expires = .Some(held.now + openhub.adapter.dsh.read.number(c, "lifetimeMs"))
+                out.asks = false
+                if out.code == "" { return .None }
+            }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+// --- Carrying it out
+
+/// The call for what was filled in. None when the answers cannot be meant.
+pub fn send(mut held: Held, answers: Vec<openhub.model.request.Answer>) -> Option<Call> {
+    let session = quote(held.session)
+    match held.form.subject.thing {
+        .Rights => .Some(Call { method: "permissionPresets/set", args: "{\"request\":{\"sessionId\":$session,\"preset\":${quote(one(answers, "preset"))}}}" })
+        .Goal => {
+            let goal = json(held.goal)
+            let c = std.json.Cursor.new(goal)
+            let ref = "\"agentId\":$session,\"ref\":{\"id\":${quote(get(c, "id"))},\"revision\":${openhub.adapter.dsh.read.number(c, "revision")}}"
+            let rounds = one(answers, "rounds").trim().clone()
+            let request = "\"request\":{\"objective\":${quote(one(answers, "goal").trim())}${if rounds == "" { "" } else { ",\"maxGoalRounds\":$rounds" }}}"
+            match held.form.subject.act {
+                .Add => .Some(Call { method: "goals/create", args: "{\"agentId\":$session,$request}" })
+                .Change => .Some(Call { method: "goals/edit", args: "{$ref,$request}" })
+                .Remove => .Some(Call { method: "goals/clear", args: "{$ref}" })
+                .Pause => .Some(Call { method: "goals/pause", args: "{$ref}" })
+                .Resume => .Some(Call { method: "goals/resume", args: "{$ref}" })
+                _ => .None
+            }
+        }
+        .Automation => {
+            let id = quote(held.form.subject.id)
+            if held.form.subject.act == openhub.model.form.Act.Clear { return .Some(Call { method: "schedule/deleteInactive", args: "{}" }) }
+            let (when, to) = (timing(answers), target(held, answers))
+            let title = one(answers, "title").trim().clone()
+            let text = one(answers, "do_prompt")
+            if held.form.subject.act == openhub.model.form.Act.Add {
+                return .Some(Call { method: "schedule/create", args: "{\"request\":{\"title\":${quote(title)},\"prompt\":${quote(text)},\"timing\":$when,\"target\":$to}}" })
+            }
+            let row = json(schedule(held.read[0], held.form.subject.id))
+            let c = std.json.Cursor.new(row)
+            // What somebody else has changed since then must not be lost.
+            let seen = get(c, "updatedAt")
+            let guard = if seen == "" { "" } else { ",\"expectedUpdatedAt\":${quote(seen)}" }
+            if held.form.subject.act == openhub.model.form.Act.Remove {
+                return .Some(Call { method: "schedule/edit", args: "{\"request\":{\"id\":$id,\"action\":\"delete\"$guard}}" })
+            }
+            let patch: Vec<str> = []
+            if title != get(c, "title") { patch.push("\"title\":${quote(title)}") }
+            if text != get(c, "prompt") { patch.push("\"prompt\":${quote(text)}") }
+            // A schedule that gets its time again starts to count anew, so the same one is not sent.
+            if when != "" && when != timing(openhub.model.request.first_answers(held.form.fields)) { patch.push("\"timing\":$when") }
+            if to != "" { patch.push("\"target\":$to") }
+            let whole = ""
+            for each in patch {
+                if whole != "" { whole.push(",") }
+                whole.push(each)
+            }
+            .Some(Call { method: "schedule/edit", args: "{\"request\":{\"id\":$id,\"action\":\"update\",\"patch\":{$whole}$guard}}" })
+        }
+        .Project => {
+            let id = quote(held.form.subject.id)
+            match held.form.subject.act {
+                .Change => .Some(Call { method: "workspace/rename", args: "{\"request\":{\"workspaceId\":$id,\"title\":${quote(one(answers, "title").trim())}}}" })
+                .Arrange => {
+                    let before = one(answers, "before")
+                    let more = if before == "end" { "" } else { ",\"beforeWorkspaceId\":${quote(before)}" }
+                    .Some(Call { method: "workspace/insertBefore", args: "{\"request\":{\"workspaceId\":$id$more}}" })
+                }
+                .Clear => .Some(Call { method: "workspace/archiveAllSessions", args: "{\"request\":{\"workspaceId\":$id}}" })
+                .Remove => .Some(Call { method: "workspace/delete", args: "{\"request\":{\"workspaceId\":$id}}" })
+                .Add => {
+                    let into = one(answers, "into")
+                    let by_hand = one(answers, "typed").trim().clone()
+                    let fresh = one(answers, "make").trim().clone()
+                    let here = held.form.name.clone()
+                    if into != "here" { return .Some(Call { method: "directoryPicker/list", args: "{\"path\":${quote(into)}}" }) }
+                    if by_hand != "" { return .Some(Call { method: "directoryPicker/list", args: "{\"path\":${quote(by_hand)}}" }) }
+                    if fresh != "" { return .Some(Call { method: "directoryPicker/createDirectory", args: "{\"path\":${quote(here)},\"name\":${quote(fresh)}}" }) }
+                    .Some(Call { method: "workspace/create", args: "{\"request\":{\"path\":${quote(here)}}}" })
+                }
+                _ => .None
+            }
+        }
+        .Mcp => {
+            let args = "{\"name\":${quote(held.form.subject.id)}}"
+            match held.form.subject.act {
+                .Check => .Some(Call { method: "mcpManager/probe", args })
+                .Reload => .Some(Call { method: "mcpManager/restart", args })
+                _ => .None
+            }
+        }
+        .Plugin => {
+            let name = quote(held.form.subject.id)
+            match held.form.subject.act {
+                .Add => {
+                    if held.step == "" {
+                        let spec = one(answers, "package").trim().clone()
+                        held.step = spec.clone()
+                        return .Some(Call { method: "pluginManager/inspect", args: "{\"spec\":${quote(spec)}}" })
+                    }
+                    let found = json(held.base)
+                    let c = std.json.Cursor.new(found)
+                    let registry = if openhub.adapter.dsh.read.child(c, "registry") is .Some(own) { openhub.adapter.dsh.read.raw(own) } else { "null" }
+                    // What was looked at, and nothing that has taken its place since then.
+                    let known = if get(c, "name") == "" || get(c, "version") == "" { "" } else { ",\"expected\":{\"name\":${quote(get(c, "name"))},\"version\":${quote(get(c, "version"))}}" }
+                    .Some(Call { method: "pluginManager/installBundle", args: "{\"spec\":${quote(held.step)},\"options\":{\"enabled\":true,\"registry\":$registry$known}}" })
+                }
+                .Use => .Some(Call { method: "pluginManager/setBundleEnabled", args: "{\"name\":$name,\"enabled\":${one(answers, "enabled") == openhub.model.request.YES}}" })
+                .Update => if held.form.nothing { .None } else { .Some(Call { method: "pluginManager/updateBundle", args: "{\"name\":$name,\"version\":${quote(one(answers, "version"))}}" }) }
+                .Remove => .Some(Call { method: "pluginManager/removeBundle", args: "{\"name\":$name}" })
+                _ => .None
+            }
+        }
+        .Provider => {
+            if held.form.subject.id == ACCOUNT { return .Some(Call { method: "account/signOut", args: CLIENT.clone() }) }
+            let own = subject_key(held)
+            if held.form.subject.act == openhub.model.form.Act.Add {
+                for each in keyed(held.read[0]) { if each.id == one(answers, "provider") { own = .Some(each.clone()) } }
+                held.step = one(answers, "provider")
+            }
+            let .Some(key) = own else { return .None }
+            if held.form.subject.act == openhub.model.form.Act.Remove { return .Some(Call { method: "credentials/unset", args: "{\"ref\":${quote(key.ref)}}" }) }
+            .Some(Call { method: "credentials/set", args: "{\"ref\":${quote(key.ref)},\"value\":${quote(one(answers, "m1.key").trim())}}" })
+        }
+        .Device => {
+            let id = quote(held.form.subject.id)
+            if held.form.subject.act == openhub.model.form.Act.Admit {
+                return .Some(Call { method: "remoteConnection/decidePairing", args: "{\"id\":$id,\"decision\":${quote(one(answers, "admit"))}}" })
+            }
+            .Some(Call { method: "deviceHub/requestLogout", args: "{\"deviceId\":$id}" })
+        }
+        .Terminal => {
+            let row = json(terminal(held))
+            let c = std.json.Cursor.new(row)
+            let (columns, rows) = (one(answers, "columns").trim().clone(), one(answers, "rows").trim().clone())
+            held.step = if columns == "${openhub.adapter.dsh.read.number(c, "cols")}" && rows == "${openhub.adapter.dsh.read.number(c, "rows")}" { "" } else { "\"cols\":$columns,\"rows\":$rows" }
+            let title = one(answers, "title").trim().clone()
+            let about = "\"agentId\":$session,\"id\":${quote(held.form.subject.id)}"
+            if title != get(c, "title") || held.step == "" { return .Some(Call { method: "terminal/rename", args: "{$about,\"title\":${quote(title)}}" }) }
+            .Some(Call { method: ATTACH, args: "{$about}" })
+        }
+        .Source => if held.base == "" { .Some(Call { method: "remoteConnection/create", args: "{}" }) } else { .None }
+        _ => .None
+    }
+}
+
+/// It did not happen, in the words of the server.
+priv fn refused(words: str) -> Outcome { Outcome.Failed(openhub.adapter.contract.End.Failed(openhub.adapter.dsh.api.said(words, words))) }
+
+/// What the answer to `send` means.
+pub fn outcome(mut held: Held, value: str) -> Outcome {
+    let text = json(value)
+    let c = std.json.Cursor.new(text)
+    match held.sent {
+        "schedule/edit" => { if openhub.adapter.dsh.extra.miss(value) is .Some(why) { return Outcome.Failed(why) } }
+        "directoryPicker/list" => {
+            held.base = value.clone()
+            return Outcome.Next
+        }
+        "directoryPicker/createDirectory" => {
+            held.step = openhub.adapter.dsh.read.plain(c)
+            held.base = ""
+            return Outcome.Next
+        }
+        "terminal/rename" => {
+            if held.step != "" { return Outcome.Then(Call { method: ATTACH, args: "{\"agentId\":${quote(held.session)},\"id\":${quote(held.form.subject.id)}}" }) }
+        }
+        "mcpManager/probe" => { if !openhub.adapter.dsh.read.flag(c, "ok") { return refused(if get(c, "message") == "" { get(c, "stage") } else { get(c, "message") }) } }
+        "pluginManager/inspect" => {
+            if get(c, "status") != "accepted" {
+                held.step = ""
+                return refused(if get(c, "reason") == "" { get(c, "problem") } else { get(c, "reason") })
+            }
+            held.base = value.clone()
+            return Outcome.Next
+        }
+        "pluginManager/setBundleEnabled" | "pluginManager/removeBundle" | "pluginManager/installBundle" => {
+            if unchanged(value) is .Some(why) { return Outcome.Failed(why) }
+        }
+        "pluginManager/updateBundle" => {
+            let result = if openhub.adapter.dsh.read.child(c, "result") is .Some(own) { openhub.adapter.dsh.read.raw(own) } else { "" }
+            if unchanged(result) is .Some(why) { return Outcome.Failed(why) }
+        }
+        "credentials/set" => {
+            let id = if held.step == "" { held.form.subject.id.clone() } else { held.step.clone() }
+            for each in keyed(if held.read.len() > 0 && id != OFFICIAL { held.read[0] } else { "" }) {
+                if each.id != id || !each.named { continue }
+                // Without this the server has the key and does not know what it is for.
+                return Outcome.Then(Call { method: "settings/mutate"
+                    args: "{\"ns\":\"llm-pi-ai\",\"ops\":[{\"op\":\"set\",\"path\":[\"providers\",${quote(id)},\"apiKeyEnv\"],\"value\":${quote(each.ref)}}]}" })
+            }
+        }
+        "remoteConnection/decidePairing" => {
+            // Somebody else was faster, or it took too long.
+            if openhub.adapter.dsh.read.plain(c) == "unavailable" { return Outcome.Failed(openhub.adapter.contract.End.Unavailable) }
+        }
+        "deviceHub/requestLogout" => {
+            let status = get(c, "status")
+            if status == "rejected" { return refused(get(c, "reason")) }
+            if status == "failed" { return refused(status) }
+        }
+        "remoteConnection/create" => {
+            held.base = value.clone()
+            return Outcome.Next
+        }
+        _ => ()
+    }
+    Outcome.Done
+}

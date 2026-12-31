@@ -115,6 +115,14 @@ pub struct Instructions {
     pub entries: Vec<openhub.model.item.Line> = []
 }
 
+/// What holds for one session. It is told as long as the session is open, and not asked for.
+@derive(Eq)
+pub struct Standing {
+    pub source: str
+    pub session: str
+    pub standing: openhub.model.standing.Standing
+}
+
 @derive(Eq)
 pub struct Limits {
     pub source: str
@@ -141,6 +149,7 @@ pub struct State {
     pub session_rules: Option<SessionRules> = Option.None
     pub instructions: Vec<Instructions> = []
     pub limits: Vec<Limits> = []
+    pub standings: Vec<Standing> = []
 }
 
 pub enum Msg {
@@ -275,6 +284,12 @@ pub fn State.limits_of(s: State, source: str) -> Vec<openhub.model.item.Limit> {
     []
 }
 
+/// Empty when the source has said nothing of it.
+pub fn State.standing_of(s: State, source: str, session: str) -> openhub.model.standing.Standing {
+    for each in s.standings { if each.source == source && each.session == session { return each.standing.clone() } }
+    openhub.model.standing.Standing {}
+}
+
 // --- Reducer
 
 /// Returns whether anything visible changed.
@@ -319,6 +334,7 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             s.instructions.retain { x => x.source != source || x.session != session }
             s.reverted.retain { x => x.source != source || x.session != session }
             s.saved.retain { x => x.source != source || x.session != session }
+            s.standings.retain { x => x.source != source || x.session != session }
             before != s.size()
         }
         .RemoveSource { source } => {
@@ -338,6 +354,7 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             s.instructions.retain { x => x.source != source }
             if s.session_rules is .Some(own) && own.source == source { s.session_rules = .None }
             s.limits.retain { x => x.source != source }
+            s.standings.retain { x => x.source != source }
             before != s.size()
         }
     }
@@ -346,7 +363,7 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
 priv fn State.size(s: State) -> u64 {
     s.found.len() + s.reverted.len() + s.jobs.len() + s.files.len() + s.reads.len() + s.saved.len() + s.changes.len()
         + s.worktrees.len() + s.terminals.len() + s.watched.len() + s.details.len() + s.rules.len()
-        + s.instructions.len() + s.limits.len()
+        + s.instructions.len() + s.limits.len() + s.standings.len()
 }
 
 priv fn learned(mut s: State, source: str, fact: openhub.adapter.contract.Fact) -> bool {
@@ -460,6 +477,13 @@ priv fn learned(mut s: State, source: str, fact: openhub.adapter.contract.Fact) 
             if s.instructions.contains(next) { return false }
             s.instructions.retain { x => x.source != source || x.session != session }
             s.instructions.push(move next)
+            true
+        }
+        .Standing { session, standing } => {
+            let next = Standing { source: source.clone(), session: session.clone(), standing: standing.clone() }
+            if s.standings.contains(next) { return false }
+            s.standings.retain { x => x.source != source || x.session != session }
+            s.standings.push(move next)
             true
         }
         .Limits { limits, .. } => {

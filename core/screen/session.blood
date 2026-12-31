@@ -25,6 +25,8 @@ pub enum Msg {
     OpenChild { session: str }
     OpenRewind
     OpenDetails
+    /// The turn that has failed, once more.
+    Retry
     OpenCommands
     DismissProblem
     /// All that a step wrote.
@@ -74,14 +76,16 @@ pub fn draw(
     if asks {
         // Inside the scrolling part, so that every answer can be reached however high the cards are.
         let needs = openhub.ui.system.layout.column_open(look, mut v, "needs")
-        request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words)
+        request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words, lang)
         v.end(move needs)
     }
     let talk = v.open_col("talk", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
     openhub.screen.common.problem_notice(look, mut v, view.hub, view.source, words, Msg.DismissProblem)
     set_back(look, mut v, view, words)
     transcript(look, mut v, view, words, lang)
+    again(look, mut v, view, words)
     waiting(look, mut v, view, words, lang)
+    stands(look, mut v, view, words, lang)
     // A few files stand above the composer. More of them, or a low screen, would leave no room for the conversation.
     let files = view.hub.compose.files_of(view.source, view.session)
     let above = !low && !look.sizes.is_large() && files.len() <= ABOVE
@@ -185,7 +189,7 @@ priv fn current(view: View) -> openhub.model.session.State {
 pub fn has_details(caps: openhub.model.capability.Capabilities) -> bool {
     caps.rename || caps.archive || caps.delete || caps.models || caps.agents || caps.items || caps.usage || caps.compact
         || caps.files || caps.changes || caps.jobs || caps.fork || caps.revert || caps.children || caps.beside || caps.relocate
-        || caps.rules || caps.instructions || caps.limits || caps.terminals || caps.shell || caps.export
+        || caps.rules || caps.instructions || caps.limits || caps.terminals || caps.shell || caps.export || caps.rights || caps.goals || caps.pins
 }
 
 /// Files that stand above the composer. More of them scroll with the conversation.
@@ -230,6 +234,50 @@ priv fn set_back(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, wo
     )
 }
 
+/// The last turn has failed, and the source can run it again as it was.
+priv fn again(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    if !view.hub.capabilities(view.source).retry || view.transcript.running || !view.transcript.loaded { return }
+    let blocks = view.transcript.blocks
+    if blocks.len() == 0 { return }
+    if !(blocks[blocks.len() - 1].body is .Notice { failed, .. } && failed) { return }
+    let can = view.source_state is .Live && !view.hub.catalog.busy(view.source)
+    openhub.ui.components.action.draw(
+        look, mut v, "again", words.session_retry, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+        if can { .Some(Msg.Retry) } else { .None },
+    )
+}
+
+/// What holds for the session, in one line, also when another client has changed it. More of it is on its own screen.
+priv fn stands(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let now = view.hub.workspace.standing_of(view.source, view.session)
+    let rights = if now.rights == "" { "" } else { openhub.text.format.fill(words.standing_rights, "{name}", now.rights) }
+    if now.goal is .None && !now.plans {
+        if rights != "" { said_quietly(look, mut v, "rights", rights) }
+        return
+    }
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "stands")
+    let said = openhub.ui.components.item_row.Words { title: words.standing_plans.clone(), note: words.standing_plans_note.clone() }
+    let lead: openhub.ui.components.item_row.Lead = .Icon { icon: .Clock }
+    if now.goal is .Some(goal) {
+        said = openhub.ui.components.item_row.Words {
+            title: openhub.screen.common.brief(goal.text, words), note: openhub.screen.common.goal_note(goal, words, lang)
+            value: openhub.screen.common.goal_word(goal.progress, words), signal: openhub.screen.common.goal_signal(goal.progress)
+        }
+        lead = .Tile { signal: openhub.screen.common.goal_signal(goal.progress) }
+        if now.plans { said.note = if said.note == "" { words.standing_plans.clone() } else { "${words.standing_plans}\n${said.note}" } }
+    }
+    openhub.ui.components.item_row.draw(look, mut v, "row", said, lead, .Open, .Some(Msg.OpenDetails))
+    v.end(move panel)
+    if rights != "" { said_quietly(look, mut v, "rights", rights) }
+}
+
+priv fn said_quietly(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, text: str) {
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
 /// Messages that wait for the end of the turn. Each one can go back to the composer.
 priv fn waiting(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words, lang: openhub.text.format.Language,
@@ -267,11 +315,12 @@ priv fn waiting(
         if view.transcript.running && view.hub.capabilities(view.source).steer {
             let id = each.client_id.clone()
             let msg = if each.steers { Msg.SendLater { client_id: id } } else { Msg.SendNow { client_id: id } }
-            openhub.ui.components.action.icon(
+            // Not every source can put a message back that the turn is about to get.
+            if !each.steers || view.hub.capabilities(view.source).send_later { openhub.ui.components.action.icon(
                 look, mut v, "now", if each.steers { words.queue_later.clone() } else { words.queue_now.clone() },
                 if each.steers { openhub.ui.icon.Icon.Clock } else { openhub.ui.icon.Icon.Steer }, openhub.ui.components.action.Tone.Line,
                 openhub.ui.tokens.TARGET, if can { .Some(move msg) } else { .None },
-            )
+            ) }
             if each.steers && view.hub.capabilities(view.source).pass_on {
                 openhub.ui.components.action.icon(
                     look, mut v, "pass", words.queue_pass_on, openhub.ui.icon.Icon.Steer, openhub.ui.components.action.Tone.Line,
@@ -346,7 +395,7 @@ priv fn has_requests(view: View) -> bool {
 
 priv fn request_cards(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, entries: Vec<openhub.state.approval.Entry>, at: u64,
-    words: openhub.text.format.Words,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
 ) {
     if at >= entries.len() { return }
     let entry = entries[at].clone()
@@ -356,13 +405,13 @@ priv fn request_cards(
         v.scope("inner", |move m| Msg.Card { msg: m }, |mut cv| {
             openhub.screen.request_card.draw(
                 look, mut cv, view.hub.clone(), view.marks.clone(), view.lives.clone(),
-                entry.source.clone(), entry.request.id.clone(), words,
+                entry.source.clone(), entry.request.id.clone(), words, lang,
             )
         })
         v.end(move body)
         v.end(move card)
     }
-    request_cards(look, mut v, view, entries, at + 1u64, words)
+    request_cards(look, mut v, view, entries, at + 1u64, words, lang)
 }
 
 @derive(Copy, Eq)

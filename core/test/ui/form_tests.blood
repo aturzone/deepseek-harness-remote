@@ -18,6 +18,12 @@ priv fn change_caps() -> openhub.model.capability.Capabilities {
     out.edit_automations = true
     out.edit_rules = true
     out.serve = true
+    out.probes = true
+    out.installs = true
+    out.folders = true
+    out.devices = true
+    out.goals = true
+    out.rights = true
     out
 }
 
@@ -32,6 +38,10 @@ priv fn subjects() -> Vec<openhub.model.form.Subject> {
         about(.Automation, .Add, ""), about(.Automation, .Change, "1"), about(.Automation, .Remove, "1"), about(.Worktree, .Add, ""), about(.Worktree, .Remove, "/w")
         about(.File, .Add, ""), about(.File, .Change, "a.txt"), about(.Instruction, .Add, ""), about(.Instruction, .Change, "tone"), about(.Instruction, .Remove, "tone")
         about(.Rule, .Change, "1"), about(.SessionRule, .Add, ""), about(.SessionRule, .Remove, "0|ask|edit|*"), about(.Source, .Reload, ""), about(.Source, .Pair, "")
+        about(.Mcp, .Check, "web"), about(.Mcp, .Reload, "web"), about(.Plugin, .Add, ""), about(.Plugin, .Use, "deck"), about(.Plugin, .Remove, "deck")
+        about(.Provider, .Remove, "acme"), about(.Automation, .Clear, ""), about(.Device, .Remove, "d"), about(.Device, .Admit, "d")
+        about(.Project, .Clear, "w"), about(.Project, .Remove, "w"), about(.Goal, .Add, ""), about(.Goal, .Pause, ""), about(.Goal, .Resume, ""), about(.Goal, .Remove, "")
+        about(.Rights, .Change, "")
     ]
 }
 
@@ -154,6 +164,11 @@ test "the lists lead to forms only where the source has them" {
     assert sent(source, main().child("phone").child("island").child("changes").child("allow")) is .Some(.Ask { what: .AllowChanges })
     assert sent(source, main().child("computer").child("island").child("pair")) is .Some(.Go { to: .Form { .. } })
     assert !has(shown(.Source, view(hub(all_caps()))), main().child("phone").child("island").child("changes"))
+    let caps = all_caps()
+    caps.addresses = true
+    let doors = main().child("computer").child("island").child("doors")
+    assert sent(shown(.Source, view(hub(caps))), doors) is .Some(.Go { to: .Form { subject } }) && subject == about(.Source, .Change, "")
+    assert !has(shown(.Source, view(hub(all_caps()))), doors)
 }
 
 test "a link for another device is shown whole and can be copied" {
@@ -174,4 +189,47 @@ test "a form for a key says when the way is not encrypted" {
 
 priv fn says_bare(s: ui.Scene<openhub.screen.manage.Msg>) -> bool {
     (str.from_utf8(s.slab.v.decl.bytes.clone()) ?? "").contains("not encrypted")
+}
+
+/// The names that the app itself has for fields and options. One without a name would be shown as an id.
+test "the fields of a schedule, a folder and a device are named, in both languages" {
+    for lang in [openhub.text.format.Language.English, .Persian] {
+        let words = openhub.text.format.words(lang)
+        let form = openhub.model.form.Form { id: "f1", subject: about(.Automation, .Add, ""), fields: [
+            openhub.model.request.Field { id: "when", label: "", kind: .Choice, options: ["daily", "weekly", "keep"], first: ["weekly"] }
+            openhub.model.request.Field { id: "time", label: "", kind: .Text }
+            openhub.model.request.Field { id: "weekdays", label: "", kind: .Choices, options: ["1", "7"] }
+            openhub.model.request.Field { id: "to", label: "", kind: .Choice, options: ["session", "new", "new_once"] }
+            openhub.model.request.Field { id: "into", label: "", kind: .Choice, options: ["here", "/a", "/a/b"], names: ["", "", "b"] }
+            openhub.model.request.Field { id: "admit", label: "", kind: .Choice, options: ["allow", "deny"] }
+        ] }
+        let v = filled(form.clone(), .Open)
+        v.hub.editor.draft = [openhub.model.request.Answer { field: "when", values: ["weekly"] }, openhub.model.request.Answer { field: "weekdays", values: ["1"] }]
+        let s = form_at(look(1.0, lang == .Persian, false), v, form.subject, 360.0, 4000.0)
+        assert sound(s, 360.0)
+        let field = main().child("island").child("body").child("form").child("field")
+        assert text_at(s, field.index(0).index(1).child("label")) == words.option_weekly && text_at(s, field.index(2).index(0).child("label")) == words.weekday_1
+        assert text_at(s, field.index(3).index(2).child("label")) == words.option_new_once && text_at(s, field.index(5).index(0).child("label")) == words.option_admit
+        // A path says it by itself, and a folder has its name.
+        assert text_at(s, field.index(4).index(0).child("label")) == words.option_here && text_at(s, field.index(4).index(1).child("label")) == "/a"
+        assert text_at(s, field.index(4).index(2).child("label")) == "b"
+        for id in ["goal", "rounds", "preset", "tz_at", "folder", "as", "typed", "make", "before", "version", "package"] {
+            let one = openhub.model.form.Form { id: "f1", subject: about(.Goal, .Change, ""), fields: [openhub.model.request.Field { id: id.clone(), label: "", kind: .Text }] }
+            let name = text_at(form_at(dark(), filled(one.clone(), .Open), one.subject, 360.0, 3000.0), field.index(0).child("label"))
+            assert name != "" && name != id
+        }
+    }
+}
+
+test "a new session offers only the rights that the source knows, and a folder to look for" {
+    let h = hub(all_caps())
+    h.sources.entries[0].capabilities.start_with = true
+    h.sources.entries[0].capabilities.folders = true
+    h.catalog.choices.push(openhub.state.catalog.Choices { source: "s1", session: "", allowed: [.Usual, .Reading] })
+    let v = view(h)
+    v.session = ""
+    let w = shown(.New, v)
+    let allowed = main().child("allowed").child("island")
+    assert sent(w, allowed.child("row1")) is .Some(.PickAllowed { allowed: which }) && which == openhub.model.session.Allowed.Reading && !has(w, allowed.child("row2"))
+    assert sent(w, main().child("where").child("island").child("add").child("go")) is .Some(.Go { to: .Form { subject } }) && subject == about(.Project, .Add, "")
 }

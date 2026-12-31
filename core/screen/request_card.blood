@@ -10,6 +10,8 @@ pub enum Msg {
     Dismiss { source: str, request: str }
     /// Opens or closes the field for the reason of a refusal.
     Explain { source: str, request: str, on: bool }
+    /// The question waits without a limit.
+    Keep { source: str, request: str }
     /// Goes to the page that a field asks to open.
     OpenLink { source: str, request: str, field: u64 }
 }
@@ -17,7 +19,7 @@ pub enum Msg {
 pub fn draw(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, hub: openhub.state.hub.State,
     marks: openhub.screen.common.Marks, lives: openhub.screen.common.Lives, source: str, request: str,
-    words: openhub.text.format.Words,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
 ) {
     let _ = marks
     let .Some(entry) = hub.approvals.entry(source.clone(), request.clone()) else { return }
@@ -107,8 +109,27 @@ pub fn draw(
                 |fi| Msg.OpenLink { source: source.clone(), request: request.clone(), field: fi },
                 move send, move dismiss,
             )
+            if open { limit(look, mut v, hub, entry.request, source, words, lang) }
         }
     }
+}
+
+/// Until when the agent waits, and a way to take the time that is needed.
+priv fn limit(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, hub: openhub.state.hub.State, request: openhub.model.request.Request, source: str,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let text = if request.late { words.request_late.clone() } else if request.until is .Some(at) {
+        openhub.text.format.fill(words.request_until, "{time}", openhub.text.format.time(lang, at, hub.zone))
+    } else { return }
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box("limit", text, .Fill, .Hug, style)
+    v.describe_live_polite()
+    if request.late || !request.can_wait || !hub.capabilities(source).keep_open { return }
+    openhub.ui.components.action.draw(
+        look, mut v, "keep", words.request_keep, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET,
+        if hub.catalog.busy(source) { .None } else { .Some(Msg.Keep { source: source.clone(), request: request.id.clone() }) },
+    )
 }
 
 /// Saying why is a further choice, so it stands below the answers and takes no room until it is wanted.
@@ -142,7 +163,12 @@ pub fn field_of(
     field: openhub.model.request.Field, at: u64, values: Vec<str>, live: openhub.ui.components.field.Live, words: openhub.text.format.Words,
 ) -> openhub.ui.components.question.Field {
     let choices: Vec<openhub.ui.components.question.Choice> = []
-    for option in field.options { choices.push(openhub.ui.components.question.Choice { label: option.clone(), selected: values.contains(option) }) }
+    for i in 0..field.options.len() {
+        choices.push(openhub.ui.components.question.Choice {
+            label: if i < field.names.len() && field.names[i] != "" { field.names[i].clone() } else { field.options[i].clone() }
+            selected: values.contains(field.options[i]), note: if i < field.notes.len() { field.notes[i].clone() } else { "" }
+        })
+    }
     if field.kind == openhub.model.request.FieldKind.Flag {
         choices.push(openhub.ui.components.question.Choice { label: words.action_yes.clone(), selected: values.contains(openhub.model.request.YES) })
         choices.push(openhub.ui.components.question.Choice { label: words.action_no.clone(), selected: values.contains(openhub.model.request.NO) })

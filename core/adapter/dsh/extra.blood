@@ -192,6 +192,21 @@ pub fn first_part(body: Vec<u8>) -> Option<Vec<u8>> {
     .None
 }
 
+priv fn count(c: std.json.Cursor, key: str) -> u64 {
+    let n = openhub.adapter.dsh.read.number(c, key)
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// What the model has read and written for a session. The server knows no price.
+pub fn spent(projections: str) -> Option<openhub.model.item.Spent> {
+    let whole = std.json.Cursor.new(projections)
+    let .Some(values) = openhub.adapter.dsh.read.child(whole, "values") else { return .None }
+    let .Some(own) = openhub.adapter.dsh.read.child(values, "tokenUsage") else { return .None }
+    .Some(openhub.model.item.Spent {
+        priced: false, input: count(own, "uncachedInputTokens"), output: count(own, "outputTokens"), cache_read: count(own, "cacheReadTokens"), cache_write: count(own, "cacheWriteTokens")
+    })
+}
+
 // --- Work in the background
 
 /// `rows` of the stream.
@@ -209,7 +224,7 @@ pub fn jobs(value: std.json.Cursor, session: str) -> Vec<openhub.model.item.Job>
             session: if owner == "" { session.clone() } else { owner }
             title: openhub.adapter.dsh.read.text(c, "label")
             kind: openhub.adapter.dsh.read.text(c, "kind")
-            state: if status == "running" {
+            state: if status == "running" || status == "stopping" {
                 openhub.model.item.JobState.Running
             } else if status == "completed" {
                 openhub.model.item.JobState.Done
@@ -222,6 +237,25 @@ pub fn jobs(value: std.json.Cursor, session: str) -> Vec<openhub.model.item.Job>
         })
     }
     out
+}
+
+/// The end of what a job has written, at most this much.
+pub const KEPT: u64 = 65536
+
+/// One job and what it has written so far.
+pub fn job(value: std.json.Cursor) -> openhub.model.item.Detail {
+    let lines: Vec<openhub.model.item.Line> = []
+    for key in ["label", "kind", "status", "progress", "detail"] { line(mut lines, key, openhub.adapter.dsh.read.short(openhub.adapter.dsh.read.text(value, key), 500)) }
+    if openhub.adapter.dsh.read.child(value, "exitCode") is .Some(code) { line(mut lines, "exitCode", openhub.adapter.dsh.read.raw(code)) }
+    openhub.model.item.Detail { kind: openhub.model.item.Kind.Process, id: openhub.adapter.dsh.read.text(value, "id"), lines, text: "" }
+}
+
+/// The last part of a text, never cut inside a character.
+pub fn tail(text: str, size: u64) -> str {
+    if text.len() <= size { return text.clone() }
+    let from = text.len() - size
+    while from < text.len() && text.byte(from) >= 128 && text.byte(from) < 192 { from += 1 }
+    text[from..text.len()].clone()
 }
 
 // --- Terminals
@@ -270,18 +304,48 @@ pub fn models(value: str) -> Vec<openhub.model.item.Choice> {
     out
 }
 
-pub fn presets(value: str) -> Vec<str> {
-    let out: Vec<str> = []
+/// The name of the model that the server takes when none is chosen. Empty when it does not say it.
+pub fn usual(value: str) -> str {
+    let .Some(own) = openhub.adapter.dsh.read.child(std.json.Cursor.new(value), "default") else { return "" }
+    let id = "${openhub.adapter.dsh.read.text(own, "provider")}/${openhub.adapter.dsh.read.text(own, "model")}"
+    for each in models(value) { if each.id == id { return each.name.clone() } }
+    ""
+}
+
+/// Agents that can be chosen.
+pub fn presets(value: str) -> Vec<openhub.model.item.Choice> {
+    let out: Vec<openhub.model.item.Choice> = []
     for each in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "presets") {
-        let id = openhub.adapter.dsh.read.text(std.json.Cursor.new(each), "id")
-        if id != "" { out.push(id) }
+        let c = std.json.Cursor.new(each)
+        let id = openhub.adapter.dsh.read.text(c, "id")
+        // One that cannot be loaded cannot be chosen either.
+        if id == "" || openhub.adapter.dsh.read.text(c, "broken") != "" { continue }
+        let name = openhub.adapter.dsh.read.short(openhub.adapter.dsh.read.text(c, "name"), 80)
+        out.push(openhub.model.item.Choice { id: id.clone(), name: if name == "" { id } else { name }, group: "" })
     }
     out
 }
 
 // --- Things around the agents
 
+/// The command that changes what an agent may do.
+pub const RIGHTS: str = "permission"
+
+/// A schedule that was not changed or run is answered as a result, with a code in it. None when it was.
+pub fn miss(value: str) -> Option<openhub.adapter.contract.End> {
+    let code = openhub.adapter.dsh.read.text(std.json.Cursor.new(if value == "" { "{}" } else { value.clone() }), "code")
+    if code == "" { .None } else { .Some(openhub.adapter.dsh.api.refused(code, "")) }
+}
+
+/// What a command said when it failed. None when it did not.
+pub fn command_error(value: str) -> Option<openhub.adapter.contract.End> {
+    let .Some(result) = openhub.adapter.dsh.read.child(std.json.Cursor.new(value), "result") else { return .None }
+    if openhub.adapter.dsh.read.text(result, "kind") != "error" { return .None }
+    .Some(openhub.adapter.contract.End.Failed(openhub.adapter.dsh.api.said("command", openhub.adapter.dsh.read.text(result, "text"))))
+}
+
 /// An item with everything there is to read about it.
+@derive(Eq)
 pub struct Known {
     pub item: openhub.model.item.Item
     pub detail: openhub.model.item.Detail
@@ -313,6 +377,7 @@ pub fn items(kind: openhub.model.item.Kind, value: str) -> Vec<Known> {
     let rows = match kind {
         .Skill => openhub.adapter.dsh.read.elements(c, "skills")
         .Agent => openhub.adapter.dsh.read.elements(c, "presets")
+        .Device => openhub.adapter.dsh.read.elements(c, "devices")
         _ => openhub.adapter.dsh.read.items(c)
     }
     for row in rows {
@@ -328,23 +393,35 @@ pub fn items(kind: openhub.model.item.Kind, value: str) -> Vec<Known> {
                 line(mut lines, "state", word)
                 line(mut lines, "reason", openhub.adapter.dsh.read.text(status, "reason"))
                 if openhub.adapter.dsh.read.child(status, "toolCount") is .Some(count) { line(mut lines, "tools", openhub.adapter.dsh.read.raw(count)) }
-                out.push(known(kind, name, name, error, mcp_state(word), lines, error))
+                let one = known(kind, name, name, error, mcp_state(word), lines, error)
+                one.item.acts = [openhub.model.form.Act.Check, openhub.model.form.Act.Reload]
+                out.push(one)
             }
             .Skill => {
                 if name == "" { continue }
                 line(mut lines, "path", openhub.adapter.dsh.read.text(r, "path"))
                 let words = openhub.adapter.dsh.read.text(r, "description")
-                out.push(known(kind, name, name, words, openhub.model.item.State.On, lines, words))
+                let one = known(kind, name, name, words, openhub.model.item.State.On, lines, words)
+                // The server looks for this word in every message.
+                one.item.named = "/$name"
+                out.push(one)
             }
             .Command => {
                 if name == "" { continue }
                 if openhub.adapter.dsh.read.child(r, "input") is .Some(input) { line(mut lines, "input", openhub.adapter.dsh.read.text(input, "hint")) }
                 let words = label(r, "description")
-                out.push(known(kind, name, name, words, openhub.model.item.State.On, lines, words))
+                let one = known(kind, name, name, words, openhub.model.item.State.On, lines, words)
+                if name == RIGHTS { one.item.does = openhub.model.form.RIGHTS.clone() }
+                out.push(one)
             }
             .Agent => {
                 let id = openhub.adapter.dsh.read.text(r, "id")
-                if id != "" { out.push(known(kind, id, id, "", openhub.model.item.State.On, lines, "")) }
+                if id == "" { continue }
+                // Why it cannot be loaded.
+                let broken = openhub.adapter.dsh.read.text(r, "broken")
+                let words = openhub.adapter.dsh.read.text(r, "description")
+                if broken != "" { words = broken.clone() }
+                out.push(known(kind, id, if name == "" { id } else { name }, words, if broken == "" { openhub.model.item.State.On } else { openhub.model.item.State.Failed }, lines, words))
             }
             .Provider => {
                 let id = openhub.adapter.dsh.read.text(r, "id")
@@ -362,7 +439,9 @@ pub fn items(kind: openhub.model.item.Kind, value: str) -> Vec<Known> {
                     if better != "" { words = better }
                 }
                 let state = if openhub.adapter.dsh.read.flag(r, "enabled") { openhub.model.item.State.On } else { openhub.model.item.State.Off }
-                out.push(known(kind, name, if shown == "" { name } else { shown }, words, state, lines, words))
+                let one = known(kind, name, if shown == "" { name } else { shown }, words, state, lines, words)
+                one.item.acts = openhub.adapter.dsh.forms.plugin_acts(row)
+                out.push(one)
             }
             .Automation => {
                 let id = openhub.adapter.dsh.read.text(r, "id")
@@ -372,16 +451,96 @@ pub fn items(kind: openhub.model.item.Kind, value: str) -> Vec<Known> {
                 if title == "" { title = openhub.adapter.dsh.read.short(openhub.adapter.dsh.read.text(r, "prompt"), 80) }
                 if title == "" { title = id.clone() }
                 let status = openhub.adapter.dsh.read.text(r, "status")
-                for key in ["status", "kind", "expression", "time", "everySeconds", "timeZone", "scheduledAt"] {
+                for key in ["status", "kind", "expression", "rrule", "time", "weekdays", "everySeconds", "afterSeconds", "timeZone", "scheduledAt"] {
                     if openhub.adapter.dsh.read.child(r, key) is .Some(value) { line(mut lines, key, openhub.adapter.dsh.read.plain(value)) }
                 }
+                // The session that gets it, or that one is made for it.
+                if openhub.adapter.dsh.read.child(r, "target") is .Some(to) {
+                    let session = openhub.adapter.dsh.read.text(to, "sessionId")
+                    line(mut lines, "target", if session == "" { openhub.adapter.dsh.read.text(to, "kind") } else { session })
+                }
+                if openhub.adapter.dsh.read.child(r, "lastDelivery") is .Some(last) { line(mut lines, "lastDelivery", openhub.adapter.dsh.read.text(last, "deliveredAt")) }
                 let one = known(kind, id, title, status, if status == "active" { openhub.model.item.State.On } else { openhub.model.item.State.Off }, lines, openhub.adapter.dsh.read.text(r, "prompt"))
                 one.item.runnable = status != "ended"
                 one.item.switchable = status != "ended"
+                one.item.acts = if status == "ended" { [openhub.model.form.Act.Remove, openhub.model.form.Act.Clear] } else {
+                    [openhub.model.form.Act.Change, openhub.model.form.Act.Remove]
+                }
+                out.push(one)
+            }
+            .Device => {
+                let id = openhub.adapter.dsh.read.text(r, "id")
+                if id == "" { continue }
+                line(mut lines, "kind", openhub.adapter.dsh.read.text(r, "kind"))
+                line(mut lines, "platform", openhub.adapter.dsh.read.text(r, "platform"))
+                let seen = openhub.adapter.dsh.read.number(r, "lastLoginAt")
+                let last = if seen > 0 { openhub.model.typed.moment(seen) } else { "" }
+                line(mut lines, "lastLoginAt", last)
+                let one = known(kind, id, openhub.adapter.dsh.forms.device_name(row), last, openhub.model.item.State.On, lines, "")
+                // This phone is signed out where its source is removed.
+                if openhub.adapter.dsh.read.text(c, "currentDeviceId") != id { one.item.acts = [openhub.model.form.Act.Remove] }
                 out.push(one)
             }
             _ => ()
         }
+    }
+    out
+}
+
+/// Devices that ask to come in. The code is what the user compares; it opens nothing by itself.
+pub fn asking(value: str) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "requests") {
+        let r = std.json.Cursor.new(row)
+        let id = openhub.adapter.dsh.read.text(r, "id")
+        if id == "" { continue }
+        let one = known(.Device, id, openhub.adapter.dsh.read.text(r, "code"), openhub.adapter.dsh.read.text(r, "sourceIp"), openhub.model.item.State.NeedsSignIn, [], "")
+        one.item.acts = [openhub.model.form.Act.Admit]
+        out.push(one)
+    }
+    out
+}
+
+/// A folder of the server as a thing that can be changed.
+pub fn folder(id: str, name: str, path: str, alone: bool) -> Known {
+    let lines: Vec<openhub.model.item.Line> = []
+    line(mut lines, "path", path)
+    let one = known(.Folder, id, name, path, openhub.model.item.State.On, lines, "")
+    one.item.acts = [openhub.model.form.Act.Change]
+    if !alone { one.item.acts.push(openhub.model.form.Act.Arrange) }
+    one.item.acts.push(openhub.model.form.Act.Clear)
+    one.item.acts.push(openhub.model.form.Act.Remove)
+    one
+}
+
+/// When a schedule ran, the last one first, and in which session.
+pub fn runs(value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "records") {
+        let r = std.json.Cursor.new(row)
+        out.push((openhub.adapter.dsh.read.text(r, "deliveredAt"), openhub.adapter.dsh.read.text(r, "targetSessionId")))
+    }
+    out
+}
+
+/// What an account has left.
+pub fn wallets(value: str) -> str {
+    let out = ""
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "value") {
+        let r = std.json.Cursor.new(row)
+        if out != "" { out.push(", ") }
+        out.push("${openhub.adapter.dsh.read.text(r, "balance")} ${openhub.adapter.dsh.read.text(r, "currency")}")
+    }
+    out
+}
+
+/// The tools that a server has named in a test.
+pub fn tested(value: str) -> str {
+    let .Some(list) = openhub.adapter.dsh.read.child(std.json.Cursor.new(value), "toolNames") else { return "" }
+    let out = ""
+    for each in openhub.adapter.dsh.read.texts(list) {
+        if out != "" { out.push(", ") }
+        out.push(each)
     }
     out
 }
