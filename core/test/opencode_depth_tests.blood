@@ -1,0 +1,358 @@
+/// The OpenCode adapter beyond the conversation: files, changes, terminals, tools and what a phone may do with
+/// them. The Rig of `opencode_tests` is the server.
+namespace openhub.test.opencode_depth
+
+priv const PLACE: str = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+priv const LAB: str = "/api/experimental/session/ses_a"
+priv const EMPTY: str = "{\"data\":[]}"
+priv const PTY: str = "GET /api/experimental/persistent-pty/pty_1/connect?role=observer&cursor=90"
+priv const FIRST: str = "{\"data\":{\"text\":\"one\",\"cursor\":{\"x\":3,\"y\":0},\"info\":{\"size\":{\"cols\":80,\"rows\":24},\"output\":{\"head\":0,\"tail\":90}}}}"
+priv const SHOT: str = "GET /api/experimental/persistent-pty/pty_1/snapshot"
+
+priv fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(text)
+    out
+}
+
+/// Answers with bytes and headers instead of JSON.
+priv fn send_bytes(mut r: openhub.test.opencode.Rig, what: str, status: u32, kind: str, range: str, body: Vec<u8>) {
+    let id = r.at(what).id
+    let headers: Vec<openhub.model.wire.Header> = [openhub.model.wire.Header { name: "content-type", value: kind.clone() }]
+    if range != "" { headers.push(openhub.model.wire.Header { name: "content-range", value: range.clone() }) }
+    r.arrive(id, openhub.model.wire.Event.Head { status, headers })
+    r.arrive(id, openhub.model.wire.Event.Chunk(body.clone()))
+    r.arrive(id, openhub.model.wire.Event.Done)
+    r.open.retain { each => each.id != id }
+}
+
+priv fn count(r: openhub.test.opencode.Rig, what: str) -> u64 {
+    let n: u64 = 0
+    for event in r.events { if std.json.encode(event).contains(what) { n += 1 } }
+    n
+}
+
+priv const DONE: openhub.adapter.contract.End = openhub.adapter.contract.End.Done
+priv const GONE: openhub.adapter.contract.End = openhub.adapter.contract.End.Unavailable
+
+test "a server without terminals does not offer them" {
+    let r = openhub.test.opencode.live()
+    assert count(r, "\"terminals\":true") == 0
+    let other = openhub.test.opencode.recorded()
+    let _ = other.send(openhub.adapter.contract.Command.WatchIndex)
+    other.answer("GET /api/info", 200, "{\"version\":\"2.7.0\",\"hostname\":\"studio\",\"capabilities\":{\"persistentPty\":true}}")
+    assert count(other, "\"terminals\":true") == 1
+}
+
+test "a terminal is the picture of the server, drawn again when its socket speaks" {
+    let r = openhub.test.opencode.talking()
+    let call = r.send(openhub.adapter.contract.Command.WatchTerminal { session: "ses_a", terminal: "pty_1" })
+    r.answer(SHOT, 200, FIRST)
+    // Only what is printed after the picture is wanted.
+    assert r.at(PTY).url.starts_with("ws://")
+    let socket = r.at(PTY).id
+    r.ended(call, DONE)
+    assert count(r, "\"TerminalShown\"") == 1
+    // Many pieces at once are one more picture, and not before its time.
+    for _ in 0..5 { r.arrive(socket, openhub.model.wire.Event.Message { text: false, bytes: bytes("x") }) }
+    assert !r.asks(SHOT)
+    r.wait(300)
+    assert r.asks(SHOT)
+    r.arrive(socket, openhub.model.wire.Event.Message { text: false, bytes: bytes("y") })
+    r.answer(SHOT, 200, "{\"data\":{\"text\":\"two\"}}")
+    r.wait(300)
+    r.answer(SHOT, 200, "{\"data\":{\"text\":\"three\"}}")
+    assert count(r, "\"TerminalShown\"") == 3
+    // Quiet again: no timer runs.
+    r.wait(300)
+    assert r.wake is .None && !r.asks(SHOT)
+    let typed = r.send(openhub.adapter.contract.Command.Type { terminal: "pty_1", text: "ls\n" })
+    r.ended(typed, DONE)
+    assert r.typed.len() == 1 && r.typed[0] == "$socket ls\n"
+    r.arrive(socket, openhub.model.wire.Event.Message { text: true, bytes: bytes("{\"type\":\"exited\",\"exitCode\":0}") })
+    assert count(r, "\"TerminalEnded\"") == 1 && !r.asks(PTY)
+    let late = r.send(openhub.adapter.contract.Command.Type { terminal: "pty_1", text: "x" })
+    r.ended(late, GONE)
+}
+
+test "a terminal is joined again after the connection was lost, and left when nobody watches" {
+    let r = openhub.test.opencode.talking()
+    let _ = r.send(openhub.adapter.contract.Command.WatchTerminal { session: "ses_a", terminal: "pty_1" })
+    r.answer(SHOT, 200, FIRST)
+    r.fail("GET /api/event", openhub.model.wire.Why.Unreachable)
+    r.open.retain { each => false }
+    r.wait(1000)
+    r.read_all(openhub.test.opencode.row("ses_a", ""), "")
+    r.answer(SHOT, 200, FIRST)
+    assert r.asks(PTY)
+    let call = r.send(openhub.adapter.contract.Command.LeaveTerminal("pty_1"))
+    r.ended(call, DONE)
+    assert !r.asks(PTY) && !r.asks(SHOT)
+}
+
+test "a new terminal starts in the folder of its session" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.NewTerminal("ses_a"))
+    let what = "POST $LAB/terminal"
+    // The server refuses one without a title. An empty one lets the shell name it.
+    assert r.at(what).body.contains("\"cwd\":\"/home/user/work\"") && r.at(what).body.contains("\"title\":\"\"")
+    r.answer(what, 200, "{\"data\":{\"id\":\"pty_1\"}}")
+    r.answer("GET $LAB/terminal", 200, "{\"data\":[{\"id\":\"pty_1\",\"title\":\"Shell\",\"status\":\"running\",\"cwd\":\"/home/user/work\"}]}")
+    r.ended(call, DONE)
+    assert count(r, "\"Terminals\"") == 1
+}
+
+test "files travel inside the prompt, and a path never leaves the folder" {
+    let r = openhub.test.opencode.talking()
+    let files: Vec<openhub.model.file.Upload> = [
+        openhub.model.file.Upload { name: "a.png", mime: "image/png", origin: openhub.model.file.Origin.Bytes([1u8, 2u8, 3u8]) }
+        openhub.model.file.Upload { name: "my file.txt", mime: "text/plain", origin: openhub.model.file.Origin.Path("src/my file.txt") }
+    ]
+    let _ = r.send(openhub.adapter.contract.Command.Prompt {
+        client_id: "c1", session: "ses_a", text: "Look", mode: openhub.adapter.contract.Mode.Send, files
+    })
+    let body = r.at("POST /api/session/ses_a/prompt").body
+    assert body.contains("{\"uri\":\"data:image/png;base64,AQID\",\"name\":\"a.png\"}")
+    assert body.contains("file:///home/user/work/src/my%20file.txt")
+    for path in ["../secret", "/etc/passwd", "a/../../b", "~/x"] {
+        let bad: Vec<openhub.model.file.Upload> = [openhub.model.file.Upload { name: "x", mime: "text/plain", origin: openhub.model.file.Origin.Path(path.clone()) }]
+        let started = r.started
+        let call = r.send(openhub.adapter.contract.Command.Prompt {
+            client_id: "bad", session: "ses_a", text: "", mode: openhub.adapter.contract.Mode.Send, files: bad
+        })
+        r.ended(call, GONE)
+        let read = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: path.clone() })
+        r.ended(read, GONE)
+        let media = r.send(openhub.adapter.contract.Command.ReadMedia("x|ses_a||$path"))
+        r.ended(media, GONE)
+        let list = r.send(openhub.adapter.contract.Command.FindFiles { session: "ses_a", query: openhub.model.file.Query.Folder(path.clone()) })
+        r.ended(list, GONE)
+        assert r.started == started
+    }
+}
+
+test "a waiting prompt with files shows them once the message has them" {
+    let r = openhub.test.opencode.talking()
+    r.say("session.inbox.enqueued", "{\"sessionID\":\"ses_a\",\"inboxID\":\"msg_1\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"Look\",\"files\":[{\"mime\":\"image/png\",\"name\":\"a.png\"}]}}}")
+    r.say("session.inbox.delivered", "{\"sessionID\":\"ses_a\",\"inboxID\":\"msg_1\"}")
+    r.answer("GET /api/session/ses_a/message?limit=50&order=desc", 200, "{\"data\":[{\"id\":\"msg_1\",\"type\":\"user\",\"text\":\"Look\",\"time\":{\"created\":5},\"files\":[{\"data\":\"AQID\",\"mime\":\"image/png\",\"name\":\"a.png\"}]}]}")
+    r.answer("GET /api/session/ses_a/inbox", 200, EMPTY)
+    assert count(r, "{\"Image\":{\"name\":\"a.png\",\"mime\":\"image/png\",\"media\":\"f|ses_a|msg_1|0\"") >= 1
+    // The bytes are not in the transcript.
+    assert count(r, "AQID") == 0
+    let call = r.send(openhub.adapter.contract.Command.ReadMedia("f|ses_a|msg_1|0"))
+    r.answer("GET /api/session/ses_a/message/msg_1", 200, "{\"data\":{\"id\":\"msg_1\",\"type\":\"user\",\"files\":[{\"data\":\"AQID\",\"mime\":\"image/png\"}]}}")
+    r.ended(call, DONE)
+    assert count(r, "\"mime\":\"image/png\",\"bytes\":[1,2,3]") == 1
+    let missing = r.send(openhub.adapter.contract.Command.ReadMedia("f|ses_a|msg_1|7"))
+    r.answer("GET /api/session/ses_a/message/msg_1", 200, "{\"data\":{\"id\":\"msg_1\",\"type\":\"user\",\"files\":[]}}")
+    r.ended(missing, GONE)
+}
+
+test "a file is read up to a limit, and one that is not text says how to get it" {
+    let r = openhub.test.opencode.live()
+    let what = "GET /api/fs/read/src%2Fa.txt$PLACE"
+    let call = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: "src/a.txt" })
+    // The last character is cut in half.
+    send_bytes(mut r, what, 206, "text/plain", "bytes 0-3/900", [104u8, 105u8, 33u8, 216u8])
+    r.ended(call, DONE)
+    assert count(r, "{\"path\":\"src/a.txt\",\"text\":\"hi!\",\"size\":900,\"cut\":true,\"media\":null}") == 1
+    let binary = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: "src/a.txt" })
+    send_bytes(mut r, what, 200, "image/png", "", [137u8, 0u8, 1u8])
+    r.ended(binary, DONE)
+    assert count(r, "\"text\":null,\"size\":3,\"cut\":false,\"media\":\"x|ses_a||src/a.txt\"") == 1
+    let media = r.send(openhub.adapter.contract.Command.ReadMedia("x|ses_a||src/a.txt"))
+    send_bytes(mut r, what, 206, "image/png", "bytes 0-2/3", [137u8, 0u8, 1u8])
+    r.ended(media, DONE)
+    assert count(r, "\"bytes\":[137,0,1]") == 1
+    // Half a picture is no picture.
+    let large = r.send(openhub.adapter.contract.Command.ReadMedia("x|ses_a||src/a.txt"))
+    send_bytes(mut r, what, 206, "image/png", "bytes 0-2/99999999", [137u8, 0u8, 1u8])
+    r.ended(large, openhub.test.opencode.failure(openhub.model.failure.Failure.Protocol("size")))
+    let missing = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: "src/a.txt" })
+    r.answer(what, 404, "{\"_tag\":\"NotFound\"}")
+    r.ended(missing, GONE)
+}
+
+test "changes with a missing part are not shown as no changes" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadChanges { session: "ses_a", against: openhub.model.change.Against.Branch })
+    r.answer("GET /api/vcs$PLACE", 200, "{\"data\":{\"branch\":{\"current\":\"work\"}}}")
+    r.answer("GET /api/vcs/base$PLACE", 200, "{\"data\":{\"name\":\"main\"}}")
+    r.answer("GET /api/vcs/diff$PLACE&mode=branch", 500, "")
+    r.ended(call, openhub.test.opencode.failure(openhub.model.failure.Failure.Unreachable))
+    assert count(r, "\"Changes\"") == 0
+    // A session in which nothing was asked has changed nothing.
+    let fresh = r.send(openhub.adapter.contract.Command.ReadChanges { session: "ses_a", against: openhub.model.change.Against.Session })
+    r.answer("GET /api/vcs$PLACE", 200, "{\"data\":{}}")
+    r.answer("GET /api/session/ses_a/message?limit=10&order=asc", 200, EMPTY)
+    r.ended(fresh, DONE)
+    assert count(r, "\"Changes\"") == 1
+}
+
+test "a copy is made once, and a question beside a session stays out of the index" {
+    let r = openhub.test.opencode.live()
+    let copy = openhub.adapter.contract.Command.Fork { client_id: "f1", session: "ses_a", before: .Some("msg_9/t0") }
+    let call = r.send(copy.clone())
+    assert r.at("POST /api/session/ses_a/fork").body == "{\"before\":\"msg_9\"}"
+    r.answer("POST /api/session/ses_a/fork", 200, "{\"data\":${openhub.test.opencode.row("ses_f", ",\"fork\":{\"sessionID\":\"ses_a\"}")}}")
+    r.ended(call, DONE)
+    let again = r.send(move copy)
+    r.ended(again, DONE)
+    assert !r.asks("POST /api/session/ses_a/fork") && count(r, "\"Created\"") == 1
+    assert count(r, "\"copy_of\":\"ses_a\"") >= 1
+    let before = r.board().sessions.len()
+    let side = r.send(openhub.adapter.contract.Command.AskBeside { client_id: "b1", session: "ses_a", text: "Why?" })
+    r.answer("POST $LAB/side", 200, "{\"data\":${openhub.test.opencode.row("ses_s", ",\"fork\":{\"sessionID\":\"ses_a\"}")}}")
+    r.ended(side, DONE)
+    assert count(r, "\"Created\"") == 2 && r.board().sessions.len() == before
+}
+
+test "a question that another client asked beside a session stays out of the index too" {
+    let r = openhub.test.opencode.live()
+    let before = r.board().sessions.len()
+    r.say("session.inbox.enqueued", "{\"sessionID\":\"ses_s\",\"inboxID\":\"m\"}")
+    r.answer("GET /api/session/ses_s", 200, "{\"data\":${openhub.test.opencode.row("ses_s", ",\"fork\":{\"sessionID\":\"ses_a\"}")}}")
+    assert r.board().sessions.len() == before
+    r.answer("GET /api/experimental/session/ses_s/side/metadata", 200, "{\"data\":{\"mainSessionID\":\"ses_a\"}}")
+    assert r.board().sessions.len() == before
+    // An ordinary copy is one more session.
+    r.say("session.inbox.enqueued", "{\"sessionID\":\"ses_c\",\"inboxID\":\"m\"}")
+    r.answer("GET /api/session/ses_c", 200, "{\"data\":${openhub.test.opencode.row("ses_c", ",\"fork\":{\"sessionID\":\"ses_a\"}")}}")
+    r.answer("GET /api/experimental/session/ses_c/side/metadata", 200, "{\"data\":null}")
+    assert r.board().sessions.len() == before + 1
+}
+
+test "a session that ends before its details arrive does not work forever" {
+    let r = openhub.test.opencode.live()
+    r.say("session.execution.started", "{\"sessionID\":\"ses_n\"}")
+    r.say("session.execution.succeeded", "{\"sessionID\":\"ses_n\"}")
+    r.answer("GET /api/session/ses_n", 200, "{\"data\":${openhub.test.opencode.row("ses_n", "")}}")
+    for each in r.board().sessions { assert each.state != openhub.model.session.State.Working }
+}
+
+test "sessions are found by title, archived ones and children too" {
+    let r = openhub.test.opencode.live()
+    let base = "GET /api/session?limit=100&order=desc"
+    let title = r.send(openhub.adapter.contract.Command.FindSessions(openhub.model.session.Filter.Title("a b&c")))
+    r.answer("$base&archived=false&search=a%20b%26c", 200, EMPTY)
+    r.ended(title, DONE)
+    let archived = r.send(openhub.adapter.contract.Command.FindSessions(openhub.model.session.Filter.Archived))
+    r.answer("$base&archived=true", 200, "{\"data\":[${openhub.test.opencode.row("ses_old", "")}]}")
+    r.ended(archived, DONE)
+    let beside = r.send(openhub.adapter.contract.Command.FindSessions(openhub.model.session.Filter.Beside("ses_a")))
+    r.answer("GET $LAB/side", 200, "{\"data\":[${openhub.test.opencode.row("ses_s", "")}]}")
+    r.ended(beside, DONE)
+    assert count(r, "\"id\":\"ses_s\"") == 1 && count(r, "\"parent\":\"ses_a\"") == 1
+    // What was found is not a part of the index.
+    assert r.board().sessions.len() == 2
+    let back = r.send(openhub.adapter.contract.Command.Unarchive("ses_old"))
+    assert r.at("PATCH /api/session/ses_old").body == "{\"archived\":false}"
+    r.answer("PATCH /api/session/ses_old", 204, "")
+    r.ended(back, DONE)
+}
+
+test "keys of a provider and headers of an agent never reach the phone's own data" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+    for kind in ["mcp", "plugin", "skill", "command", "agent"] { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
+    r.answer("GET /api/integration$PLACE", 200, "{\"data\":[{\"id\":\"openai\",\"name\":\"OpenAI\",\"connections\":[{\"type\":\"credential\",\"method\":\"key\",\"label\":\"work\",\"key\":\"SECRET-1\",\"value\":\"SECRET-2\"}]},{\"id\":\"other\",\"name\":\"Other\",\"connections\":[]}]}")
+    r.answer("GET /api/experimental/automation", 200, "{\"data\":[{\"id\":\"aut_1\",\"name\":\"Nightly\",\"status\":\"active\",\"trigger\":{\"type\":\"every\",\"every\":\"1h\"}}]}")
+    r.ended(call, DONE)
+    assert count(r, "\"kind\":\"Provider\",\"id\":\"openai\"") == 1 && count(r, "\"id\":\"other\"") == 0
+    assert count(r, "\"kind\":\"Automation\"") == 1 && count(r, "every 1h") == 1
+    let agent = r.send(openhub.adapter.contract.Command.ReadDetail { session: "ses_a", kind: openhub.model.item.Kind.Agent, id: "build" })
+    r.answer("GET /api/agent$PLACE", 200, "{\"data\":[{\"id\":\"build\",\"description\":\"Builds\",\"mode\":\"primary\",\"request\":{\"headers\":{\"x\":\"SECRET-3\"}},\"system\":\"SECRET-4\"}]}")
+    r.ended(agent, DONE)
+    let provider = r.send(openhub.adapter.contract.Command.ReadDetail { session: "ses_a", kind: openhub.model.item.Kind.Provider, id: "openai" })
+    r.answer("GET /api/integration$PLACE", 200, "{\"data\":[{\"id\":\"openai\",\"connections\":[{\"type\":\"credential\",\"label\":\"work\",\"key\":\"SECRET-5\"}]}]}")
+    r.ended(provider, DONE)
+    assert count(r, "\"Detail\"") == 2 && count(r, "SECRET") == 0
+    let pause = r.send(openhub.adapter.contract.Command.SetItem { session: "ses_a", kind: openhub.model.item.Kind.Automation, id: "aut_1", on: false })
+    assert r.asks("POST /api/experimental/automation/aut_1/pause")
+}
+
+test "a rule is taken back and the rest is read again" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ForgetRule { session: "ses_a", rule: "r/1" })
+    r.answer("DELETE /api/permission/saved/r%2F1", 204, "")
+    r.answer("GET /api/permission/saved?projectID=p1", 200, "{\"data\":[{\"id\":\"r2\",\"action\":\"shell\",\"resource\":\"git *\"}]}")
+    r.ended(call, DONE)
+    assert count(r, "\"rules\":[{\"id\":\"r2\",\"action\":\"shell\",\"resource\":\"git *\"}]") == 1
+    let refused = r.send(openhub.adapter.contract.Command.ForgetRule { session: "ses_a", rule: "r2" })
+    r.answer("DELETE /api/permission/saved/r2", 409, "")
+    r.ended(refused, GONE)
+    assert !r.asks("GET /api/permission/saved?projectID=p1")
+}
+
+test "limits and background work are read as the server counts them" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadLimits("ses_a"))
+    r.answer("GET /api/experimental/usage/limits$PLACE", 200, "{\"data\":{\"go\":{\"rolling\":{\"percent\":41,\"limited\":false,\"resetsAt\":1800000100000}},\"budgets\":[{\"limit\":20,\"spent\":20,\"models\":[],\"resetsAt\":5}]}}")
+    r.ended(call, DONE)
+    assert count(r, "{\"name\":\"rolling\",\"percent\":41,\"reached\":false,\"resets\":1800000100000}") == 1 && count(r, "\"percent\":100,\"reached\":true") == 1
+    let jobs = r.send(openhub.adapter.contract.Command.StopJob { session: "ses_a", job: "sh_1" })
+    r.answer("POST /api/experimental/job/sh_1/cancel", 204, "")
+    r.answer("GET /api/experimental/job?descendants=true&sessionID=ses_a", 200, "{\"data\":[{\"id\":\"sh_1\",\"kind\":\"shell\",\"status\":\"cancelled\",\"command\":\"sleep 9\",\"sessionID\":\"ses_a\"}]}")
+    r.ended(jobs, DONE)
+    assert count(r, "\"title\":\"sleep 9\",\"kind\":\"shell\",\"state\":\"Stopped\"") == 1
+}
+
+test "several changes of the tools are read once, and only where somebody looked" {
+    let r = openhub.test.opencode.live()
+    r.say("mcp.status.changed", "{\"server\":\"x\"}")
+    assert r.wake is .None
+    let _ = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+    let paths = ["mcp", "plugin", "skill", "command", "agent", "integration"]
+    for kind in paths { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
+    r.answer("GET /api/experimental/automation", 200, EMPTY)
+    let started = r.started
+    for _ in 0..4 { r.say("mcp.status.changed", "{\"server\":\"x\"}") }
+    assert r.started == started
+    r.wait(600)
+    assert r.started == started + 7
+    for kind in paths { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
+    r.answer("GET /api/experimental/automation", 200, EMPTY)
+    assert count(r, "\"Items\"") == 2 && r.wake is .None
+}
+
+test "a phone does not pile up exchanges" {
+    let r = openhub.test.opencode.live()
+    let last: u64 = 0
+    for _ in 0..80 { last = r.send(openhub.adapter.contract.Command.ReadLimits("ses_a")) }
+    r.ended(last, openhub.test.opencode.failure(openhub.model.failure.Failure.RateLimited(.None)))
+    assert r.open.len() <= 64
+}
+
+test "a provider that is asked again says so in the transcript" {
+    let r = openhub.test.opencode.talking()
+    r.say("session.retry.scheduled", "{\"sessionID\":\"ses_a\",\"assistantMessageID\":\"msg_2\",\"attempt\":2,\"error\":{\"type\":\"provider\",\"message\":\"Too many requests\"}}")
+    assert count(r, "Too many requests (2)") == 1
+}
+
+test "an automation is started once by hand, and only an automation" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.RunItem { session: "ses_a", kind: .Automation, id: "night/1" })
+    r.answer("POST /api/experimental/automation/night%2F1/run", 200, "{\"data\":{\"id\":\"night/1\"}}")
+    // What the phone knows of the tools is read again.
+    for kind in ["mcp", "plugin", "skill", "command", "agent", "integration"] { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
+    r.answer("GET /api/experimental/automation", 200, EMPTY)
+    r.ended(call, DONE)
+    let gone = r.send(openhub.adapter.contract.Command.RunItem { session: "ses_a", kind: .Automation, id: "old" })
+    r.answer("POST /api/experimental/automation/old/run", 404, "{}")
+    r.ended(gone, GONE)
+    let other = r.send(openhub.adapter.contract.Command.RunItem { session: "ses_a", kind: .Mcp, id: "files" })
+    r.ended(other, openhub.adapter.contract.End.Unsupported)
+}
+
+test "an export is the file of the server without its envelope" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ExportSession("ses_a"))
+    r.answer("GET $LAB/export", 200, "{\"data\":{\"info\":{\"id\":\"ses_a\"},\"messages\":[]}}")
+    r.ended(call, DONE)
+    assert count(r, "\"Exported\"") == 1 && count(r, "ses_a.json") == 1
+    let bad = r.send(openhub.adapter.contract.Command.ExportSession("ses_a"))
+    r.answer("GET $LAB/export", 200, "not json")
+    assert count(r, "\"Exported\"") == 1
+    let _ = bad
+}

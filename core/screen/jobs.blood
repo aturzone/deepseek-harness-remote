@@ -1,0 +1,137 @@
+/// What goes on beside the turn of a session, what the user has allowed for good, and what was added to its instructions.
+namespace openhub.screen.jobs
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Jobs)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.jobs_title, view.title(), words)
+    if view.hub.sessions.running(view.source, view.session) {
+        openhub.ui.components.action.draw(
+            look, mut v, "detach", words.jobs_detach, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+            view.when(true, .DetachStep),
+        )
+    }
+    if view.hub.workspace.knows_jobs(view.source, view.session) {
+        let jobs = view.hub.workspace.jobs_of(view.source, view.session)
+        if jobs.len() == 0 { openhub.screen.manage.say(look, mut v, "none", words.jobs_none) } else {
+            let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+            let i: u64 = 0
+            for each in jobs {
+                if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+                job(look, mut v, view, each, i, words, lang)
+                i += 1
+            }
+            v.end(move panel)
+        }
+    } else {
+        openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn job(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    each: openhub.model.item.Job, i: u64, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let runs = each.state == openhub.model.item.JobState.Running
+    let (word, signal): (str, openhub.ui.tokens.Signal) = match each.state {
+        .Running => (words.job_running.clone(), .Live)
+        .Done => (words.job_done.clone(), .Done)
+        .Failed => (words.job_failed.clone(), .Failed)
+        .Stopped => (words.job_stopped.clone(), .Quiet)
+    }
+    if runs && each.started is .Some(at) {
+        let time = openhub.text.format.duration(lang, openhub.text.format.elapsed_ms(at, view.now))
+        word = openhub.text.format.fill(openhub.text.format.fill(words.source_line, "{source}", word), "{state}", time)
+    }
+    let said = openhub.ui.components.item_row.Words { title: openhub.screen.common.brief(each.title, words), note: each.kind.clone(), value: word, signal }
+    let picked = runs && view.picked == each.id
+    let act: openhub.ui.components.item_row.Act = if runs { .Choice { chosen: picked } } else { .None }
+    let msg: Option<openhub.screen.manage.Msg> = if runs { .Some(.Pick { id: each.id.clone() }) } else { .None }
+    openhub.ui.components.item_row.draw(look, mut v, "row$i", said, .Tile { signal }, act, move msg)
+    if !picked { return }
+    let seat = v.open_col("answers$i", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+    if view.asked == openhub.screen.manage.Asked.StopJob {
+        openhub.screen.manage.confirm(look, mut v, view, .StopJob, words.job_stop_ask, words.action_stop, words)
+    } else {
+        openhub.ui.components.action.draw(
+            look, mut v, "stop", words.action_stop, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+            view.when(true, .Ask { what: .StopJob }),
+        )
+    }
+    v.end(move seat)
+}
+
+pub fn rules(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Rules)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.rules_title, view.title(), words)
+    if view.caps().rules {
+        let section = openhub.ui.system.layout.section_open(look, mut v, "saved", words.rules_saved, opened, 0)
+        if view.hub.workspace.knows_rules(view.source) { saved(look, mut v, view, words) } else {
+            openhub.screen.manage.missing(look, mut v, view, words)
+        }
+        v.end(move section)
+    }
+    if view.caps().instructions {
+        let section = openhub.ui.system.layout.section_open(look, mut v, "instructions", words.rules_instructions, opened, 1)
+        match view.hub.workspace.instructions_of(view.source, view.session) {
+            .Some(entries) => {
+                if entries.len() == 0 { openhub.screen.manage.say(look, mut v, "none", words.rules_instructions_none) } else {
+                    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+                        for i in 0..entries.len() {
+                            if i > 0 { openhub.ui.system.surface.rule(look, mut v, "rule$i") }
+                            let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+                            v.text_box("name$i", entries[i].name, .Fill, .Hug, name)
+                            v.describe_heading()
+                            openhub.screen.parts.answer(look, mut v, "text$i", openhub.text.markdown.parse(entries[i].value), lang)
+                        }
+                    })
+                }
+            }
+            .None => openhub.screen.manage.missing(look, mut v, view, words)
+        }
+        v.end(move section)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn saved(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let list = view.hub.workspace.rules_of(view.source)
+    if list.len() == 0 {
+        openhub.screen.manage.say(look, mut v, "none", words.rules_none)
+        return
+    }
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let i: u64 = 0
+    for each in list {
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let picked = view.picked == each.id
+        // Whole and exact: this is what the user has allowed.
+        let said = openhub.ui.components.item_row.Words { title: each.action.clone(), note: openhub.text.format.reveal(each.resource), exact: true }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "row$i", said, .Icon { icon: .Check }, .Choice { chosen: picked }, .Some(.Pick { id: each.id.clone() }),
+        )
+        if picked {
+            let seat = v.open_col("answers$i", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+            if view.asked == openhub.screen.manage.Asked.Forget {
+                openhub.screen.manage.confirm(look, mut v, view, .Forget, words.rules_forget_ask, words.rules_forget, words)
+            } else {
+                openhub.ui.components.action.draw(
+                    look, mut v, "forget", words.rules_forget, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                    view.when(true, .Ask { what: .Forget }),
+                )
+            }
+            v.end(move seat)
+        }
+        i += 1
+    }
+    v.end(move panel)
+}

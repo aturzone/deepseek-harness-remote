@@ -44,6 +44,7 @@ Out of scope: a rooted or compromised phone, a compromised computer, and what a 
 - Each source has a random 256-bit data key. A non-exportable Android Keystore key wraps it, in StrongBox where available.
 - Credentials and bodies listed in ARCHITECTURE §8 are sealed with AES-256-GCM, a random nonce per value, and table, column and row id as associated data.
 - Plain secrets exist only in memory while used. Whether the pinned Blood version can reliably clear a buffer is **[U]**; until known, secrets stay in Java's vault where possible.
+- Transcripts, drafts and open requests are sealed before they reach SQLite (D-46). A kept request is shown, never answerable, until its source confirms it.
 - Titles, folder names and addresses are not sealed. This is stated in Settings.
 - Android backup and device transfer are disabled for all app data.
 
@@ -84,7 +85,8 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 ## 8. Untrusted content
 
 - No HTML, script, remote style or font. Markdown becomes neutral blocks.
-- Remote images are not loaded automatically: a request would reveal the reader. Images delivered by the source are decoded with size limits.
+- Remote images are not loaded automatically: a request would reveal the reader. Images delivered by the source are decoded with size limits (ARCHITECTURE §5.5): only PNG and JPEG, by their first bytes, through the decoder of the system, and never SVG or HTML. A failed picture is asked for again only by the user. Their bytes and pixels stay in memory and are never logged or stored.
+- An exported session is a plain file with everything in it, also private text, paths and outputs. The app says so and wants a second press. The user chooses the place in the chooser of the system, so no storage permission is needed. The app keeps no copy.
 - External links show their real host and open in the browser after a tap.
 - Text from an agent, tool, plugin or watched event cannot look like app chrome: it is always inside a block that names its origin.
 - Terminal escape sequences are parsed for colour and position only; clipboard, title and link sequences are dropped.
@@ -104,6 +106,7 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 - Lock-screen notifications hide commands and titles by default.
 - `FLAG_SECURE` is set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
 - Only the launcher activity, share target, widget providers and push receiver are exported, each with validated input. Pending intents are immutable and explicit.
+- The manifest has `INTERNET` and `ACCESS_NETWORK_STATE` (D-46), which Android grants without asking. A file is chosen in the system's document chooser, so the app sees that one file and needs no storage permission.
 - Permissions are asked at first use: camera, microphone, notifications. No contacts, location or storage-wide permission.
 
 ## 11. Gateway, connectors, plugins and MCP
@@ -143,8 +146,8 @@ Changing a tool can be as powerful as running a command: a hook, an MCP server o
 4. **Installing** names the publisher and origin. A catalogue description is the publisher's claim and is labelled so.
 5. **Widening rights** (permission mode, rule, sandbox) states its reach and lifetime, needs its own confirmation, and never happens as part of an approval.
 6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them. App and account sign-in finishes in the user's browser.
-7. **Terminal** input is full access to the computer as that user. It is off per source until enabled on the computer. Pasted text with several lines is shown before it is sent.
-8. **Files** stay inside folders allowed on the computer; the host resolves links before checking. Received files are never opened automatically.
+7. **Terminal** input is full access to the computer as that user. It is off per source until enabled on the computer. Pasted text with several lines is shown before it is sent. OpenCode has no such switch on the computer: whoever has its password has its terminals. The adapter can do it (D-46), so for such a source the switch is on the phone: "Allow terminal and shell on this phone", for one source at a time, off until the user turns it on with a second press after reading what it means. The state layer refuses every command that lists, opens, watches, types into or ends a terminal, and every shell command, while it is off, whatever a screen asks for. Turning it off leaves a watched terminal at once and forgets its text. It is kept as the id of the source alone and goes when the source is removed. It protects against a mistake and a borrowed phone, not against someone who has the password of the server.
+8. **Files** stay inside folders allowed on the computer; the host resolves links before checking. The adapter also refuses `..`, absolute paths and `~` before it asks, because not every server does. Received files are never opened automatically.
 9. **Screen, browser and computer control** need consent on the computer, show an indicator there, and end with the screen, the connection or a stop from either side. An approval visible on the shared screen is still answered through its own card where the source provides one.
 10. **Microphone** in live voice and meetings has a visible state and a named destination. Voice never approves (§7).
 11. **Automations and webhooks** created from the phone show when they run and with which rights. Webhook addresses and secrets stay on the host.

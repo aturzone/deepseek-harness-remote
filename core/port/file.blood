@@ -1,0 +1,81 @@
+/// Payloads of the FILE ops, equal to files/PickCodec.java, files/ImageCodec.java and files/SaveCodec.java.
+namespace openhub.port.file
+
+pub struct Picked {
+    pub name: str
+    /// Empty when the phone does not know it.
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+/// `most` bytes; a larger file ends in FAIL_TOO_LARGE and is not read to its end.
+pub fn pick(most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(most.to_u32())
+    out
+}
+
+/// The result. None when it is damaged or when the user chose nothing, which is an empty payload.
+pub fn picked(payload: [u8]) -> Option<Picked> {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(name) = take_text(mut r) else { return .None }
+    let .Some(mime) = take_text(mut r) else { return .None }
+    let .Some(bytes) = r.take(r.remaining()) else { return .None }
+    .Some(Picked { name, mime, bytes: bytes.to_vec() })
+}
+
+/// A picture as red, green, blue and alpha of every pixel, not premultiplied.
+pub struct Pixels {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// `size` bytes of a picture follow in `parts`. The pixels fit into both limits.
+pub fn decode(size: u64, side: u64, pixels: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(side.to_u32())
+    out.push_u32_le(pixels.to_u32())
+    out
+}
+
+/// None when the size does not fit the pixels: they go to the graphics chip as they are.
+pub fn decoded(payload: [u8], side: u64, pixels: u64) -> Option<Pixels> {
+    if payload.len() < 8 { return .None }
+    let width = std.bytes.load_u32_le(payload, 0).to_u64()
+    let height = std.bytes.load_u32_le(payload, 4).to_u64()
+    if width == 0 || height == 0 || width > side || height > side || width * height > pixels { return .None }
+    if payload.len() - 8 != width * height * 4 { return .None }
+    let rgba = payload[8..payload.len()]
+    .Some(Pixels { width, height, rgba: rgba.to_vec() })
+}
+
+/// `size` bytes of a file follow in `parts`. The user chooses the place, and may change the name.
+pub fn save(size: u64, name: str, mime: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(size.to_u32())
+    for text in [name.clone(), mime.clone()] {
+        out.push_u32_le(text.len().to_u32())
+        out.push_bytes(text)
+    }
+    out
+}
+
+/// The frames of all bytes that belong to an open request. One body of the bridge would be too small for them.
+pub fn parts(id: u64, bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = if bytes.len() - at > openhub.port.frame.MAX_BODY { at + openhub.port.frame.MAX_BODY } else { bytes.len() }
+        for frame in openhub.port.frame.encode(openhub.port.frame.FILE_PART, id, bytes[at..end]) ?? [] { out.push(frame.clone()) }
+        at = end
+    }
+    out
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(size) = r.u32_le() else { return .None }
+    let .Some(bytes) = r.take(size.to_u64()) else { return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}

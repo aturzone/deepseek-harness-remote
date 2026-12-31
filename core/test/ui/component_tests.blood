@@ -10,13 +10,16 @@ pub enum Msg { None, First, Second, Third, Choice { at: u64 }, Text, Color }
 @derive(Copy, Eq)
 priv enum Part {
     Island, Notch, Tile, Cluster, Row, Chip, Pair, Field, Toggle, Ring, Bars, Hub, Harness, Steps, Approval, Question, Bubble,
-    Code, Composer, Dock, Sheet, Notice, Skeleton, Picker
+    Code, Composer, Dock, Sheet, Notice, Skeleton, Picker, Confirm, Meter,
+    Item, Choice, Switch, Live, Diff, Tasks, File, Table, Terminal, Picture
 }
 
-priv const PARTS: [Part; 24] = [
+priv const PARTS: [Part; 36] = [
     Part.Island, Part.Notch, Part.Tile, Part.Cluster, Part.Row, Part.Chip, Part.Pair, Part.Field, Part.Toggle, Part.Ring,
     Part.Bars, Part.Hub, Part.Harness, Part.Steps, Part.Approval, Part.Question, Part.Bubble, Part.Code, Part.Composer,
-    Part.Dock, Part.Sheet, Part.Notice, Part.Skeleton, Part.Picker,
+    Part.Dock, Part.Sheet, Part.Notice, Part.Skeleton, Part.Picker, Part.Confirm, Part.Meter, Part.Item, Part.Choice, Part.Switch,
+    Part.Live, Part.Diff, Part.Tasks, Part.File, Part.Table, Part.Terminal,
+    Part.Picture,
 ]
 
 /// `turn` picks a state of the component, such as on and off.
@@ -96,7 +99,7 @@ priv fn component(c: Case, mut v: ui.View<Msg>) {
             look, mut v, "it", "Address", "https://", if odd { "Not an address" } else { "" }, true, |move _| Msg.Text,
         )
         .Toggle => openhub.ui.components.toggle.draw(look, mut v, "it", "Alerts", odd, Msg.First)
-        .Ring => openhub.ui.components.state_ring.draw(look, mut v, "it", "Needs you", openhub.ui.tokens.Signal.Needs)
+        .Ring => openhub.ui.components.state_ring.draw(look, mut v, "it", "Needs you", signal(c.turn))
         .Bars => openhub.ui.components.bars.draw(look, mut v, "it", "Runs per day", [3u32, 0u32, 5u32, 2u32])
         .Hub => openhub.ui.components.hub_mark.draw(
             look, mut v, "it", "Working", state(c.turn), openhub.ui.tokens.MARK_LARGE, island, true,
@@ -107,17 +110,31 @@ priv fn component(c: Case, mut v: ui.View<Msg>) {
                 openhub.model.mark.Shape.Dot { x: 500, y: 500, radius: 100 },
             ] }
             openhub.ui.components.harness_mark.draw(
-                look, mut v, "it", "Office", mark, 2, state(c.turn), openhub.ui.tokens.MARK_LARGE, island, false,
+                look, mut v, "it", "Office", mark, state(c.turn), openhub.ui.tokens.MARK_LARGE, island, false,
             )
         }
-        .Steps => openhub.ui.components.step_group.draw(look, mut v, "it", "3 steps", steps(), odd, Msg.First)
+        .Steps => openhub.ui.components.step_group.draw(look, mut v, "it", "3 steps", steps(), odd, Msg.First, |at| Msg.Choice { at })
         .Approval => openhub.ui.components.approval.draw(look, mut v, "it", request(), c.gate, answers())
         .Question => {
             let words = openhub.ui.components.question.Words {
-                title: "Which branch?", choices: ["main".clone(), "next".clone()], send: "Send", status: "",
+                title: "Which branch?", send: "Send", status: "", hint: "Your answer",
             }
+            let choices: Vec<openhub.ui.components.question.Choice> = [
+                openhub.ui.components.question.Choice { label: "main".clone(), selected: odd },
+                openhub.ui.components.question.Choice { label: "next".clone(), selected: false },
+            ]
+            let fields: Vec<openhub.ui.components.question.Field> = [
+                openhub.ui.components.question.Field {
+                    label: "Which branch?", kind: openhub.ui.components.question.Kind.Choice, choices,
+                    text: openhub.ui.components.field.Live {},
+                },
+                openhub.ui.components.question.Field {
+                    label: "Anything else?", kind: openhub.ui.components.question.Kind.Text, choices: [],
+                    text: openhub.ui.components.field.Live { value: "note".clone(), revision: 1 },
+                },
+            ]
             openhub.ui.components.question.draw(
-                look, mut v, "it", words, [odd, false], |at| Msg.Choice { at }, .Some(Msg.First),
+                look, mut v, "it", words, fields, true, false, |fi, ci| Msg.Choice { at: fi * 10u64 + ci }, if odd { .Some(Msg.First) } else { .None },
             )
         }
         .Bubble => openhub.ui.components.bubble.own(look, mut v, "it", "Please run the tests again", odd, "1 min")
@@ -136,11 +153,81 @@ priv fn component(c: Case, mut v: ui.View<Msg>) {
             look, mut v, "it", "Details", "Close", true, 0.0, Msg.First, |mut v| { word(look, mut v) },
         )
         .Notice => openhub.ui.components.notice.draw(
-            look, mut v, "it", "office did not answer", openhub.ui.tokens.Signal.Failed, "Try now", .Some(Msg.First),
+            look, mut v, "it", "office did not answer", signal(c.turn + 1), "Try now", .Some(Msg.First),
         )
         .Skeleton => openhub.ui.components.skeleton.draw(look, mut v, "it", "Loading", 3)
         .Picker => picker(look, mut v)
+        .Confirm => openhub.ui.components.confirm.draw(
+            look, mut v, "it", openhub.ui.components.confirm.Words { ask: "It cannot be brought back.", cancel: "Cancel", go: "Delete" },
+            Msg.First, if odd { .None } else { .Some(Msg.Second) },
+        )
+        .Meter => openhub.ui.components.meter.draw(
+            look, mut v, "it", "Context", "12,000 of 200,000 tokens", if odd { .None } else { .Some(0.06) }, if odd { "" } else { "6%" },
+        )
+        .Item => item(look, mut v, .Tile { signal: signal(c.turn) }, .Open, .Some(Msg.First))
+        .Choice => item(look, mut v, .Icon { icon: .Hub }, .Choice { chosen: odd }, if odd { .None } else { .Some(Msg.First) })
+        .Switch => item(look, mut v, .Tile { signal: signal(c.turn) }, .Switch { on: odd }, .Some(Msg.First))
+        // The composer as the app draws it, with every main tile and the way to the commands.
+        .Live => {
+            let words = openhub.ui.components.composer.Words {
+                hint: "Message", attach: "Attach", microphone: "Speak", main: "Steer", commands: "Run a command",
+            }
+            let main = match c.turn % 4 {
+                0 => openhub.ui.components.composer.Main.Send
+                1 => openhub.ui.components.composer.Main.Queue
+                2 => openhub.ui.components.composer.Main.Steer
+                _ => openhub.ui.components.composer.Main.Stop
+            }
+            openhub.ui.components.composer.draw_platform(
+                look, mut v, "it", words, openhub.ui.components.field.Live {}, main, .None, .Some(Msg.First), .None, .Some(Msg.Second),
+            )
+        }
+        .Diff => {
+            let file = openhub.ui.components.diff_well.File {
+                path: "src/a/long/way/down/to/the/water_report.py", word: "Changed", added: "+12", removed: "-3", note: "The rest is on the computer."
+                parts: [
+                    openhub.ui.components.diff_well.Part { kind: .Place, text: "@@ -1,2 +1,2 @@" }
+                    openhub.ui.components.diff_well.Part { kind: .Removed, text: "-old" }
+                    openhub.ui.components.diff_well.Part { kind: .Added, text: "+new" }
+                ]
+            }
+            let g = openhub.ui.components.diff_well.open_group(look, mut v, "it")
+            openhub.ui.components.diff_well.line(look, mut v, "file0", file, odd, Msg.First)
+            openhub.ui.system.surface.rule(look, mut v, "rule1")
+            openhub.ui.components.diff_well.line(look, mut v, "file1", file, false, Msg.Second)
+            v.end(move g)
+        }
+        .Tasks => openhub.ui.components.task_list.draw(look, mut v, "it", "Tasks", "1 of 4 done", [
+            openhub.ui.components.task_list.Task { text: "Read the meter", state: .Done, word: "Done" }
+            openhub.ui.components.task_list.Task { text: "Draw the chart", state: .Running, word: "Working" }
+            openhub.ui.components.task_list.Task { text: "Send it", state: .Waiting, word: "Waiting" }
+            openhub.ui.components.task_list.Task { text: "Print it", state: .Dropped, word: "Dropped" }
+        ])
+        .File => {
+            let action = openhub.ui.components.file_tile.Action<Msg> { label: "Remove", icon: .Close, msg: .Some(Msg.First) }
+            openhub.ui.components.file_tile.draw(
+                look, mut v, "it", openhub.ui.components.file_tile.Words { name: "chart.png", note: "Image, 2 MB", more: "Open it on the computer." }, .Image,
+                if odd { .None } else { .Some(move action) },
+            )
+        }
+        .Table => openhub.ui.components.table.draw(
+            look, mut v, "it", if odd { ["Place", "Litres", "Week", "Note"] } else { ["Place", "Litres"] },
+            if odd { [["Beds", "31", "14", "dry"]] } else { [["Beds", "31"], ["Balcony", "9"]] }, "3 more rows",
+        )
+        .Terminal => openhub.ui.components.terminal_view.draw(look, mut v, "it", "Terminal", "$ make test\nall passed   \n\n\n", odd)
+        .Picture => if odd { openhub.ui.components.picture.waiting(look, mut v, "it", "The picture is loading", 160.0) } else {
+            let size = openhub.ui.components.picture.fit(1200, 400, 336.0, 320.0)
+            openhub.ui.components.picture.draw(look, mut v, "it", "chart.png", ui.ImageId { raw: 1u32 }, size, .Some(Msg.First))
+        }
     }
+}
+
+priv fn item(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, lead: openhub.ui.components.item_row.Lead,
+    act: openhub.ui.components.item_row.Act, move msg: Option<Msg>,
+) {
+    let words = openhub.ui.components.item_row.Words { title: "files", note: "Reads and writes files", value: "Failed", signal: .Failed }
+    openhub.ui.components.item_row.draw(look, mut v, "it", words, lead, act, move msg)
 }
 
 priv fn word(look: openhub.ui.look.Look, mut v: ui.View<Msg>) {
@@ -157,10 +244,20 @@ priv fn state(turn: u64) -> openhub.ui.shape.MarkState {
     }
 }
 
+priv fn signal(turn: u64) -> openhub.ui.tokens.Signal {
+    match turn % 5 {
+        0 => openhub.ui.tokens.Signal.Needs
+        1 => openhub.ui.tokens.Signal.Failed
+        2 => openhub.ui.tokens.Signal.Live
+        3 => openhub.ui.tokens.Signal.Done
+        _ => openhub.ui.tokens.Signal.Quiet
+    }
+}
+
 priv fn steps() -> Vec<openhub.ui.components.step_group.Step> {
     [
         openhub.ui.components.step_group.Step { label: "Read", note: "", state: openhub.ui.components.step_group.State.Done },
-        openhub.ui.components.step_group.Step { label: "Test", note: "0:12", state: openhub.ui.components.step_group.State.Failed },
+        openhub.ui.components.step_group.Step { label: "Test", note: "0:12", state: openhub.ui.components.step_group.State.Failed, opens: true },
         openhub.ui.components.step_group.Step { label: "Build", note: "", state: openhub.ui.components.step_group.State.Running },
     ]
 }
@@ -191,11 +288,14 @@ priv fn picker(look: openhub.ui.look.Look, mut v: ui.View<Msg>) {
         unreadable: "Hard to read",
     }
     let accent = look.colors.accent
+    let shown = openhub.ui.tokens.hex(accent)
     let edit = openhub.ui.components.color_picker.Edit {
-        mode: look.colors.mode, accent, color: openhub.ui.tokens.Hsv.from_rgb(accent), hex: openhub.ui.tokens.hex(accent),
+        mode: look.colors.mode, accent, color: openhub.ui.tokens.Hsv.from_rgb(accent),
+        live: openhub.ui.components.field.Live { value: shown, anchor: 7, caret: 7, revision: 1 },
     }
     openhub.ui.components.color_picker.draw(
-        look, mut v, "it", move words, move edit, WIDTH - openhub.ui.tokens.SCREEN_MARGIN * 2.0, |move _| Msg.Text, |_| Msg.Color, Msg.First,
+        look, mut v, "it", move words, move edit,
+        { move _a => Msg.Color },
     )
 }
 
@@ -327,11 +427,457 @@ test "two answers are equal, mirror, and stack when the text is large" {
     assert place(large, "first").x == place(large, "second").x && place(large, "first").y < place(large, "second").y
 }
 
+priv struct Word { look: openhub.ui.look.Look, live: bool }
+
+priv fn draw_word(c: Word, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        openhub.ui.components.action.draw(
+            c.look, mut v, "it", "Allow this command for the whole of this session", openhub.ui.components.action.Tone.Raised,
+            openhub.ui.tokens.TARGET, if c.live { .Some(Msg.First) } else { .None },
+        )
+    }
+}
+
+test "a button grows with a long word instead of losing it" {
+    for live in [true, false] {
+        for l in looks() {
+            let w = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+            let shell = ui.FakeShell {}
+            let _ = w.step_with(Word { look: l, live }, mut shell, ui.OutlineText { line: 22.0 }, draw_word)
+            let button = place_of(w, it())
+            let word = place_of(w, it().child("word"))
+            assert is_live(w, it()) == live
+            // More than one line, or the test proves nothing.
+            assert word.h > openhub.ui.tokens.SPACE_24
+            assert word.y >= button.y && word.y + word.h <= button.y + button.h
+            assert word.x >= button.x && word.x + word.w <= button.x + button.w
+        }
+    }
+}
+
+priv fn place_of(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(i) = at(w, id) else { return ui.Rect.zero() }
+    w.slab.laid.target[i]
+}
+
+// --- What moves
+
+priv const FRAME_NS: u64 = 16000000u64
+
+/// Three parts of a choice, a filter, a mark and a ring in one of several states.
+@derive(Copy)
+priv struct Moving {
+    look: openhub.ui.look.Look
+    chosen: u64
+}
+
+priv fn draw_moving(c: Moving, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    let labels: Vec<str> = ["Dark".clone(), "Light".clone(), "System".clone()]
+    openhub.ui.components.chip.segments(c.look, mut v, "it", labels, c.chosen, |at| Msg.Choice { at })
+    openhub.ui.components.chip.draw(c.look, mut v, "chip", "Office", c.chosen == 1, Msg.First)
+    openhub.ui.components.hub_mark.draw(
+        c.look, mut v, "mark", "State", if c.chosen == 1 { .Detached } else { .Docked }, openhub.ui.tokens.MARK_LARGE,
+        c.look.colors.ground, false,
+    )
+    openhub.ui.components.shares.draw(c.look, mut v, "ring", "4", "Sessions", [
+        openhub.ui.components.shares.Share { word: "Working", count: 1 + c.chosen, number: "1", line: .Thin },
+        openhub.ui.components.shares.Share { word: "Failed", count: 3 - c.chosen, number: "3", line: .Broken },
+    ], 1.0)
+    openhub.ui.system.tile.draw(
+        c.look, mut v, "step", if c.chosen == 0 { .Live } else { .Done }, openhub.ui.tokens.STEP_TILE,
+    )
+    openhub.ui.system.tile.choice(c.look, mut v, "option", c.chosen == 1, true)
+    v.end(move root)
+}
+
+priv fn step_moving(mut w: ui.Scene<Msg>, c: Moving, now_ns: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns }, draw_moving, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_moving)
+}
+
+priv fn ink_at(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(i) = at(w, id) else { return .None }
+    w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].color
+}
+
+priv fn fill_at(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(i) = at(w, id) else { return .None }
+    w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].bg
+}
+
+priv fn part_id(l: openhub.ui.look.Look, i: u64) -> ui.Id {
+    if l.sizes.is_large() { it().child("part$i") } else { it().child("row").child("part$i") }
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+
+/// Selected and not selected at rest, in the colours of `l`.
+priv fn rests(w: ui.Scene<Msg>, l: openhub.ui.look.Look, chosen: u64) -> bool {
+    let c = l.colors
+    for i in 0u64..3u64 {
+        let on = i == chosen
+        if ink_at(w, part_id(l, i)) != .Some(openhub.ui.look.paint(if on { c.on_accent } else { c.ink })) { return false }
+        if l.sizes.is_large() {
+            let ground = openhub.ui.look.paint(if on { c.accent } else { c.well })
+            if fill_at(w, part_id(l, i)) != .Some(ground) { return false }
+        }
+    }
+    if l.sizes.is_large() { return true }
+    // The pill lies exactly under the chosen part.
+    let pill = it().child("rail").child("pill")
+    let a = place_of(w, pill)
+    let b = place_of(w, part_id(l, chosen))
+    fill_at(w, pill) == .Some(openhub.ui.look.paint(c.accent)) && a.w > 0.0
+        && near(a.x, b.x) && near(a.w, b.w) && near(a.y, b.y) && near(a.h, b.h)
+}
+
+test "a selected segment and chip can be read in light and dark, wherever they are" {
+    for l in looks() {
+        let c = l.colors
+        // What the user is told about their own colour is checked elsewhere; the neutral ones must always read.
+        if c.accent == openhub.ui.tokens.default_accent(c.mode) {
+            assert openhub.ui.tokens.contrast(c.on_accent, c.accent) >= openhub.ui.tokens.TEXT_CONTRAST
+        }
+        assert openhub.ui.tokens.contrast(c.ink, c.well) >= openhub.ui.tokens.TEXT_CONTRAST
+        for chosen in 0u64..3u64 {
+            let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+            let _ = step_moving(mut w, Moving { look: l, chosen }, FRAME_NS)
+            assert rests(w, l, chosen)
+            let chip = ui.key("root").child("chip")
+            let on = chosen == 1
+            assert ink_at(w, chip) == .Some(openhub.ui.look.paint(if on { c.on_accent } else { c.on_raised }))
+            assert fill_at(w, chip) == .Some(openhub.ui.look.paint(if on { c.accent } else { c.raised }))
+        }
+    }
+}
+
+test "a label never changes its colour before the pill is under it" {
+    for l in looks() {
+        if l.reduced || l.sizes.is_large() { continue }
+        let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = step_moving(mut w, Moving { look: l, chosen: 0 }, FRAME_NS)
+        let seen: u64 = 0
+        for n in 2u64..40u64 {
+            w.invalidate()
+            let _ = step_moving(mut w, Moving { look: l, chosen: 2 }, FRAME_NS * n)
+            let pill = place_of(w, it().child("rail").child("pill"))
+            for i in 0u64..3u64 {
+                let part = place_of(w, part_id(l, i))
+                let share = ui.clamp01(1.0 - (pill.x - part.x).abs() / part.w)
+                if share > 0.05 && share < 0.95 { seen += 1 }
+                let low = openhub.ui.tokens.mix(l.colors.ink, l.colors.on_accent, ui.clamp01(share - 0.02))
+                let high = openhub.ui.tokens.mix(l.colors.ink, l.colors.on_accent, ui.clamp01(share + 0.02))
+                let .Some(ink) = ink_at(w, part_id(l, i)) else { assert false; return }
+                let a = openhub.ui.look.paint(low)
+                let b = openhub.ui.look.paint(high)
+                assert ink.r >= std.num.min<f32>(a.r, b.r) - 0.01 && ink.r <= std.num.max<f32>(a.r, b.r) + 0.01
+            }
+        }
+        // It did move, and it has arrived.
+        assert seen > 0 && rests(w, l, 2)
+    }
+}
+
+test "every change moves, settles, and then draws nothing" {
+    for l in looks() {
+        let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = step_moving(mut w, Moving { look: l, chosen: 0 }, FRAME_NS)
+        // Nothing moves on a screen that has just opened.
+        assert step_moving(mut w, Moving { look: l, chosen: 0 }, FRAME_NS * 2) == ui.engine.FrameKind.Idle
+        w.invalidate()
+        let frames: u64 = 0
+        let last: u64 = 0
+        for n in 3u64..123u64 {
+            if step_moving(mut w, Moving { look: l, chosen: 1 }, FRAME_NS * n) != ui.engine.FrameKind.Idle {
+                frames += 1
+                last = n
+            }
+        }
+        // Reduced motion and battery saver go straight to the new state.
+        if l.reduced { assert frames == 1 } else { assert frames > 4 }
+        // All of it is over within a second.
+        assert last < 65 && !w.wants_frame_now()
+        assert rests(w, l, 1)
+    }
+}
+
+// --- What gets ready, docks and sweeps
+
+/// A button and a main tile that wait for something, and a ring and an empty seat that open with their screen.
+@derive(Copy)
+priv struct Getting {
+    look: openhub.ui.look.Look
+    live: bool
+    opened: f32 = 1.0
+}
+
+priv fn draw_getting(c: Getting, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    let accent = openhub.ui.components.action.Tone.Accent
+    openhub.ui.components.action.draw(
+        c.look, mut v, "button", "Send", accent, openhub.ui.tokens.TARGET_DECISION, if c.live { .Some(Msg.First) } else { .None },
+    )
+    openhub.ui.components.action.docking(
+        c.look, mut v, "tile", "Connect", openhub.ui.icon.Icon.Open, accent, c.opened, if c.live { .Some(Msg.Second) } else { .None },
+    )
+    openhub.ui.components.shares.draw(c.look, mut v, "ring", "4", "Sessions", [
+        openhub.ui.components.shares.Share { word: "Working", count: 1, number: "1", line: .Thin },
+        openhub.ui.components.shares.Share { word: "Needs you", count: 3, number: "3", line: .Bold },
+    ], c.opened)
+    openhub.ui.system.tile.vacancy(c.look, mut v, "free", openhub.ui.tokens.TARGET_DECISION, c.opened)
+    v.end(move root)
+}
+
+priv fn getting(mut w: ui.Scene<Msg>, c: Getting, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns: FRAME_NS * n }, draw_getting, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_getting)
+}
+
+priv fn scale_of(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let .Some(i) = at(w, id) else { return -1.0 }
+    w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].scale
+}
+
+test "ink fills a button that gets ready, its tile docks with one overshoot, and both can be pressed at once" {
+    let button = ui.key("root").child("button")
+    let tile = ui.key("root").child("tile")
+    for l in looks() {
+        let c = l.colors
+        let away = openhub.ui.motion.UNSEATED
+        let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = getting(mut w, Getting { look: l, live: false }, 1)
+        // Waiting: an empty seat with a word that can be read, and nothing to send.
+        assert fill_at(w, button) == .Some(openhub.ui.look.paint(c.well)) && !is_live(w, button) && !is_live(w, tile.child("press"))
+        assert ink_at(w, button.child("word")) == .Some(openhub.ui.look.paint(c.quiet)) && near(scale_of(w, tile), away)
+        assert getting(mut w, Getting { look: l, live: false }, 2) == ui.engine.FrameKind.Idle
+
+        w.invalidate()
+        let last: u64 = 0
+        let frames: u64 = 0
+        let high: f32 = 0.0
+        let between = false
+        let size = place_of(w, tile)
+        for n in 3u64..123u64 {
+            if getting(mut w, Getting { look: l, live: true }, n) != ui.engine.FrameKind.Idle { frames += 1; last = n }
+            // It works from the first frame, whatever is still moving, and nothing is laid out again.
+            assert is_live(w, button) && is_live(w, tile.child("press")) && place_of(w, tile) == size
+            let now = scale_of(w, tile)
+            if now > away + 0.02 && now < 0.98 { between = true }
+            high = std.num.max<f32>(high, now)
+        }
+        if l.reduced {
+            assert frames == 1 && !between && high == 1.0
+        } else {
+            assert between && high > 1.0 && high < 1.04 && frames > 4
+        }
+        assert last < 65 && !w.wants_frame_now()
+        assert near(scale_of(w, tile), 1.0) && fill_at(w, button) == .Some(openhub.ui.look.paint(c.accent))
+        assert ink_at(w, button.child("word")) == .Some(openhub.ui.look.paint(c.on_accent))
+    }
+}
+
+/// How many strokes the canvas `id` has.
+priv fn strokes_of(w: ui.Scene<Msg>, id: ui.Id) -> u64 {
+    let .Some(i) = at(w, id) else { return 0 }
+    let n: u64 = 0
+    for c in w.slab.v.decl.canvases { if c.node.to_u64() == i { n += (c.to - c.from).to_u64() } }
+    n
+}
+
+test "nothing that is said waits for a screen to open" {
+    let ring = ui.key("root").child("ring")
+    for l in looks() {
+        let first = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = getting(mut first, Getting { look: l, live: true, opened: 0.0 }, 1)
+        let rest = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = getting(mut rest, Getting { look: l, live: true }, 1)
+        // Every word is there, in its place and its colour, before the ring has swept at all.
+        for id in [
+            ring.child("figure").child("seat").child("total"),
+            ring.child("legend").child("line").index(0).child("word"),
+            ring.child("legend").child("line").index(1).child("number"),
+        ] {
+            assert at(rest, id) is .Some(_) && place_of(first, id) == place_of(rest, id) && ink_at(first, id) == ink_at(rest, id)
+        }
+        // The bed shows the parts of the ring while the ink is still on its way.
+        assert strokes_of(first, ring.child("figure").child("ring")) > 0
+        let free = ui.key("root").child("free")
+        assert place_of(first, free) == place_of(rest, free) && place_of(rest, free).w > openhub.ui.tokens.TARGET_DECISION
+        assert is_live(first, ui.key("root").child("tile").child("press"))
+    }
+}
+
+test "the total and its name stand together in the middle of the ring" {
+    for l in looks() {
+        let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
+        let _ = getting(mut w, Getting { look: l, live: true }, 1)
+        let figure = ui.key("root").child("ring").child("figure")
+        let ring = place_of(w, figure)
+        let total = place_of(w, figure.child("seat").child("total"))
+        let middle = ring.y + ring.h / 2.0
+        let up = total.y + total.h / 2.0
+        if l.sizes.is_large() {
+            assert near(up, middle) && at(w, figure.child("below")) is .None
+        } else {
+            let name = place_of(w, figure.child("below").child("name"))
+            let down = name.y + name.h / 2.0
+            let kind = openhub.ui.typography.Style.Figure
+            let small = openhub.ui.typography.Style.Note
+            let gap = down - up - (l.sizes.cap(kind) + l.sizes.cap(small)) / 2.0
+            assert (gap - openhub.ui.tokens.SPACE_8).abs() < 0.1
+            // As much room above the digits as below the name.
+            assert ((up - l.sizes.cap(kind) / 2.0 - ring.y) - (ring.y + ring.h - down - l.sizes.cap(small) / 2.0)).abs() < 0.1
+        }
+    }
+}
+
+test "an island has an edge in light mode only, and what is let into it always has one" {
+    for l in looks() {
+        let light = l.colors.mode == openhub.ui.tokens.Mode.Light
+        let line = openhub.ui.look.paint(l.colors.line)
+        let island = openhub.ui.system.surface.island(l, openhub.ui.tokens.RADIUS_ISLAND, 0.0)
+        assert (island.border_w > 0.0) == light
+        let well = openhub.ui.system.surface.recess(l, openhub.ui.tokens.RADIUS_CONTROL, 0.0)
+        assert well.border_w == openhub.ui.tokens.HAIRLINE && well.border == .Some(line)
+    }
+}
+
+// --- The mark
+
+priv fn mark_at(look: openhub.ui.look.Look, turn: u64) -> ui.Scene<Msg> { frame(Case { part: Part.Hub, look, turn }) }
+
+/// The window in the tile, and the parts of the body that every state has.
+test "the body of the mark stands still, and only a mark that asks has a window" {
+    for l in looks() {
+        let calm = mark_at(l, 0)
+        for turn in 1u64..3u64 {
+            let w = mark_at(l, turn)
+            for key in ["body", "wing", "foot", "web", "notch"] {
+                let id = it().child(key).child("box")
+                assert at(w, id) is .Some(_) && place_of(w, id) == place_of(calm, id)
+            }
+        }
+        let asking = mark_at(l, 2)
+        let ink = openhub.ui.look.paint(l.colors.ink)
+        for key in ["body", "wing", "foot", "web", "tile"] { assert fill_at(asking, it().child(key).child("box")) == .Some(ink) }
+        let window = place_of(asking, it().child("window").child("box"))
+        let tile = place_of(asking, it().child("tile").child("box"))
+        assert window.w > 0.0 && near(window.x + window.w / 2.0, tile.x + tile.w / 2.0) && tile.w > window.w * 2.0
+        assert at(calm, it().child("window")) is .None && at(mark_at(l, 1), it().child("window")) is .None
+        // Calm is weaker than asking, also when the accent has the value of ink.
+        assert fill_at(calm, it().child("body").child("box")) == .Some(openhub.ui.look.paint(l.colors.quiet))
+        // Offline has lines and no fill.
+        assert fill_at(mark_at(l, 3), it().child("tile").child("box")) is .None
+    }
+}
+
+test "the tile of the mark is on the trailing side in both directions" {
+    let dark = openhub.ui.tokens.Mode.Dark
+    for rtl in [false, true] {
+        let l = look(dark, openhub.ui.tokens.ACCENT_DARK, 1.0, rtl, false)
+        let w = mark_at(l, 0)
+        let body = place_of(w, it().child("body").child("box"))
+        let tile = place_of(w, it().child("tile").child("box"))
+        assert if rtl { tile.x + tile.w < body.x } else { tile.x > body.x + body.w }
+        // The large corner of the body is the one furthest from the tile.
+        let .Some(i) = at(w, it().child("body").child("box")) else { assert false; return }
+        let .Some(r) = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].radii else { assert false; return }
+        assert if rtl { r.tr > 0.0 && r.tl == 0.0 } else { r.tl > 0.0 && r.tr == 0.0 }
+    }
+}
+
+// --- States without a colour
+
+@derive(Copy)
+priv struct Told { look: openhub.ui.look.Look, turn: u64 }
+
+priv fn draw_told(c: Told, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill })
+    openhub.ui.system.tile.draw(c.look, mut v, "tile", signal(c.turn), openhub.ui.tokens.STEP_TILE)
+    openhub.ui.components.chip.state(c.look, mut v, "pill", "State", signal(c.turn))
+    v.end(move root)
+}
+
+priv fn told(look: openhub.ui.look.Look, turn: u64) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(Told { look, turn }, mut shell, ui.OutlineText { line: 22.0 }, draw_told)
+    w
+}
+
+test "every state has a tile of its own, and the strong ones a pill of their own" {
+    for l in looks() {
+        let c = l.colors
+        let ink = openhub.ui.look.paint(c.ink)
+        let tile = ui.key("root").child("tile")
+        let cube = tile.child("cube").child("box")
+        let pill = ui.key("root").child("pill")
+        // In the order of `signal`: needs, failed, live, done, quiet.
+        let needs = told(l, 0)
+        assert fill_at(needs, cube) == .Some(ink) && place_of(needs, cube).w == openhub.ui.tokens.STEP_TILE
+        assert fill_at(needs, pill) == .Some(ink)
+        assert ink_at(needs, pill.child("word")) == .Some(openhub.ui.look.paint(c.ground))
+        let failed = told(l, 1)
+        assert at(failed, cube) is .None && fill_at(failed, tile.child("seat")) is .None && fill_at(failed, pill) is .None
+        let live = told(l, 2)
+        assert fill_at(live, cube) == .Some(ink) && place_of(live, cube).w == openhub.ui.tokens.CUBE
+        let done = told(l, 3)
+        let quiet = told(l, 4)
+        assert at(done, cube) is .None && at(quiet, cube) is .None
+        assert fill_at(done, tile.child("seat")) == .Some(openhub.ui.look.paint(c.raised))
+        // The only pair with one shape. It differs in the strength of the sign, and is never a warning.
+        assert !same_strokes(done, quiet) && !same_strokes(done, failed) && !same_strokes(failed, needs)
+        assert live.slab.v.decl.strokes.len() == 0
+    }
+}
+
+priv fn same_strokes(a: ui.Scene<Msg>, b: ui.Scene<Msg>) -> bool {
+    let x = a.slab.v.decl.strokes
+    let y = b.slab.v.decl.strokes
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if std.simd.f32x4.to_array(x[i].ctrl) != std.simd.f32x4.to_array(y[i].ctrl) { return false }
+        let p = std.simd.f16x4.to_array(x[i].ink)
+        let q = std.simd.f16x4.to_array(y[i].ink)
+        if p[0].to_f32() != q[0].to_f32() { return false }
+    }
+    true
+}
+
+priv fn is_grey(c: ui.Color) -> bool { (c.r - c.g).abs() < 0.001 && (c.g - c.b).abs() < 0.001 }
+
+/// Only the picker shows hues, on the sliders that choose one.
+test "nothing a component draws has a hue unless the user chose one" {
+    for part in PARTS {
+        if part == Part.Picker { continue }
+        for l in looks() {
+            if l.colors.accent != openhub.ui.tokens.default_accent(l.colors.mode) { continue }
+            for turn in 0u64..5u64 {
+                let d = frame(Case { part, look: l, turn }).slab.v.decl
+                for s in d.styles {
+                    if s.bg is .Some(c) { assert is_grey(c) }
+                    if s.color is .Some(c) { assert is_grey(c) }
+                    if s.border is .Some(c) { assert is_grey(c) }
+                }
+                for s in d.strokes {
+                    let ink = std.simd.f16x4.to_array(s.ink)
+                    assert ink[0] == ink[1] && ink[1] == ink[2]
+                }
+            }
+        }
+    }
+}
+
 test "a failed step stays visible in a closed group" {
     let closed = frame(Case { part: Part.Steps, look: usual() })
-    assert at(closed, it().index(0)) == .None && at(closed, it().index(1)) != .None && at(closed, it().index(2)) == .None
+    assert at(closed, it().child("step").index(0)) == .None && at(closed, it().child("step").index(1)) != .None && at(closed, it().child("step").index(2)) == .None
     let open = frame(Case { part: Part.Steps, look: usual(), turn: 1 })
-    assert at(open, it().index(0)) != .None && at(open, it().index(2)) != .None
+    assert at(open, it().child("step").index(0)) != .None && at(open, it().child("step").index(2)) != .None
 }
 
 test "the picker warns about a faint colour and only then" {
@@ -340,4 +886,67 @@ test "the picker warns about a faint colour and only then" {
     assert at(faint, it().child("faint")) != .None && at(faint, it().child("unreadable")) == .None
     let plain = frame(Case { part: Part.Picker, look: look(light, openhub.ui.tokens.ACCENT_LIGHT, 1.0, false, false) })
     assert at(plain, it().child("faint")) == .None && at(plain, it().child("unreadable")) == .None
+}
+
+test "a changed file shows its lines only when it is open, and says in words what the signs mean" {
+    let head = it().child("file0").child("head")
+    let body = it().child("file0").child("body")
+    for turn in 0u64..2u64 {
+        let w = frame(Case { part: Part.Diff, look: usual(), turn })
+        assert at(w, head) is .Some(_) && (at(w, body) is .Some(_)) == (turn == 1)
+    }
+}
+
+test "a terminal loses only the empty cells around its text" {
+    assert openhub.ui.components.terminal_view.trimmed("a  \n\n  b \r\n   \n") == "a\n\n  b"
+    assert openhub.ui.components.terminal_view.trimmed("  \n") == ""
+}
+
+test "a picture keeps its shape, and is never larger than it is or than its room" {
+    let wide = openhub.ui.components.picture.fit(1200, 400, 300.0, 320.0)
+    assert wide.w == 300.0 && wide.h == 100.0
+    let tall = openhub.ui.components.picture.fit(400, 1600, 300.0, 320.0)
+    assert tall.w == 80.0 && tall.h == 320.0
+    let small = openhub.ui.components.picture.fit(16, 16, 300.0, 320.0)
+    assert small.w == 16.0 && small.h == 16.0
+    assert openhub.ui.components.picture.fit(4000, 1, 300.0, 320.0).h == openhub.ui.tokens.HAIRLINE && openhub.ui.components.picture.fit(0, 5, 300.0, 320.0).w == 0.0
+}
+
+test "a picture fits its seat, opens with a press, and an empty seat sends nothing" {
+    for l in looks() {
+        let w = frame(Case { part: .Picture, look: l })
+        assert is_live(w, it())
+        let .Some(i) = at(w, it().child("image")) else { assert false; return }
+        let .Some(g) = at(w, it()) else { assert false; return }
+        let inner = w.slab.laid.target[i]
+        let outer = w.slab.laid.target[g]
+        assert inner.x >= outer.x - 0.01 && inner.x + inner.w <= outer.x + outer.w + 0.01 && inner.w == inner.h * 3.0
+        let empty = frame(Case { part: .Picture, look: l, turn: 1 })
+        assert !is_live(empty, it()) && at(empty, it().child("image")) is .None
+    }
+}
+
+test "only a step with more to read opens, and it is large enough for a finger" {
+    let w = frame(Case { part: .Steps, look: usual() })
+    let row = it().child("step").index(1).child("row")
+    assert is_live(w, row)
+    let .Some(i) = at(w, row) else { assert false; return }
+    assert w.slab.laid.target[i].h >= openhub.ui.tokens.TARGET
+    let open = frame(Case { part: .Steps, look: usual(), turn: 1 })
+    assert is_live(open, row) && !is_live(open, it().child("step").index(0).child("row"))
+}
+
+test "Latin text of a source keeps its order in Persian, also when a digit comes first" {
+    let rtl = look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 1.0, true, false)
+    assert openhub.ui.look.is_latin("5 hours") && !openhub.ui.look.is_latin("5") && !openhub.ui.look.is_latin("۵ ساعت") && !openhub.ui.look.is_latin("نسخهٔ v2")
+    let v = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = v.step_with(rtl, mut shell, ui.OutlineText { line: 22.0 }, |l, mut v| {
+        let root = v.open_col("root", ui.Box {})
+        let latin = openhub.ui.look.foreign(l, mut v, openhub.ui.typography.Style.Label, l.colors.ink, "5 hours")
+        let own = openhub.ui.look.foreign(l, mut v, openhub.ui.typography.Style.Label, l.colors.ink, "۵ ساعت")
+        assert latin != own
+        assert own == openhub.ui.look.text(l, mut v, openhub.ui.typography.Style.Label, l.colors.ink)
+        v.end(move root)
+    })
 }

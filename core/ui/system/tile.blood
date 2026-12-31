@@ -1,0 +1,132 @@
+/// The tile, the one motif of the product: something is docked, on its way, or asks for a place. A state is a tile,
+/// and a change of state is that tile moving (DESIGN §3.3).
+///
+///     Live      a small cube in the corner of an empty seat: not docked yet
+///     Done      the cube fills the seat, with a tick
+///     Quiet     the same, faint
+///     Needs     filled with ink, with an alert
+///     Failed    only an outline, with a cross
+namespace openhub.ui.system.tile
+
+/// A state in a square of `side`. It is decoration: the word beside it says the same. When the state changes, the cube
+/// grows out of its corner or the ink runs out of the tile, and then the sign draws itself.
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, signal: openhub.ui.tokens.Signal, side: f32,
+) {
+    signed(look, mut v, key, signal, openhub.ui.icon.Icon.Alert, side)
+}
+
+/// The same, where `sign` says what is asked: a command, or a question. It is drawn only while the user is needed.
+pub fn signed<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, signal: openhub.ui.tokens.Signal, sign: openhub.ui.icon.Icon,
+    side: f32,
+) {
+    let c = look.colors
+    let working = signal == openhub.ui.tokens.Signal.Live
+    let asking = signal == openhub.ui.tokens.Signal.Needs
+    let failed = signal == openhub.ui.tokens.Signal.Failed
+    let g = v.open_stack(key, ui.Box.fixed(side, side))
+    v.decorative()
+    // Two numbers move all of it. No node has a transition of its own.
+    let away = openhub.ui.system.moving.follow(look, mut v, "away", if working { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+    let asked = openhub.ui.system.moving.follow(look, mut v, "asked", if asking { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+    let corner = if side >= openhub.ui.tokens.MARK_MEDIUM { openhub.ui.tokens.RADIUS_CONTROL } else { openhub.ui.tokens.RADIUS_SMALL }
+    if failed {
+        let line = v.style(openhub.ui.system.surface.outline(c.ink, corner))
+        v.rect("seat", ui.Box { style: line, ..ui.Box.fixed(side, side) })
+        v.decorative()
+    } else {
+        let seat = v.style(openhub.ui.system.surface.solid(c.raised, corner))
+        v.rect("seat", ui.Box { style: seat, ..ui.Box.fixed(side, side) })
+        v.decorative()
+    }
+    let dark = std.num.max<f32>(away, asked)
+    if dark > 0.0 && !failed {
+        let small = openhub.ui.tokens.CUBE
+        let inset = openhub.ui.tokens.SPACE_4 * away
+        let wide = side + (small - side) * away
+        let round = corner + (small / 3.0 - corner) * away
+        let cube = v.style(openhub.ui.system.surface.solid(openhub.ui.tokens.mix(c.raised, c.ink, dark), round))
+        openhub.ui.system.surface.place(mut v, "cube", inset, side - wide - inset, wide, wide, cube)
+        v.decorative()
+    }
+    if !working {
+        let (icon, ink) = match signal {
+            .Needs => (sign, c.ground)
+            .Failed => (openhub.ui.icon.Icon.Close, c.ink)
+            .Done | .Live => (openhub.ui.icon.Icon.Check, c.on_raised)
+            .Quiet => (openhub.ui.icon.Icon.Check, c.quiet)
+        }
+        let drawn = if asking { asked } else { 1.0 - dark }
+        let small = if side >= openhub.ui.tokens.MARK_MEDIUM { openhub.ui.tokens.ICON_GRID } else { openhub.ui.tokens.SPACE_16 }
+        let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
+        v.decorative()
+        openhub.ui.icon.traced(look, mut v, "icon", icon, small, ink, drawn)
+        v.end(move middle)
+    }
+    v.end(move g)
+}
+
+/// The sign of an option that can be chosen: an empty seat, into which a tile docks. With `many` the tile fills the
+/// seat and has a tick; otherwise both are round and the tile stays inside, so one choice looks unlike several.
+pub fn choice<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, chosen: bool, many: bool) {
+    let side = openhub.ui.tokens.ICON_GRID
+    let g = v.open_stack(key, ui.Box.fixed(side, side))
+    v.decorative()
+    let share = openhub.ui.system.moving.follow(look, mut v, "in", if chosen { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+    let corner = if many { openhub.ui.tokens.RADIUS_SMALL } else { side / 2.0 }
+    let seat = v.style(ui.Style {
+        squircle: many
+        ..openhub.ui.system.surface.outline(openhub.ui.tokens.mix(look.colors.quiet, look.colors.ink, share), corner)
+    })
+    v.rect("seat", ui.Box { style: seat, ..ui.Box.fixed(side, side) })
+    v.decorative()
+    if share > 0.0 {
+        let whole = if many { side } else { side - openhub.ui.tokens.SPACE_12 }
+        let wide = whole * share
+        let at = (side - wide) / 2.0
+        let round = if many { corner * share } else { wide / 2.0 }
+        let fill = v.style(ui.Style { squircle: many, ..openhub.ui.system.surface.solid(look.colors.ink, round) })
+        openhub.ui.system.surface.place(mut v, "tile", at, at, wide, wide, fill)
+        v.decorative()
+        if many {
+            let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
+            v.decorative()
+            openhub.ui.icon.traced(
+                look, mut v, "tick", openhub.ui.icon.Icon.Check, openhub.ui.tokens.SPACE_16, look.colors.ground, share,
+            )
+            v.end(move middle)
+        }
+    }
+    v.end(move g)
+}
+
+/// The way to a place that is still free: small steps, each stronger than the one before, and an empty seat of `side`
+/// with a plus. It stands beside the Hub mark when nothing is connected. `opened` lets the steps and the seat come up one
+/// after the other; decoration, and it rests afterwards.
+pub fn vacancy<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, side: f32, opened: f32) {
+    let c = look.colors
+    let gap = openhub.ui.tokens.STRIDE
+    let g = v.open_row(key, ui.Box { w: .Hug, gap: openhub.ui.tokens.SPACE_12, align: .Center })
+    v.decorative()
+    let count = openhub.ui.tokens.STRIDES
+    let way = v.open_row("way", ui.Box { w: .Hug, gap, align: .Center })
+    for i in 0u64..count {
+        let shown = openhub.ui.motion.staged(opened, i)
+        let own = openhub.ui.tokens.mix(c.line, c.quiet, (i + 1).to_f32() / count.to_f32())
+        let dot = v.style(openhub.ui.system.surface.solid(openhub.ui.tokens.mix(c.line, own, shown), gap / 3.0))
+        v.col_ix(i, ui.Box { style: dot, ..ui.Box.fixed(gap, gap) }) { mut _v => }
+    }
+    v.end(move way)
+    let seat = v.open_stack("seat", ui.Box.fixed(side, side))
+    let shown = openhub.ui.motion.staged(opened, count)
+    let edge = v.style(ui.Style {
+        ..openhub.ui.system.surface.outline(openhub.ui.tokens.mix(c.line, c.quiet, shown), openhub.ui.tokens.RADIUS_CONTROL)
+    })
+    v.rect("edge", ui.Box { style: edge, ..ui.Box.fixed(side, side) })
+    let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
+    openhub.ui.icon.traced(look, mut v, "plus", openhub.ui.icon.Icon.New, openhub.ui.tokens.ICON_GRID, c.quiet, shown)
+    v.end(move middle)
+    v.end(move seat)
+    v.end(move g)
+}

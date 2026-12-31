@@ -150,6 +150,8 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 1. **Shared surfaces**, built against `demo` and DSH before the new adapter: the `Item` contract (ADAPTERS §13), the Source and Tools screens, command picker, diffs, nested subagent steps, account and usage view, spoken replies.
 2. **OpenCode adapter:** pairing link and QR, password, several addresses, OpenTunnel address, sessions, stream, permissions, forms, models, push v2, live-voice spike, and its tools: MCP, plugins, skills, commands, agents.
 
+**Engineering path.** Detailed ordered slices, checklists and done criteria: [OPENCODE-REMOTE.md](OPENCODE-REMOTE.md).
+
 **First tasks.** Write the OpenCode inventory; record fixtures from a throwaway server; settle the **[U]** items in ADAPTERS §5; read the OpenTunnel documentation.
 
 ### Acceptance

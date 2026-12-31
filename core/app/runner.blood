@@ -1,0 +1,1277 @@
+/// Joins the app state to the running adapters, the database, the vault and the network. It has no surface
+/// and does no I/O: bytes go in through `accept` and wait in `outbox`, and `timers` says when to call `wake`.
+///
+///     screen ─ dispatch ─► state ─ asks ─► adapter ─ needs ─► outbox ─► Java
+///       ▲                    ▲               │  ▲                        │
+///       └──── revision ──────┴──── facts ────┘  └────── accept ◄─────────┘
+///
+/// No harness has a name here (I-6): the registry opens whatever adapter knows an address.
+namespace openhub.app.runner
+
+/// The source that is being connected. It is not in the list of sources until it is kept.
+pub const CONNECTING: str = "connect"
+/// Sessions of all sources that are shown before a source answers.
+priv const CACHED: u64 = 1000
+/// The name of the timer that saves. A source is never called this: their ids begin with `s` and a number.
+priv const SAVING: str = "save"
+/// Several changes are saved together, and a running answer is saved less often.
+priv const SAVE_AFTER: i64 = 2000
+priv const SAVE_RUNNING: i64 = 15000
+/// Transcripts of a source that are kept, and how much of each.
+priv const KEPT_TRANSCRIPTS: u64 = 30
+priv const KEPT_BLOCKS: u64 = 200
+priv const KEPT_SIZE: u64 = 400000
+
+@derive(Copy)
+pub struct Clock {
+    /// Unix milliseconds.
+    pub wall: i64
+    /// Milliseconds that never go back.
+    pub mono: i64
+}
+
+pub struct Timer {
+    pub source: str
+    pub generation: u64
+    /// Milliseconds.
+    pub wait: i64
+}
+
+priv enum Job {
+    App { job: openhub.app.headless.DbJob }
+    Sources
+    Addresses
+    Projects
+    Sessions
+    Credentials
+    /// Saving data that can be read again from the source.
+    Cache
+    /// Saving a source.
+    Keep { source: str }
+    Seal { source: str }
+    Unseal { source: str }
+    Forget
+    ReadTranscript { source: str, session: str }
+    OpenTranscript { source: str, session: str, saved: i64 }
+    SealTranscript { source: str, session: str, saved: i64 }
+    Drafts
+    OpenDraft { source: str, session: str }
+    SealDraft { source: str, session: str }
+    Requests
+    OpenRequests { source: str }
+    SealRequests { source: str }
+    Pick { source: str, session: str }
+    /// Making pixels of a picture.
+    Decode { source: str, media: str }
+    Save { source: str, session: str }
+    Net { source: str, id: u64 }
+}
+
+priv struct Waiting {
+    id: u64
+    job: Job
+}
+
+/// What a call was for, so that its end reaches the reducer that waits for it.
+priv enum Purpose {
+    Other
+    Connect
+    Open { session: str }
+    History { session: str }
+    Prompt { session: str, text: str, files: Vec<openhub.model.file.Upload> }
+    Answer { request: str }
+    Output { output: str }
+    Media { media: str }
+    Manage
+}
+
+priv struct Call {
+    call: u64
+    source: str
+    purpose: Purpose
+}
+
+priv struct Running {
+    source: str
+    runtime: openhub.adapter.registry.Runtime
+    generation: u64 = 0
+    due: Option<i64> = Option.None
+}
+
+/// A source that this phone keeps. Its credential is only here, in the runtime and sealed in the database.
+priv struct Kept {
+    id: str
+    name: str
+    adapter: str
+    addresses: Vec<str>
+    capabilities: openhub.model.capability.Capabilities
+    contact: Option<i64>
+    /// Until its adapter gets it.
+    credential: str = ""
+    sealed: Vec<u8> = []
+    /// Its row is in the database, so that projects and sessions can follow.
+    stored: bool = false
+    /// Its requests are in the database, so an empty list has to be saved too.
+    has_requests: bool = false
+}
+
+priv struct Place {
+    source: str
+    session: str
+}
+
+/// Pixels on their way from Java to the surface.
+pub struct Made {
+    pub source: str
+    pub media: str
+    pub pixels: openhub.port.file.Pixels
+}
+
+/// The sealed body of a transcript.
+@derive(std.Json)
+priv struct Saved {
+    blocks: Vec<openhub.model.block.Block>
+    queue: Vec<openhub.adapter.contract.Queued>
+}
+
+pub struct Runner {
+    pub outbox: Vec<Vec<u8>> = []
+    pub timers: Vec<Timer> = []
+    /// The last change was not saved.
+    pub save_failed: bool = false
+    /// Messages that no request waited for, or that were damaged.
+    pub rejected: u64 = 0
+    /// Pictures that the surface has not taken yet.
+    pub made: Vec<Made> = []
+    priv frames: openhub.port.frame.Joiner = openhub.port.frame.Joiner.new()
+    priv calls: openhub.port.frame.Calls = openhub.port.frame.Calls.starting_at(0)
+    priv waiting: Vec<Waiting> = []
+    priv running: Vec<Running> = []
+    priv pending: Vec<Call> = []
+    priv next_call: u64 = 0
+    priv kept: Vec<Kept> = []
+    /// Commands for a source whose credential is being opened.
+    priv parked: Vec<openhub.state.source.Ask> = []
+    priv loads: u64 = 0
+    /// What changed since it was saved.
+    priv changed: Vec<Place> = []
+    priv typed: Vec<Place> = []
+    priv asked: Vec<str> = []
+    priv save_at: Option<i64> = Option.None
+    priv save_generation: u64 = 0
+    priv projects: Vec<openhub.store.queries.ProjectRow> = []
+    priv sessions: Vec<openhub.store.queries.SessionRow> = []
+}
+
+pub fn start() -> Runner { Runner {} }
+
+/// `now_ns` is the clock at the time the view opened.
+pub fn begin(mut r: Runner, mut app: openhub.app.headless.App, now_ns: u64) {
+    r.calls = openhub.port.frame.Calls.starting_at(now_ns)
+    let first = openhub.app.headless.begin_boot(mut app)
+    r.save(first, mut app)
+}
+
+// --- What goes to Java
+
+/// False when the message is too large for the bridge.
+priv fn Runner.send(mut r: Runner, op: u32, payload: Vec<u8>, move job: Job) -> bool {
+    let id = r.calls.begin()
+    let .Some(frames) = openhub.port.frame.encode(op, id, payload) else {
+        r.rejected += 1
+        return false
+    }
+    r.waiting.push(Waiting { id, job })
+    for frame in frames { r.outbox.push(frame.clone()) }
+    true
+}
+
+/// The same for something that is too large for one message: its bytes follow as parts.
+priv fn Runner.send_with(mut r: Runner, op: u32, payload: Vec<u8>, bytes: Vec<u8>, move job: Job) -> bool {
+    if !r.send(op, payload, move job) { return false }
+    let id = r.waiting[r.waiting.len() - 1].id
+    for frame in openhub.port.file.parts(id, bytes) { r.outbox.push(frame.clone()) }
+    true
+}
+
+/// A message without an answer.
+pub fn Runner.emit(mut r: Runner, move frame: Vec<u8>) {
+    if frame.len() > 0 { r.outbox.push(frame) }
+}
+
+priv fn Runner.save(mut r: Runner, calls: Vec<openhub.app.headless.DbCall>, mut app: openhub.app.headless.App) {
+    for call in calls {
+        if r.send(call.op, call.payload, Job.App(call.job)) { continue }
+        if app.ready() {
+            r.save_failed = true
+        } else {
+            app.boot = openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_TOO_LARGE }
+            app.revision += 1
+        }
+    }
+}
+
+priv fn Runner.store(mut r: Runner, statements: Vec<openhub.port.db.Statement>, move job: Job) {
+    if statements.len() == 0 { return }
+    if !r.send(openhub.port.frame.DB_TX, openhub.port.db.many(statements), move job) { r.save_failed = true }
+}
+
+// --- What comes from Java
+
+/// One frame of the bridge. A change that the user can see raises `app.revision`.
+pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Vec<u8>, now: Clock) {
+    let .Some(message) = r.frames.accept(bytes) else { return }
+    if message.id == 0 {
+        r.system(mut app, message, now)
+        return
+    }
+    if openhub.port.net.is_answer(message.op) {
+        r.answer(mut app, message, now)
+        return
+    }
+    let id = message.id
+    let .Some(end) = r.calls.end(message) else {
+        r.rejected += 1
+        return
+    }
+    // The end of a request that was cancelled finds nobody.
+    let .Some(job) = r.take(id) else { return }
+    match job {
+        .App(job) => r.app_ended(mut app, job, end, now)
+        .Cache | .Forget => {
+            if end is .Fail(_) { r.save_failed = true }
+        }
+        .Keep(source) => {
+            if end is .Fail(_) {
+                r.save_failed = true
+                app.revision += 1
+                return
+            }
+            let .Some(k) = r.kept_at(source) else { return }
+            r.kept[k].stored = true
+            r.save_index(app, source)
+        }
+        .Seal(source) => {
+            match end {
+                .Done(payload) => r.save_source(source, payload)
+                .Fail(_) => {
+                    // The source works until the app closes; afterwards it asks for the sign-in again.
+                    r.save_failed = true
+                    app.revision += 1
+                    r.save_source(source, [])
+                }
+            }
+        }
+        .Unseal(source) => {
+            if end is .Done(payload) && r.kept_at(source) is .Some(k) {
+                r.kept[k].credential = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+            }
+            // Without it the server refuses, and the source then asks for a sign-in.
+            r.start(mut app, source, now)
+        }
+        .ReadTranscript { source, session } => r.read_transcript(source, session, end)
+        .OpenTranscript { source, session, saved } => {
+            // Sealed by a key that is gone: it is read from the source again.
+            if end is .Done(payload) { r.show_transcript(mut app, source, session, saved, payload, now) }
+        }
+        .SealTranscript { source, session, saved } => {
+            if end is .Done(payload) {
+                if !r.is_stored(source) { return }
+                let statements = openhub.store.queries.put_transcript(source, session, saved, payload)
+                statements.push(openhub.store.queries.trim_transcripts(source, KEPT_TRANSCRIPTS))
+                r.store(statements, Job.Cache)
+            } else { r.save_failed = true }
+        }
+        .Drafts | .Requests => r.open_rows(job, end)
+        .OpenDraft { source, session } => {
+            if end is .Done(payload) {
+                let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+                let _ = r.dispatch(mut app, openhub.state.hub.Msg.ComposeRestore {
+                    source: source.clone(), session: session.clone(), text, files: []
+                }, now)
+            }
+        }
+        .SealDraft { source, session } => {
+            if end is .Done(payload) {
+                // Sent or emptied meanwhile. The next saving removes the row.
+                if !r.is_stored(source) || app.hub.compose.draft(source, session) == "" { return }
+                r.store(openhub.store.queries.put_draft(source, session, payload), Job.Cache)
+            } else { r.save_failed = true }
+        }
+        .OpenRequests(source) => {
+            if end is .Done(payload) { r.show_requests(mut app, source, payload, now) }
+        }
+        .SealRequests(source) => {
+            if end is .Done(payload) {
+                if r.is_stored(source) { r.store(openhub.store.queries.put_requests(source, payload), Job.Cache) }
+            } else { r.save_failed = true }
+        }
+        .Pick { source, session } => {
+            if end is .Done(payload) {
+                if openhub.port.file.picked(payload) is .Some(file) {
+                    let mime = if file.mime == "" { "application/octet-stream" } else { file.mime.clone() }
+                    let _ = r.dispatch(mut app, openhub.state.hub.Msg.Attach { source: source.clone(), session: session.clone(), file: openhub.model.file.Upload {
+                        name: file.name.clone(), mime, origin: openhub.model.file.Origin.Bytes(file.bytes.clone())
+                    } }, now)
+                }
+            } else if end is .Fail(code) && code == openhub.port.frame.FAIL_TOO_LARGE {
+                app.hub.compose.refused = true
+                app.hub.revision += 1
+                app.revision += 1
+            }
+        }
+        .Decode { source, media } => {
+            if end is .Done(payload) && openhub.port.file.decoded(payload, openhub.state.picture.SIDE, openhub.state.picture.PIXELS) is .Some(pixels) {
+                r.made.push(Made { source: source.clone(), media: media.clone(), pixels: openhub.port.file.Pixels {
+                    width: pixels.width, height: pixels.height, rgba: pixels.rgba.clone()
+                } })
+            } else { r.picture_failed(mut app, source, media, now) }
+        }
+        .Save { source, session } => {
+            let how: Option<openhub.state.workspace.Saving> = match end {
+                .Done(payload) => if payload.len() > 0 { .Some(.Done) } else { .None }
+                .Fail(_) => .Some(.Failed)
+            }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Saved { source: source.clone(), session: session.clone(), how }, now)
+        }
+        .Net { source, id: own } => {
+            let event = match end {
+                .Done(_) => openhub.model.wire.Event.Done
+                .Fail(code) => openhub.model.wire.Event.Failed(why_of(code))
+            }
+            r.deliver(mut app, source, own, move event, now)
+        }
+        load => r.loaded(mut app, load, end, now)
+    }
+}
+
+priv fn Runner.take(mut r: Runner, id: u64) -> Option<Job> {
+    for i in 0..r.waiting.len() {
+        if r.waiting[i].id == id {
+            let found = r.waiting.remove(i) catch { NotFound {} => return .None }
+            return .Some(found.job.clone())
+        }
+    }
+    .None
+}
+
+priv fn Runner.app_ended(mut r: Runner, mut app: openhub.app.headless.App, job: openhub.app.headless.DbJob, end: openhub.port.frame.End, now: Clock) {
+    if job == openhub.app.headless.DbJob.Save {
+        r.save_failed = end is .Fail(_)
+        return
+    }
+    let was_ready = app.ready()
+    let result = match end {
+        .Done(payload) => openhub.app.headless.DbResult.Done { payload: payload.clone() }
+        .Fail(code) => openhub.app.headless.DbResult.Fail { code }
+    }
+    let out = openhub.app.headless.boot_reply(mut app, job, result, now.wall)
+    r.save(out.db, mut app)
+    if was_ready || !app.ready() { return }
+    app.loading = true
+    r.load(mut app, Job.Sources, openhub.store.queries.list_sources())
+    r.load(mut app, Job.Addresses, openhub.store.queries.list_addresses())
+    r.load(mut app, Job.Credentials, openhub.store.queries.read_credentials())
+    r.load(mut app, Job.Projects, openhub.store.queries.list_projects())
+    r.load(mut app, Job.Sessions, openhub.store.queries.list_sessions(CACHED))
+}
+
+priv fn Runner.system(mut r: Runner, mut app: openhub.app.headless.App, message: openhub.port.frame.Message, now: Clock) {
+    let .Some(event) = openhub.port.system.read(message) else {
+        r.rejected += 1
+        return
+    }
+    match event {
+        .Theme(dark) => r.apply(mut app, openhub.app.headless.Msg.SystemDark { dark }, now)
+        .Locale(tag) => r.apply(mut app, openhub.app.headless.Msg.SystemLocale { tag }, now)
+        .PowerSave(on) => r.apply(mut app, openhub.app.headless.Msg.SystemPowerSave { on }, now)
+        .Network(usable) => {
+            // A source that waits for its next try need not wait any longer.
+            if !usable || app.hub.approvals.covered { return }
+            for source in r.sources() {
+                r.ask(mut app, openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.Resume }, now)
+            }
+        }
+        .Covered(covered) => {
+            // The phone may end a covered app at any time.
+            if covered { r.save_now(mut app, now) }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Covered { covered }, now)
+            // Nobody looks at a covered app, so the adapters may let go of their connections (I-12).
+            for source in r.sources() {
+                let command = if covered { openhub.adapter.contract.Command.Pause } else { openhub.adapter.contract.Command.Resume }
+                r.ask(mut app, openhub.state.source.Ask { source: source.clone(), command }, now)
+            }
+        }
+    }
+}
+
+// --- State
+
+/// Sends a message to the state and carries out what it asks for. True when something visible changed.
+pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: openhub.state.hub.Msg, now: Clock) -> bool {
+    match msg {
+        // Whoever leaves the screen does not want the source any more.
+        .Connect { msg: inner } => if inner is .Reset { r.close(CONNECTING) }
+        .RemoveSource { source } => r.forget(source)
+        // Afterwards the state does not have it any more.
+        .CloseSession { source, session } => r.save_transcript(app, source, session, now)
+        .ComposeSet { source, session, .. } | .ComposeRestore { source, session, .. } | .Send { source, session }
+        | .Attach { source, session, .. } | .Detach { source, session, .. } => {
+            r.typed.retain { p => p.source != source || p.session != session }
+            r.typed.push(Place { source: source.clone(), session: session.clone() })
+            r.save_within(SAVE_AFTER, now)
+        }
+        .PickFile { source, session } => {
+            let have = openhub.model.file.size(app.hub.compose.files_of(source, session))
+            let most = if have < openhub.model.file.MOST { openhub.model.file.MOST - have } else { 0u64 }
+            if app.hub.capabilities(source.clone()).uploads {
+                let _ = r.send(openhub.port.frame.FILE_PICK, openhub.port.file.pick(most), Job.Pick { source: source.clone(), session: session.clone() })
+            }
+        }
+        _ => ()
+    }
+    let before = app.hub.revision
+    r.apply(mut app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, now)
+    app.hub.revision != before
+}
+
+pub fn Runner.apply(mut r: Runner, mut app: openhub.app.headless.App, move msg: openhub.app.headless.Msg, now: Clock) {
+    let out = openhub.app.headless.App.apply(mut app, msg, now.wall, now.mono)
+    r.save(out.db, mut app)
+    for ask in out.asks { r.ask(mut app, ask, now) }
+}
+
+// --- Adapters
+
+priv fn Runner.at(r: Runner, source: str) -> Option<u64> {
+    for i in 0..r.running.len() {
+        if r.running[i].source == source { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Runner.kept_at(r: Runner, source: str) -> Option<u64> {
+    for i in 0..r.kept.len() {
+        if r.kept[i].id == source { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Runner.ask(mut r: Runner, mut app: openhub.app.headless.App, ask: openhub.state.source.Ask, now: Clock) {
+    let source = ask.source.clone()
+    let command = ask.command.clone()
+    if source == CONNECTING {
+        // A new address can belong to another adapter.
+        let text = app.hub.connect.address.clone()
+        let fresh = r.at(source) is .None
+        if command is .Probe(address) {
+            text = address.clone()
+            fresh = true
+        }
+        if fresh {
+            r.close(source)
+            let .Some(runtime) = openhub.adapter.registry.connect(text, source) else {
+                let end = openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.NotThisServer)
+                let _ = r.dispatch(mut app, openhub.state.hub.Msg.ConnectEnded { source, end }, now)
+                return
+            }
+            r.running.push(Running { source: source.clone(), runtime })
+        }
+    }
+    if command is .OpenSession(session) { r.find_transcript(app, source, session) }
+    let .Some(i) = r.at(source) else {
+        if r.kept_at(source) is .Some(_) { r.parked.push(ask.clone()) }
+        return
+    }
+    r.next_call += 1
+    let call = r.next_call
+    let purpose = match command.clone() {
+        .Probe(_) | .SignIn(_) => Purpose.Connect
+        .OpenSession(session) => Purpose.Open(session)
+        .ReadHistory { session, .. } => Purpose.History(session)
+        .Prompt { session, text, files, .. } => Purpose.Prompt { session, text, files }
+        .Answer { request, .. } => Purpose.Answer(request)
+        .ReadOutput(output) => Purpose.Output(output)
+        .ReadMedia(media) => Purpose.Media(media)
+        other => if openhub.state.catalog.manages(other) { Purpose.Manage } else { Purpose.Other }
+    }
+    r.pending.push(Call { call, source: source.clone(), purpose })
+    let reply = openhub.adapter.registry.Runtime.run(mut r.running[i].runtime, call, command, now.wall)
+    r.take_reply(mut app, source, move reply, now)
+}
+
+/// A timer has run out. An old generation belongs to a timer that was replaced.
+pub fn Runner.wake(mut r: Runner, mut app: openhub.app.headless.App, source: str, generation: u64, now: Clock) {
+    if source == SAVING {
+        if r.save_at is .Some(_) && generation == r.save_generation { r.save_now(mut app, now) }
+        return
+    }
+    let .Some(i) = r.at(source) else { return }
+    if r.running[i].generation != generation || r.running[i].due is .None { return }
+    r.running[i].due = .None
+    let reply = openhub.adapter.registry.Runtime.wake(mut r.running[i].runtime, now.wall)
+    r.take_reply(mut app, source, move reply, now)
+}
+
+priv fn Runner.take_reply(mut r: Runner, mut app: openhub.app.headless.App, source: str, move reply: openhub.adapter.contract.Reply, now: Clock) {
+    r.schedule(source, reply.wake_in, now)
+    let unsent: Vec<u64> = []
+    // Before the events: one of them can lead to a command that stops what is started here.
+    for need in reply.needs {
+        match need {
+            .Start { id, request } => {
+                let job = Job.Net { source: source.clone(), id }
+                let op = if request.socket { openhub.port.frame.NET_SOCKET } else { openhub.port.frame.NET_HTTP }
+                if !r.send(op, openhub.port.net.request(request_of(request)), job) { unsent.push(id) }
+            }
+            .Send { id, text, bytes } => r.tell_socket(source, id, text, bytes)
+            .Stop(id) => r.stop(source, id)
+            .Keep { .. } => ()
+        }
+    }
+    for event in reply.events { r.ingest(mut app, event, now) }
+    for need in reply.needs {
+        if need is .Keep(setup) { r.keep(mut app, source, setup, now) }
+    }
+    for id in unsent {
+        r.deliver(mut app, source, id, openhub.model.wire.Event.Failed(openhub.model.wire.Why.TooLarge), now)
+    }
+}
+
+priv fn Runner.schedule(mut r: Runner, source: str, wake_in: Option<i64>, now: Clock) {
+    let .Some(i) = r.at(source) else { return }
+    let .Some(asked) = wake_in else {
+        if r.running[i].due is .Some(_) {
+            r.running[i].generation += 1
+            r.running[i].due = .None
+        }
+        return
+    }
+    let wait = if asked < 0 { 0 } else { asked }
+    let due = now.mono + wait
+    if r.running[i].due is .Some(old) && old == due { return }
+    r.running[i].generation += 1
+    r.running[i].due = .Some(due)
+    let generation = r.running[i].generation
+    r.timers.push(Timer { source: source.clone(), generation, wait })
+}
+
+priv fn Runner.ingest(mut r: Runner, mut app: openhub.app.headless.App, event: openhub.adapter.contract.Event, now: Clock) {
+    match event.fact {
+        .Ended { call, end } => r.ended(mut app, call, end, now)
+        // These go to Java and not into the state, which is copied for every frame.
+        .MediaRead { media, bytes, .. } => r.decode(mut app, event.source, media, bytes, now)
+        .Exported { session, name, mime, bytes } => r.save_file(mut app, event.source, session, name, mime, bytes, now)
+        fact => {
+            r.remember(event.source, fact, now)
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Fact { source: event.source.clone(), fact: fact.clone() }, now)
+        }
+    }
+}
+
+priv fn Runner.ended(mut r: Runner, mut app: openhub.app.headless.App, call: u64, end: openhub.adapter.contract.End, now: Clock) {
+    let found: Option<Call> = .None
+    for i in 0..r.pending.len() {
+        if r.pending[i].call == call {
+            found = .Some(r.pending.remove(i) catch { NotFound {} => return })
+            break
+        }
+    }
+    let .Some(done) = move found else { return }
+    let source = done.source.clone()
+    let good = end is .Done
+    match done.purpose.clone() {
+        .Other => ()
+        .Connect => { let _ = r.dispatch(mut app, openhub.state.hub.Msg.ConnectEnded { source, end: end.clone() }, now) }
+        .Manage => { let _ = r.dispatch(mut app, openhub.state.hub.Msg.Acted { source, end: end.clone() }, now) }
+        .Open(session) => {
+            if !good { let _ = r.dispatch(mut app, openhub.state.hub.Msg.OpenFailed { source, session }, now) }
+        }
+        .History(session) => {
+            if !good { let _ = r.dispatch(mut app, openhub.state.hub.Msg.HistoryFailed { source, session }, now) }
+        }
+        .Prompt { session, text, files } => {
+            if !good { let _ = r.dispatch(mut app, openhub.state.hub.Msg.ComposeRestore { source, session, text, files }, now) }
+        }
+        .Output(output) => {
+            if !good { let _ = r.dispatch(mut app, openhub.state.hub.Msg.OutputFailed { source, output }, now) }
+        }
+        .Media(media) => if !good { r.picture_failed(mut app, source, media, now) }
+        .Answer(request) => {
+            if end is .Unavailable {
+                let _ = r.dispatch(mut app, openhub.state.hub.Msg.RequestGone { source, request }, now)
+            } else if !good {
+                let _ = r.dispatch(mut app, openhub.state.hub.Msg.AnswerFailed { source, request }, now)
+            }
+        }
+    }
+}
+
+priv fn Runner.picture_failed(mut r: Runner, mut app: openhub.app.headless.App, source: str, media: str, now: Clock) {
+    let msg = openhub.state.picture.Msg.Failed { source: source.clone(), media: media.clone() }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.Pictures { msg }, now)
+}
+
+/// Lets the phone make pixels of a picture, unless nobody waits for it any more.
+priv fn Runner.decode(mut r: Runner, mut app: openhub.app.headless.App, source: str, media: str, bytes: Vec<u8>, now: Clock) {
+    if !app.hub.pictures.is_loading(source, media) { return }
+    let size = bytes.len()
+    if size > 0 && size <= openhub.state.picture.BYTES {
+        let ask = openhub.port.file.decode(size, openhub.state.picture.SIDE, openhub.state.picture.PIXELS)
+        if r.send_with(openhub.port.frame.FILE_DECODE, ask, bytes, Job.Decode { source: source.clone(), media: media.clone() }) { return }
+    }
+    r.picture_failed(mut app, source, media, now)
+}
+
+priv fn Runner.save_file(
+    mut r: Runner, mut app: openhub.app.headless.App, source: str, session: str, name: str, mime: str, bytes: Vec<u8>, now: Clock,
+) {
+    let how = openhub.state.workspace.Saving.Failed
+    if bytes.len() > openhub.model.file.MOST_SAVED { how = .TooLarge } else if bytes.len() > 0 {
+        let ask = openhub.port.file.save(bytes.len(), name, mime)
+        if r.send_with(openhub.port.frame.FILE_SAVE, ask, bytes, Job.Save { source: source.clone(), session: session.clone() }) { return }
+    }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.Saved { source: source.clone(), session: session.clone(), how: .Some(how) }, now)
+}
+
+/// Where a source was reached last, to sign in there again. Empty when the address could hold more than a place (I-9).
+pub fn Runner.address_of(r: Runner, source: str) -> str {
+    let .Some(k) = r.kept_at(source) else { return "" }
+    if r.kept[k].addresses.len() == 0 { return "" }
+    let address = r.kept[k].addresses[0].clone()
+    if address.contains("@") || address.contains("?") || address.contains("#") { return "" }
+    address
+}
+
+/// Lets go of the adapter of a source and of everything it asked for.
+priv fn Runner.close(mut r: Runner, source: str) {
+    let ids: Vec<u64> = []
+    for each in r.waiting {
+        if each.job is .Net { source: owner, .. } && owner == source { ids.push(each.id) }
+    }
+    for id in ids {
+        r.outbox.push(openhub.port.frame.cancel(id))
+        let _ = r.take(id)
+    }
+    r.pending.retain { c => c.source != source }
+    r.parked.retain { a => a.source != source }
+    r.running.retain { x => x.source != source }
+}
+
+// --- The network
+
+priv fn request_of(request: openhub.model.wire.Request) -> openhub.port.net.Request {
+    let headers: Vec<openhub.port.net.Header> = []
+    for header in request.headers { headers.push(openhub.port.net.Header { name: header.name.clone(), value: header.value.clone() }) }
+    openhub.port.net.Request {
+        method: request.method.clone(), url: request.url.clone(), headers, body: request.body.clone()
+        events: request.events, silence: request.silence
+    }
+}
+
+priv fn why_of(code: u32) -> openhub.model.wire.Why {
+    if code == openhub.port.frame.FAIL_CANCELLED { return openhub.model.wire.Why.Cancelled }
+    if code == openhub.port.frame.FAIL_UNREACHABLE { return openhub.model.wire.Why.Unreachable }
+    if code == openhub.port.frame.FAIL_INSECURE { return openhub.model.wire.Why.Insecure }
+    if code == openhub.port.frame.FAIL_CERTIFICATE { return openhub.model.wire.Why.Certificate }
+    if code == openhub.port.frame.FAIL_PROTOCOL { return openhub.model.wire.Why.NotHttp }
+    if code == openhub.port.frame.FAIL_TOO_LARGE { return openhub.model.wire.Why.TooLarge }
+    openhub.model.wire.Why.Internal
+}
+
+/// A piece of an answer. Java holds the server back until it hears that the piece was taken.
+priv fn Runner.answer(mut r: Runner, mut app: openhub.app.headless.App, message: openhub.port.frame.Message, now: Clock) {
+    let owner = ""
+    let own: u64 = 0
+    for each in r.waiting {
+        if each.id == message.id && each.job is .Net { source, id } {
+            owner = source.clone()
+            own = id
+        }
+    }
+    if owner == "" { return }
+    let .Some(piece) = openhub.port.net.read(message) else {
+        // A piece is lost, so the rest would be read wrongly.
+        r.rejected += 1
+        r.outbox.push(openhub.port.frame.cancel(message.id))
+        let _ = r.take(message.id)
+        r.deliver(mut app, owner, own, openhub.model.wire.Event.Failed(openhub.model.wire.Why.Internal), now)
+        return
+    }
+    if message.op != openhub.port.frame.NET_HEAD {
+        if openhub.port.frame.encode(openhub.port.frame.NET_TAKEN, message.id, openhub.port.net.taken(message.payload.len())) is .Some(frames) {
+            for frame in frames { r.outbox.push(frame.clone()) }
+        }
+    }
+    let event = match piece {
+        .Head { status, headers: list } => {
+            let headers: Vec<openhub.model.wire.Header> = []
+            for header in list { headers.push(openhub.model.wire.Header { name: header.name.clone(), value: header.value.clone() }) }
+            openhub.model.wire.Event.Head { status, headers }
+        }
+        .Chunk(bytes) => openhub.model.wire.Event.Chunk(bytes.clone())
+        .Events(list) => {
+            let events: Vec<openhub.model.wire.Told> = []
+            for each in list { events.push(openhub.model.wire.Told { id: each.id.clone(), name: each.name.clone(), data: each.data.clone() }) }
+            openhub.model.wire.Event.Events(events)
+        }
+        .Message { kind, bytes } => {
+            // After a close comes the end of the request.
+            if kind == openhub.port.net.CLOSE { return }
+            openhub.model.wire.Event.Message { text: kind == openhub.port.net.TEXT, bytes: bytes.clone() }
+        }
+    }
+    r.deliver(mut app, owner, own, move event, now)
+}
+
+priv fn Runner.deliver(mut r: Runner, mut app: openhub.app.headless.App, source: str, id: u64, move event: openhub.model.wire.Event, now: Clock) {
+    let .Some(i) = r.at(source) else { return }
+    let reply = openhub.adapter.registry.Runtime.receive(mut r.running[i].runtime, id, move event, now.wall)
+    r.take_reply(mut app, source, move reply, now)
+}
+
+/// The bridge id of an exchange, or 0 when it is over.
+priv fn Runner.exchange(r: Runner, source: str, id: u64) -> u64 {
+    for each in r.waiting {
+        if each.job is .Net { source: owner, id: own } && owner == source && own == id { return each.id }
+    }
+    0
+}
+
+priv fn Runner.tell_socket(mut r: Runner, source: str, id: u64, text: bool, bytes: Vec<u8>) {
+    let found = r.exchange(source, id)
+    if found == 0 { return }
+    let kind = if text { openhub.port.net.TEXT } else { openhub.port.net.BINARY }
+    let .Some(frames) = openhub.port.frame.encode(openhub.port.frame.NET_SEND, found, openhub.port.net.message(kind, bytes)) else {
+        r.rejected += 1
+        return
+    }
+    for frame in frames { r.outbox.push(frame.clone()) }
+}
+
+priv fn Runner.stop(mut r: Runner, source: str, id: u64) {
+    let found = r.exchange(source, id)
+    if found == 0 { return }
+    r.outbox.push(openhub.port.frame.cancel(found))
+    let _ = r.take(found)
+}
+
+// --- Keeping a source
+
+/// Signing in worked. A source that is reached at one of the same addresses is the same source.
+priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str, setup: openhub.adapter.contract.Setup, now: Clock) {
+    let .Some(i) = r.at(from) else { return }
+    let adapter = r.running[i].runtime.adapter.clone()
+    let id = ""
+    for each in r.kept {
+        if each.adapter != adapter { continue }
+        for address in each.addresses {
+            if setup.addresses.contains(address) { id = each.id.clone() }
+        }
+    }
+    let known = id != ""
+    if !known {
+        id = "s${now.wall}"
+        while r.kept_at(id) is .Some(_) { id = "${id}a" }
+    }
+    r.close(from)
+    r.close(id)
+    let name = setup.name.clone()
+    let capabilities = match openhub.adapter.registry.find(adapter) {
+        .Some(descriptor) => descriptor.capabilities
+        .None => openhub.model.capability.Capabilities {}
+    }
+    let stored = false
+    let has_requests = false
+    if r.kept_at(id) is .Some(k) {
+        has_requests = r.kept[k].has_requests
+        // The user may have named it.
+        name = r.kept[k].name.clone()
+        stored = r.kept[k].stored
+        let _ = r.kept.remove(k) catch { NotFound {} => return }
+    }
+    r.kept.push(Kept {
+        id: id.clone(), name: name.clone(), adapter: adapter.clone(), addresses: setup.addresses.clone(), capabilities
+        contact: setup.last_contact, credential: setup.credential.clone(), stored, has_requests
+    })
+    if setup.credential == "" {
+        r.save_source(id, [])
+    } else {
+        let payload = openhub.port.vault.call(id, place_of(id), setup.credential)
+        if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.Seal(id.clone())) { r.save_failed = true }
+    }
+    r.start(mut app, id, now)
+    if !known {
+        let info = openhub.model.source.Source { id: id.clone(), name, adapter }
+        let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info, capabilities }, now)
+        return
+    }
+    // The state knows it already and asks for nothing by itself.
+    r.ask(mut app, openhub.state.source.Ask { source: id.clone(), command: openhub.adapter.contract.Command.WatchIndex }, now)
+    r.ask(mut app, openhub.state.source.Ask { source: id.clone(), command: openhub.adapter.contract.Command.WatchRequests }, now)
+    let sessions: Vec<str> = []
+    for each in app.hub.sessions.transcripts {
+        if each.source == id { sessions.push(each.session.clone()) }
+    }
+    for session in sessions {
+        r.ask(mut app, openhub.state.source.Ask { source: id.clone(), command: openhub.adapter.contract.Command.OpenSession(session.clone()) }, now)
+    }
+}
+
+/// A sealed value opens only for the same table, column and row.
+priv fn place_of(source: str) -> str { "sources.credential.$source" }
+
+/// Opens the adapter of a kept source and gives it what waited.
+priv fn Runner.start(mut r: Runner, mut app: openhub.app.headless.App, source: str, now: Clock) {
+    let .Some(k) = r.kept_at(source) else { return }
+    let setup = openhub.adapter.contract.Setup {
+        name: r.kept[k].name.clone(), addresses: r.kept[k].addresses.clone(), credential: r.kept[k].credential.clone()
+        last_contact: r.kept[k].contact
+    }
+    r.kept[k].credential = ""
+    let .Some(runtime) = openhub.adapter.registry.open(r.kept[k].adapter, source, setup) else { return }
+    r.running.push(Running { source: source.clone(), runtime })
+    let waiting: Vec<openhub.state.source.Ask> = []
+    for ask in r.parked {
+        if ask.source == source { waiting.push(openhub.state.source.Ask { source: ask.source.clone(), command: ask.command.clone() }) }
+    }
+    r.parked.retain { a => a.source != source }
+    for ask in waiting { r.ask(mut app, ask, now) }
+}
+
+priv fn Runner.save_source(mut r: Runner, source: str, sealed: Vec<u8>) {
+    let .Some(k) = r.kept_at(source) else { return }
+    let statements = openhub.store.queries.put_source(openhub.store.queries.SourceRow {
+        id: source.clone(), name: r.kept[k].name.clone(), adapter: r.kept[k].adapter.clone()
+        capabilities: openhub.model.capability.encode(r.kept[k].capabilities), alert_mode: 0, last_contact: r.kept[k].contact
+    })
+    for each in openhub.store.queries.put_addresses(source, r.kept[k].addresses) { statements.push(each.clone()) }
+    statements.push(openhub.store.queries.write_credential(source, sealed))
+    r.store(statements, Job.Keep(source.clone()))
+}
+
+/// Its key goes too, so that no copy of the row can be opened again.
+priv fn Runner.forget(mut r: Runner, source: str) {
+    r.close(source)
+    let .Some(k) = r.kept_at(source) else { return }
+    let _ = r.kept.remove(k) catch { NotFound {} => return }
+    r.changed.retain { p => p.source != source }
+    r.typed.retain { p => p.source != source }
+    r.asked.retain { a => a != source }
+    let statements: Vec<openhub.port.db.Statement> = []
+    statements.push(openhub.store.queries.remove_source(source))
+    r.store(statements, Job.Forget)
+    if !r.send(openhub.port.frame.VAULT_FORGET, openhub.port.vault.forget(source), Job.Forget) { r.save_failed = true }
+}
+
+// --- The cached index
+
+priv fn project_row(source: str, project: openhub.model.project.Project) -> openhub.store.queries.ProjectRow {
+    openhub.store.queries.ProjectRow {
+        source: source.clone(), id: project.id.clone(), title: project.title.clone(), last_activity: project.last_activity
+    }
+}
+
+priv fn session_row(source: str, session: openhub.model.session.Session) -> openhub.store.queries.SessionRow {
+    openhub.store.queries.SessionRow {
+        source: source.clone(), id: session.id.clone(), project: session.project.clone(), title: session.title.clone()
+        state: session.state.number(), unread: session.unread, last_activity: session.last_activity
+    }
+}
+
+priv fn index_statements(
+    source: str, projects: Vec<openhub.model.project.Project>, sessions: Vec<openhub.model.session.Session>, fresh: bool,
+) -> Vec<openhub.port.db.Statement> {
+    let out: Vec<openhub.port.db.Statement> = []
+    if fresh {
+        for each in openhub.store.queries.clear_index(source) { out.push(each.clone()) }
+    }
+    for project in projects {
+        let both = openhub.store.queries.put_project(project_row(source, project))
+        // After clearing, the update would find nothing.
+        if !fresh { out.push(both[0].clone()) }
+        out.push(both[1].clone())
+    }
+    for session in sessions {
+        let both = openhub.store.queries.put_session(session_row(source, session))
+        if !fresh { out.push(both[0].clone()) }
+        out.push(both[1].clone())
+    }
+    if fresh { out.push(openhub.store.queries.drop_lost_transcripts(source)) }
+    out
+}
+
+/// Keeps what the next start shows before the source answers.
+priv fn Runner.remember(mut r: Runner, source: str, fact: openhub.adapter.contract.Fact, now: Clock) {
+    let .Some(k) = r.kept_at(source) else { return }
+    match fact {
+        .IndexSnapshot { projects, sessions } => {
+            if r.kept[k].stored { r.store(index_statements(source, projects, sessions, true), Job.Cache) }
+        }
+        .IndexDelta { projects, sessions, removed } => {
+            if !r.kept[k].stored { return }
+            let statements = index_statements(source, projects, sessions, false)
+            for id in removed {
+                statements.push(openhub.store.queries.remove_session(source, id))
+                statements.push(openhub.store.queries.remove_transcript(source, id))
+                statements.push(openhub.store.queries.remove_draft(source, id))
+            }
+            r.store(statements, Job.Cache)
+        }
+        .SourceState(state) => {
+            let at: Option<i64> = match state {
+                .Live => .Some(now.wall)
+                .Stale(since) => .Some(since)
+                _ => .None
+            }
+            if at is .None || at == r.kept[k].contact { return }
+            r.kept[k].contact = at
+            if !r.kept[k].stored { return }
+            let statements: Vec<openhub.port.db.Statement> = []
+            statements.push(openhub.store.queries.write_contact(source, at ?? 0i64))
+            r.store(statements, Job.Cache)
+        }
+        .RequestsSnapshot(requests) => {
+            if requests.len() > 0 || r.kept[k].has_requests { r.note_requests(source, now) }
+        }
+        .RequestOpened { .. } | .RequestClosed { .. } => r.note_requests(source, now)
+        .SessionSnapshot { session, running, .. } => r.note_change(source, session, running, now)
+        .BlockAdded { session, .. } | .BlockAppended { session, .. } | .BlockReplaced { session, .. } => r.note_change(source, session, true, now)
+        .TurnState { session, running } => r.note_change(source, session, running, now)
+        .QueueState { session, .. } => r.note_change(source, session, true, now)
+        _ => ()
+    }
+}
+
+priv fn Runner.sources(r: Runner) -> Vec<str> {
+    let out: Vec<str> = []
+    for each in r.running { out.push(each.source.clone()) }
+    out
+}
+
+priv fn Runner.is_stored(r: Runner, source: str) -> bool {
+    let .Some(k) = r.kept_at(source) else { return false }
+    r.kept[k].stored
+}
+
+// --- What the next start shows of open sessions (D-46)
+
+priv fn transcript_place(session: str) -> str { "transcripts.body.$session" }
+priv fn draft_place(session: str) -> str { "drafts.body.$session" }
+priv const REQUESTS_PLACE: str = "requests.body"
+
+/// One timer, and only while something is unsaved (I-12).
+priv fn Runner.save_within(mut r: Runner, wait: i64, now: Clock) {
+    let due = now.mono + wait
+    if r.save_at is .Some(old) && old <= due { return }
+    r.save_at = .Some(due)
+    r.save_generation += 1
+    r.timers.push(Timer { source: SAVING.clone(), generation: r.save_generation, wait })
+}
+
+priv fn Runner.note_change(mut r: Runner, source: str, session: str, running: bool, now: Clock) {
+    let known = false
+    for each in r.changed {
+        if each.source == source && each.session == session { known = true }
+    }
+    if !known { r.changed.push(Place { source: source.clone(), session: session.clone() }) }
+    r.save_within(if running { SAVE_RUNNING } else { SAVE_AFTER }, now)
+}
+
+priv fn Runner.note_requests(mut r: Runner, source: str, now: Clock) {
+    if !r.asked.contains(source) { r.asked.push(source.clone()) }
+    r.save_within(SAVE_AFTER, now)
+}
+
+priv fn Runner.save_now(mut r: Runner, mut app: openhub.app.headless.App, now: Clock) {
+    r.save_at = .None
+    r.save_generation += 1
+    let changed = std.mem.take(mut r.changed)
+    for each in changed {
+        r.changed.push(Place { source: each.source.clone(), session: each.session.clone() })
+        r.save_transcript(app, each.source, each.session, now)
+    }
+    let typed = std.mem.take(mut r.typed)
+    for each in typed { r.save_draft(app, each.source, each.session, now) }
+    let asked = std.mem.take(mut r.asked)
+    for source in asked { r.save_requests(app, source) }
+}
+
+/// Seals the end of a transcript when it has changed. Only of a session in the index: the others are found
+/// through it, so they would never be shown and never be removed.
+priv fn Runner.save_transcript(mut r: Runner, app: openhub.app.headless.App, source: str, session: str, now: Clock) {
+    let before = r.changed.len()
+    r.changed.retain { p => p.source != source || p.session != session }
+    if r.changed.len() == before || !r.is_stored(source) { return }
+    if app.hub.sessions.find_session(source, session) is .None { return }
+    let .Some(t) = app.hub.sessions.find_transcript(source, session) else { return }
+    if !app.hub.sessions.transcripts[t].loaded || app.hub.sessions.transcripts[t].cached is .Some(_) { return }
+    let from = app.hub.sessions.transcripts[t].blocks.len()
+    let count: u64 = 0
+    let size: u64 = 0
+    while from > 0 && count < KEPT_BLOCKS {
+        size += std.json.encode(app.hub.sessions.transcripts[t].blocks[from - 1]).len()
+        if size > KEPT_SIZE { break }
+        from -= 1
+        count += 1
+    }
+    if count == 0 { return }
+    let saved = Saved {
+        blocks: app.hub.sessions.transcripts[t].blocks.slice(from, app.hub.sessions.transcripts[t].blocks.len())
+        queue: app.hub.sessions.transcripts[t].queue.clone()
+    }
+    let payload = openhub.port.vault.call(source, transcript_place(session), std.json.encode(saved))
+    let job = Job.SealTranscript { source: source.clone(), session: session.clone(), saved: now.wall }
+    if !r.send(openhub.port.frame.VAULT_SEAL, payload, job) { r.save_failed = true }
+}
+
+/// Text only: files of a draft are chosen again.
+priv fn Runner.save_draft(mut r: Runner, app: openhub.app.headless.App, source: str, session: str, now: Clock) {
+    if !r.is_stored(source) { return }
+    let text = app.hub.compose.draft(source, session)
+    if text != "" {
+        let payload = openhub.port.vault.call(source, draft_place(session), text)
+        if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.SealDraft { source: source.clone(), session: session.clone() }) { r.save_failed = true }
+        return
+    }
+    // Until its source has the prompt, the draft is the only copy that survives.
+    for each in r.pending {
+        if each.source == source && each.purpose is .Prompt { session: to, .. } && to == session {
+            r.typed.push(Place { source: source.clone(), session: session.clone() })
+            r.save_within(SAVE_AFTER, now)
+            return
+        }
+    }
+    let statements: Vec<openhub.port.db.Statement> = []
+    statements.push(openhub.store.queries.remove_draft(source, session))
+    r.store(statements, Job.Cache)
+}
+
+priv fn Runner.save_requests(mut r: Runner, app: openhub.app.headless.App, source: str) {
+    let .Some(k) = r.kept_at(source) else { return }
+    if !r.kept[k].stored { return }
+    let open: Vec<openhub.model.request.Request> = []
+    for each in app.hub.approvals.entries {
+        if each.source == source && each.stage != openhub.model.approval_gate.Stage.Closed { open.push(each.request.clone()) }
+    }
+    r.kept[k].has_requests = open.len() > 0
+    if open.len() == 0 {
+        let statements: Vec<openhub.port.db.Statement> = []
+        statements.push(openhub.store.queries.remove_requests(source))
+        r.store(statements, Job.Cache)
+        return
+    }
+    let payload = openhub.port.vault.call(source, REQUESTS_PLACE, std.json.encode(open))
+    if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.SealRequests(source.clone())) { r.save_failed = true }
+}
+
+/// Looks for the kept copy while the source is asked. Whichever comes last does not win: `Cached` never
+/// replaces a snapshot.
+priv fn Runner.find_transcript(mut r: Runner, app: openhub.app.headless.App, source: str, session: str) {
+    if !r.is_stored(source) { return }
+    if app.hub.sessions.find_transcript(source, session) is .Some(t) && app.hub.sessions.transcripts[t].loaded { return }
+    let payload = openhub.port.db.one(openhub.store.queries.read_transcript(source, session))
+    let _ = r.send(openhub.port.frame.DB_QUERY, payload, Job.ReadTranscript { source: source.clone(), session: session.clone() })
+}
+
+priv fn Runner.read_transcript(mut r: Runner, source: str, session: str, end: openhub.port.frame.End) {
+    let .Done(payload) = end else { return }
+    let .Some(rows) = openhub.port.db.rows(payload) else { return }
+    if rows.columns != 2 || rows.values.len() != 2 { return }
+    let saved = int_at(rows, 0) ?? 0i64
+    let place = openhub.port.vault.call(source, transcript_place(session), blob_at(rows, 1))
+    let _ = r.send(openhub.port.frame.VAULT_OPEN, place, Job.OpenTranscript { source: source.clone(), session: session.clone(), saved })
+}
+
+priv fn Runner.show_transcript(mut r: Runner, mut app: openhub.app.headless.App, source: str, session: str, saved: i64, payload: Vec<u8>, now: Clock) {
+    let body = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return }
+    // Of another version of the app: it is read from the source again.
+    let kept = std.json.decode<Saved>(body) catch { std.json.Bad { .. } => return }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.Cached {
+        source: source.clone(), session: session.clone(), blocks: kept.blocks.clone(), queue: kept.queue.clone(), saved
+    }, now)
+}
+
+priv fn Runner.show_requests(mut r: Runner, mut app: openhub.app.headless.App, source: str, payload: Vec<u8>, now: Clock) {
+    let body = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return }
+    let requests = std.json.decode<Vec<openhub.model.request.Request>>(body) catch { std.json.Bad { .. } => return }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.CachedRequests { source: source.clone(), requests }, now)
+}
+
+/// Rows of drafts or of requests: every body is opened by the vault.
+priv fn Runner.open_rows(mut r: Runner, job: Job, end: openhub.port.frame.End) {
+    let drafts = job is .Drafts
+    let wide: u64 = if drafts { 3 } else { 2 }
+    let good = false
+    if end is .Done(payload) {
+        if openhub.port.db.rows(payload) is .Some(rows) && rows.columns == wide {
+            good = true
+            let i: u64 = 0
+            while i < rows.values.len() {
+                let source = text_at(rows, i)
+                if r.kept_at(source) is .Some(k) {
+                    if drafts {
+                        let session = text_at(rows, i + 1)
+                        let place = openhub.port.vault.call(source, draft_place(session), blob_at(rows, i + 2))
+                        let _ = r.send(openhub.port.frame.VAULT_OPEN, place, Job.OpenDraft { source, session })
+                    } else {
+                        r.kept[k].has_requests = true
+                        let place = openhub.port.vault.call(source, REQUESTS_PLACE, blob_at(rows, i + 1))
+                        let _ = r.send(openhub.port.frame.VAULT_OPEN, place, Job.OpenRequests(source))
+                    }
+                }
+                i += wide
+            }
+        }
+    }
+    if !good { r.save_failed = true }
+}
+
+/// The index that arrived before the row of its source was there.
+priv fn Runner.save_index(mut r: Runner, app: openhub.app.headless.App, source: str) {
+    let projects: Vec<openhub.model.project.Project> = []
+    for each in app.hub.sessions.projects {
+        if each.source == source { projects.push(each.project.clone()) }
+    }
+    let sessions: Vec<openhub.model.session.Session> = []
+    for each in app.hub.sessions.sessions {
+        if each.source == source { sessions.push(each.session.clone()) }
+    }
+    r.store(index_statements(source, projects, sessions, true), Job.Cache)
+}
+
+// --- Reading what was kept
+
+priv fn Runner.load(mut r: Runner, mut app: openhub.app.headless.App, move job: Job, statement: openhub.port.db.Statement) {
+    r.loads += 1
+    if r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(statement), move job) { return }
+    r.loads -= 1
+    app.loading = r.loads > 0
+}
+
+priv fn Runner.loaded(mut r: Runner, mut app: openhub.app.headless.App, job: Job, end: openhub.port.frame.End, now: Clock) {
+    r.loads -= 1
+    let good = false
+    if end is .Done(payload) {
+        if openhub.port.db.rows(payload) is .Some(rows) { good = r.take_rows(job, rows) }
+    }
+    if !good { r.save_failed = true }
+    if r.loads > 0 { return }
+    r.show_kept(mut app, now)
+    r.show_samples(mut app, now)
+    app.loading = false
+    app.revision += 1
+}
+
+priv fn text_at(rows: openhub.port.db.Rows, i: u64) -> str {
+    if rows.values[i] is .Text(value) { return value.clone() }
+    ""
+}
+
+priv fn int_at(rows: openhub.port.db.Rows, i: u64) -> Option<i64> {
+    if rows.values[i] is .Int(value) { return .Some(value) }
+    .None
+}
+
+priv fn blob_at(rows: openhub.port.db.Rows, i: u64) -> Vec<u8> {
+    if rows.values[i] is .Blob(value) { return value.clone() }
+    []
+}
+
+/// The statements run in the order they were sent, so the sources are there before the rest.
+priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) -> bool {
+    let wide: u64 = match job {
+        .Sources => 6
+        .Addresses | .Credentials => 2
+        .Projects => 4
+        .Sessions => 7
+        _ => return false
+    }
+    if rows.columns != wide { return false }
+    let i: u64 = 0
+    while i < rows.values.len() {
+        let first = text_at(rows, i)
+        match job {
+            .Sources => r.kept.push(Kept {
+                id: first, name: text_at(rows, i + 1), adapter: text_at(rows, i + 2), addresses: []
+                capabilities: openhub.model.capability.decode(blob_at(rows, i + 3)), contact: int_at(rows, i + 5), stored: true
+            })
+            .Addresses => {
+                if r.kept_at(first) is .Some(k) { r.kept[k].addresses.push(text_at(rows, i + 1)) }
+            }
+            .Credentials => {
+                if r.kept_at(first) is .Some(k) { r.kept[k].sealed = blob_at(rows, i + 1) }
+            }
+            .Projects => r.projects.push(openhub.store.queries.ProjectRow {
+                source: first, id: text_at(rows, i + 1), title: text_at(rows, i + 2), last_activity: int_at(rows, i + 3)
+            })
+            _ => {
+                let project = text_at(rows, i + 2)
+                r.sessions.push(openhub.store.queries.SessionRow {
+                    source: first, id: text_at(rows, i + 1), project: if project == "" { .None } else { .Some(project) }
+                    title: text_at(rows, i + 3), state: int_at(rows, i + 4) ?? 0i64, unread: int_at(rows, i + 5) == .Some(1)
+                    last_activity: int_at(rows, i + 6)
+                })
+            }
+        }
+        i += wide
+    }
+    true
+}
+
+/// Shows the kept sources with what they had, and opens each one as soon as its credential is there.
+priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: Clock) {
+    let ids: Vec<str> = []
+    // A source of an adapter that this build does not have stays in the database and is not shown.
+    for each in r.kept {
+        if openhub.adapter.registry.find(each.adapter) is .Some(_) { ids.push(each.id.clone()) }
+    }
+    r.kept.retain { k => ids.contains(k.id) }
+    for id in ids {
+        let .Some(k) = r.kept_at(id) else { continue }
+        let info = openhub.model.source.Source { id: id.clone(), name: r.kept[k].name.clone(), adapter: r.kept[k].adapter.clone() }
+        let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info, capabilities: r.kept[k].capabilities }, now)
+        let projects: Vec<openhub.model.project.Project> = []
+        for row in r.projects {
+            if row.source == id {
+                projects.push(openhub.model.project.Project { id: row.id.clone(), title: row.title.clone(), last_activity: row.last_activity })
+            }
+        }
+        let sessions: Vec<openhub.model.session.Session> = []
+        for row in r.sessions {
+            if row.source != id { continue }
+            sessions.push(openhub.model.session.Session {
+                id: row.id.clone(), project: row.project.clone(), title: row.title.clone()
+                state: openhub.model.session.state_from(row.state) ?? openhub.model.session.State.Idle
+                unread: row.unread, last_activity: row.last_activity
+            })
+        }
+        if r.kept[k].contact is .Some(since) {
+            let index = openhub.adapter.contract.Fact.IndexSnapshot { projects, sessions }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Fact { source: id.clone(), fact: index }, now)
+            let state = openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Stale(since))
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Fact { source: id.clone(), fact: state }, now)
+        }
+        let sealed = std.mem.take(mut r.kept[k].sealed)
+        if sealed.len() > 0 && r.send(openhub.port.frame.VAULT_OPEN, openhub.port.vault.call(id, place_of(id), sealed), Job.Unseal(id.clone())) {
+            continue
+        }
+        r.start(mut app, id, now)
+    }
+    r.projects = []
+    r.sessions = []
+    if r.kept.len() == 0 { return }
+    let _ = r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.list_requests()), Job.Requests)
+    let _ = r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.list_drafts()), Job.Drafts)
+}
+
+/// Sources of the sample adapter, in a build that has it.
+priv fn Runner.show_samples(mut r: Runner, mut app: openhub.app.headless.App, now: Clock) {
+    let fixture = openhub.adapter.registry.sample_fixture()
+    if fixture == "" { return }
+    for info in openhub.adapter.registry.sample_sources(fixture) {
+        let .Some(descriptor) = openhub.adapter.registry.find(info.adapter) else { continue }
+        r.running.push(Running { source: info.id.clone(), runtime: openhub.adapter.registry.runtime(fixture, info.id) })
+        let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info: info.clone(), capabilities: descriptor.capabilities }, now)
+    }
+}

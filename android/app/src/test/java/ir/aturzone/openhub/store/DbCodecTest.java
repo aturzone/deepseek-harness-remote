@@ -19,7 +19,10 @@ public final class DbCodecTest {
     public static void run(List<String> vectors) {
         for (String line : vectors) {
             String[] words = line.trim().split("\\s+");
-            if (words[0].equals("payload")) test("payload " + words[1], () -> payload(words[1], rest(words, 2)));
+            // The other families have their own tests, which also fail for a vector they do not know.
+            boolean mine = words[0].equals("payload") && !words[1].startsWith("net_") && !words[1].startsWith("vault_")
+                    && !words[1].startsWith("file_");
+            if (mine) test("payload " + words[1], () -> payload(words[1], rest(words, 2)));
         }
         test("damaged statements are refused", () -> {
             // Too short, a byte too many, a length past the end, a negative length, an unknown tag, bad UTF-8.

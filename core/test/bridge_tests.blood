@@ -66,6 +66,75 @@ priv fn check_payload_statements(bytes: str) {
     assert same(openhub.port.db.many(list), unhex(bytes))
 }
 
+priv fn check_payload_net_request(bytes: str) {
+    let headers: Vec<openhub.port.net.Header> = []
+    headers.push(openhub.port.net.Header { name: "accept", value: "x" })
+    let body: Vec<u8> = []
+    body.push_bytes("{}")
+    let made = openhub.port.net.request(openhub.port.net.Request {
+        method: "POST", url: "http://a/b", headers, body, events: true, silence: 40000
+    })
+    assert same(made, unhex(bytes))
+}
+
+priv fn check_payload_net_head(bytes: str) {
+    let whole = unhex(bytes)
+    let message = openhub.port.frame.Message { op: openhub.port.frame.NET_HEAD, id: 1, payload: whole.clone() }
+    let .Some(.Head { status, headers }) = openhub.port.net.read(message) else {
+        assert false
+        return
+    }
+    assert status == 401
+    assert headers.len() == 2
+    assert headers[0].name == "a" && headers[0].value == "é"
+    assert headers[1].name == "b" && headers[1].value == ""
+    check_cuts(openhub.port.frame.NET_HEAD, whole)
+}
+
+priv fn check_payload_net_events(bytes: str) {
+    let whole = unhex(bytes)
+    let message = openhub.port.frame.Message { op: openhub.port.frame.NET_EVENTS, id: 1, payload: whole.clone() }
+    let .Some(.Events(events)) = openhub.port.net.read(message) else {
+        assert false
+        return
+    }
+    assert events.len() == 2
+    assert events[0].id == "7" && events[0].name == "" && events[0].data == "{}"
+    assert events[1].id == "" && events[1].name == "n" && events[1].data == "ش"
+    check_cuts(openhub.port.frame.NET_EVENTS, whole)
+}
+
+/// No part of a payload is taken for the whole.
+priv fn check_cuts(op: u32, whole: Vec<u8>) {
+    for size in 0..whole.len() {
+        let part = whole[0..size]
+        assert openhub.port.net.read(openhub.port.frame.Message { op, id: 1, payload: part.to_vec() }).is_none()
+    }
+}
+
+priv fn check_payload_vault_call(bytes: str) {
+    assert same(openhub.port.vault.call("s1", "sources.credential.s1", unhex("00ff")), unhex(bytes))
+}
+
+test "a damaged answer of the network is not read" {
+    assert openhub.port.net.read(openhub.port.frame.Message {
+        op: openhub.port.frame.NET_CHUNK, id: 1, payload: [], damaged: true
+    }).is_none()
+}
+
+test "a socket message keeps its kind" {
+    let sent = openhub.port.net.message(openhub.port.net.TEXT, "hi")
+    let back = openhub.port.net.read(openhub.port.frame.Message { op: openhub.port.frame.NET_MESSAGE, id: 1, payload: sent })
+    let .Some(.Message { kind, bytes }) = back else {
+        assert false
+        return
+    }
+    assert kind == openhub.port.net.TEXT
+    assert same(bytes, "hi")
+    assert openhub.port.net.is_answer(openhub.port.frame.NET_MESSAGE)
+    assert !openhub.port.net.is_answer(openhub.port.frame.SYSTEM_DONE)
+}
+
 priv fn check_payload_rows(bytes: str) {
     let .Some(rows) = openhub.port.db.rows(unhex(bytes)) else {
         assert false
@@ -193,4 +262,13 @@ test "a flag is 0 or 1" {
     assert openhub.port.frame.read_flag(unhex("01")) is .Some(on) && on
     assert openhub.port.frame.read_flag(unhex("02")).is_none()
     assert openhub.port.frame.read_flag(unhex("0101")).is_none()
+}
+
+pub fn check_payload_file_pick(hex: str) {
+    assert openhub.port.file.pick(openhub.model.file.MOST) == unhex(hex)
+}
+
+pub fn check_payload_file_picked(hex: str) {
+    assert openhub.port.file.picked(unhex(hex)) is .Some(file) && file.name == "a é.png" && file.mime == "image/png" && file.bytes == [1u8, 2u8]
+    assert openhub.port.file.picked([]) is .None && openhub.port.file.picked([9u8, 0u8, 0u8, 0u8, 65u8]) is .None
 }

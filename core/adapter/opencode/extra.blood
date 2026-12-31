@@ -1,0 +1,484 @@
+/// Reads what surrounds a transcript: files, changes, jobs, terminals, and the details of tools and rules.
+/// Everything here is untrusted, as in `read`. Credentials, headers and environment values that the server
+/// sends along with an item are left out by name, never copied (I-9).
+namespace openhub.adapter.opencode.extra
+
+/// Of one patch, and of all patches of one answer.
+priv const PATCH: u64 = 65536
+priv const PATCHES: u64 = 1048576
+priv const LISTED: u64 = 1000
+
+// --- Changes
+
+pub fn changes(c: std.json.Cursor, key: str) -> Vec<openhub.model.change.FileChange> {
+    let out: Vec<openhub.model.change.FileChange> = []
+    let room = PATCHES
+    for each in openhub.adapter.opencode.read.elements(c, key) {
+        let f = std.json.Cursor.new(each)
+        let path = openhub.adapter.opencode.read.text(f, "file")
+        if path == "" { continue }
+        let status = openhub.adapter.opencode.read.text(f, "status")
+        let whole = openhub.adapter.opencode.read.text(f, "patch")
+        let patch = openhub.adapter.opencode.read.head(whole, if room < PATCH { room } else { PATCH })
+        room -= patch.len()
+        out.push(openhub.model.change.FileChange {
+            path
+            kind: if status == "added" {
+                openhub.model.change.Kind.Added
+            } else if status == "deleted" {
+                openhub.model.change.Kind.Deleted
+            } else {
+                openhub.model.change.Kind.Changed
+            }
+            added: openhub.adapter.opencode.read.number(f, "additions").to_u64()
+            removed: openhub.adapter.opencode.read.number(f, "deletions").to_u64()
+            cut: patch.len() < whole.len() || openhub.adapter.opencode.read.flag(f, "more")
+            patch
+        })
+    }
+    out
+}
+
+pub fn revert(c: std.json.Cursor) -> Option<openhub.model.change.Revert> {
+    let .Some(r) = openhub.adapter.opencode.read.child(c, "revert") else { return .None }
+    let block = openhub.adapter.opencode.read.text(r, "messageID")
+    if block == "" { return .None }
+    .Some(openhub.model.change.Revert { block, files: changes(r, "files") })
+}
+
+/// A plain array, unlike the other lists.
+pub fn worktrees(body: str, folder: str) -> Vec<openhub.model.change.Worktree> {
+    let out: Vec<openhub.model.change.Worktree> = []
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new("{\"data\":$body}"), "data") {
+        let c = std.json.Cursor.new(each)
+        let at = openhub.adapter.opencode.read.text(c, "directory")
+        if at == "" { continue }
+        let current = at == folder || folder.starts_with("$at/")
+        out.push(openhub.model.change.Worktree { folder: at, current, origin: openhub.adapter.opencode.read.text(c, "strategy") })
+    }
+    // Of nested folders only the innermost is the one.
+    let best: u64 = 0
+    for each in out { if each.current && each.folder.len() > best { best = each.folder.len() } }
+    for i in 0..out.len() { if out[i].folder.len() < best { out[i].current = false } }
+    out
+}
+
+/// The first message that the user wrote.
+pub fn first_prompt(body: str) -> str {
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        if openhub.adapter.opencode.read.text(c, "type") == "user" { return openhub.adapter.opencode.read.text(c, "id") }
+    }
+    ""
+}
+
+// --- What a tool produced besides its text
+
+priv fn result(id: str, at: Option<i64>, body: openhub.model.block.Body) -> openhub.model.block.Block {
+    openhub.model.block.Block { id: id.clone(), author: openhub.model.block.Author.Agent, at, body: body.clone() }
+}
+
+/// `state` has `metadata` and `content`, both in a message and in an event. `running` is about the child.
+pub fn results(state: std.json.Cursor, session: str, message: str, call: str, at: Option<i64>) -> Vec<openhub.model.block.Block> {
+    let out: Vec<openhub.model.block.Block> = []
+    let step: Option<str> = .Some(openhub.adapter.opencode.read.tool_id(message, call))
+    if openhub.adapter.opencode.read.child(state, "metadata") is .Some(m) {
+        let files = changes(m, "files")
+        if files.len() > 0 { out.push(result("$message/d/$call", at, openhub.model.block.Body.Diff { files, step: step.clone() })) }
+        let tasks: Vec<openhub.model.block.Task> = []
+        for each in openhub.adapter.opencode.read.elements(m, "todos") {
+            let t = std.json.Cursor.new(each)
+            let text = openhub.adapter.opencode.read.text(t, "content")
+            if text == "" { continue }
+            let status = openhub.adapter.opencode.read.text(t, "status")
+            tasks.push(openhub.model.block.Task { text, state: if status == "completed" {
+                openhub.model.block.TaskState.Done
+            } else if status == "in_progress" {
+                openhub.model.block.TaskState.Running
+            } else if status == "cancelled" {
+                openhub.model.block.TaskState.Dropped
+            } else {
+                openhub.model.block.TaskState.Waiting
+            } })
+        }
+        if tasks.len() > 0 { out.push(result("$message/k/$call", at, openhub.model.block.Body.Tasks { tasks, step: step.clone() })) }
+        let child = openhub.adapter.opencode.read.text(m, "sessionID")
+        if child != "" {
+            let title = ""
+            if openhub.adapter.opencode.read.child(state, "input") is .Some(input) {
+                title = openhub.adapter.opencode.read.text(input, "description")
+            }
+            out.push(result("$message/s/$call", at, openhub.model.block.Body.Child {
+                session: child, title, state: openhub.model.block.StepState.Running, step: step.clone()
+            }))
+        }
+    }
+    let i: u64 = 0
+    for each in openhub.adapter.opencode.read.elements(state, "content") {
+        let c = std.json.Cursor.new(each)
+        if openhub.adapter.opencode.read.text(c, "type") == "file" {
+            let mime = openhub.adapter.opencode.read.text(c, "mime")
+            let name = openhub.adapter.opencode.read.base(openhub.adapter.opencode.read.text(c, "name"))
+            let here = openhub.adapter.opencode.read.text(c, "uri").starts_with("data:")
+            out.push(result("$message/m/$call/$i", at, attached(name, mime, if here { "m|$session|$message|$i|$call" } else { "" }, step)))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn attached(name: str, mime: str, media: str, step: Option<str>) -> openhub.model.block.Body {
+    let where_: Option<str> = if media == "" { .None } else { .Some(media.clone()) }
+    let shown = if name == "" { "file" } else { name.clone() }
+    if mime.starts_with("image/") {
+        openhub.model.block.Body.Image { name: shown, mime: mime.clone(), media: where_, step: step.clone() }
+    } else {
+        openhub.model.block.Body.File { name: shown, mime: mime.clone(), media: where_, step: step.clone() }
+    }
+}
+
+pub struct Blob {
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+/// The bytes that an Image or File block stands for. `kind` is `f` for a file of the user and `m` for one of
+/// a tool. None when the message has no copy or a damaged one.
+pub fn blob(body: str, kind: str, rest: str) -> Option<Blob> {
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
+    let cut = rest.find("|") catch { NotFound {} => rest.len() }
+    let at = std.text.parse_u64(rest[0..cut]) catch { _ => return .None }
+    if kind == "f" {
+        let files = openhub.adapter.opencode.read.elements(c, "files")
+        if at >= files.len() { return .None }
+        let f = std.json.Cursor.new(files[at])
+        return decoded(openhub.adapter.opencode.read.text(f, "mime"), openhub.adapter.opencode.read.text(f, "data"))
+    }
+    if cut >= rest.len() { return .None }
+    for each in openhub.adapter.opencode.read.elements(c, "content") {
+        let part = std.json.Cursor.new(each)
+        if openhub.adapter.opencode.read.text(part, "id") != rest[cut + 1..rest.len()] { continue }
+        let .Some(state) = openhub.adapter.opencode.read.child(part, "state") else { return .None }
+        let pieces = openhub.adapter.opencode.read.elements(state, "content")
+        if at >= pieces.len() { return .None }
+        let f = std.json.Cursor.new(pieces[at])
+        let uri = openhub.adapter.opencode.read.text(f, "uri")
+        let comma = uri.find(",") catch { NotFound {} => return .None }
+        if !uri[0..comma].ends_with(";base64") { return .None }
+        return decoded(openhub.adapter.opencode.read.text(f, "mime"), uri[comma + 1..uri.len()])
+    }
+    .None
+}
+
+priv fn decoded(mime: str, text: str) -> Option<Blob> {
+    if text.len() == 0 { return .None }
+    let bytes = std.enc.base64_decode_vec(text, std.enc.Base64.Standard) catch { std.Malformed { .. } => return .None }
+    .Some(Blob { mime: mime.clone(), bytes })
+}
+
+pub fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard), 0u8)
+    let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut out)
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+// --- Files
+
+pub fn entries(body: str) -> Vec<openhub.model.file.Entry> {
+    let out: Vec<openhub.model.file.Entry> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let path = openhub.adapter.opencode.read.text(c, "path")
+        while path.len() > 0 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+        // The folder itself, and whatever a server may add from outside of it.
+        if path == "" || path == "." || !openhub.model.file.is_below(path) { continue }
+        if out.len() >= LISTED { break }
+        out.push(openhub.model.file.Entry {
+            name: openhub.adapter.opencode.read.base(path), folder: openhub.adapter.opencode.read.text(c, "type") == "directory", path
+        })
+    }
+    out
+}
+
+/// None when the bytes are not text. A character that was cut at the end is left out.
+pub fn as_text(bytes: Vec<u8>) -> Option<str> {
+    for b in bytes { if b == 0 { return .None } }
+    let end = bytes.len()
+    for _ in 0..4 {
+        let good: Option<str> = try { Option.Some(std.text.from_utf8_slice(bytes[0..end])?) } catch { std.Malformed { .. } => Option.None }
+        if good is .Some(_) { return good }
+        if end == 0 { return .None }
+        end -= 1
+    }
+    .None
+}
+
+/// The number after the slash of `bytes 0-9/74`.
+pub fn whole_size(range: str) -> Option<u64> {
+    let slash = range.find("/") catch { NotFound {} => return .None }
+    try { .Some(std.text.parse_u64(range[slash + 1..range.len()])?) } catch { _ => .None }
+}
+
+// --- Work beside the turn
+
+pub fn jobs(body: str) -> Vec<openhub.model.item.Job> {
+    let out: Vec<openhub.model.item.Job> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        let kind = openhub.adapter.opencode.read.text(c, "kind")
+        let title = openhub.adapter.opencode.read.text(c, "title")
+        for key in ["description", "command", "path"] {
+            if title == "" { title = openhub.adapter.opencode.read.short(openhub.adapter.opencode.read.text(c, key), 200) }
+        }
+        if title == "" { title = kind.clone() }
+        let status = openhub.adapter.opencode.read.text(c, "status")
+        let started: Option<i64> = .None
+        if openhub.adapter.opencode.read.child(c, "time") is .Some(time) {
+            let at = openhub.adapter.opencode.read.number(time, "started")
+            if at > 0 { started = .Some(at) }
+        }
+        out.push(openhub.model.item.Job {
+            id
+            // For a subagent the session that can be opened, for the rest the one that waits.
+            session: if kind == "subagent" { openhub.adapter.opencode.read.text(c, "childSessionID") } else { openhub.adapter.opencode.read.text(c, "sessionID") }
+            title, kind
+            state: if status == "running" {
+                openhub.model.item.JobState.Running
+            } else if status == "completed" {
+                openhub.model.item.JobState.Done
+            } else if status == "cancelled" {
+                openhub.model.item.JobState.Stopped
+            } else {
+                openhub.model.item.JobState.Failed
+            }
+            started
+        })
+    }
+    out
+}
+
+pub fn terminals(body: str) -> Vec<openhub.model.terminal.Terminal> {
+    let out: Vec<openhub.model.terminal.Terminal> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        let title = openhub.adapter.opencode.read.text(c, "userTitle")
+        if title == "" { title = openhub.adapter.opencode.read.text(c, "title") }
+        if title == "" { title = openhub.adapter.opencode.read.text(c, "command") }
+        out.push(openhub.model.terminal.Terminal {
+            id, title, folder: openhub.adapter.opencode.read.text(c, "cwd")
+            program: openhub.adapter.opencode.read.text(c, "foregroundProcess")
+            running: openhub.adapter.opencode.read.text(c, "status") == "running"
+        })
+    }
+    out
+}
+
+pub fn screen(body: str) -> Option<openhub.model.terminal.Screen> {
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
+    let out = openhub.model.terminal.Screen { text: openhub.adapter.opencode.read.text(c, "text"), columns: 0, rows: 0, cursor_x: 0, cursor_y: 0 }
+    if openhub.adapter.opencode.read.child(c, "cursor") is .Some(at) {
+        out.cursor_x = openhub.adapter.opencode.read.number(at, "x").to_u64()
+        out.cursor_y = openhub.adapter.opencode.read.number(at, "y").to_u64()
+    }
+    if openhub.adapter.opencode.read.child(c, "info") is .Some(info) {
+        if openhub.adapter.opencode.read.child(info, "size") is .Some(size) {
+            out.columns = openhub.adapter.opencode.read.number(size, "cols").to_u64()
+            out.rows = openhub.adapter.opencode.read.number(size, "rows").to_u64()
+        }
+    }
+    .Some(out)
+}
+
+/// How much the terminal had printed when the picture was taken.
+pub fn printed(body: str) -> i64 {
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return 0 }
+    let .Some(info) = openhub.adapter.opencode.read.child(c, "info") else { return 0 }
+    let .Some(output) = openhub.adapter.opencode.read.child(info, "output") else { return 0 }
+    openhub.adapter.opencode.read.number(output, "tail")
+}
+
+// --- Items
+
+/// Only those that are connected: the server knows more than a hundred it could connect.
+pub fn providers(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        let connections = openhub.adapter.opencode.read.elements(c, "connections")
+        if id == "" || connections.len() == 0 { continue }
+        let state = openhub.model.item.State.On
+        let detail = ""
+        for each in connections {
+            let k = std.json.Cursor.new(each)
+            detail = openhub.adapter.opencode.read.text(k, "method")
+            if detail == "" { detail = openhub.adapter.opencode.read.text(k, "type") }
+            if openhub.adapter.opencode.read.child(k, "status") is .Some(status) {
+                if openhub.adapter.opencode.read.text(status, "status") == "needs_auth" { state = openhub.model.item.State.NeedsSignIn }
+            }
+        }
+        let name = openhub.adapter.opencode.read.text(c, "name")
+        out.push(openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Provider, name: if name == "" { id.clone() } else { name }, id, detail, state
+        })
+    }
+    out
+}
+
+pub fn automations(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        let status = openhub.adapter.opencode.read.text(c, "status")
+        out.push(openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Automation, name: openhub.adapter.opencode.read.text(c, "name"), id, detail: trigger(c)
+            state: if status == "active" { openhub.model.item.State.On } else { openhub.model.item.State.Off }
+            switchable: status != "done"
+            // The server refuses one that is paused, and one that waits for an event.
+            runnable: status == "active" && !trigger(c).starts_with("event")
+        })
+    }
+    out
+}
+
+/// `every 5m`, `cron 0 9 * * *`, `at …` or `event …`.
+priv fn trigger(c: std.json.Cursor) -> str {
+    let .Some(t) = openhub.adapter.opencode.read.child(c, "trigger") else { return "" }
+    let kind = openhub.adapter.opencode.read.text(t, "type")
+    "$kind ${openhub.adapter.opencode.read.text(t, kind)}".trim().clone()
+}
+
+priv fn line(mut out: Vec<openhub.model.item.Line>, name: str, value: str) {
+    if value != "" { out.push(openhub.model.item.Line { name: name.clone(), value: value.clone() }) }
+}
+
+/// None when the list does not have the item.
+pub fn detail(kind: openhub.model.item.Kind, id: str, body: str) -> Option<openhub.model.item.Detail> {
+    let lines: Vec<openhub.model.item.Line> = []
+    if kind == openhub.model.item.Kind.Mcp {
+        // The catalogue of all servers. One without resources is not in it, which is an answer too.
+        let .Some(all) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
+        for key in ["resources", "templates"] {
+            for each in openhub.adapter.opencode.read.elements(all, key) {
+                let r = std.json.Cursor.new(each)
+                if openhub.adapter.opencode.read.text(r, "server") != id { continue }
+                let uri = openhub.adapter.opencode.read.text(r, if key == "resources" { "uri" } else { "uriTemplate" })
+                line(mut lines, openhub.adapter.opencode.read.text(r, "name"), uri)
+            }
+        }
+        return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text: "" })
+    }
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let own = openhub.adapter.opencode.read.text(c, "id")
+        if own == "" { own = openhub.adapter.opencode.read.text(c, "name") }
+        if own != id { continue }
+        let text = openhub.adapter.opencode.read.text(c, "description")
+        if kind == openhub.model.item.Kind.Skill {
+            line(mut lines, "path", openhub.adapter.opencode.read.text(c, "path"))
+            text = openhub.adapter.opencode.read.text(c, "content")
+        } else if kind == openhub.model.item.Kind.Agent {
+            // `request` holds headers and `system` is long; neither is for a phone.
+            line(mut lines, "mode", openhub.adapter.opencode.read.text(c, "mode"))
+            if openhub.adapter.opencode.read.child(c, "model") is .Some(model) { line(mut lines, "model", openhub.adapter.opencode.read.model_id(model)) }
+            let steps = openhub.adapter.opencode.read.number(c, "steps")
+            if steps > 0 { line(mut lines, "steps", "$steps") }
+            for each in openhub.adapter.opencode.read.elements(c, "permissions") {
+                let p = std.json.Cursor.new(each)
+                line(mut lines, "${openhub.adapter.opencode.read.text(p, "action")} ${openhub.adapter.opencode.read.text(p, "resource")}",
+                    openhub.adapter.opencode.read.text(p, "effect"))
+            }
+        } else if kind == openhub.model.item.Kind.Plugin {
+            if openhub.adapter.opencode.read.child(c, "source") is .Some(source) {
+                for key in ["type", "target", "path", "version"] { line(mut lines, key, openhub.adapter.opencode.read.text(source, key)) }
+                for key in ["outdated", "updating"] {
+                    if openhub.adapter.opencode.read.flag(source, key) { line(mut lines, key, "true") }
+                }
+            }
+            if openhub.adapter.opencode.read.child(c, "state") is .Some(state) { text = openhub.adapter.opencode.read.text(state, "error") }
+        } else if kind == openhub.model.item.Kind.Provider {
+            for each in openhub.adapter.opencode.read.elements(c, "connections") {
+                let k = std.json.Cursor.new(each)
+                let name = openhub.adapter.opencode.read.text(k, "label")
+                if name == "" { name = openhub.adapter.opencode.read.text(k, "name") }
+                line(mut lines, openhub.adapter.opencode.read.text(k, "type"), name)
+                if openhub.adapter.opencode.read.child(k, "status") is .Some(status) { text = openhub.adapter.opencode.read.text(status, "message") }
+            }
+        } else if kind == openhub.model.item.Kind.Automation {
+            line(mut lines, "trigger", trigger(c))
+            line(mut lines, "status", openhub.adapter.opencode.read.text(c, "status"))
+            line(mut lines, "folder", openhub.adapter.opencode.read.text(c, "directory"))
+            line(mut lines, "runs", "${openhub.adapter.opencode.read.number(c, "runCount")}")
+            line(mut lines, "last", openhub.adapter.opencode.read.text(c, "lastOutcome"))
+            if openhub.adapter.opencode.read.child(c, "action") is .Some(action) {
+                let does = openhub.adapter.opencode.read.text(action, "type")
+                text = openhub.adapter.opencode.read.text(action, if does == "shell" { "command" } else { does })
+            }
+        }
+        return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text })
+    }
+    .None
+}
+
+pub fn rules(body: str) -> Vec<openhub.model.item.Rule> {
+    let out: Vec<openhub.model.item.Rule> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        out.push(openhub.model.item.Rule {
+            id, action: openhub.adapter.opencode.read.text(c, "action"), resource: openhub.adapter.opencode.read.text(c, "resource")
+        })
+    }
+    out
+}
+
+pub fn instructions(body: str) -> Vec<openhub.model.item.Line> {
+    let out: Vec<openhub.model.item.Line> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let value = openhub.adapter.opencode.read.text(c, "value")
+        // Any JSON value is allowed.
+        if value == "" && openhub.adapter.opencode.read.child(c, "value") is .Some(other) { value = openhub.adapter.opencode.read.raw(other) }
+        line(mut out, openhub.adapter.opencode.read.text(c, "key"), value)
+    }
+    out
+}
+
+pub fn limits(body: str) -> Vec<openhub.model.item.Limit> {
+    let out: Vec<openhub.model.item.Limit> = []
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return out }
+    if openhub.adapter.opencode.read.child(c, "go") is .Some(go) {
+        for name in ["rolling", "weekly", "monthly"] {
+            let .Some(w) = openhub.adapter.opencode.read.child(go, name) else { continue }
+            out.push(openhub.model.item.Limit {
+                name: name.clone(), percent: openhub.adapter.opencode.read.number(w, "percent").to_u64()
+                reached: openhub.adapter.opencode.read.flag(w, "limited"), resets: time_at(w, "resetsAt")
+            })
+        }
+    }
+    for each in openhub.adapter.opencode.read.elements(c, "budgets") {
+        let b = std.json.Cursor.new(each)
+        let most = openhub.adapter.opencode.read.number(b, "limit")
+        let spent = openhub.adapter.opencode.read.number(b, "spent")
+        if most == 0 { continue }
+        let names: Vec<str> = []
+        for model in openhub.adapter.opencode.read.elements(b, "models") { names.push(openhub.adapter.opencode.read.text(std.json.Cursor.new(model), "name")) }
+        out.push(openhub.model.item.Limit {
+            name: if names.len() == 0 { "budget" } else { std.text.join(names, ", ") }
+            percent: (spent * 100 / most).to_u64(), reached: spent >= most, resets: time_at(b, "resetsAt")
+        })
+    }
+    out
+}
+
+priv fn time_at(c: std.json.Cursor, key: str) -> Option<i64> {
+    let at = openhub.adapter.opencode.read.number(c, key)
+    if at > 0 { .Some(at) } else { .None }
+}

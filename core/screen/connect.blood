@@ -1,0 +1,214 @@
+/// Connect: one step at a time. Each failure names the failed step and offers one action (DESIGN §9).
+namespace openhub.screen.connect
+
+pub enum Msg {
+    Back
+    Probe
+    SignInStart
+    SignInAddress
+    SignInFields
+    SignInCheck
+    SignInStop
+    Done
+    EditAddress
+    CopyReport
+}
+
+pub struct View {
+    pub connect: openhub.state.connect.State
+    pub lives: openhub.screen.common.Lives
+}
+
+/// The one action of the current step, docked in the island. Without a message it waits, dimmed.
+priv struct Next {
+    word: str
+    icon: openhub.ui.icon.Icon
+    msg: Option<Msg>
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+) {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let opened = openhub.screen.common.opening(look, mut v, .Connect)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
+        title: words.connect_title.clone()
+    })
+    v.end(move head)
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    let next = next_of(view, words)
+    let island = v.open_col("step", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(next is .Some(_)))
+    heading(look, mut v, view, words)
+    openhub.ui.components.field.draw_platform(
+        look, mut v, "address", words.connect_address, view.lives.find("connect.address"), "", true,
+    )
+    step(look, mut v, view, words)
+    v.end(move body)
+    if move next is .Some(n) {
+        openhub.ui.components.notch_island.dock(
+            look, mut v, n.word.clone(), n.word.clone(), n.icon, opened, n.msg,
+        )
+    }
+    v.end(move island)
+    // Outside the island: leaving the sign-in is not a step of it.
+    if can_stop(view.connect) {
+        let middle = v.open_col("leave", ui.Box { align: .Center })
+        openhub.ui.components.action.short(
+            look, mut v, "stop", words.action_stop, openhub.ui.components.action.Tone.Line, .Some(Msg.SignInStop),
+        )
+        v.end(move middle)
+    }
+    v.end(move deck)
+    v.end(move page)
+    v.end(move scroll)
+}
+
+priv fn can_stop(connect: openhub.state.connect.State) -> bool {
+    if connect.busy { return false }
+    match connect.step {
+        .None => false
+        .Some(step) => connect.failure is .Some(_) || !(step is .Done)
+    }
+}
+
+priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
+    let connect = view.connect
+    let open = openhub.ui.icon.Icon.Open
+    if connect.busy { return .Some(Next { word: words.connect_action.clone(), icon: open, msg: .None }) }
+    if connect.failure is .Some(failure) { return remedy(failure, words) }
+    match connect.step {
+        .None => {
+            if connect.version != "" {
+                return .Some(Next { word: words.connect_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+            }
+            let empty = view.lives.find("connect.address").value.trim().len() == 0
+            .Some(Next { word: words.connect_action.clone(), icon: open, msg: if empty { .None } else { .Some(Msg.Probe) } })
+        }
+        .Some(step) => match step {
+            .Address => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInAddress) })
+            .Form { .. } => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInFields) })
+            .Code { .. } => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInCheck) })
+            .Waiting => .Some(Next { word: words.action_check_again.clone(), icon: open, msg: .Some(Msg.SignInCheck) })
+            .Done => .Some(Next {
+                word: words.action_done.clone(), icon: openhub.ui.icon.Icon.Check, msg: .Some(Msg.Done)
+            })
+        }
+    }
+}
+
+/// The one action of a failure. A failure that only waits or explains has none, and nothing is docked.
+priv fn remedy(failure: openhub.model.failure.Failure, words: openhub.text.format.Words) -> Option<Next> {
+    let open = openhub.ui.icon.Icon.Open
+    match failure.action() {
+        .TryNow => .Some(Next { word: words.action_try_now.clone(), icon: open, msg: .Some(Msg.Probe) })
+        .EditAddress => .Some(Next { word: words.action_edit_address.clone(), icon: open, msg: .Some(Msg.EditAddress) })
+        .SignIn | .ScanCode => .Some(Next { word: words.action_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+        .CopyReport => .Some(Next {
+            word: words.action_copy_report.clone(), icon: openhub.ui.icon.Icon.Copy, msg: .Some(Msg.CopyReport)
+        })
+        .Explain | .Wait => .None
+    }
+}
+
+priv fn step(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    let connect = view.connect
+    // The heading says that it is checking.
+    if connect.busy { return }
+    if connect.failure is .Some(failure) {
+        // The id of the entry means nothing to the user; the address is what they typed.
+        let typed = connect.address.trim().clone()
+        let name = if typed == "" { words.connect_address.clone() } else { typed }
+        let text = openhub.screen.common.failure_text(failure.clone(), name, words)
+        openhub.ui.components.notice.draw(look, mut v, "failure", text, openhub.ui.tokens.Signal.Failed, "", .None)
+        return
+    }
+    match connect.step.clone() {
+        .None => ()
+        .Some(step) => match step {
+            .Form { fields } => {
+                let form = v.open_col("form", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
+                let i: u64 = 0
+                for field in fields {
+                    let fbox = v.open_col_at("field", i, ui.Box { gap: openhub.ui.tokens.SPACE_6 })
+                    let exact = field.kind is .Code
+                    let name = match field.kind {
+                        .Text => words.connect_field.clone()
+                        .User => words.connect_user.clone()
+                        .Secret => words.connect_secret.clone()
+                        .Code => words.connect_code_field.clone()
+                    }
+                    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+                    v.text_box("label", name.clone(), .Fill, .Hug, title)
+                    v.decorative()
+                    let live = view.lives.find("connect.form.$i")
+                    openhub.ui.components.field.input_platform(look, mut v, "input", name, live, .Some(look.colors.well), exact, false)
+                    v.end(move fbox)
+                    i += 1
+                }
+                v.end(move form)
+            }
+            .Code { display, expires } => {
+                let _ = expires
+                let shown = openhub.text.format.fill(words.connect_code_display, "{code}", display)
+                openhub.ui.components.code_well.large(look, mut v, "code", shown)
+            }
+            .Address | .Waiting | .Done => ()
+        }
+    }
+}
+
+/// Where the connection stands: the Hub mark, whose tile is the source that is about to dock, and one sentence. An
+/// outline while there is nothing, turning while something is asked, open while the user is asked, docked at the end.
+priv fn heading(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    let (state, text, note) = stands(view.connect, words)
+    let box = ui.Box {
+        gap: openhub.ui.tokens.SPACE_16, align: .Center, pad: ui.Insets { bottom: openhub.ui.tokens.SPACE_8 }
+    }
+    let large = look.sizes.is_large()
+    let g = if large { v.open_col("heading", ui.Box { align: .Start, ..box }) } else { v.open_row("heading", box) }
+    openhub.ui.components.hub_mark.draw(
+        look, mut v, "mark", "", state, openhub.ui.tokens.MARK_LARGE, look.colors.island,
+        // It turns only while the phone itself is asking. Waiting for a person can take long, and is drawn still.
+        view.connect.busy,
+    )
+    v.decorative()
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+    let say = v.open_col("say", ui.Box {})
+    v.text_box("title", text, .Fill, .Hug, style)
+    v.describe_heading()
+    v.describe_live_polite()
+    if note != "" {
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("note", note, .Fill, .Hug, quiet)
+    }
+    v.end(move say)
+    v.end(move g)
+}
+
+priv fn stands(connect: openhub.state.connect.State, words: openhub.text.format.Words) -> (openhub.ui.shape.MarkState, str, str) {
+    let asks = openhub.ui.shape.MarkState.Detached
+    let turns = openhub.ui.shape.MarkState.Travelling
+    let empty = openhub.ui.shape.MarkState.Offline
+    if connect.busy { return (turns, words.connect_checking.clone(), "") }
+    if connect.failure is .Some(_) {
+        return (empty, if connect.step is .Some(_) { words.connect_step_failed.clone() } else { words.connect_unconnected.clone() }, "")
+    }
+    match connect.step {
+        .None => {
+            if connect.version == "" { return (empty, words.connect_step_address.clone(), "") }
+            (asks, words.connect_found.clone(), openhub.text.format.fill(words.connect_version, "{version}", connect.version.clone()))
+        }
+        .Some(step) => match step {
+            .Address => (asks, words.connect_step_address.clone(), "")
+            .Form { .. } => (asks, words.connect_step_form.clone(), "")
+            .Code { .. } => (asks, words.connect_step_code.clone(), "")
+            .Waiting => (turns, words.connect_step_waiting.clone(), "")
+            .Done => (openhub.ui.shape.MarkState.Docked, words.connect_step_done.clone(), "")
+        }
+    }
+}

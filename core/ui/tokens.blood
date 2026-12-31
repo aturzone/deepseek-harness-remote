@@ -34,6 +34,8 @@ pub fn Accent.reset(accent: Accent, mode: Mode) -> Accent { accent.with(mode, de
 
 // --- Colour roles
 
+/// Black, white and neutral greys. The three accent roles are the only ones that can have a hue, and only because the
+/// user gave it to them (I-16). A state never has a colour of its own.
 @derive(Copy, Eq)
 pub struct Palette {
     pub mode: Mode
@@ -44,16 +46,11 @@ pub struct Palette {
     pub ink: u32
     pub on_raised: u32
     pub quiet: u32
+    /// Contours and dividers. Never text, and never the only sign of anything.
+    pub line: u32
     pub accent: u32
     pub on_accent: u32
     pub accent_text: u32
-    pub live: u32
-    pub on_live: u32
-    pub live_text: u32
-    pub needs: u32
-    pub needs_tint: u32
-    pub failed: u32
-    pub failed_tint: u32
 }
 
 /// The colours of `mode` with the user's `accent`. Call it when one of them changes, not in every frame.
@@ -69,16 +66,10 @@ pub fn palette(mode: Mode, accent: u32) -> Palette {
             ink: 0x161616u32
             on_raised: 0x161616u32
             quiet: 0x6B6B6Bu32
+            line: 0xE0E0E0u32
             accent
             on_accent: on_accent(accent)
             accent_text: accent
-            live: 0x2FDAA9u32
-            on_live: 0x161616u32
-            live_text: 0x08775Au32
-            needs: 0x8A4B00u32
-            needs_tint: 0xFFE9C2u32
-            failed: 0xB3261Eu32
-            failed_tint: 0xFCE4E1u32
         }
     } else {
         Palette {
@@ -90,16 +81,10 @@ pub fn palette(mode: Mode, accent: u32) -> Palette {
             ink: 0xFAFAFAu32
             on_raised: 0xFAFAFAu32
             quiet: 0x8F8F8Fu32
+            line: 0x2E2E2Eu32
             accent
             on_accent: on_accent(accent)
             accent_text: accent
-            live: 0x2FDAA9u32
-            on_live: 0x161616u32
-            live_text: 0x2FDAA9u32
-            needs: 0xFFC25Cu32
-            needs_tint: 0x3A2C12u32
-            failed: 0xFF8A80u32
-            failed_tint: 0x3D1F1Eu32
         }
     }
     Palette { accent_text: accent_text(base), ..base }
@@ -107,47 +92,13 @@ pub fn palette(mode: Mode, accent: u32) -> Palette {
 
 pub fn default_palette() -> Palette { palette(DEFAULT_MODE, default_accent(DEFAULT_MODE)) }
 
-// Blue, violet, cyan, pink, green, purple, olive, indigo. At least 25 degrees of hue away from needs, failed
-// and live, and at least 3:1 on island.
-priv const MARKS_LIGHT: [u32; 8] = [
-    0x2F6FDEu32, 0x7B4FE0u32, 0x0A7EA4u32, 0xC2377Eu32, 0x3E8526u32, 0xA63BC2u32, 0x6B7A12u32, 0x4A52C9u32,
-]
-priv const MARKS_DARK: [u32; 8] = [
-    0x7CA9F7u32, 0xB197FAu32, 0x5CC4E6u32, 0xF28CBDu32, 0x8FD46Fu32, 0xDB93EEu32, 0xC3CF5Au32, 0x9BA2F7u32,
-]
-
-/// `mark.1` to `mark.8`, for a harness mark and nothing else. Another slot has no colour of its own.
-pub fn Palette.mark(p: Palette, slot: u8) -> u32 {
-    if slot < 1 || slot > 8 { return p.quiet }
-    let at = slot.to_u64() - 1
-    if p.mode == Mode.Light { MARKS_LIGHT[at] } else { MARKS_DARK[at] }
-}
-
 /// What darkens the screen behind a sheet, in both modes: the dark `ground`.
 pub const SCRIM: u32 = 0x0C0C0Cu32
 
-/// What a coloured part reports. It is always shown with a shape and a word as well.
+/// What a part of the interface reports. There is no colour for any of them: `openhub.ui.system.signal` and
+/// `openhub.ui.system.tile` tell them apart by fill, outline, sign, weight and place.
 @derive(Copy, Eq)
-pub enum Signal { Quiet, Live, Needs, Failed }
-
-pub fn Palette.signal_text(p: Palette, signal: Signal) -> u32 {
-    match signal {
-        .Quiet => p.quiet
-        .Live => p.live_text
-        .Needs => p.needs
-        .Failed => p.failed
-    }
-}
-
-/// The fill behind `signal_text`. Live has no tint, so it uses the neutral one.
-pub fn Palette.signal_fill(p: Palette, signal: Signal) -> u32 {
-    match signal {
-        .Quiet => p.well
-        .Live => p.well
-        .Needs => p.needs_tint
-        .Failed => p.failed_tint
-    }
-}
+pub enum Signal { Quiet, Live, Done, Needs, Failed }
 
 // --- Contrast
 
@@ -207,6 +158,9 @@ priv fn reads(color: u32, ground: f64, island: f64, well: f64) -> bool {
 priv fn towards(from: u32, to: u32, step: u32) -> u32 {
     (blend(red(from), red(to), step) << 16) | (blend(green(from), green(to), step) << 8) | blend(blue(from), blue(to), step)
 }
+
+/// `share` of the way from one colour to another. For what moves between two states, never for a third state.
+pub fn mix(from: u32, to: u32, share: f32) -> u32 { towards(from, to, (unit(share) * 256.0 + 0.5).to_u32()) }
 
 priv fn blend(from: u32, to: u32, step: u32) -> u32 { (from * (256 - step) + to * step + 128) / 256 }
 
@@ -331,16 +285,65 @@ pub const ISLAND_MAX_W: f32 = 480.0
 /// Widest own message.
 pub const BUBBLE_MAX_W: f32 = 320.0
 
+/// From this width a screen has two columns.
+pub const WIDE: f32 = 600.0
+/// Two islands and the gap between them.
+/// Below this height a screen is on its side, and a large mark stands beside its words instead of above them.
+pub const LOW: f32 = 480.0
+pub const PAGE_MAX_W: f32 = 980.0
+
 pub const MARK_SMALL: f32 = 24.0
+/// The mark of a row and of a title bar.
+pub const MARK_MEDIUM: f32 = 40.0
 pub const MARK_LARGE: f32 = 64.0
 pub const RING: f32 = 40.0
+/// The mark of the first run.
+pub const MARK_HERO: f32 = 96.0
+/// The ring of shares.
+pub const SHARES: f32 = 132.0
+/// The three weights of a line that stands for a share, and the dash and gap of a broken one.
+pub const LINE_BOLD: f32 = 18.0
+pub const LINE_PLAIN: f32 = 13.0
+pub const LINE_THIN: f32 = 5.0
+pub const DASH: f32 = 4.0
+pub const DASH_GAP: f32 = 3.0
+/// The sample of a line beside its word: the length, and the height of the boldest.
+pub const SAMPLE_W: f32 = 18.0
+pub const SAMPLE_H: f32 = 12.0
+/// The small tile of something that has not docked yet.
+pub const CUBE: f32 = 12.0
+/// The steps on the way from the Hub to a place that is still free.
+pub const STRIDE: f32 = 6.0
+pub const STRIDES: u64 = 3
+/// The state of one step.
+pub const STEP_TILE: f32 = 28.0
+/// A contour, and the line between two rows of one island.
+pub const HAIRLINE: f32 = 1.0
+/// How far a new island rises into its place.
+pub const RISE: f32 = SPACE_16
 pub const BAR_W: f32 = 6.0
 pub const BARS_H: f32 = 40.0
 pub const TOGGLE_W: f32 = 52.0
 pub const TOGGLE_H: f32 = 32.0
-pub const SLIDER_TRACK: f32 = 16.0
+pub const SLIDER_TRACK: f32 = 20.0
+/// Between two seats of the strip behind a slider, and their corners.
+pub const SLIDER_GAP: f32 = 2.0
+pub const SLIDER_CORNER: f32 = 3.0
 pub const SLIDER_THUMB: f32 = 28.0
 pub const PLACEHOLDER_LINE: f32 = 12.0
+/// The first line of a placeholder is as long as a title, the second as long as a note.
+pub const PLACEHOLDER_NOTE: f32 = 8.0
+pub const PLACEHOLDER_SHORT: f32 = 96.0
+/// The highest picture in a transcript, and the seat of one that is not there yet.
+pub const PICTURE_MAX_H: f32 = 320.0
+pub const PICTURE_WAIT_H: f32 = 160.0
+/// The share of the height of the screen that one picture alone may take.
+pub const PICTURE_SHARE: f32 = 0.75
+/// The dot of a list item.
+pub const BULLET: f32 = 6.0
+
+/// One second between redraws of a running step.
+pub const STEP_CLOCK_MS: i64 = 1000
 
 pub const PRESSED_OPACITY: f32 = 0.85
 pub const DISABLED_OPACITY: f32 = 0.4

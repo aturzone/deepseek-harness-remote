@@ -911,6 +911,154 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 **Relation to the gates.** S-6, S-4 and S-1 stay open and block M0 as before. B5 continues under D-35; no gate changes.
 
+### D-42 B6 screens, platform editors and system inputs
+
+**Decision.** 2026-12-30/31, architect and executor, in batch B6. Settles the screen layer, the platform field bridge and the Android inputs that arrive as system ops. The owner approves the shape language on the phone; design refinements continue under D-43.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| Screen set | `core/screen/{hub,session,settings,connect,request_card,fields,common}.blood`; the app draws Hub, Connect, Session and Settings from `Route` | One Blood screen per route; no Java draws product UI (I-3) |
+| Stable field ids | `core/screen/fields.blood` holds the formulas for `request_card`, `request_action`, `hub_question`, `session_question`, `settings_hex`, `connect_address`, `connect_form`, `composer` | `main.blood` routes native editor events to `FieldTarget`s with the same ids; frame tests assert them |
+| Platform editors | `ui.android.Editor` per live field slot (hex, address, composer, form, question) inside `Model`; Connect secrets display as bullets (U+2022) while the draft holds the real value | The Android IME edits through the platform editor path (S-5); secrets stay masked in the view tree |
+| System ops | Ops 6–10: `SYSTEM_LOCALE` (BCP-47 tag), `SYSTEM_CLIPBOARD`, `SYSTEM_HAPTIC`, `SYSTEM_COVERED`, `SYSTEM_POWER_SAVE`; Blood decodes theme, locale, covered, power-save, font curve and edges; `App` stores `system_locale` and `power_save`; `Look.reduced = reduce_motion || power_save` | Locale, visibility, haptics and battery saver are platform facts; only the look/behaviour in Blood reacts (I-4) |
+| Covered windows | `HubActivity` reports covered from `onPause`/`onResume` only; `onWindowFocusChanged` is not used | A focus callback froze taps; pausing is the reliable signal |
+| Battery saver | `SYSTEM_POWER_SAVE` is read in `onResume`, on battery-saver broadcasts, and when the view attaches; `App` changes revision when it changes; reduced motion/battery saver stops motion | DESIGN §7; the first report was lost before the view attached (fixed by D-42 follow-up, frames) |
+| Visibility gate | `ViewState.card_seen` uses the presented node and its clip from `slab.shown`; `mark_presented` records `Appeared` when the card is visible and `Shown { end: true }` only when the end of action text is inside the visible clip; cards that fade in count only after opacity settles | I-8 exact approval text; tests cover end clips, scroll clipping and held Allow |
+| Fresh-launch timing | Every `EV_TICK` routes the event to `ui.android.route` before stepping the surface; `EV_EXTERNAL` and `EV_SUBMIT` dispatch with routed time; frame ticks drive `Shown`, timers and springs | Without the routed tick the scene clock stood still, so animations and `Shown` waited for a touch; fixed in B6 with app-frame tests |
+| Settings editing | `settings.State.editing` selects which mode's accent the picker edits (not stored in `meta`); hex applies/saves on complete valid `#RRGGBB`; slider drag previews via `Model.preview_scheme/preview_rgb`; release commits `SetAccent`; reset clears; HSV syncs from effective accent | I-16/D-30/D-31; the stored value is only written on the deliberate commit/reset |
+| Connect flow | A temporary source id `"connect"` (not in sources) carries Found/SignIn/Failed facts; `registry.connect_fixture(address)` picks `connect_steps`/`connect_failures` for demo; Done resets connect state and returns back; CopyReport uses the typed address | The Connect screen drives the same state machine as real adapters without inventing a source (I-10) |
+| Snapshot | `Route.encode/decode` round-trips the route stack (Hub, Connect, Session, Settings) for Activity recreation; secrets and closed requests are not in snapshots; drafts/focus are not persisted | A recreated Activity returns to a valid screen; process death starts at Hub; limits recorded below |
+| Screen state | `Route` + `Hub` state own all screen data; `fields.blood` and `Box` ids are the contract | No screen imports adapters or ports (I-6) |
+
+**Limits.**
+
+- Snapshots keep only the route stack; open drafts, scroll positions, focus and closed-request details after process death are not restored. Secrets never enter snapshots or logs.
+- `HubActivity` reports locale/covered/power-save; real system language is stored in `App.system_locale` but the app language remains the stored English/Persian choice in M0.
+- `ViewState.node_area`/`card_seen` uses the toolkit's presented tree; if the toolkit leaf positions are clipped, the screen gates `Shown` conservatively.
+- Image goldens remain NOT RUN on this host (renderer headers/toolchain missing). Component and screen frames are layout/behaviour checks only, not painted pixels.
+- Gap with platform editors: cursor/IME handling is verified by frame and phone tests; a field scrolled under the keyboard needs device confirmation.
+- At 200% a long Connect address can run past the end of its single-line field; follow-up.
+- No real OpenCode adapter yet in this B6 snapshot; M1/M4 networking and the OpenCode adapter are tracked separately.
+
+**Verification.** 2026-12-31, executor.
+- `tools/check fast`: 14 guards + self-tests pass; Java host tests 43/43; Blood VM tests 144/144; component frames 38/38; app frames 6/6; SQL 21 statements; debug APK built (5,211,173 bytes; SHA-256 `9bd5ffc93d01121c5e90fc025ede5597a9549f8618edbf128674bd6ee3eefb3a` at that checkpoint).
+- `tools/check golden`: component frames 38/38; image goldens NOT RUN.
+- Phone (Xiaomi `sweet`, Android 13, `f4a68da10013`): fresh launch now enables the first Allow without touching; Settings renders immediately and Light/Dark selection follows taps; Persian RTL labels render; new Hub mark/launcher and the sample harness tiles render; earlier phone runs verified approvals, question choices, typing, Send, composer, Settings sources/Connect steps/Code/Done, secret masking (`••`), force-stop reload and theme switching. Full acceptance/performance gates remain open (S-1, S-4, S-6, S-3, image goldens).
+
+**Relation to the gates.** S-6, S-4, S-1 and S-3 stay open. B6 continues under D-35; no gate changes.
+
+### D-43 Owner design direction: monochrome identity, harness marks and motion language
+
+**Decision.** 2026-12-31, owner, recorded by the architect. The owner sets the product's visual direction and authorises the identity-system work.
+
+| Topic | Choice | Why |
+| --- | --- | --- |
+| Surface palette | Strictly monochrome in the OpenCode spirit: page/island/well/raised/ink/quiet are black, white and neutral greys only; states differ by shape, icon, fill inversion, weight, outline and words, never by fixed hue; the only optional hue is the user's accent (I-16/D-30/D-31) | Owner asked repeatedly for a black/white/grey OpenCode-like look, with no rainbow marks or amber/red/mint state colours |
+| Hub mark | The approved Brand mark: a 16-unit square body with a rounded cut-away corner seat and a 7-unit tile docked in it; 16-unit grid (gap 1, tile corner 2, notch corner 3, body corner 4, tile side 7, seat 8). States live in the tile/body: Docked = calm/live, Travelling = working (tile turns; rests at 45° when motion is off), Detached = needs you (ink + window in tile), Offline = outline. The launcher icon uses the same geometry | Owner picked the earlier square-with-small-square-in-cut-corner idea and called the new mark/launcher better; the mark stays one logo in every state |
+| Connected-source marks | Every harness/agent is represented as the small rounded-square tile (the Hub mark's tile) carrying its own mark; `harness_mark.draw` keeps its signature, new `harness_mark.docked` is available for 64 dp+ contexts. Original monochrome redraws of the official harness/agent marks (e.g. DeepSeek whale, Claude starburst, OpenAI knot, Gemini spark, OpenCode frame and 13 others plus neutral/demo) live only as Blood vector geometry in `core/adapter/<id>/mark.blood`, never copied files or colours | Owner asked for every harness/agent official logo to be artistically redesigned with motion inside that small tile; I-6 keeps shared UI free of harness names |
+| I-7 revision | I-7 keeps "No DSH product identity outside its adapter" and adds: a harness mark may redraw the vendor's mark by hand as one-ink geometry in `core/adapter/<id>/mark.blood` only; no vendor file, colour or logo enters `assets/` or `android/`, and no affiliation is claimed. Hermes uses a winged staff interpretation and OpenBot is original because of its licence | Owner's explicit direction supersedes the old "original glyph only" reading; marks remain trademarks of their owners, legal review is out of scope |
+| Design system | `core/ui/system/` is the owned foundation (surface, signal, tile, line, moving, layout + catalogue `README.md`); components/screens use its primitives; motion uses springs only, settles, draws zero frames at rest, respects reduced motion/battery saver, never animates multiple large marks, and request cards never scale | Owner asked for a complete design system folder with assets/animations and precise motion rules |
+| DamDast / OpenCode references | OpenCode (`/home/atur/Workspace/Anomaly/forks/opencode`) is the quality bar for monochrome restraint, spacing, typography and craft; DamDast `/tmp/damdast-ref` is reference for squircle/tile/cube shape and motion ideas only. No copied colours, fonts, brands, assets, code or layout | Original Blood art only; no web/JS leaks (I-1/I-2/I-7) |
+| Design ownership | Claude Code design teams own component/design/screen/art work; the orchestrator only merges, tests, builds and runs phone QA. Rejected experiments are not kept in the product | Owner asked for Claude Code designer teams and rejected an earlier wholesale replacement; r4+Brand is the approved base |
+
+**Limits and open items.** Marks of Hermes/OpenBot are interpretations/original per above; trademarks are not legally reviewed. Fine detail of some marks softens at 16–20 dp; prefer 24 dp+ where space allows. The design-system/motion refinement and full phone acceptance are tracked in the B6 design follow-up. S-1/S-4/S-6 remain open.
+
+### D-44 Network, vault and the runner
+
+2026-12-31. The owner asked on this date for a version that fully supports OpenCode and prepares the base for every other harness, before M0 was accepted. This is the written decision that lets M1 transport and the M4 adapter for OpenCode start now. It opens no other milestone, accepts no gate (S-1, S-4 and S-6 stay open) and allows no release.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Permission | `android.permission.INTERNET`, the only one | The app talks to the user's own servers, at addresses the user gave. `tools/build` refuses any permission that the manifest does not name |
+| HTTP client | Our own HTTP/1.1 client over `java.net.Socket` and `SSLSocket` in `android/.../net/` | `HttpURLConnection` resolves a name again after it was checked, follows redirects and hides the address it uses. D-17 needs the connection to go to exactly the address that was checked |
+| Cleartext | Only to loopback, RFC 1918, 100.64/10, link-local and unique-local addresses, decided on the resolved address | D-17. The network security config allows none at all to platform clients |
+| TLS | System authorities only, host name checked by the platform | A user-added authority can read everything. A self-signed server is refused as `Certificate` |
+| Redirects | Reported as an answer, never followed | A redirect would carry a credential to another computer |
+| Flow control | 1 MiB in flight for each request. Blood answers every piece with `net.taken` | A fast server cannot fill the memory of the phone or the queue of the main thread |
+| Server-sent events | Split in Java; comments and heartbeats never reach Blood | A heartbeat every 15 seconds must not wake the view (I-12) |
+| Connections | One for each request, closed after it | Simplest correct client. Keeping connections open is a later measurement |
+| Failure codes | `UNREACHABLE` 10, `INSECURE` 11, `CERTIFICATE` 12, `PROTOCOL` 13 | The classes of ADAPTERS §11 that only the transport can tell apart |
+| Vault | One Android Keystore key for each source, a random AES-256-GCM data key for each value, and the place `table.column.row` as associated data | Removing a source destroys its key. A sealed value copied to another row does not open. The data key also keeps the slow Keystore operation small |
+| Vault, next to SECURITY §4 | The random data key is one for each value, not one for each source | One damaged or exposed data key then concerns one value |
+| Adapter network | An adapter asks with `Need.Start` and `Need.Stop` and gets `wire.Event` through `receive` | It stays a state machine without I/O, so every protocol test runs on the host |
+| Keeping a source | An adapter asks with `Need.Keep`. A source reached at a known address of the same adapter keeps its id | Signing in again must not make a second source |
+| Runner | `core/app/runner.blood` joins state, adapters, bridge frames, database and vault. `main.blood` keeps the surface, the editors and the timers | The limit of D-41, that this part had no host test, is gone |
+| Frames of the bridge | They are carried out outside `ui.dispatch`. Only a changed revision or a new timer enters it | Network pieces that change nothing visible draw nothing (I-12) |
+| Database | Version 2 adds `sources.credential` and `addresses`. The first frame waits until the kept sources are read | A phone with sources never shows an empty Hub first |
+
+### D-45 OpenCode adapter
+
+2026-12-31. `core/adapter/opencode/` speaks the HTTP API and event stream of OpenCode 2.x. The facts and what was checked against a running server are in ADAPTERS §5, the inventory is `docs/coverage/opencode.md`.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Major version | Only `2.x`. Anything else ends in `Incompatible` | The paths of another major version are not known |
+| After a connection | Index, running sessions, requests and open transcripts are read again while events wait | The stream is volatile and has no replay |
+| Approval text | The exact input of the tool is read from its message. `resources` alone is never shown as the whole action | For a shell command `resources` holds the parsed parts, not the command (I-8) |
+| Approval without its input | `complete: false`; Allow stays off | I-8 |
+| Prompt sent twice | The id is made on the phone and the prompt is repeated once after a lost connection | The server returns the same record for the same id |
+| An answer to a request | Sent once, never repeated. The next reading says whether it is still open | I-8 |
+| Another address | It gets the credential only after it answered like an OpenCode server | The address may belong to another computer today |
+| In the background | The stream is closed 30 seconds after the app is covered and opened again at once when it is back | I-12. Alerts while the app is closed need push, which is off |
+| Push | Off | The server part is experimental, and it could not be proven end to end here |
+
+### D-46 The phone keeps what it has seen, and the full OpenCode surface
+
+2026-12-31. Schema version 3, the contract additions of ADAPTERS §2, and two system inputs. What each part does for OpenCode, and what was checked against a running server, is in `docs/coverage/opencode.md`.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Transcripts, drafts and requests | One sealed body for each session or source, in `transcripts`, `drafts` and `requests`. No table of single blocks, no `outbox` | A transcript is always shown and replaced as a whole. The bodies are sealed, so SQL could not search blocks anyway |
+| How much is kept | The newest 30 transcripts of a source, each with at most 200 blocks and 400 KB | A start needs the end of a conversation, not its history |
+| When it is saved | 2 seconds after a change, 15 seconds while an answer runs, and at once when the app is covered. No timer runs without a change | I-12, and Android may end a covered app at any time |
+| Kept data on the screen | A kept transcript has `cached` with its time and never replaces what the source has said. A kept request cannot be answered | I-8, I-10 |
+| A prompt that is on its way | Its draft stays until the source has it. There is no queue of unsent prompts | Nothing is sent later without the user (I-8) |
+| Files of a draft | Not kept over a restart | They can be large, and the user can choose them again |
+| Files for a prompt | Inside the prompt, together at most 2.9 MB. The system's document chooser, no storage permission | The bridge carries 4 MB, and base64 adds a third |
+| Paths on the computer | Only below the folder of the session. The phone refuses `..`, absolute paths and `~` itself | The server lists a folder outside when it is asked to |
+| Pictures and files in a transcript | A name, a type and a reference. The bytes come on request, at most 8 MB each, and 16 MB stay in memory | A snapshot of 50 messages could hold many megabytes |
+| Terminal | The picture that the server draws as text, at most 4 times a second. The socket says when to read it and carries the keys | The phone needs no terminal emulator. Colours are lost |
+| The size of a terminal | Never changed by the phone. It joins as an observer; the first key makes it the controller, which is what the server does | Somebody may be sitting at it |
+| A terminal that can be typed in | Built in the adapter and gated by D-47: per-source phone opt-in, default off, refused in state | A password of the server already gives all of this, but SECURITY §14.7 asks for an explicit switch |
+| Editing files, updating plugins, adding MCP servers, credentials | Not offered | They change the computer or need a secret or a browser there |
+| `ACCESS_NETWORK_STATE` | Asked for. A default-network callback runs only while the app is in front | Without it a phone that is back in reach waits up to a minute |
+| Waiting times | From the second try on, up to a quarter shorter by a value from source and time | Phones must not all return at the same moment |
+| Push | Still off | Nobody could prove it here end to end; ADAPTERS §5.4 has the facts |
+
+### D-47 Terminal and shell access on the phone
+
+2026-12-31. SECURITY §14.7 wants terminal access off per source until enabled; OpenCode has no switch on the computer and its password already grants terminals and shell commands. Resolves the open question in D-46.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Default | Off per source. The Source screen offers "Allow terminal and shell on this phone"; turning it on needs a second press after the warning, turning it off takes one | A borrowed or unlocked phone should not silently type into a computer; the owner can choose per source |
+| Enforcement | `state/hub` refuses the six terminal/shell commands while the opt-in is off, both from `Act` and in the final filter before any command leaves the app; capability bits must also allow them | Hiding buttons alone is not a security boundary |
+| Scope | Applies to the OpenCode adapter path where the server has `persistentPty`; a server without it does not show terminals. Shell commands need the same opt-in | Nothing fake is shown; OpenCode's experimental endpoints vary by server |
+| Persistence | `terminal_access` table (schema version 3 → 4), keyed by source id, holds no secret; removing the source removes the row; turning it off leaves watched terminals and forgets their text | Remembers the choice across restarts without weakening source removal |
+| Limits | Text-only terminal (no colours/cursor); size is never changed by the phone; the first key makes the phone the controller; Not a defence against someone who knows the server password; a computer-side control is still preferred when a harness offers one | Honest limits of the server protocol and of phone-side consent |
+| Verification | 14 guards, Java 97/97, Blood 246/246, component/screen frames 102/102, app frames 21/21, SQL 51 statements, debug/sample/release builds. Phone (Xiaomi `sweet`, Android 13): opt-in toggle flipped off→on with warning, `terminal_access` persisted through restart, Session options showed Terminal, New terminal created a real `/usr/bin/bash` session (Running) on isolated OpenCode 2.7.0. Typing in the terminal/TalkBack and image-pixel decoding remain to be tested | Single-source phone run; details in `docs/coverage/opencode.md` |
+
+### D-48 Pictures, full outputs, running an automation and saving a session
+
+2026-12-31. Finishes rows that D-46 left open. Changes the bridge (three FILE ops) and the contract (`RunItem`, `ExportSession`, `Exported`).
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Who decodes | Java, with `ImageDecoder` of the system. It gets bytes and limits and returns pixels | I-4 allows files as a platform job, I-13 allows no library, and Blood has no decoder. This also covers the question of ARCHITECTURE §5 for still pictures; video stays open |
+| Which pictures | Only those on the screen, two at a time | A long transcript must not load everything (I-12) |
+| Limits | ARCHITECTURE §5.5. 786,432 pixels, so that five of the largest fit into what the toolkit holds | The toolkit takes 16 MiB for one view |
+| No room | A picture on the screen is never taken away. One that finds no room becomes a card with "Try again" | Otherwise two pictures would take turns for ever |
+| Without pixels | An empty seat that stands still, then the picture or a card that says why not | I-10, I-12 |
+| Full output | A screen of its own from a step that names one. The text is exact and grows in pages of 12,000 bytes. Up to 200,000 bytes can be copied | It is not an approval and has no control that looks like one (I-8). Android refuses a much larger clipboard |
+| Run now | A plain press, beside pause. Only for an active automation that does not wait for an event | The server refuses the others |
+| Saving a session | After a second press, to a place the user chooses. The server's own file, not redacted | The server can redact, but then nearly all text is gone. The words say what is inside |
+| Too large | Above 16 MiB the app says so. Nothing is cut | Half a file would look whole |
+| Bottom edge | Screens that end in a scrolling part run on below the navigation bar. Not the Hub and not a session | There a request can be on the screen, and what the bar covers must not count as shown (I-8) |
+| Sample data | A screen about one source says it only for that source. Connect does not say it | Another source beside it proves nothing |
+| Push | Still off, with no new permission and no service | Nobody can prove a delivery without an HTTPS endpoint (ADAPTERS §5.4, Q-4) |
+
+Verification: guards, Java 108/108, Blood 259/259, component frames 114/114, app frames 27/27, SQL 51 statements, debug, sample and release builds. Against an isolated OpenCode 2.7.0: the export of an empty session, and running an automation the server does not know. Phone (Xiaomi `sweet`, Android 13, release APK): fresh start with no demo data, password sign-in to real server through ADB reverse, real sessions listed/opened, new session created, Files view decoded and displayed a real PNG through the Java/Blood image pipeline, Session options/Files/Changes/Related/Terminal screens opened, terminal opt-in and terminal creation verified. Still untested on phone: the system file chooser, TalkBack on pictures/steps, image-heavy scrolling, image zoom (not implemented), and frame-time/perf measurements.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

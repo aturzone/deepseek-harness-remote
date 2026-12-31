@@ -6,6 +6,7 @@ namespace openhub.adapter.registry
 
 pub fn descriptors() -> Vec<openhub.adapter.contract.Descriptor> {
     let all: Vec<openhub.adapter.contract.Descriptor> = []
+    openhub.adapter.opencode.about.describe(mut all)
     openhub.adapter.demo.about.describe(mut all) // demo only
     all
 }
@@ -21,15 +22,74 @@ pub fn find(id: str) -> Option<openhub.adapter.contract.Descriptor> {
 /// Ids of the adapters that know this link, code or address. With two of them, the user decides.
 pub fn recognise(text: str) -> Vec<str> {
     let ids: Vec<str> = []
-    if openhub.adapter.demo.about.recognise(text) { ids.push("demo") } // demo only
+    if openhub.adapter.demo.about.recognise(text) { ids.push("demo"); return ids } // demo only
+    if openhub.adapter.opencode.about.recognise(text) { ids.push(openhub.adapter.opencode.about.ID.clone()) }
     ids
+}
+
+// --- Marks
+
+/// Harnesses whose mark ships with the app. A mark is only a drawing: it does not say that a harness is supported, and
+/// no source or descriptor comes with it (I-10).
+pub fn mark_ids() -> Vec<str> {
+    [
+        "opencode".clone(), "dsh".clone(), "claude".clone(), "codex".clone(), "gemini".clone(),
+        "antigravity".clone(), "cursor".clone(), "cline".clone(), "kimi".clone(), "devin".clone(),
+        "copilot".clone(), "mistral".clone(), "hermes".clone(), "grok".clone(), "openclaw".clone(),
+        "pi".clone(), "openbot".clone(),
+    ]
+}
+
+/// The mark of a harness, by its id or by the name of its command. None if there is no drawing: then
+/// `openhub.adapter.neutral.mark()` stands for it.
+pub fn mark_for(id: str) -> Option<openhub.model.mark.Mark> {
+    match id {
+        "opencode" => .Some(openhub.adapter.opencode.mark.mark())
+        "dsh" | "deepseek-harness" => .Some(openhub.adapter.dsh.mark.mark())
+        "claude" | "claude-code" => .Some(openhub.adapter.claude.mark.mark())
+        "codex" => .Some(openhub.adapter.codex.mark.mark())
+        "gemini" | "gemini-cli" => .Some(openhub.adapter.gemini.mark.mark())
+        "antigravity" => .Some(openhub.adapter.antigravity.mark.mark())
+        "cursor" | "cursor-agent" => .Some(openhub.adapter.cursor.mark.mark())
+        "cline" => .Some(openhub.adapter.cline.mark.mark())
+        "kimi" => .Some(openhub.adapter.kimi.mark.mark())
+        "devin" => .Some(openhub.adapter.devin.mark.mark())
+        "copilot" | "github-copilot" => .Some(openhub.adapter.copilot.mark.mark())
+        "mistral" | "vibe" | "vibe-acp" | "mistral-vibe" => .Some(openhub.adapter.mistral.mark.mark())
+        "hermes" | "hermes-agent" => .Some(openhub.adapter.hermes.mark.mark())
+        "grok" | "grok-cli" => .Some(openhub.adapter.grok.mark.mark())
+        "openclaw" => .Some(openhub.adapter.openclaw.mark.mark())
+        "pi" => .Some(openhub.adapter.pi.mark.mark())
+        "openbot" => .Some(openhub.adapter.openbot.mark.mark())
+        _ => .None
+    }
 }
 
 // --- Running adapters
 
-/// The running state of one source. A release build has no sample adapter and no state for it.
+/// The running state of one source. Exactly one adapter is in it. A release build has no sample adapter and
+/// no state for it.
 pub struct Runtime {
+    /// Id of the descriptor.
+    pub adapter: str
+    priv opencode: Option<openhub.adapter.opencode.State> = Option.None
     priv demo: Option<openhub.adapter.demo.State> = Option.None // demo only
+}
+
+/// Opens a source that was connected before. None when this build has no such adapter.
+pub fn open(adapter: str, source: str, setup: openhub.adapter.contract.Setup) -> Option<Runtime> {
+    if adapter != openhub.adapter.opencode.about.ID { return .None }
+    let r = Runtime { adapter: adapter.clone() }
+    r.opencode = .Some(openhub.adapter.opencode.open(source, setup))
+    .Some(move r)
+}
+
+/// Opens the adapter that knows this link, code or address, to connect it. None when nobody does.
+pub fn connect(text: str, source: str) -> Option<Runtime> {
+    let ids = recognise(text)
+    if ids.len() == 0 { return .None }
+    if ids[0] == "demo" { return .Some(runtime(if text.contains("/") { "connect_failures" } else { "connect_steps" }, source)) } // demo only
+    open(ids[0], source, openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
 }
 
 /// The fixture the sample screens show, or empty when this build has no sample adapter.
@@ -46,25 +106,51 @@ pub fn sample_sources(fixture: str) -> Vec<openhub.model.source.Source> {
     out
 }
 
-/// Opens the state machine of `source` on `fixture`. A build without the sample adapter returns an inert one.
+/// Opens the sample adapter on `fixture`. A build without it returns an inert state machine.
 pub fn runtime(fixture: str, source: str) -> Runtime {
     let _ = fixture
     let _ = source
-    let r = Runtime {}
+    let r = Runtime { adapter: "" }
+    r.adapter = "demo" // demo only
     r.demo = .Some(openhub.adapter.demo.open(source, openhub.adapter.demo.data.lines(fixture))) // demo only
     r
 }
 
 pub fn Runtime.run(mut r: Runtime, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
-    let result = openhub.adapter.contract.Reply { events: [], wake_in: .None }
+    if r.opencode is .Some(_) {
+        let state = std.mem.replace(mut r.opencode, .None)
+        let .Some(held) = move state else { return nothing() }
+        let reply = openhub.adapter.contract.Adapter.run(mut held, call, move command, now)
+        r.opencode = .Some(move held)
+        return reply
+    }
+    let result = nothing()
     let state = std.mem.replace(mut r.demo, .None) // demo only
     match move state { .Some(demo) => { result = openhub.adapter.contract.Adapter.run(mut demo, call, command, now); r.demo = .Some(move demo) }, .None => () } // demo only
     result
 }
 
 pub fn Runtime.wake(mut r: Runtime, now: i64) -> openhub.adapter.contract.Reply {
-    let result = openhub.adapter.contract.Reply { events: [], wake_in: .None }
+    if r.opencode is .Some(_) {
+        let state = std.mem.replace(mut r.opencode, .None)
+        let .Some(held) = move state else { return nothing() }
+        let reply = openhub.adapter.contract.Adapter.wake(mut held, now)
+        r.opencode = .Some(move held)
+        return reply
+    }
+    let result = nothing()
     let state = std.mem.replace(mut r.demo, .None) // demo only
     match move state { .Some(demo) => { result = openhub.adapter.contract.Adapter.wake(mut demo, now); r.demo = .Some(move demo) }, .None => () } // demo only
     result
 }
+
+/// Something arrived for an exchange that the adapter asked for. The sample adapter never asks.
+pub fn Runtime.receive(mut r: Runtime, id: u64, move event: openhub.model.wire.Event, now: i64) -> openhub.adapter.contract.Reply {
+    let state = std.mem.replace(mut r.opencode, .None)
+    let .Some(held) = move state else { return nothing() }
+    let reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
+    r.opencode = .Some(move held)
+    reply
+}
+
+priv fn nothing() -> openhub.adapter.contract.Reply { openhub.adapter.contract.Reply { events: [], wake_in: .None } }

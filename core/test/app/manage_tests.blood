@@ -1,0 +1,170 @@
+/// The screens about a session and a source in the whole app, driven as in frame_tests.
+namespace openhub.test.app
+
+priv const EVERY: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities {
+    history: true, output: true, cancel: true, queue: true, approvals: true, approval_scopes: true, questions: true, steer: true,
+    create: true, rename: true, archive: true, delete: true, models: true, agents: true, items: true, commands: true,
+    compact: true, usage: true,
+}
+
+/// Every source can do everything. The sample adapter still refuses, so what fails is seen too.
+priv fn able(p: Phone) { change(p, |mut s| {
+    for i in 0..s.model.app.hub.sources.entries.len() { s.model.app.hub.sources.entries[i].capabilities = EVERY }
+}) }
+
+priv fn tell(p: Phone, move msg: openhub.state.hub.Msg) { change(p, |mut s| {
+    let _ = openhub.state.hub.on(mut s.model.app.hub, msg.clone(), 1, 1)
+    s.model.app.revision += 1
+    s.surface.inner.window.invalidate()
+}) }
+
+priv fn open_screen(mut p: Phone, move screen: openhub.app.route.Screen) needs { Host } {
+    change(p, |mut s| {
+        let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: screen.clone() })
+        s.model.app.revision += 1
+        s.surface.inner.window.invalidate()
+    })
+    // Any message lets the app notice the screen.
+    external(mut p, openhub.port.frame.SYSTEM_THEME, 0, [1u8])
+    let _ = run(mut p, SETTLED)
+}
+
+priv fn now_at(p: Phone) -> openhub.app.route.Screen { look(p, |s| s.model.app.route.current()) ?? openhub.app.route.Screen.Hub }
+
+test "every new screen survives a snapshot, and damage gives none" {
+    let all: Vec<openhub.app.route.Screen> = [
+        .New { source: "" }, .Source { source: "s1" }, .Details { source: "s1", session: "x" }, .Models { source: "s1", session: "x" }
+        .Agents { source: "s1", session: "x" }, .Tools { source: "s1", session: "" }, .Commands { source: "s1", session: "x" }
+        .Run { source: "s1", session: "x", name: "review" }
+    ]
+    for screen in all {
+        let r = openhub.app.route.start()
+        let _ = openhub.app.route.on(mut r, .Open { screen: screen.clone() })
+        let bytes = r.encode()
+        assert openhub.app.route.decode(bytes) is .Some(back) && back == r && back.current() == screen
+        assert openhub.app.route.decode(bytes[0..bytes.len() - 1]) is .None
+    }
+}
+
+test "the screens of a source open, show themselves, rest, and go back" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        able(p)
+        let _ = run(mut p, SETTLED)
+        let source = look(p, |s| s.model.app.hub.sources.entries[0].id.clone()) ?? ""
+        let session = look(p, |s| {
+            let at = ""
+            for each in s.model.app.hub.sessions.sessions { if each.source == s.model.app.hub.sources.entries[0].id { at = each.session.id.clone() } }
+            at
+        }) ?? ""
+        let back = ui.key("screen").child("route").child("head").child("back")
+        let screens: Vec<openhub.app.route.Screen> = [
+            .Source { source: source.clone() }, .New { source: source.clone() }, .Details { source: source.clone(), session: session.clone() }
+            .Models { source: source.clone(), session: session.clone() }, .Tools { source: source.clone(), session: "" }
+            .Run { source: source.clone(), session: session.clone(), name: "review" }
+        ]
+        for screen in screens {
+            open_screen(mut p, screen.clone())
+            assert now_at(p) == screen && shown(p, back) && rests(mut p)
+            tap(mut p, back)
+            let _ = run(mut p, SETTLED)
+            assert now_at(p) == openhub.app.route.Screen.Hub && rests(mut p)
+        }
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a refused read says so once and is not repeated" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        able(p)
+        let _ = run(mut p, SETTLED)
+        let source = look(p, |s| s.model.app.hub.sources.entries[0].id.clone()) ?? ""
+        open_screen(mut p, .Tools { source: source.clone(), session: "" })
+        let main = deck().child("main")
+        assert look(p, |s| s.model.app.hub.catalog.problem is .Some(_)) == .Some(true)
+        assert shown(p, main.child("problem")) && shown(p, main.child("missing")) && rests(mut p)
+        tell(p, .Fact { source, fact: .Items([]) })
+        tell(p, .DismissProblem)
+        send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+        let _ = run(mut p, SETTLED)
+        assert shown(p, main.child("none")) && !shown(p, main.child("problem"))
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "removing a source takes two presses and leads back" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        let source = look(p, |s| s.model.app.hub.sources.entries[0].id.clone()) ?? ""
+        let island = deck().child("main").child("away").child("island")
+        open_screen(mut p, .Source { source: source.clone() })
+        tap(mut p, island.child("remove"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sources.entry(source) is .Some(_)) == .Some(true)
+        tap(mut p, island.child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sources.entry(source) is .None) == .Some(true)
+        assert now_at(p) == openhub.app.route.Screen.Hub && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+/// A source that the test speaks for: the runner knows no adapter for it, so what it is asked stays unanswered.
+priv fn silent(p: Phone) {
+    tell(p, .AddSource { info: openhub.model.source.Source { id: "s1", name: "Studio", adapter: "a" }, capabilities: EVERY })
+    tell(p, .Fact { source: "s1", fact: .SourceState(.Live) })
+    let made = openhub.model.session.Session { id: "x", project: .None, title: "Rain", state: .Idle, last_activity: .None }
+    let folder = openhub.model.project.Project { id: "/work", title: "/work", last_activity: .Some(3) }
+    tell(p, .Fact { source: "s1", fact: .IndexSnapshot { projects: [folder], sessions: [made] } })
+}
+
+priv fn docked(island: ui.Id) -> ui.Id { island.child("bottom").child("corner").child("notch").child("seat").child("tile") }
+
+/// Lets the app see what the test has told the state.
+priv fn heard(mut p: Phone) needs { Host } {
+    external(mut p, openhub.port.frame.SYSTEM_THEME, 0, [1u8])
+    let _ = run(mut p, SETTLED)
+}
+
+test "a session that is started opens by itself" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .New { source: "s1" })
+        let island = deck().child("main").child("where").child("island")
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        // A second press has to wait.
+        assert !seen(p, docked(island).child("press")).pressable && rests(mut p)
+        let made = openhub.model.session.Session { id: "fresh", project: .None, title: "Fresh", state: .Idle, last_activity: .None }
+        tell(p, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [made], removed: [] } })
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1", session: "fresh" } })
+        tell(p, .Acted { source: "s1", end: .Done })
+        heard(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "fresh"
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a session that was deleted leaves the screen when the source says it is gone" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        // Only this, so that both presses are on the screen without scrolling.
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(openhub.model.capability.Capabilities { delete: true }) })
+        open_screen(mut p, .Details { source: "s1", session: "x" })
+        let away = deck().child("main").child("away").child("island")
+        tap(mut p, away.child("delete"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, away.child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Details { .. } && look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        tell(p, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [], removed: ["x"] } })
+        heard(mut p)
+        assert now_at(p) == openhub.app.route.Screen.Hub
+        assert openhub.app.close(p.handle)
+    }
+}

@@ -1,5 +1,7 @@
-/// Network port. Interface only: M0 has no network permission, no NET, HTTP, WS or SSE op and no Java
-/// side (M0-EXECUTION §12). M1 adds them.
+/// Payloads of the NET ops, equal to net/NetCodec.java (ARCHITECTURE §5.3). A request is made of
+/// `openhub.port.frame.encode(NET_HTTP, id, http(request))`; what arrives for it carries the same id.
+///
+/// Nothing here waits. Neither side logs an address, a header or a body.
 namespace openhub.port.net
 
 pub struct Header {
@@ -12,20 +14,113 @@ pub struct Request {
     pub url: str
     pub headers: Vec<Header>
     pub body: Vec<u8>
+    /// Hand over server-sent events instead of bytes.
+    pub events: bool
+    /// Milliseconds.
+    pub silence: u32
 }
 
-/// What arrives for one HTTP request, in this order. Exactly one Done or Failed ends it.
-pub enum Event {
+pub struct Told {
+    pub id: str
+    pub name: str
+    pub data: str
+}
+
+/// What arrives before the end of a request.
+pub enum Answer {
     Head { status: u32, headers: Vec<Header> }
     Chunk { bytes: Vec<u8> }
-    Done
-    /// A FAIL_ code of core/port/frame.blood.
-    Failed { code: u32 }
+    Events { events: Vec<Told> }
+    /// `kind` is TEXT, BINARY or CLOSE.
+    Message { kind: u8, bytes: Vec<u8> }
 }
 
-/// Nothing here waits: each call returns an id, and events with that id arrive later.
-pub service Net {
-    fn start(request: Request) -> u64
-    /// The request still ends in Done or Failed.
-    fn cancel(id: u64)
+pub const TEXT: u8 = 1
+pub const BINARY: u8 = 2
+pub const CLOSE: u8 = 8
+
+/// Payload of NET_HTTP and NET_SOCKET. A socket has the method GET and no body.
+pub fn request(r: Request) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(if r.events { 1u8 } else { 0u8 })
+    out.push_u32_le(r.silence)
+    push_text(mut out, r.method)
+    push_text(mut out, r.url)
+    out.push_u16_le(r.headers.len().to_u16())
+    for header in r.headers {
+        push_text(mut out, header.name)
+        push_text(mut out, header.value)
+    }
+    out.push_u32_le(r.body.len().to_u32())
+    out.push_bytes(r.body)
+    out
+}
+
+/// Whether the message belongs to a request that is still open.
+pub fn is_answer(op: u32) -> bool {
+    op == openhub.port.frame.NET_HEAD || op == openhub.port.frame.NET_CHUNK
+        || op == openhub.port.frame.NET_EVENTS || op == openhub.port.frame.NET_MESSAGE
+}
+
+/// None when any part is damaged. The request must then be cancelled, because a piece of it is lost.
+pub fn read(message: openhub.port.frame.Message) -> Option<Answer> {
+    if message.damaged { return .None }
+    if message.op == openhub.port.frame.NET_CHUNK { return .Some(Answer.Chunk(message.payload.clone())) }
+    let r = std.bytes.Reader.new(message.payload)
+    if message.op == openhub.port.frame.NET_HEAD {
+        let .Some(status) = r.u16_le() else { return .None }
+        let .Some(count) = r.u16_le() else { return .None }
+        let headers: Vec<Header> = []
+        for _ in 0..count.to_u64() {
+            let .Some(name) = take_text(mut r) else { return .None }
+            let .Some(value) = take_text(mut r) else { return .None }
+            headers.push(Header { name, value })
+        }
+        if r.remaining() != 0 { return .None }
+        return .Some(Answer.Head { status: status.to_u32(), headers })
+    }
+    if message.op == openhub.port.frame.NET_EVENTS {
+        let .Some(count) = r.u16_le() else { return .None }
+        let events: Vec<Told> = []
+        for _ in 0..count.to_u64() {
+            let .Some(id) = take_text(mut r) else { return .None }
+            let .Some(name) = take_text(mut r) else { return .None }
+            let .Some(data) = take_text(mut r) else { return .None }
+            events.push(Told { id, name, data })
+        }
+        if r.remaining() != 0 { return .None }
+        return .Some(Answer.Events(events))
+    }
+    if message.op == openhub.port.frame.NET_MESSAGE {
+        let .Some(kind) = r.u8() else { return .None }
+        let .Some(bytes) = r.take(r.remaining()) else { return .None }
+        return .Some(Answer.Message { kind, bytes: bytes.to_vec() })
+    }
+    .None
+}
+
+/// Payload of NET_TAKEN. Java holds the other side back until Blood has taken what it was given.
+pub fn taken(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(size.to_u32())
+    out
+}
+
+/// Payload of NET_SEND.
+pub fn message(kind: u8, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(kind)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(size) = r.u32_le() else { return .None }
+    let .Some(bytes) = r.take(size.to_u64()) else { return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
 }

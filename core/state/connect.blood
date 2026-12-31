@@ -2,18 +2,27 @@
 namespace openhub.state.connect
 
 @derive(Eq)
+pub struct FormValue {
+    pub id: str
+    pub value: str
+}
+
+@derive(Eq)
 pub struct State {
     pub address: str = ""
     pub source: str = ""
     pub version: str = ""
     pub step: Option<openhub.adapter.contract.SignInStep> = Option.None
     pub failure: Option<openhub.model.failure.Failure> = Option.None
+    /// Values typed into the fields of a Form sign-in step.
+    pub fields: Vec<FormValue> = []
     /// A probe or sign-in call is waiting for its end.
     pub busy: bool = false
 }
 
 pub enum Msg {
     Edit { text: str }
+    Field { id: str, value: str }
     Probe { source: str }
     SignIn { source: str, answer: openhub.adapter.contract.SignInAnswer }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
@@ -30,6 +39,17 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             s.failure = .None
             changed
         }
+        .Field { id, value } => {
+            for i in 0..s.fields.len() {
+                if s.fields[i].id == id {
+                    if s.fields[i].value == value { return false }
+                    s.fields[i].value = value
+                    return true
+                }
+            }
+            s.fields.push(FormValue { id, value })
+            true
+        }
         .Probe { source } => {
             let address = s.address.trim()
             if address.len() == 0 { return false }
@@ -37,6 +57,7 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             s.version = ""
             s.step = .None
             s.failure = .None
+            s.fields = []
             s.busy = true
             out.push(openhub.state.source.Ask {
                 source
@@ -46,15 +67,26 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
         }
         .SignIn { source, answer } => {
             let stopping = answer is .Stop
+            let sending = match answer {
+                .Fields { .. } => {
+                    let values: Vec<openhub.adapter.contract.FieldValue> = []
+                    for field in s.fields {
+                        values.push(openhub.adapter.contract.FieldValue { id: field.id.clone(), value: field.value.clone() })
+                    }
+                    openhub.adapter.contract.SignInAnswer.Fields { values }
+                }
+                other => other
+            }
             if stopping {
                 s.step = .None
                 s.failure = .None
+                s.fields = []
             }
             s.source = source.clone()
             s.busy = true
             out.push(openhub.state.source.Ask {
                 source
-                command: openhub.adapter.contract.Command.SignIn(answer)
+                command: openhub.adapter.contract.Command.SignIn(sending)
             })
             true
         }
@@ -75,6 +107,22 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
                     s.step = next
                     s.busy = false
                     s.failure = .None
+                    match step {
+                        .Form { fields } => {
+                            let keep: Vec<FormValue> = []
+                            for item in fields {
+                                let value = ""
+                                for old in s.fields {
+                                    if old.id == item.id { value = old.value.clone() }
+                                }
+                                keep.push(FormValue { id: item.id.clone(), value })
+                            }
+                            s.fields = keep
+                        }
+                        // A password is not kept longer than it is needed (I-9).
+                        .Address | .Done => s.fields = []
+                        _ => ()
+                    }
                     changed
                 }
                 .Failed { failure } => {
@@ -101,12 +149,13 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
         }
         .Reset => {
             let changed = s.address != "" || s.source != "" || s.version != "" || s.step is .Some(_)
-                || s.failure is .Some(_) || s.busy
+                || s.failure is .Some(_) || s.busy || s.fields.len() > 0
             s.address = ""
             s.source = ""
             s.version = ""
             s.step = .None
             s.failure = .None
+            s.fields = []
             s.busy = false
             changed
         }

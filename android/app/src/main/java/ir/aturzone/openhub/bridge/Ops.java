@@ -12,6 +12,18 @@ public final class Ops {
     public static final int SYSTEM_DONE = 4;
     /** The bad end of a request. Payload: a code of {@link Failures} as u16. */
     public static final int SYSTEM_FAIL = 5;
+    /** Java to Blood. Payload: the BCP-47 tag of the system language, UTF-8. */
+    public static final int SYSTEM_LOCALE = 6;
+    /** Blood to Java. Payload: UTF-8 text to put on the clipboard. */
+    public static final int SYSTEM_CLIPBOARD = 7;
+    /** Blood to Java. Payload: one byte, 0 for a light tap and 1 for a stronger one. */
+    public static final int SYSTEM_HAPTIC = 8;
+    /** Java to Blood. Payload: 1 while another window covers the app, else 0. */
+    public static final int SYSTEM_COVERED = 9;
+    /** Java to Blood. Payload: 1 while the phone is in battery saver, else 0. */
+    public static final int SYSTEM_POWER_SAVE = 10;
+    /** Java to Blood. Payload: 1 when the phone gets a network, 0 when it loses it. */
+    public static final int SYSTEM_NETWORK = 11;
 
     /** One statement without rows. Done: changed rows, u64. */
     public static final int DB_EXEC = 16;
@@ -23,6 +35,39 @@ public final class Ops {
     public static final int DB_MIGRATE = 19;
     /** Moves a damaged database and its sidecars aside. No payload; Done: empty. */
     public static final int DB_DISCARD = 20;
+
+    /** One HTTP exchange. Answers: NET_HEAD, then NET_CHUNK or NET_EVENTS. Done: empty. */
+    public static final int NET_HTTP = 32;
+    /** Java to Blood, with the id of the request. The status and headers of the answer. */
+    public static final int NET_HEAD = 33;
+    /** Java to Blood, with the id of the request. The next bytes of the body. */
+    public static final int NET_CHUNK = 34;
+    /** Java to Blood, with the id of the request. One or more server-sent events. */
+    public static final int NET_EVENTS = 35;
+    /** Blood to Java, with the id of the request. How many payload bytes Blood has taken, u32. */
+    public static final int NET_TAKEN = 36;
+    /** One WebSocket. Answers: NET_HEAD when it is open, then NET_MESSAGE. Done: it was closed. */
+    public static final int NET_SOCKET = 37;
+    /** Blood to Java, with the id of the socket. One message: its kind, u8, then its bytes. */
+    public static final int NET_SEND = 38;
+    /** Java to Blood, with the id of the socket. One message: its kind, u8, then its bytes. */
+    public static final int NET_MESSAGE = 39;
+
+    /** Seals bytes for one place. Done: the sealed bytes. */
+    public static final int VAULT_SEAL = 48;
+    /** Opens what VAULT_SEAL made for the same place. Done: the bytes. */
+    public static final int VAULT_OPEN = 49;
+    /** Destroys a key and with it everything it sealed. Done: empty. */
+    public static final int VAULT_FORGET = 50;
+
+    /** The user chooses one file. Payload: the most bytes, u32. Done: name, type and bytes, or nothing. */
+    public static final int FILE_PICK = 64;
+    /** Makes pixels of one picture. Payload: its size and the limits, u32 each. Done: width, height, RGBA. */
+    public static final int FILE_DECODE = 65;
+    /** Blood to Java, with the id of an open FILE_DECODE or FILE_SAVE. The next bytes of it. */
+    public static final int FILE_PART = 66;
+    /** The user chooses where to save one file. Payload: size, name, type. Done: 1 when saved, else nothing. */
+    public static final int FILE_SAVE = 67;
 
     private Ops() {}
 }

@@ -1,11 +1,11 @@
-/// The tables of openhub.db (ARCHITECTURE §8). M0 has the four tables that need no sealed column
-/// (M0-EXECUTION §2, row 5). addresses, requests, blocks, outbox, drafts, activity_days, push_routes and
-/// the credential column of sources come as later steps, with the vault or with their first user.
+/// The tables of openhub.db (ARCHITECTURE §8). Version 1 has the four tables that need no
+/// sealed column; version 2 adds what connecting to a server needs (D-42); version 3 adds what the next start
+/// shows of open sessions (D-46); version 4 adds the sources whose terminals this phone may use. activity_days and push_routes come as later steps, with their first user.
 ///
 /// SQL must run on the SQLite of Android 10, 3.22: no upsert, no RETURNING, no STRICT, no DROP COLUMN.
 namespace openhub.store.schema
 
-pub const VERSION: u64 = 1
+pub const VERSION: u64 = 4
 /// Key of the version in `meta`.
 pub const VERSION_KEY: str = "schema_version"
 
@@ -22,6 +22,23 @@ priv const SESSIONS: str = "CREATE TABLE sessions (source TEXT NOT NULL REFERENC
 
 priv const SESSIONS_BY_ACTIVITY: str = "CREATE INDEX sessions_by_activity ON sessions (last_activity)"
 
+// Sealed by the vault for this column and row (SECURITY §4). NULL when nothing is stored.
+priv const SOURCES_CREDENTIAL: str = "ALTER TABLE sources ADD COLUMN credential BLOB"
+
+// Position 0 is the address that worked last.
+priv const ADDRESSES: str = "CREATE TABLE addresses (source TEXT NOT NULL REFERENCES sources (id) ON DELETE CASCADE, position INTEGER NOT NULL, url TEXT NOT NULL, PRIMARY KEY (source, position)) WITHOUT ROWID"
+
+// Each `body` is sealed by the vault for its column and row, because it holds what the user and the agents wrote.
+// They follow their source and nothing else: writing a new index deletes and adds every session of it.
+priv const TRANSCRIPTS: str = "CREATE TABLE transcripts (source TEXT NOT NULL REFERENCES sources (id) ON DELETE CASCADE, session TEXT NOT NULL, saved INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY (source, session))"
+priv const DRAFTS: str = "CREATE TABLE drafts (source TEXT NOT NULL REFERENCES sources (id) ON DELETE CASCADE, session TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY (source, session)) WITHOUT ROWID"
+// All open requests of a source in one body, because they are always read and written together.
+priv const REQUESTS: str = "CREATE TABLE requests (source TEXT NOT NULL PRIMARY KEY REFERENCES sources (id) ON DELETE CASCADE, body BLOB NOT NULL) WITHOUT ROWID"
+
+// A row means that the user allowed the terminals and the shell of the source on this phone. No row, which is how every
+// source starts, means no. Removing the source removes it.
+priv const TERMINAL_ACCESS: str = "CREATE TABLE terminal_access (source TEXT NOT NULL PRIMARY KEY REFERENCES sources (id) ON DELETE CASCADE) WITHOUT ROWID"
+
 /// The statements that lift version `from` to `from + 1`. A step never changes after it has shipped.
 pub fn step(from: u64) -> Vec<str> {
     let out: Vec<str> = []
@@ -32,5 +49,15 @@ pub fn step(from: u64) -> Vec<str> {
         out.push(SESSIONS.clone())
         out.push(SESSIONS_BY_ACTIVITY.clone())
     }
+    if from == 1 {
+        out.push(SOURCES_CREDENTIAL.clone())
+        out.push(ADDRESSES.clone())
+    }
+    if from == 2 {
+        out.push(TRANSCRIPTS.clone())
+        out.push(DRAFTS.clone())
+        out.push(REQUESTS.clone())
+    }
+    if from == 3 { out.push(TERMINAL_ACCESS.clone()) }
     out
 }

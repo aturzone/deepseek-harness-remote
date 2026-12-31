@@ -1,0 +1,281 @@
+/// What a source offers around its sessions: models, agents, tools and commands, how full a context is, and
+/// how the last change ended. Everything here is asked for when a screen shows it, and nothing is stored.
+namespace openhub.state.catalog
+
+@derive(Eq)
+pub struct Choices {
+    pub source: str
+    pub session: str
+    pub models: Vec<openhub.model.item.Choice> = []
+    pub agents: Vec<openhub.model.item.Choice> = []
+    /// None: the source decides.
+    pub model: Option<str> = Option.None
+    pub agent: Option<str> = Option.None
+}
+
+@derive(Eq)
+pub struct Items {
+    pub source: str
+    pub items: Vec<openhub.model.item.Item> = []
+}
+
+@derive(Eq)
+pub struct Usage {
+    pub source: str
+    pub session: str
+    pub used: u64
+    pub limit: Option<u64>
+}
+
+@derive(Eq)
+pub struct Created {
+    pub source: str
+    pub client_id: str
+    pub session: str
+}
+
+@derive(Eq)
+pub struct Problem {
+    pub source: str
+    pub end: openhub.adapter.contract.End
+    /// Something could not be read, and nothing was to be changed.
+    pub read: bool = false
+}
+
+/// What a change does here once its source has carried it out.
+@derive(Eq)
+pub enum After {
+    Nothing
+    Model { session: str, model: str }
+    Agent { session: str, agent: str }
+    /// The text of a waiting prompt goes back to the composer.
+    TakenBack { session: str, text: str }
+}
+
+/// Commands of one source that have not ended. An end does not say which command it belongs to, so what they change
+/// is applied when the last of them has ended, and only if none of them failed.
+@derive(Eq)
+pub struct Sent {
+    pub source: str
+    pub left: u64 = 0
+    /// One of them changes something. Reading alone keeps no button waiting.
+    pub acting: bool = false
+    pub failed: bool = false
+    pub after: Vec<After> = []
+}
+
+@derive(Eq)
+pub struct State {
+    pub choices: Vec<Choices> = []
+    pub items: Vec<Items> = []
+    pub usage: Vec<Usage> = []
+    /// The newest session that this phone started.
+    pub created: Option<Created> = Option.None
+    /// Why the last command of `manages` was not carried out. The next one that works clears it.
+    pub problem: Option<Problem> = Option.None
+    pub sent: Vec<Sent> = []
+}
+
+pub enum Msg {
+    /// A command is on its way.
+    Sending { source: str, reads: bool, after: After }
+    /// The connection is gone, and with it the ends that were awaited.
+    Lost { source: str }
+    Fact { source: str, fact: openhub.adapter.contract.Fact }
+    Ended { source: str, end: openhub.adapter.contract.End }
+    Dismiss
+    RemoveSource { source: str }
+}
+
+/// The commands that a screen may send as they are, because no other reducer has a rule for them. An answer
+/// to a request is never one of them (I-8).
+pub fn manages(command: openhub.adapter.contract.Command) -> bool {
+    match command {
+        .Create { .. } | .Rename { .. } | .Archive { .. } | .Delete { .. } | .Unqueue { .. } | .ReadChoices { .. }
+        | .SetModel { .. } | .SetAgent { .. } | .ReadItems { .. } | .SetItem { .. } | .RunCommand { .. }
+        | .Compact { .. } | .ReadUsage { .. } | .Unarchive { .. } | .FindSessions { .. } | .Fork { .. } | .Revert { .. }
+        | .Unrevert { .. } | .KeepRevert { .. } | .Move { .. } | .AskBeside { .. } | .SendNow { .. } | .ReadJobs { .. }
+        | .StopJob { .. } | .Detach { .. } | .RunShell { .. } | .RunSkill { .. } | .FindFiles { .. } | .ReadFile { .. }
+        | .ReadChanges { .. } | .ReadWorktrees { .. } | .ReadTerminals { .. } | .NewTerminal { .. }
+        | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. } | .EndTerminal { .. } | .ReadDetail { .. }
+        | .CheckItems { .. } | .ReadRules { .. } | .ForgetRule { .. } | .ReadInstructions { .. } | .ReadLimits { .. }
+        | .RunItem { .. } | .ExportSession { .. } => true
+        _ => false
+    }
+}
+
+/// Whether the command only asks, so that nothing has to wait for it. Keys for a terminal count too: the next one must not
+/// wait for the last.
+pub fn reads(command: openhub.adapter.contract.Command) -> bool {
+    match command {
+        .ReadChoices { .. } | .ReadItems { .. } | .ReadUsage { .. } | .FindSessions { .. } | .ReadJobs { .. } | .FindFiles { .. }
+        | .ReadFile { .. } | .ReadChanges { .. } | .ReadWorktrees { .. } | .ReadTerminals { .. }
+        | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. } | .ReadDetail { .. } | .ReadRules { .. } | .ReadInstructions { .. }
+        | .ReadLimits { .. } => true
+        _ => false
+    }
+}
+
+/// Whether the command reaches a terminal or the shell of the computer. The user allows that on this phone for each
+/// source, because a sign-in at the source alone does not ask for it (SECURITY §14.7).
+pub fn needs_access(command: openhub.adapter.contract.Command) -> bool {
+    match command {
+        .ReadTerminals { .. } | .NewTerminal { .. } | .WatchTerminal { .. } | .Type { .. } | .EndTerminal { .. }
+        | .RunShell { .. } => true
+        _ => false
+    }
+}
+
+/// Whether a change is on its way to the source, so that a second one has to wait.
+pub fn State.busy(s: State, source: str) -> bool {
+    for each in s.sent {
+        if each.source == source { return each.acting }
+    }
+    false
+}
+
+/// Whether anything was asked that has not ended.
+pub fn State.sending(s: State, source: str) -> bool {
+    for each in s.sent { if each.source == source { return true } }
+    false
+}
+
+/// To be called after `Ended`. When nothing is on its way any more it applies what the commands changed and returns
+/// what other reducers have to do.
+pub fn settle(mut s: State, source: str) -> Vec<After> {
+    let rest: Vec<After> = []
+    for i in 0..s.sent.len() {
+        if s.sent[i].source != source { continue }
+        if s.sent[i].left > 0 { return rest }
+        let done = s.sent.remove(i) catch { NotFound {} => return rest }
+        if done.failed { return rest }
+        for each in done.after {
+            match each {
+                .Model { session, model } => {
+                    for c in 0..s.choices.len() {
+                        if s.choices[c].source == source && s.choices[c].session == session { s.choices[c].model = .Some(model.clone()) }
+                    }
+                }
+                .Agent { session, agent } => {
+                    for c in 0..s.choices.len() {
+                        if s.choices[c].source == source && s.choices[c].session == session { s.choices[c].agent = .Some(agent.clone()) }
+                    }
+                }
+                .TakenBack { .. } => rest.push(each.clone())
+                .Nothing => ()
+            }
+        }
+        return rest
+    }
+    rest
+}
+
+pub fn State.choices_of(s: State, source: str, session: str) -> Option<Choices> {
+    for each in s.choices {
+        if each.source == source && each.session == session { return .Some(each.clone()) }
+    }
+    .None
+}
+
+pub fn State.items_of(s: State, source: str) -> Vec<openhub.model.item.Item> {
+    for each in s.items {
+        if each.source == source { return each.items.clone() }
+    }
+    []
+}
+
+pub fn State.usage_of(s: State, source: str, session: str) -> Option<Usage> {
+    for each in s.usage {
+        if each.source == source && each.session == session { return .Some(each.clone()) }
+    }
+    .None
+}
+
+/// Returns whether anything visible changed.
+pub fn on(mut s: State, move msg: Msg) -> bool {
+    match msg {
+        .Sending { source, reads, after } => {
+            let at: Option<u64> = .None
+            for i in 0..s.sent.len() {
+                if s.sent[i].source == source { at = .Some(i) }
+            }
+            let i = at ?? s.sent.len()
+            if at is .None { s.sent.push(Sent { source }) }
+            let was = s.sent[i].acting
+            s.sent[i].left += 1
+            if !reads { s.sent[i].acting = true }
+            if after != After.Nothing { s.sent[i].after.push(after) }
+            s.sent[i].acting != was
+        }
+        .Lost { source } => {
+            let was = s.busy(source)
+            s.sent.retain { e => e.source != source }
+            was
+        }
+        .Fact { source, fact } => match fact {
+            .Choices { session, models, agents, model, agent } => {
+                let next = Choices { source: source.clone(), session: session.clone(), models, agents, model, agent }
+                if s.choices_of(source, session) is .Some(old) && old == next { return false }
+                s.choices.retain { c => c.source != source || c.session != session }
+                s.choices.push(next)
+                true
+            }
+            .Items(items) => {
+                let next = Items { source: source.clone(), items }
+                for each in s.items {
+                    if each == next { return false }
+                }
+                s.items.retain { i => i.source != source }
+                s.items.push(next)
+                true
+            }
+            .Usage { session, used, limit } => {
+                let next = Usage { source: source.clone(), session: session.clone(), used, limit }
+                if s.usage_of(source, session) is .Some(old) && old == next { return false }
+                s.usage.retain { u => u.source != source || u.session != session }
+                s.usage.push(next)
+                true
+            }
+            .Created { client_id, session } => {
+                let next = Option.Some(Created { source, client_id, session })
+                if s.created == next { return false }
+                s.created = next
+                true
+            }
+            _ => false
+        }
+        .Ended { source, end } => {
+            let was = s.busy(source)
+            for i in 0..s.sent.len() {
+                if s.sent[i].source != source { continue }
+                if s.sent[i].left > 0 { s.sent[i].left -= 1 }
+                if !(end is .Done) { s.sent[i].failed = true }
+                if s.sent[i].left == 0 { s.sent[i].acting = false }
+            }
+            let freed = was != s.busy(source)
+            // What was only read does not make up for a change that failed.
+            let only_read = s.sending(source) && !was
+            if end is .Done && only_read && s.problem is .Some(old) && !old.read { return freed }
+            let next: Option<Problem> = if end is .Done { .None } else { .Some(Problem { source, end, read: only_read }) }
+            if s.problem == next { return freed }
+            s.problem = next
+            true
+        }
+        .Dismiss => {
+            let had = s.problem is .Some(_)
+            s.problem = .None
+            had
+        }
+        .RemoveSource { source } => {
+            s.sent.retain { e => e.source != source }
+            let before = s.choices.len() + s.items.len() + s.usage.len()
+            s.choices.retain { c => c.source != source }
+            s.items.retain { i => i.source != source }
+            s.usage.retain { u => u.source != source }
+            let changed = before != s.choices.len() + s.items.len() + s.usage.len()
+            if s.created is .Some(made) && made.source == source { s.created = .None; changed = true }
+            if s.problem is .Some(why) && why.source == source { s.problem = .None; changed = true }
+            changed
+        }
+    }
+}

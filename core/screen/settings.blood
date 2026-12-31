@@ -1,0 +1,214 @@
+/// Settings: appearance, language, the user's colour for each mode (DESIGN §3.1, §3.2), sources and about.
+namespace openhub.screen.settings
+
+pub enum Msg {
+    Back
+    SetAppearance { appearance: openhub.state.settings.Appearance }
+    SetLanguage { language: openhub.state.settings.Language }
+    SelectScheme { scheme: openhub.state.settings.Scheme }
+    DragAccent { color: openhub.ui.tokens.Hsv }
+    CommitAccent { color: openhub.ui.tokens.Hsv }
+    ResetAccent
+    OpenConnect
+    OpenSource { source: str }
+}
+
+/// Everything the screen reads. `edit` is the picker for the scheme in `settings.editing`.
+pub struct View {
+    pub settings: openhub.state.settings.State
+    pub sources: Vec<openhub.state.source.Entry>
+    pub any_sample: bool
+    pub marks: openhub.screen.common.Marks
+    pub edit: openhub.ui.components.color_picker.Edit
+    pub hex_problem: str
+    pub recovered: bool
+    pub save_failed: bool
+    pub can_connect: bool
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, now: i64,
+) {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let opened = openhub.screen.common.opening(look, mut v, .Settings)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
+        title: words.settings_title.clone()
+        sample: if view.any_sample { words.sample_data.clone() } else { "" }
+    })
+    v.end(move head)
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let wide = openhub.ui.system.layout.is_wide(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, wide)
+    let main = openhub.ui.system.layout.column_open(look, mut v, "main")
+    openhub.screen.common.storage_notices(look, mut v, words, view.recovered, view.save_failed)
+    look_section(look, mut v, view.settings, words, opened)
+    // One column reads look, colour, sources, about. Two columns put the colour beside the others.
+    if wide {
+        sources_section(look, mut v, view, words, lang, now, opened)
+        about_section(look, mut v, words, opened)
+    }
+    v.end(move main)
+    let colours = openhub.ui.system.layout.column_open(look, mut v, "colours")
+    colour_section(look, mut v, view, words, lang, opened)
+    if !wide {
+        sources_section(look, mut v, view, words, lang, now, opened)
+        about_section(look, mut v, words, opened)
+    }
+    v.end(move colours)
+    v.end(move deck)
+    v.end(move page)
+    v.end(move scroll)
+}
+
+priv fn look_section(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, settings: openhub.state.settings.State,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "look", words.settings_look, opened, 0)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let modes = named_open(look, mut v, "mode", words.settings_mode)
+        let mode: u64 = match settings.appearance {
+            .Dark => 0
+            .Light => 1
+            .System => 2
+        }
+        openhub.ui.components.chip.segments(
+            look, mut v, "choice", [words.settings_dark.clone(), words.settings_light.clone(), words.settings_system.clone()],
+            mode, |at| Msg.SetAppearance { appearance: appearance_at(at) },
+        )
+        v.end(move modes)
+        let languages = named_open(look, mut v, "language", words.settings_language)
+        let language: u64 = if settings.language == openhub.state.settings.Language.English { 0 } else { 1 }
+        openhub.ui.components.chip.segments(
+            look, mut v, "choice", [words.settings_english.clone(), words.settings_persian.clone()],
+            language, |at| Msg.SetLanguage { language: language_at(at) },
+        )
+        v.end(move languages)
+    })
+    v.end(move section)
+}
+
+priv fn appearance_at(at: u64) -> openhub.state.settings.Appearance {
+    match at {
+        0 => openhub.state.settings.Appearance.Dark
+        1 => openhub.state.settings.Appearance.Light
+        _ => openhub.state.settings.Appearance.System
+    }
+}
+
+priv fn language_at(at: u64) -> openhub.state.settings.Language {
+    if at == 0 { openhub.state.settings.Language.English } else { openhub.state.settings.Language.Persian }
+}
+
+/// A setting with its name above.
+priv fn named_open(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, name: str) -> ui.Group {
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_8 })
+    let label = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+    v.text_box("name", name, .Fill, .Hug, label)
+    g
+}
+
+priv fn colour_section(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, opened: f32,
+) {
+    let light = view.settings.editing == openhub.state.settings.Scheme.Light
+    let title = if light { words.settings_colour_light.clone() } else { words.settings_colour_dark.clone() }
+    let mode_name = openhub.screen.common.mode_word(lang, words, view.edit.mode == openhub.ui.tokens.Mode.Light)
+    let check = openhub.ui.tokens.check_accent(view.edit.mode, view.edit.accent)
+    let faint = if check.is_faint() {
+        let s = openhub.text.format.fill(words.settings_faint, "{mode}", mode_name.clone())
+        openhub.text.format.fill(s, "{ratio}", openhub.text.format.digits(lang, ratio(check.on_island)))
+    } else { "" }
+    let unreadable = if check.is_unreadable() {
+        let s = openhub.text.format.fill(words.settings_unreadable, "{mode}", mode_name.clone())
+        openhub.text.format.fill(s, "{ratio}", openhub.text.format.digits(lang, ratio(check.on_accent)))
+    } else { "" }
+    let picker_words = openhub.ui.components.color_picker.Words {
+        // The section above names it.
+        title: ""
+        hex: words.settings_hex.clone()
+        hex_problem: view.hex_problem.clone()
+        hue: words.settings_hue.clone()
+        saturation: words.settings_saturation.clone()
+        brightness: words.settings_brightness.clone()
+        hue_value: amount(words.settings_degrees, lang, view.edit.color.hue)
+        saturation_value: amount(words.settings_percent, lang, view.edit.color.saturation * 100.0)
+        brightness_value: amount(words.settings_percent, lang, view.edit.color.brightness * 100.0)
+        reset: words.settings_default.clone()
+        preview_button: words.settings_preview_button.clone()
+        preview_link: words.settings_preview_link.clone()
+        preview_row: words.settings_preview_row.clone()
+        faint
+        unreadable
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "colour", title, opened, 1)
+    let style = v.style(openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_24))
+    let island = v.open_col("island", ui.Box {
+        gap: openhub.ui.tokens.SPACE_16, max_w: openhub.ui.tokens.ISLAND_MAX_W, style
+    })
+    openhub.ui.components.chip.segments(
+        look, mut v, "schemes", [words.settings_dark.clone(), words.settings_light.clone()], if light { 1u64 } else { 0u64 },
+        |at| Msg.SelectScheme {
+            scheme: if at == 0 { openhub.state.settings.Scheme.Dark } else { openhub.state.settings.Scheme.Light }
+        },
+    )
+    openhub.ui.components.color_picker.draw(
+        look, mut v, "picker", picker_words, view.edit.clone(), { move action => picker_msg(move action) },
+    )
+    v.end(move island)
+    v.end(move section)
+}
+
+priv fn picker_msg(move action: openhub.ui.components.color_picker.Action) -> Msg {
+    match action {
+        .Drag { color } => Msg.DragAccent { color }
+        .Commit { color } => Msg.CommitAccent { color }
+        .Reset => Msg.ResetAccent
+    }
+}
+
+priv fn amount(template: str, lang: openhub.text.format.Language, value: f32) -> str {
+    openhub.text.format.fill(template, "{n}", openhub.text.format.number(lang, std.f32.round(value).to_u64()))
+}
+
+priv fn ratio(value: f64) -> str {
+    let rounded = (value * 100.0 + 0.5).to_u64()
+    if rounded % 100u64 == 0u64 { "${rounded / 100u64}" } else { "${rounded / 100u64}.${two(rounded % 100u64)}" }
+}
+
+priv fn two(n: u64) -> str { if n < 10u64 { "0$n" } else { "$n" } }
+
+priv fn sources_section(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, now: i64, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "sources", words.settings_sources, opened, 2)
+    let connect: Option<Msg> = if view.can_connect { .Some(Msg.OpenConnect) } else { .None }
+    openhub.screen.common.sources_island(look, mut v, view.sources.clone(), view.marks, words, lang, now, opened, move connect, |move source| Msg.OpenSource { source })
+    v.end(move section)
+}
+
+priv fn about_section(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: openhub.text.format.Words, opened: f32) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "about", words.settings_about, opened, 3)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let name = v.open_row("name", ui.Box { gap: openhub.ui.tokens.SPACE_12, align: .Center })
+        openhub.ui.components.hub_mark.draw(
+            look, mut v, "mark", words.app_name, openhub.ui.shape.MarkState.Docked, openhub.ui.tokens.MARK_MEDIUM,
+            look.colors.island, false,
+        )
+        let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+        v.text_box("title", words.app_name, .Fill, .Hug, title)
+        v.decorative()
+        v.end(move name)
+        let body = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.ink)
+        v.text_box("about_text", words.settings_about_text, .Fill, .Hug, body)
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("licences", words.settings_licences, .Fill, .Hug, note)
+    })
+    v.end(move section)
+}

@@ -95,7 +95,7 @@ def command(verb, rest):
         session, client, mode, text = rest.split(" ", 3)
         kind = {"send": "Send", "queue": "Queue"}[mode]
         return (f"{COMMAND}.Prompt {{ client_id: {quote(client)}, session: {quote(session)}, "
-                f"text: {quote(text)}, mode: openhub.adapter.contract.Mode.{kind} }}")
+                f"text: {quote(text)}, mode: openhub.adapter.contract.Mode.{kind}, files: [] }}")
     if verb == "answer":
         request, what = rest.split(" ", 1)
         if what == "deny":

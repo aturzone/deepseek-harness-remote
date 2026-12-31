@@ -1,0 +1,326 @@
+/// What the user does with a session or a source besides talking: its name, model, agent, tools, commands and context, a
+/// new session, and the source itself. These screens share one view and one message; each is drawn in its own file.
+/// Nothing is shown that the source has not said it can do (I-10).
+namespace openhub.screen.manage
+
+/// Something that waits for a second press.
+@derive(Copy, Eq)
+pub enum Asked {
+    Nothing
+    Compact
+    Archive
+    Delete
+    Remove
+    /// Terminals and shell of the source on this phone.
+    Allow
+    /// These are about `View.picked`.
+    GoBack
+    Forget
+    StopJob
+    EndTerminal
+    /// What was taken back is gone.
+    Keep
+    /// A file with the whole session leaves the source.
+    Export
+}
+
+/// Where a press can lead from here.
+@derive(Eq)
+pub enum Goal {
+    Find
+    Archived
+    /// A folder below that of the session. Empty is that one.
+    Files { path: str }
+    File { path: str }
+    Changes
+    Move
+    Related
+    Rewind
+    Jobs
+    Rules
+    Item { kind: openhub.model.item.Kind, id: str }
+    Terminals
+    Terminal { id: str }
+    Shell
+    Picture { media: str, name: str }
+}
+
+/// A key that a phone has no key for.
+@derive(Copy, Eq)
+pub enum Key { Tab, Escape, Stop, Up, Down }
+
+pub enum Msg {
+    Back
+    DismissProblem
+    /// Read again what could not be read.
+    Reload
+    Ask { what: Asked }
+    /// The second press.
+    Confirm { what: Asked }
+    OpenModels
+    OpenAgents
+    OpenTools
+    OpenNew
+    OpenRun { name: str }
+    SignIn
+    Rename
+    SetModel { id: str }
+    SetAgent { id: str }
+    Switch { kind: openhub.model.item.Kind, id: str, on: bool }
+    ShowAll { kind: openhub.model.item.Kind }
+    Run
+    /// Where a new session starts.
+    PickSource { source: str }
+    PickFolder { folder: str }
+    Start
+    Go { to: Goal }
+    /// A session that the screen lists. It need not be in the index.
+    OpenSession { session: str }
+    /// One line of the list, for what stands below it. A second press lets go of it.
+    Pick { id: str }
+    /// Look for what is in the text field.
+    Search
+    Restore { session: str }
+    /// A copy of the session, up to the picked message or whole.
+    Copy
+    /// Whether the files go back with the session.
+    WithFiles { on: bool }
+    UndoBack
+    MoveSession
+    AskBeside
+    Compare { against: openhub.model.change.Against }
+    /// Opens or closes one line.
+    Unfold { key: str }
+    MoreText
+    /// The file on the screen goes with the next message.
+    AttachThis
+    DetachStep
+    CheckItems
+    GiveSkill { id: str }
+    RefuseTerminal
+    NewTerminal
+    /// The typed text and Enter.
+    Enter
+    Press { key: Key }
+    RunShell
+    RetryPicture { media: str }
+    CopyOutput
+    /// An automation, once and now.
+    RunItem { kind: openhub.model.item.Kind, id: str }
+}
+
+pub struct View {
+    pub hub: openhub.state.hub.State
+    pub marks: openhub.screen.common.Marks
+    pub source: str
+    /// Empty when the screen is about the source alone.
+    pub session: str = ""
+    /// The command of the run screen, or the name of the picture.
+    pub name: str = ""
+    /// The text field of the screen, when it has one.
+    pub text: openhub.ui.components.field.Live = openhub.ui.components.field.Live {}
+    pub asked: Asked = Asked.Nothing
+    /// Kinds of which every item is shown.
+    pub shown_all: Vec<openhub.model.item.Kind> = []
+    /// The project of a new session. Empty leaves it to the source.
+    pub folder: str = ""
+    /// The file or folder, the item, the terminal, the output or the picture that the screen shows.
+    pub at: str = ""
+    /// The kind of the item.
+    pub kind: openhub.model.item.Kind = openhub.model.item.Kind.Mcp
+    /// What was searched for.
+    pub wanted: str = ""
+    pub picked: str = ""
+    pub with_files: bool = true
+    pub against: openhub.model.change.Against = openhub.model.change.Against.Commit
+    pub unfolded: Vec<str> = []
+    /// Pages of a long text.
+    pub pages: u64 = 1
+    pub now: i64 = 0
+    pub images: openhub.screen.common.Images = openhub.screen.common.Images {}
+    /// What the edges of the phone take from its width.
+    pub side: f32 = 0.0
+}
+
+pub fn View.entry(view: View) -> Option<openhub.state.source.Entry> { view.hub.sources.entry(view.source) }
+
+pub fn View.caps(view: View) -> openhub.model.capability.Capabilities { view.hub.capabilities(view.source) }
+
+pub fn View.live(view: View) -> bool { view.hub.live(view.source) }
+
+/// Whether something can be changed now: the source can be heard and carries out nothing else.
+pub fn View.free(view: View) -> bool { view.live() && !view.hub.catalog.busy(view.source) }
+
+/// Whether the source of the screen is one with sample data. Another source beside it says nothing about this one.
+pub fn View.sample(view: View) -> bool { view.entry() is .Some(entry) && entry.sample }
+
+pub fn View.source_name(view: View) -> str {
+    match view.entry() {
+        .Some(entry) => entry.name.clone()
+        .None => view.source.clone()
+    }
+}
+
+pub fn View.title(view: View) -> str {
+    match view.hub.session_of(view.source, view.session) {
+        .Some(session) => session.title.clone()
+        .None => ""
+    }
+}
+
+/// `msg` when it can be sent now. A control without a message is drawn disabled.
+pub fn View.when(view: View, can: bool, move msg: Msg) -> Option<Msg> {
+    if can && view.free() { return .Some(move msg) }
+    .None
+}
+
+/// The title bar, and the column that scrolls below it. The caller draws into the column and gives the groups to `close`.
+pub struct Frame {
+    scroll: ui.Group
+    page: ui.Group
+    deck: ui.Group
+    main: ui.Group
+}
+
+pub fn open(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, title: str, about: str, words: openhub.text.format.Words,
+) -> Frame {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
+        title: title.clone()
+        note: about.clone()
+        sample: if view.sample() { words.sample_data.clone() } else { "" }
+    })
+    v.end(move head)
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    let main = openhub.ui.system.layout.column_open(look, mut v, "main")
+    openhub.screen.common.problem_notice(look, mut v, view.hub, view.source, words, Msg.DismissProblem)
+    // Without a line about the subject the screen itself says how the source stands.
+    if about != "" && !view.live() {
+        openhub.ui.components.notice.draw(
+            look, mut v, "offline", words.action_offline, openhub.ui.tokens.Signal.Needs, "", .None,
+        )
+    }
+    Frame { scroll, page, deck, main }
+}
+
+pub fn close(mut v: ui.View<Msg>, move frame: Frame) {
+    v.end(move frame.main)
+    v.end(move frame.deck)
+    v.end(move frame.page)
+    v.end(move frame.scroll)
+}
+
+/// The text field of the screen. Its label is its hint, and TalkBack reads it; a line above would say it twice.
+pub fn input(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label: str) { typed(look, mut v, view, label, false) }
+
+/// The same for a command or a path: monospace, and from left to right in every language.
+pub fn exact(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label: str) { typed(look, mut v, view, label, true) }
+
+priv fn typed(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label: str, exact: bool) {
+    let g = v.open_col("text", ui.Box {})
+    openhub.ui.components.field.input_platform(look, mut v, "input", label, view.text, .Some(look.colors.well), exact, false)
+    v.end(move g)
+}
+
+/// The text field with a button that looks for what is in it.
+pub fn search(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label: str, words: openhub.text.format.Words) {
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_row("search", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center, style: flow })
+    input(look, mut v, view, label)
+    // An empty field ends a search.
+    let can = view.live() && view.text.value.trim() != view.wanted
+    openhub.ui.components.action.icon(
+        look, mut v, "go", words.find_go, openhub.ui.icon.Icon.Search, openhub.ui.components.action.Tone.Raised,
+        openhub.ui.tokens.TARGET, if can { .Some(Msg.Search) } else { .None },
+    )
+    v.end(move g)
+}
+
+/// A sentence in the place of a list, such as why it is empty.
+pub fn say(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, text: str) {
+    let inset = openhub.ui.tokens.SPACE_24
+    let seat = v.open_col(key, ui.Box { pad: ui.Insets { left: inset, right: inset } })
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+    v.text_box("text", text, .Fill, .Hug, style)
+    v.end(move seat)
+}
+
+/// A line that leads to another screen.
+pub fn way(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, title: str, note: str, icon: openhub.ui.icon.Icon, move to: Goal,
+) {
+    let said = openhub.ui.components.item_row.Words { title: title.clone(), note: note.clone() }
+    openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon }, .Open, .Some(Msg.Go { to }))
+}
+
+/// A session of the source in a list. A press opens it.
+pub fn session_line(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, key: str, session: openhub.model.session.Session, value: str,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, act: openhub.ui.components.item_row.Act, move msg: Msg,
+) {
+    let when = match session.last_activity {
+        .Some(at) => openhub.text.format.age(lang, view.now - at)
+        .None => ""
+    }
+    let signal = openhub.screen.common.session_signal(session.state)
+    // An idle session has nothing to say about its state.
+    let state = if value != "" { value.clone() } else if session.state is .Idle { "" } else {
+        openhub.screen.common.session_word(session.state, lang, words)
+    }
+    let said = openhub.ui.components.item_row.Words {
+        title: openhub.screen.common.brief(session.title, words), note: when, value: state, signal
+    }
+    let lead: openhub.ui.components.item_row.Lead = if session.state is .Idle { .Icon { icon: .Sessions } } else { .Tile { signal } }
+    openhub.ui.components.item_row.draw(look, mut v, key, said, lead, act, .Some(move msg))
+}
+
+/// Something that is still being read, or could not be.
+pub fn missing(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    if !view.live() { return }
+    if view.hub.catalog.sending(view.source) {
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+        v.text_box("loading", words.loading, .Fill, .Hug, note)
+        v.describe_live_polite()
+        return
+    }
+    openhub.ui.components.notice.draw(
+        look, mut v, "missing", words.load_failed, openhub.ui.tokens.Signal.Failed, words.action_retry, .Some(Msg.Reload),
+    )
+}
+
+/// The second press of `what`, in place of the button that asked for it.
+pub fn confirm(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, what: Asked, ask: str, go: str,
+    words: openhub.text.format.Words,
+) {
+    let said = openhub.ui.components.confirm.Words { ask: ask.clone(), cancel: words.action_cancel.clone(), go: go.clone() }
+    // Forgetting a source needs no connection, nor does what this phone may do with it.
+    let answer: Option<Msg> = if what == Asked.Remove || what == Asked.Allow { .Some(Msg.Confirm { what }) } else { view.when(true, Msg.Confirm { what }) }
+    openhub.ui.components.confirm.draw(look, mut v, "confirm", said, Msg.Ask { what: Asked.Nothing }, move answer)
+}
+
+/// The words of an item's state, and how strong they are said.
+pub fn state_word(state: openhub.model.item.State, words: openhub.text.format.Words) -> str {
+    match state {
+        .On => words.item_on.clone()
+        .Off => words.item_off.clone()
+        .Starting => words.item_starting.clone()
+        .NeedsSignIn => words.item_sign_in.clone()
+        .Failed => words.item_failed.clone()
+    }
+}
+
+pub fn state_signal(state: openhub.model.item.State) -> openhub.ui.tokens.Signal {
+    match state {
+        .On => .Done
+        .Off => .Quiet
+        .Starting => .Live
+        .NeedsSignIn => .Needs
+        .Failed => .Failed
+    }
+}

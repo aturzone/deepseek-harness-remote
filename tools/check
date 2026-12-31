@@ -4,7 +4,7 @@
 #   tools/check          all of the below
 #   tools/check fast     pins, version lock, guards and their self-tests, debug build, unit suites
 #   tools/check guards   version lock, guards and their self-tests; needs only Python and Git
-#   tools/check golden   component frames, and the state of the image goldens
+#   tools/check golden   component and app frames, and the state of the image goldens
 #
 # Image goldens cannot run on this host yet. The check says so each time, and it fails as soon as an image is
 # committed without a comparison here, so nothing is skipped silently.
@@ -88,7 +88,8 @@ check_java() {
   rm -rf "$out"
   mkdir -p "$out"
   # android.jar is not on the class path, so a class here that starts to need Android fails to compile.
-  find "$main/bridge" "$main/store/DbCodec.java" android/app/src/test/java \
+  find "$main/bridge" "$main/net" "$main/store/DbCodec.java" "$main/vault/VaultCodec.java" "$main/files/"{PickCodec,ImageCodec,SaveCodec,Parts}.java \
+    android/app/src/test/java \
     -name '*.java' ! -path "$main/bridge/Bridge.java" -print0 | LC_ALL=C sort -z > build/test/java-sources
   (
     if [[ -n "${JAVA_HOME:-}" ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
@@ -107,14 +108,16 @@ check_blood() {
   mkdir -p "$stage/core"
   cp -R core/model core/adapter core/text core/port core/store core/state core/test "$stage/core/"
   mkdir -p "$stage/core/app"
-  cp core/app/route.blood core/app/headless.blood "$stage/core/app/"
+  cp core/app/{route,headless,runner}.blood "$stage/core/app/"
   # Of core/ui only what is plain numbers. check_frames runs the tests that need the UI.
-  rm -r "$stage/core/test/ui"
+  rm -r "$stage/core/test/ui" "$stage/core/test/app"
   mkdir -p "$stage/core/ui/components"
   cp core/ui/{tokens,type,motion,shape}.blood "$stage/core/ui/"
   # fixtures/demo/ is the only source of the sample data: frames for the adapter, one replay test per case.
   python3 tools/demo_data.py data > "$stage/core/adapter/demo/data.blood"
   python3 tools/demo_data.py tests >> "$stage/core/test/demo_tests.blood"
+  # One replay test for each recording of a real server.
+  python3 tools/replay_data.py opencode >> "$stage/core/test/opencode_tests.blood"
   printf 'Workspace {\n    members: ["core"]\n}\n' > "$stage/workspace.blood"
   printf 'Package {\n    name: "openhub"\n}\n' > "$stage/core/package.blood"
   python3 - fixtures/bridge/vectors.txt >> "$stage/core/test/bridge_tests.blood" <<'PY'
@@ -144,18 +147,10 @@ PY
   (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test --engine vm core/test)
 }
 
-check_frames() {
-  local stage=build/test/frames
-  step "Component frames"
-  # Off-screen layout of every component with the vendored UI. Nothing is painted: see fixtures/golden/README.md.
-  rm -rf "$stage"
-  mkdir -p "$stage/core/test" "$stage/vendor/blood"
-  cp -R core/model core/ui "$stage/core/"
-  cp -R core/test/ui "$stage/core/test/"
-  cp -R vendor/blood/pkg "$stage/vendor/blood/"
+strip_test_metadata() { # staged pkg folder
   # Test metadata in vendored package manifests names packages that are not vendored. The files stay
   # untouched on disk; only this staged copy drops those fields.
-  python3 - "$stage/vendor/blood/pkg" <<'PY'
+  python3 - "$1" <<'PY'
 import pathlib, re, sys
 for path in pathlib.Path(sys.argv[1]).rglob("package.blood"):
     lines, kept, depth = path.read_text().splitlines(keepends=True), [], 0
@@ -169,6 +164,19 @@ for path in pathlib.Path(sys.argv[1]).rglob("package.blood"):
         kept.append(line)
     path.write_text("".join(kept))
 PY
+}
+
+check_frames() {
+  local stage=build/test/frames
+  step "Component frames"
+  # Off-screen layout of every component with the vendored UI. Nothing is painted: see fixtures/golden/README.md.
+  rm -rf "$stage"
+  mkdir -p "$stage/core/test" "$stage/core/adapter" "$stage/vendor/blood"
+  cp -R core/model core/ui core/text core/state core/screen "$stage/core/"
+  cp core/adapter/contract.blood "$stage/core/adapter/contract.blood"
+  cp -R core/test/ui "$stage/core/test/"
+  cp -R vendor/blood/pkg "$stage/vendor/blood/"
+  strip_test_metadata "$stage/vendor/blood/pkg"
   printf 'Workspace {\n    members: ["core", "vendor/blood/pkg/**"]\n}\n' > "$stage/workspace.blood"
   cat > "$stage/core/package.blood" <<'EOF'
 Package {
@@ -182,10 +190,54 @@ EOF
   (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test core/test/ui)
 }
 
+check_app() {
+  local stage=build/test/app
+  step "App frames"
+  # The whole app through blood_android_event, as BloodView drives it. The frames that come after an input are only
+  # the ones the app asks for. Of the Android host and the bridge there is just an empty symbol each.
+  rm -rf "$stage"
+  mkdir -p "$stage/vendor/blood" "$stage/core/test"
+  cp -R core/{model,adapter,port,store,state,ui,text,screen,app} "$stage/core/"
+  cp -R core/test/app "$stage/core/test/"
+  cp -R vendor/blood/pkg "$stage/vendor/blood/"
+  strip_test_metadata "$stage/vendor/blood/pkg"
+  python3 tools/demo_data.py data > "$stage/core/adapter/demo/data.blood"
+  cat > "$stage/core/host_stand_in.c" <<'EOF'
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+int32_t blood_android_register_view(uint64_t vm) { (void)vm; return 0; }
+bool openhub_bridge_init(uint64_t vm) { (void)vm; return true; }
+bool openhub_bridge_send(const uint8_t *frame, size_t len) { (void)frame; (void)len; return true; }
+int64_t openhub_clock_wall_ms(void) { return 1790000000000; }
+void blood_android_set_wake_delay(uint64_t host, int64_t delay_ns) { (void)host; (void)delay_ns; }
+void blood_android_set_frame_rate(uint64_t host, uint32_t kind, uint32_t hz) { (void)host; (void)kind; (void)hz; }
+EOF
+  printf 'Workspace {\n    members: ["core", "vendor/blood/pkg/**"]\n}\n' > "$stage/workspace.blood"
+  cat > "$stage/core/package.blood" <<'EOF'
+Package {
+    name: "openhub"
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.android", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+        Dep { name: "motion" },
+    ]
+    ffi: Ffi {
+        symbols: ["blood_android_*", "JNI_OnLoad", "openhub_*"]
+        common: Link { c_sources: ["host_stand_in.c"], c_flags: ["-std=c23"] }
+    }
+}
+EOF
+  (cd "$stage" && "${BLOOD:-/home/atur/.blood/bin/blood}" test core/test/app)
+}
+
 check_units() {
   check_java
   check_blood
   check_frames
+  check_app
   step "SQL of core/store"
   python3 tools/guard/_sql.py
 }
@@ -206,8 +258,9 @@ case "$MODE" in all|fast|guards|golden) ;; *) die "unknown mode '$MODE'; use fas
 
 if [[ "$MODE" == golden ]]; then
   check_frames
+  check_app
   check_goldens
-  printf '\ntools/check golden: component frames passed; image goldens were not run\n'
+  printf '\ntools/check golden: component and app frames passed; image goldens were not run\n'
   exit 0
 fi
 

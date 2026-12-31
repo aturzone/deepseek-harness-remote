@@ -1,0 +1,249 @@
+/// The mark of a source in every state, size and look, and what it does between two states. As in component_tests, this
+/// checks what a frame declares, not how it looks.
+namespace openhub.test.ui.marks
+
+priv enum Msg { None }
+
+@derive(Copy)
+priv struct Case {
+    look: openhub.ui.look.Look
+    state: openhub.ui.shape.MarkState
+    size: f32
+    moving: bool = false
+    /// The Hub mark with the source docked in it.
+    docked: bool = false
+}
+
+/// One of every shape and every act.
+priv fn drawing() -> openhub.model.mark.Mark {
+    let m = openhub.model.mark.blank()
+    m.dot(200, 200, 100)
+    m.band(40, [300, 300, 300, 700, 700, 300, 700, 700])
+    m.line(100, 900, 900, 900, 60)
+    m.bend(100, 800, 500, 700, 900, 800, 60)
+    m.arc(500, 500, 400, 300, 400, 60)
+    m.ring(800, 200, 100, 40)
+    m.band(20, [400, 400, 400, 600, 600, 400])
+    m.soft = 1
+    m.cuts = 1
+    m.move_part(0, 1, openhub.model.mark.Act.Shift { dx: 0, dy: 100 })
+    m.move_part(1, 2, openhub.model.mark.Act.Swing { x: 500, y: 500, degrees: 20 })
+    m.move_part(2, 3, openhub.model.mark.Act.Fold { y: 900, percent: 80 })
+    m.move_part(3, 5, openhub.model.mark.Act.Ripple { x: 500, y: 500, percent: -20 })
+    m.move_part(5, 6, openhub.model.mark.Act.Grow { x: 800, y: 200, percent: 20 })
+    m.move_part(6, 7, openhub.model.mark.Act.Turn { x: 500, y: 500, degrees: 360 })
+    m.route.push(openhub.model.mark.Shape.Line { x1: 100, y1: 900, x2: 900, y2: 900, width: 40 })
+    m
+}
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill })
+    if c.docked {
+        openhub.ui.components.harness_mark.docked(c.look, mut v, "it", "Office", drawing(), c.size, c.look.colors.ground)
+    } else {
+        openhub.ui.components.harness_mark.draw(
+            c.look, mut v, "it", "Office", drawing(), c.state, c.size, c.look.colors.ground, c.moving,
+        )
+    }
+    v.end(move root)
+}
+
+priv fn look(mode: openhub.ui.tokens.Mode, accent: u32, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, accent)
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp)
+        rtl
+        reduced
+    }
+}
+
+priv fn looks() -> [openhub.ui.look.Look; 5] {
+    let dark = openhub.ui.tokens.Mode.Dark
+    let light = openhub.ui.tokens.Mode.Light
+    [
+        look(dark, openhub.ui.tokens.ACCENT_DARK, false, false),
+        look(light, openhub.ui.tokens.ACCENT_LIGHT, false, false),
+        look(dark, openhub.ui.tokens.ACCENT_DARK, true, false),
+        look(light, openhub.ui.tokens.ACCENT_LIGHT, false, true),
+        look(light, 0x3F6FE0u32, true, false),
+    ]
+}
+
+priv const SIZES: [f32; 7] = [16.0, 20.0, 24.0, 28.0, 32.0, 40.0, 96.0]
+priv const CALM: openhub.ui.shape.MarkState = openhub.ui.shape.MarkState.Docked
+priv const WORKS: openhub.ui.shape.MarkState = openhub.ui.shape.MarkState.Travelling
+priv const ASKS: openhub.ui.shape.MarkState = openhub.ui.shape.MarkState.Detached
+priv const OFF: openhub.ui.shape.MarkState = openhub.ui.shape.MarkState.Offline
+priv const STATES: [openhub.ui.shape.MarkState; 4] = [CALM, WORKS, ASKS, OFF]
+
+priv fn tick(mut w: ui.Scene<Msg>, c: Case, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns: n * 16000000u64 }, draw, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+}
+
+priv fn frame(c: Case) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+    let _ = tick(mut w, c, 1)
+    w
+}
+
+priv fn it() -> ui.Id { ui.key("root").child("it") }
+
+priv fn at(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+/// The style of the tile, if it is a box and not a drawing.
+priv fn tile(w: ui.Scene<Msg>) -> ui.Style {
+    let .Some(i) = at(w, it().child("tile")) else { return ui.Style {} }
+    w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
+}
+
+/// The strokes of the canvas with this id.
+priv fn strokes(w: ui.Scene<Msg>, id: ui.Id) -> Vec<ui.engine.StrokeInst> {
+    let out: Vec<ui.engine.StrokeInst> = []
+    let .Some(i) = at(w, id) else { return out }
+    for rec in w.slab.v.decl.canvases {
+        if rec.node.to_u64() == i { for k in rec.from.to_u64()..rec.to.to_u64() { out.push(w.slab.v.decl.strokes[k]) } }
+    }
+    out
+}
+
+priv fn glyph(w: ui.Scene<Msg>) -> Vec<ui.engine.StrokeInst> { strokes(w, it().child("glyph").child("lines")) }
+
+/// Red of a line. All colours of a mark are grey.
+priv fn tone(s: ui.engine.StrokeInst) -> f32 { std.simd.f16x4.to_array(s.ink)[0].to_f32() }
+
+priv fn red(rgb: u32) -> f32 { openhub.ui.look.paint(rgb).r }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+priv fn same(a: Vec<ui.engine.StrokeInst>, b: Vec<ui.engine.StrokeInst>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.simd.f32x4.to_array(a[i].ctrl) != std.simd.f32x4.to_array(b[i].ctrl) { return false }
+        if std.simd.f32x4.to_array(a[i].end_w) != std.simd.f32x4.to_array(b[i].end_w) { return false }
+    }
+    true
+}
+
+test "the mark takes its place, has its label, and draws all of itself in every state, size and look" {
+    for l in looks() {
+        for size in SIZES {
+            for state in STATES {
+                let w = frame(Case { look: l, state, size })
+                let .Some(i) = at(w, it()) else { assert false; return }
+                assert w.slab.laid.target[i].w == size && w.slab.laid.target[i].h == size
+                assert glyph(w).len() > 0
+                for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
+                // Two triangles of the area, and one of the cut.
+                assert w.slab.v.decl.tris.len() == 3
+                for t in w.slab.v.decl.tris {
+                    for p in [std.simd.f32x2.to_array(t.tri.a), std.simd.f32x2.to_array(t.tri.b), std.simd.f32x2.to_array(t.tri.c)] {
+                        assert p[0] >= 0.0 && p[0] <= size && p[1] >= 0.0 && p[1] <= size
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the states differ by their form, and the logo can be seen in each" {
+    for l in looks() {
+        let c = l.colors
+        let calm = frame(Case { look: l, state: CALM, size: 40.0 })
+        let works = frame(Case { look: l, state: WORKS, size: 40.0 })
+        let asks = frame(Case { look: l, state: ASKS, size: 40.0 })
+        let off = frame(Case { look: l, state: OFF, size: 40.0 })
+        assert tile(calm).bg == .Some(openhub.ui.look.paint(c.raised)) && tile(calm).border_w == 0.0
+        assert tile(asks).bg == .Some(openhub.ui.look.paint(c.ink))
+        assert tile(off).bg is .None && tile(off).border_w > 0.0
+        // A tile that works stands on its corner, so it is a drawing: a disc and three strokes for each corner.
+        assert strokes(works, it().child("tile")).len() == 13 && strokes(calm, it().child("tile")).len() == 0
+        // The first shape is the faint one; the last is in full ink.
+        let last = glyph(calm).len() - 1
+        assert near(tone(glyph(calm)[last]), red(c.ink)) && near(tone(glyph(works)[last]), red(c.ink))
+        assert near(tone(glyph(asks)[last]), red(c.ground)) && near(tone(glyph(off)[last]), red(c.quiet))
+        // What is cut out has the colour of the tile.
+        let cut = it().child("cuts").child("lines")
+        assert near(tone(strokes(calm, cut)[0]), red(c.raised)) && near(tone(strokes(asks, cut)[0]), red(c.ink))
+        assert near(tone(strokes(off, cut)[0]), red(c.ground))
+        assert openhub.ui.tokens.contrast(c.ink, c.raised) >= openhub.ui.tokens.TEXT_CONTRAST
+        assert openhub.ui.tokens.contrast(c.quiet, c.ground) >= openhub.ui.tokens.SHAPE_CONTRAST
+    }
+}
+
+test "a logo is never mirrored" {
+    let all = looks()
+    for state in STATES {
+        let ltr = frame(Case { look: all[0], state, size: 40.0 })
+        let rtl = frame(Case { look: all[2], state, size: 40.0 })
+        assert same(glyph(ltr), glyph(rtl))
+    }
+}
+
+test "only a working mark that may move goes on by itself" {
+    for l in looks() {
+        for state in STATES {
+            for moving in [false, true] {
+                let loops = moving && !l.reduced && state == WORKS
+                let w = frame(Case { look: l, state, size: 40.0, moving })
+                assert w.slab.v.decl.drifting() == loops && w.wants_frame_now() == loops
+                assert (at(w, it().child("light")) is .Some(_)) == loops
+            }
+        }
+    }
+}
+
+test "the toolkit moves a working mark, and nothing is built again" {
+    let c = Case { look: looks()[0], state: WORKS, size: 40.0, moving: true }
+    let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+    let _ = tick(mut w, c, 1)
+    for n in 2u64..40u64 {
+        let kind = tick(mut w, c, n)
+        assert kind != ui.engine.FrameKind.Idle && !(kind is .Rebuild { cause: _ })
+    }
+}
+
+test "every change makes the gesture once, ends where it began, and then draws nothing" {
+    for l in looks() {
+        for from in STATES {
+            for to in STATES {
+                if from == to { continue }
+                let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+                let _ = tick(mut w, Case { look: l, state: from, size: 40.0 }, 1)
+                assert tick(mut w, Case { look: l, state: from, size: 40.0 }, 2) == ui.engine.FrameKind.Idle
+                w.invalidate()
+                let c = Case { look: l, state: to, size: 40.0 }
+                let rest = glyph(frame(c))
+                let last: u64 = 0
+                let moved = false
+                for n in 3u64..123u64 {
+                    if tick(mut w, c, n) != ui.engine.FrameKind.Idle { last = n }
+                    if !same(glyph(w), rest) { moved = true }
+                }
+                // Within a second, and with reduced motion at once.
+                assert last < 65 && !w.wants_frame_now() && moved == !l.reduced
+                assert same(glyph(w), rest)
+            }
+        }
+    }
+}
+
+test "a source docks in the seat of the Hub mark, in the user's colour" {
+    for l in looks() {
+        let w = frame(Case { look: l, state: CALM, size: 96.0, docked: true })
+        let .Some(i) = at(w, it().child("tile").child("box")) else { assert false; return }
+        let .Some(g) = at(w, it().child("glyph").child("lines")) else { assert false; return }
+        let seat = w.slab.laid.target[i]
+        let logo = w.slab.laid.target[g]
+        assert w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].bg == .Some(openhub.ui.look.paint(l.colors.accent))
+        assert logo.w > seat.w / 2.0 && logo.w < seat.w
+        assert near(logo.x + logo.w / 2.0, seat.x + seat.w / 2.0) && near(logo.y + logo.h / 2.0, seat.y + seat.h / 2.0)
+        assert !w.wants_frame_now()
+    }
+}

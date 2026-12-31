@@ -21,18 +21,34 @@ test "the neutrals are those of D-32" {
     assert l.ink == 0x161616u32 && l.on_raised == 0x161616u32 && l.quiet == 0x6B6B6Bu32
     let d = plain(dark())
     assert d.ground == 0x0C0C0Cu32 && d.island == 0x161616u32 && d.well == 0x1A1A1Au32 && d.raised == 0x242424u32
+    assert l.line == 0xE0E0E0u32 && d.line == 0x2E2E2Eu32
     assert d.ink == 0xFAFAFAu32 && d.on_raised == 0xFAFAFAu32 && d.quiet == 0x8F8F8Fu32
 }
 
-test "the state colours are those of DESIGN" {
-    let l = plain(light())
-    assert l.live == 0x2FDAA9u32 && l.on_live == 0x161616u32 && l.live_text == 0x08775Au32
-    assert l.needs == 0x8A4B00u32 && l.needs_tint == 0xFFE9C2u32
-    assert l.failed == 0xB3261Eu32 && l.failed_tint == 0xFCE4E1u32
-    let d = plain(dark())
-    assert d.live == 0x2FDAA9u32 && d.on_live == 0x161616u32 && d.live_text == 0x2FDAA9u32
-    assert d.needs == 0xFFC25Cu32 && d.needs_tint == 0x3A2C12u32
-    assert d.failed == 0xFF8A80u32 && d.failed_tint == 0x3D1F1Eu32
+priv fn is_neutral(rgb: u32) -> bool { openhub.ui.tokens.Hsv.from_rgb(rgb).saturation == 0.0 }
+
+/// Only the user's accent may bring a hue into the app, whatever it is.
+test "every colour that is not the user's is black, white or grey" {
+    for mode in [light(), dark()] {
+        for accent in [openhub.ui.tokens.default_accent(mode), 0xFF0000u32, 0x3366CCu32] {
+            let p = openhub.ui.tokens.palette(mode, accent)
+            for color in [p.ground, p.island, p.well, p.raised, p.ink, p.on_raised, p.quiet, p.on_accent, p.line] { assert is_neutral(color) }
+        }
+        let p = plain(mode)
+        assert is_neutral(p.accent) && is_neutral(p.accent_text)
+    }
+    assert is_neutral(openhub.ui.tokens.SCRIM)
+}
+
+/// A line is always a step away from every ground it is drawn on, and always weaker than text.
+test "a line can be seen on every ground and never competes with a word" {
+    for mode in [light(), dark()] {
+        let p = plain(mode)
+        for ground in [p.ground, p.island, p.well] {
+            let seen = openhub.ui.tokens.contrast(p.line, ground)
+            assert seen > 1.15 && seen < openhub.ui.tokens.contrast(p.quiet, ground) / 2.0
+        }
+    }
 }
 
 test "a new install is dark with a neutral accent" {
@@ -49,15 +65,9 @@ test "contrast agrees with DESIGN" {
     let l = plain(light())
     assert near(openhub.ui.tokens.contrast(l.ink, l.ground), 17.49)
     assert near(openhub.ui.tokens.contrast(l.quiet, l.raised), 4.59)
-    assert near(openhub.ui.tokens.contrast(l.live_text, l.well), 5.07)
-    assert near(openhub.ui.tokens.contrast(l.needs, l.needs_tint), 5.73)
-    assert near(openhub.ui.tokens.contrast(l.failed, l.failed_tint), 5.39)
     let d = plain(dark())
     assert near(openhub.ui.tokens.contrast(d.ink, d.ground), 18.74)
     assert near(openhub.ui.tokens.contrast(d.quiet, d.raised), 4.80)
-    assert near(openhub.ui.tokens.contrast(d.live, d.on_live), 10.10)
-    assert near(openhub.ui.tokens.contrast(d.needs, d.needs_tint), 8.47)
-    assert near(openhub.ui.tokens.contrast(d.failed, d.failed_tint), 6.51)
 }
 
 priv fn reads(text: u32, ground: u32) -> bool {
@@ -69,11 +79,16 @@ priv fn check_pairs(p: openhub.ui.tokens.Palette) {
         assert reads(p.ink, ground) && reads(p.quiet, ground)
     }
     for ground in [p.ground, p.island, p.well] {
-        assert reads(p.accent_text, ground) && reads(p.live_text, ground)
-        assert reads(p.needs, ground) && reads(p.failed, ground)
+        assert reads(p.accent_text, ground)
     }
-    assert reads(p.on_raised, p.raised) && reads(p.on_accent, p.accent) && reads(p.on_live, p.live)
-    assert reads(p.needs, p.needs_tint) && reads(p.failed, p.failed_tint)
+    assert reads(p.on_raised, p.raised) && reads(p.on_accent, p.accent)
+    // A filled state: the sign and the word lie in ground on ink.
+    assert reads(p.ground, p.ink)
+    // The small cube of something that runs, in its seat, and the glyph of a mark that lies on ground.
+    assert openhub.ui.tokens.contrast(p.ink, p.raised) >= openhub.ui.tokens.SHAPE_CONTRAST
+    assert openhub.ui.tokens.contrast(p.quiet, p.ground) >= openhub.ui.tokens.SHAPE_CONTRAST
+    // The body of a mark that is calm is told from one that asks.
+    assert openhub.ui.tokens.contrast(p.ink, p.quiet) >= openhub.ui.tokens.SHAPE_CONTRAST
     // The knob of a toggle that is off, and the tile and body of the Hub mark.
     assert openhub.ui.tokens.contrast(p.island, p.quiet) >= openhub.ui.tokens.SHAPE_CONTRAST
     assert openhub.ui.tokens.contrast(p.accent, p.island) >= openhub.ui.tokens.SHAPE_CONTRAST
@@ -82,31 +97,6 @@ priv fn check_pairs(p: openhub.ui.tokens.Palette) {
 test "every pair in use can be read" {
     check_pairs(plain(light()))
     check_pairs(plain(dark()))
-}
-
-priv fn hue(rgb: u32) -> f32 { openhub.ui.tokens.Hsv.from_rgb(rgb).hue }
-
-priv fn is_apart(a: u32, b: u32) -> bool {
-    let way = hue(a) - hue(b)
-    if way < 0.0 { way = -way }
-    if way > 180.0 { way = 360.0 - way }
-    way >= 25.0
-}
-
-priv fn check_marks(p: openhub.ui.tokens.Palette) {
-    for slot in 1..9 {
-        let color = p.mark(slot.to_u8())
-        assert openhub.ui.tokens.contrast(color, p.island) >= openhub.ui.tokens.SHAPE_CONTRAST
-        assert is_apart(color, p.needs) && is_apart(color, p.failed) && is_apart(color, p.live)
-    }
-    // A slot that does not exist does not borrow the colour of another harness.
-    assert p.mark(0) == p.quiet && p.mark(9) == p.quiet
-}
-
-test "mark colours can be seen and never look like a state" {
-    assert openhub.model.mark.SLOTS == 8
-    check_marks(plain(light()))
-    check_marks(plain(dark()))
 }
 
 // --- The user's colour
@@ -150,7 +140,6 @@ test "a custom accent changes no other role" {
     let a = plain(dark())
     let b = openhub.ui.tokens.palette(dark(), 0x3366CCu32)
     assert b == openhub.ui.tokens.Palette { accent: b.accent, on_accent: b.on_accent, accent_text: b.accent_text, ..a }
-    for slot in 1..9 { assert a.mark(slot.to_u8()) == b.mark(slot.to_u8()) }
 }
 
 test "each mode has its own accent and its own reset" {
@@ -193,7 +182,7 @@ test "reduced motion replaces every movement" {
     let moments = [
         openhub.ui.motion.Moment.Press, openhub.ui.motion.Moment.Change, openhub.ui.motion.Moment.Open,
         openhub.ui.motion.Moment.Dock, openhub.ui.motion.Moment.SheetIn, openhub.ui.motion.Moment.SheetOut,
-        openhub.ui.motion.Moment.Figure,
+        openhub.ui.motion.Moment.Figure, openhub.ui.motion.Moment.Enter,
     ]
     for moment in moments {
         let full = openhub.ui.motion.timing(moment, false)
@@ -205,26 +194,53 @@ test "reduced motion replaces every movement" {
     }
 }
 
+test "the parts of a screen follow each other and arrive together" {
+    for order in 0u64..6u64 {
+        assert openhub.ui.motion.staged(0.0, order) == 0.0 && openhub.ui.motion.staged(1.0, order) > 0.999
+        let last: f32 = 0.0
+        for step in 0u64..21u64 {
+            let own = openhub.ui.motion.staged(step.to_f32() / 20.0, order)
+            // It never goes back, and never runs ahead of the part before it.
+            assert own >= last && own <= 1.0
+            if order > 0 { assert own <= openhub.ui.motion.staged(step.to_f32() / 20.0, order - 1) }
+            last = own
+        }
+    }
+    assert openhub.ui.motion.staged(0.3, 0) > openhub.ui.motion.staged(0.3, 1)
+    assert openhub.ui.motion.staged(0.5, 9) == openhub.ui.motion.staged(0.5, openhub.ui.motion.STAGES)
+}
+
 priv fn is_inside(part: openhub.ui.shape.Part, size: f32) -> bool {
     part.x >= 0.0 && part.y >= 0.0 && part.x + part.wide <= size + 0.01 && part.y + part.high <= size + 0.01
 }
 
-test "a mark has another shape in each state" {
+test "a mark is one mark in every state, and only its tile changes" {
+    let docked = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Docked, 160.0)
     let states = [
         openhub.ui.shape.MarkState.Docked, openhub.ui.shape.MarkState.Travelling, openhub.ui.shape.MarkState.Detached,
         openhub.ui.shape.MarkState.Offline,
     ]
     for state in states {
-        let shape = openhub.ui.shape.mark(state, 100.0)
-        assert is_inside(shape.body, 100.0) && is_inside(shape.notch, 100.0) && is_inside(shape.tile, 100.0)
+        let shape = openhub.ui.shape.mark(state, 160.0)
+        assert is_inside(shape.body, 160.0) && is_inside(shape.notch, 160.0) && is_inside(shape.tile, 160.0)
+        // The silhouette stays, and the tile stays in its seat with a gap to the body.
+        assert shape.body == docked.body && shape.notch == docked.notch && shape.shoulder == docked.shoulder
+        assert shape.is_cut() && shape.tile.x >= shape.notch.x + shape.line && shape.tile.y >= shape.notch.y + shape.line
+        // Also while it turns: its corners reach no further than the middle of a side of the docked tile.
+        let half = shape.tile.wide / 2.0
+        let corner = (half - shape.tile.corner) * std.f32.sqrt(2.0) + shape.tile.corner
+        if shape.turn != 0.0 { assert corner <= docked.tile.wide / 2.0 }
+        // A window leaves a frame of at least one gap and a half around it.
+        assert shape.window <= shape.tile.wide - shape.line * 3.0
     }
-    let docked = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Docked, 100.0)
-    // The tile lies in the notch, with a gap to the body.
-    assert docked.notch.x < docked.tile.x && docked.notch.y < docked.tile.y && docked.notch.x < docked.body.wide
-    let detached = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Detached, 100.0)
-    assert detached.tile.x > detached.body.wide && detached.tile.y > detached.body.high
-    let working = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Travelling, 100.0)
-    assert working.tile.y > working.body.high
+    // Concentric corners.
+    assert docked.notch.corner == docked.tile.corner + docked.line
+    // Working and asking each differ from calm by shape alone, without a colour.
+    assert docked.turn == 0.0 && docked.window == 0.0
+    let working = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Travelling, 160.0)
+    assert working.turn > 0.0 && working.window == 0.0
+    let asking = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Detached, 160.0)
+    assert asking.turn == 0.0 && asking.window > 0.0
     assert openhub.ui.shape.inner_radius(28.0, 6.0) == 22.0 && openhub.ui.shape.inner_radius(4.0, 6.0) == 0.0
 }
 

@@ -1,0 +1,187 @@
+/// Terminals of a session and one command for its shell. They exist here only for a source whose terminals the user has
+/// allowed on this phone (`allow` below, on the screen of the source). What is typed runs at once.
+namespace openhub.screen.terminal
+
+/// The switch for one source. Turning it on asks once more and says what it means; turning it off does not.
+pub fn allow(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32, order: u64,
+) {
+    let on = view.hub.access.allows(view.source)
+    let name = view.source_name()
+    let section = openhub.ui.system.layout.section_open(look, mut v, "terminal", words.terminal_section, opened, order)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let note = if on { openhub.text.format.fill(words.terminal_allow_on, "{source}", name) } else { words.terminal_allow_off.clone() }
+    let said = openhub.ui.components.item_row.Words { title: words.terminal_allow.clone(), note }
+    openhub.ui.components.item_row.draw(
+        look, mut v, "allow", said, .Icon { icon: .Command }, .Switch { on },
+        .Some(if on { .RefuseTerminal } else { .Ask { what: .Allow } }),
+    )
+    if !on && view.asked == openhub.screen.manage.Asked.Allow {
+        let seat = v.open_col("ask", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.screen.manage.confirm(
+            look, mut v, view, .Allow, openhub.text.format.fill(words.terminal_allow_ask, "{source}", name), words.terminal_allow_go, words,
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+pub fn list(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Terminals)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.terminal_title, view.title(), words)
+    if view.hub.has_shell(view.source) {
+        let panel = openhub.ui.system.layout.panel_open(look, mut v, "shell")
+        openhub.screen.manage.way(look, mut v, "run", words.shell_title, "", .Command, .Shell)
+        v.end(move panel)
+    }
+    if view.hub.has_terminals(view.source) {
+        if view.hub.workspace.knows_terminals(view.source, view.session) {
+            let all = view.hub.workspace.terminals_of(view.source, view.session)
+            if all.len() == 0 { openhub.screen.manage.say(look, mut v, "none", words.terminal_none) } else {
+                let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+                let i: u64 = 0
+                for each in all {
+                    if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+                    let signal: openhub.ui.tokens.Signal = if each.running { .Live } else { .Quiet }
+                    let said = openhub.ui.components.item_row.Words {
+                        title: named(each, words), note: each.folder.clone(), exact: true
+                        value: if each.running { words.terminal_running.clone() } else { words.terminal_ended.clone() }, signal
+                    }
+                    openhub.ui.components.item_row.draw(
+                        look, mut v, "row$i", said, .Tile { signal }, .Open, .Some(.Go { to: .Terminal { id: each.id.clone() } }),
+                    )
+                    i += 1
+                }
+                v.end(move panel)
+            }
+            openhub.ui.components.action.draw(
+                look, mut v, "new", words.terminal_new, openhub.ui.components.action.Tone.Accent, openhub.ui.tokens.TARGET_DECISION,
+                view.when(true, .NewTerminal),
+            )
+        } else {
+            openhub.screen.manage.missing(look, mut v, view, words)
+        }
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn named(each: openhub.model.terminal.Terminal, words: openhub.text.format.Words) -> str {
+    if each.title != "" { return each.title.clone() }
+    if each.program != "" { return each.program.clone() }
+    words.terminal_title.clone()
+}
+
+/// One terminal: its picture, a line to type, and the keys that a phone has none for.
+pub fn one(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Terminal)
+    let title = words.terminal_title.clone()
+    for each in view.hub.workspace.terminals_of(view.source, view.session) { if each.id == view.at { title = named(each, words) } }
+    let frame = openhub.screen.manage.open(look, mut v, view, title, view.title(), words)
+    if !view.hub.has_terminals(view.source) {
+        openhub.screen.manage.say(look, mut v, "refused", words.terminal_allow_off)
+        openhub.screen.manage.close(mut v, move frame)
+        return
+    }
+    let over = false
+    let some = false
+    if view.hub.workspace.watched_at(view.source, view.at) is .Some(i) {
+        let now = view.hub.workspace.watched[i].clone()
+        over = now.ended
+        if now.screen is .Some(screen) {
+            some = true
+            openhub.ui.components.terminal_view.draw(look, mut v, "picture", title, screen.text, over)
+        }
+    }
+    if over {
+        openhub.ui.components.notice.draw(look, mut v, "over", words.terminal_ended, openhub.ui.tokens.Signal.Quiet, "", .None)
+    } else if !some {
+        if openhub.screen.common.has_problem(view.hub, view.source) { openhub.screen.manage.missing(look, mut v, view, words) } else {
+            openhub.screen.manage.say(look, mut v, "waiting", words.terminal_waiting)
+        }
+    }
+    let can = some && !over && view.live()
+    if !over {
+        let flow = openhub.ui.look.flow(look, mut v)
+        let line = v.open_row("keys", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center, style: flow })
+        openhub.screen.manage.exact(look, mut v, view, words.terminal_type)
+        openhub.ui.components.action.icon(
+            look, mut v, "enter", words.terminal_enter, openhub.ui.icon.Icon.Send, openhub.ui.components.action.Tone.Accent,
+            openhub.ui.tokens.TARGET_DECISION, if can { .Some(.Enter) } else { .None },
+        )
+        v.end(move line)
+        special(look, mut v, can, words)
+        openhub.screen.manage.say(look, mut v, "plain", words.terminal_picture)
+        if view.asked == openhub.screen.manage.Asked.EndTerminal {
+            openhub.screen.manage.confirm(look, mut v, view, .EndTerminal, words.terminal_end_ask, words.terminal_end, words)
+        } else {
+            openhub.ui.components.action.draw(
+                look, mut v, "end", words.terminal_end, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                view.when(true, .Ask { what: .EndTerminal }),
+            )
+        }
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+/// Two rows, so that each key is as wide as a finger also with large text.
+priv fn special(look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, can: bool, words: openhub.text.format.Words) {
+    let gap = openhub.ui.tokens.CLUSTER_GAP
+    // The place of a key does not depend on the language of the app.
+    let style = v.style(ui.Style { direction: .LeftToRight })
+    let g = v.open_col("special", ui.Box { gap, style })
+    let first: Vec<(str, str, openhub.screen.manage.Key)> = [
+        ("tab", words.terminal_key_tab.clone(), .Tab), ("escape", words.terminal_key_escape.clone(), .Escape)
+        ("stop", words.terminal_key_stop.clone(), .Stop)
+    ]
+    let second: Vec<(str, str, openhub.screen.manage.Key)> = [
+        ("up", words.terminal_key_up.clone(), .Up), ("down", words.terminal_key_down.clone(), .Down)
+    ]
+    let at: u64 = 0
+    for keys in [first, second] {
+        let row = v.open_row("row$at", ui.Box { gap })
+        for each in keys {
+            let (key, word, press) = each
+            openhub.ui.components.action.draw(
+                look, mut v, key, word, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET,
+                if can { .Some(.Press { key: press }) } else { .None },
+            )
+        }
+        v.end(move row)
+        at += 1
+    }
+    v.end(move g)
+}
+
+/// One command for the shell. It leads back to the session, where the result stands.
+pub fn shell(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Shell)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.shell_title, view.title(), words)
+    if !view.hub.has_shell(view.source) {
+        openhub.screen.manage.say(look, mut v, "refused", words.terminal_allow_off)
+        openhub.screen.manage.close(mut v, move frame)
+        return
+    }
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+    v.text_box("where", openhub.text.format.fill(words.shell_where, "{source}", view.source_name()), .Fill, .Hug, quiet)
+    openhub.screen.manage.exact(look, mut v, view, words.shell_hint)
+    v.end(move body)
+    let some = view.text.value.trim().len() > 0
+    openhub.ui.components.notch_island.dock(
+        look, mut v, words.action_run, words.action_run, openhub.ui.icon.Icon.Send, opened, view.when(some, .RunShell),
+    )
+    v.end(move island)
+    openhub.screen.manage.close(mut v, move frame)
+}

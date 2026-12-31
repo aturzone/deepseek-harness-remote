@@ -1,0 +1,142 @@
+/// One approval or question card, shared by Hub and Session. The card presents state; all rules are
+/// applied again by the hub reducer. It has no surface: the island around it belongs to the screen.
+namespace openhub.screen.request_card
+
+pub enum Msg {
+    Answer { source: str, request: str, decision: openhub.model.request.Decision }
+    ShowAll { source: str, request: str }
+    Choose { source: str, request: str, field: u64, option: u64 }
+    SubmitQuestion { source: str, request: str }
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, hub: openhub.state.hub.State,
+    marks: openhub.screen.common.Marks, lives: openhub.screen.common.Lives, source: str, request: str,
+    words: openhub.text.format.Words,
+) {
+    let _ = marks
+    let .Some(entry) = hub.approvals.entry(source.clone(), request.clone()) else { return }
+    let .Some(gate) = hub.gate(source.clone(), request.clone()) else { return }
+    let live = hub.approvals.is_live(source.clone())
+    let source_name = match hub.sources.entry(source.clone()) {
+        .Some(entry) => entry.name.clone()
+        .None => source.clone()
+    }
+    match entry.request.kind.clone() {
+        .Approval { folder, scopes, .. } => {
+            let action = openhub.text.format.reveal(entry.action())
+            let status = status_word(entry.clone(), live, words)
+            let card_words = openhub.ui.components.approval.Words {
+                title: words.approval_title.clone()
+                action
+                source: source_name
+                folder: folder ?? ""
+                status
+                deny: words.action_deny.clone()
+                allow: words.action_allow.clone()
+                show_all: words.action_show_all.clone()
+            }
+            let deny = openhub.model.request.Decision.Deny
+            let allow_once = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+            let answers = openhub.ui.components.approval.Answers<Msg> {
+                deny: Msg.Answer { source: source.clone(), request: request.clone(), decision: deny },
+                allow: Msg.Answer { source: source.clone(), request: request.clone(), decision: allow_once },
+                show_all: Msg.ShowAll { source: source.clone(), request: request.clone() },
+            }
+            openhub.ui.components.approval.content(look, mut v, "card", card_words, gate, answers)
+            if gate.can_allow() && hub.capabilities(source.clone()).approval_scopes {
+                let si: u64 = 0
+                for scope in scopes {
+                    if scope != openhub.model.request.Scope.Once {
+                        let text = if scope == openhub.model.request.Scope.Session {
+                            words.scope_session.clone()
+                        } else {
+                            words.scope_always.clone()
+                        }
+                        let decision = openhub.model.request.Decision.Allow { scope }
+                        openhub.ui.components.action.draw(
+                            look, mut v, "scope$si", text, openhub.ui.components.action.Tone.Line,
+                            openhub.ui.tokens.TARGET,
+                            .Some(Msg.Answer { source: source.clone(), request: request.clone(), decision }),
+                        )
+                        si += 1
+                    }
+                }
+            }
+        }
+        .Question { fields } => {
+            let status = status_word(entry.clone(), live, words)
+            let open = entry.stage == openhub.model.approval_gate.Stage.Open && live
+            let title = words.question_title.clone()
+            if fields.len() > 0 { title = fields[0].label.clone() }
+            let list: Vec<openhub.ui.components.question.Field> = []
+            let draft: Vec<openhub.model.request.Answer> = entry.draft.clone()
+            for field in fields.clone() {
+                let values = openhub.screen.common.draft_values(draft.clone(), field.id.clone())
+                let choices: Vec<openhub.ui.components.question.Choice> = []
+                for option in field.options.clone() {
+                    choices.push(openhub.ui.components.question.Choice {
+                        label: option.clone()
+                        selected: values.contains(option)
+                    })
+                }
+                let kind = match field.kind {
+                    .Text => openhub.ui.components.question.Kind.Text
+                    .Choice => openhub.ui.components.question.Kind.Choice
+                    .Choices => openhub.ui.components.question.Kind.Choices
+                }
+                let key = openhub.screen.common.question_key(source.clone(), request.clone(), field.id.clone())
+                let live_field = lives.find(key)
+                list.push(openhub.ui.components.question.Field {
+                    label: field.label.clone()
+                    kind
+                    choices
+                    text: live_field
+                })
+            }
+            let complete = openhub.screen.common.answer_complete(entry.request.clone(), draft.clone())
+            let can_send = open && entry.appeared && complete && !hub.approvals.covered
+            let send: Option<Msg> = if can_send {
+                .Some(Msg.SubmitQuestion { source: source.clone(), request: request.clone() })
+            } else { .None }
+            let card_words = openhub.ui.components.question.Words {
+                title
+                send: words.action_send.clone()
+                status
+                hint: words.question_text_hint.clone()
+            }
+            let closed = entry.stage == openhub.model.approval_gate.Stage.Closed
+            draw_question(look, mut v, card_words, list, open, closed, send, source, request)
+        }
+    }
+}
+
+priv fn draw_question(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, card_words: openhub.ui.components.question.Words,
+    list: Vec<openhub.ui.components.question.Field>, open: bool, closed: bool,
+    move send: Option<Msg>, source: str, request: str,
+) {
+    openhub.ui.components.question.draw(
+        look, mut v, "card", card_words, list, open, closed,
+        |fi, ci| Msg.Choose { source: source.clone(), request: request.clone(), field: fi, option: ci },
+        move send,
+    )
+}
+
+priv fn status_word(entry: openhub.state.approval.Entry, live: bool, words: openhub.text.format.Words) -> str {
+    if entry.stage == openhub.model.approval_gate.Stage.Sending { return words.request_sending.clone() }
+    if entry.stage == openhub.model.approval_gate.Stage.Closed {
+        let by = entry.closed_by
+        match by {
+            .Some(openhub.model.request.ClosedBy.ThisPhone) => return words.request_closed_this.clone(),
+            .Some(openhub.model.request.ClosedBy.AnotherClient) => return words.request_closed_other.clone(),
+            .Some(openhub.model.request.ClosedBy.Harness) => return words.request_closed_harness.clone(),
+            .None => return words.request_closed.clone()
+        }
+    }
+    if !live { return words.request_offline.clone() }
+    if entry.load == openhub.state.approval.Load.Asked { return words.request_loading.clone() }
+    if entry.load == openhub.state.approval.Load.Failed { return words.request_cut_failed.clone() }
+    if !entry.complete() { return words.request_cut_hint.clone() }
+    ""
+}

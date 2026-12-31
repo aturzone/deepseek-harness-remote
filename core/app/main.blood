@@ -1,5 +1,5 @@
 /// Android entry points for the view. The app state machine lives in core/app/headless.blood; this file
-/// adds the surface, fonts, the bridge calls and a minimal screen until B6 draws the real screens.
+/// owns the surface, fonts, platform editors, the bridge and the screens.
 namespace openhub.app
 
 // The C symbols stay beside the exports that Android calls. What the frames mean is in core/port/.
@@ -10,36 +10,33 @@ extern service Bridge {
 }
 
 pub enum Msg {
-    External { bytes: Vec<u8> }
+    /// Something arrived from Java, and a timer or the clock may be needed for it.
+    Arrived
     Wake { source: str, generation: u64 }
+    ScreenHub { msg: openhub.screen.hub.Msg }
+    ScreenSettings { msg: openhub.screen.settings.Msg }
+    ScreenConnect { msg: openhub.screen.connect.Msg }
+    ScreenSession { msg: openhub.screen.session.Msg }
+    ScreenManage { msg: openhub.screen.manage.Msg }
+    EditorSubmit { id: u64 }
+    ClockTick
 }
 
-priv enum CallKind {
-    Other
-    ReadOutput { output: str }
-    Answer { request: str }
-    Connect
-    Open { session: str }
-    History { session: str }
-    Prompt { session: str, text: str }
+priv struct EditorSlot {
+    key: str
+    editor: ui.android.Editor
+    known: str = ""
+    ready: bool = false
 }
 
-priv struct PendingCall {
-    call: u64
-    source: str
-    kind: CallKind
-}
-
-priv struct DbPending {
-    id: u64
-    job: openhub.app.headless.DbJob
-}
-
-priv struct SourceRuntime {
-    source: str
-    runtime: openhub.adapter.registry.Runtime
-    generation: u64 = 0
-    due_ms: Option<i64> = Option.None
+priv enum FieldTarget {
+    Hex
+    Address
+    Form { index: u64, slot: u64 }
+    Composer { source: str, session: str }
+    Question { source: str, request: str, field: str, slot: u64 }
+    /// The one field of the screens in `openhub.screen.manage`.
+    Note
 }
 
 pub struct Model {
@@ -50,18 +47,52 @@ pub struct Model {
     priv base_host_ns: u64 = 0
     pub reduce_motion: bool = false
     pub insets: ui.android.Insets = ui.android.Insets.zero()
-    pub text_scale: Vec<u8> = []
-    priv frames: openhub.port.frame.Joiner = openhub.port.frame.Joiner.new()
-    priv calls: openhub.port.frame.Calls = openhub.port.frame.Calls.starting_at(0)
+    priv keyboard: bool = false
+    /// Pictures that the toolkit holds for this view (`ViewState.place_pictures`).
+    images: Vec<openhub.screen.common.HeldImage> = []
+    pub text_scale: Option<openhub.port.system.FontScale> = Option.None
+    /// Adapters, requests to Java and what they answer.
+    runner: openhub.app.runner.Runner = openhub.app.runner.start()
     priv started: bool = false
-    priv seeded: bool = false
-    priv runtimes: Vec<SourceRuntime> = []
-    priv next_adapter_call: u64 = 0
-    priv pending: Vec<PendingCall> = []
-    priv db_pending: Vec<DbPending> = []
-    priv outbox: Vec<Vec<u8>> = []
-    priv rejected: u64 = 0
-    pub save_failed: bool = false
+    priv hex_slot: EditorSlot
+    priv address_slot: EditorSlot
+    priv composer_slot: EditorSlot
+    priv note_slot: EditorSlot
+    priv form_slots: Vec<EditorSlot> = []
+    priv question_slots: Vec<EditorSlot> = []
+    priv hsv_light: openhub.ui.tokens.Hsv
+    priv hsv_dark: openhub.ui.tokens.Hsv
+    priv preview_scheme: Option<openhub.state.settings.Scheme> = Option.None
+    priv preview_rgb: u32 = 0u32
+    priv open_groups: Vec<str> = []
+    priv bars_sent: Option<bool> = Option.None
+    priv reader_on: bool = false
+    priv reader_deferred: bool = false
+    priv restore: Vec<u8> = []
+    priv restored: bool = false
+    priv clock_armed: bool = false
+    priv tick: u64 = 0
+    /// What belongs to the screen that is shown, and starts again with every other one (`enter`).
+    priv shown: Option<openhub.app.route.Screen> = Option.None
+    priv note: str = ""
+    priv asked: openhub.screen.manage.Asked = openhub.screen.manage.Asked.Nothing
+    priv shown_all: Vec<openhub.model.item.Kind> = []
+    priv folder: str = ""
+    priv picked: str = ""
+    priv with_files: bool = true
+    priv against: openhub.model.change.Against = openhub.model.change.Against.Commit
+    priv unfolded: Vec<str> = []
+    priv pages: u64 = 1
+    /// The source a new session is for, once the user or the screen has chosen it.
+    priv start_source: str = ""
+    /// What this screen has already read.
+    priv read: Vec<str> = []
+    /// Something was changed, so what was read may be old.
+    priv was_busy: bool = false
+    /// The session that was there before Start was pressed. None while nothing is started.
+    priv starting: Option<Option<openhub.state.catalog.Created>> = Option.None
+    /// The session that is being archived or deleted.
+    priv leaving: Option<(str, str)> = Option.None
 }
 
 impl ui.App<Msg> for Model {
@@ -69,15 +100,35 @@ impl ui.App<Msg> for Model {
 
     fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         match msg {
-            .External { bytes } => s.receive_external(bytes, mut cmds)
-            .Wake { source, generation } => s.wake(source, generation, mut cmds)
+            .Arrived => ()
+            .Wake { source, generation } => {
+                let now = s.now()
+                openhub.app.runner.Runner.wake(mut s.runner, mut s.app, source, generation, now)
+            }
+            .ScreenHub { msg } => s.on_hub(msg, mut cmds)
+            .ScreenSettings { msg } => s.on_settings(msg, mut cmds)
+            .ScreenConnect { msg } => s.on_connect(msg, mut cmds)
+            .ScreenSession { msg } => s.on_session(msg, mut cmds)
+            .ScreenManage { msg } => s.on_manage(msg, mut cmds)
+            .EditorSubmit { id } => s.on_editor_submit(id, mut cmds)
+            .ClockTick => {
+                s.clock_armed = false
+                s.tick += 1
+            }
         }
+        s.follow()
+        s.arm_timers(mut cmds)
+        s.arm_clock(mut cmds)
     }
 }
 
 // --- Time
 
 priv fn Model.mono_ms(s: Model) -> i64 { (s.host_ns / 1_000_000u64).to_i64() }
+
+priv fn Model.now(s: Model) -> openhub.app.runner.Clock {
+    openhub.app.runner.Clock { wall: s.wall_ms, mono: s.mono_ms() }
+}
 
 priv fn Model.start(mut s: Model, now_ns: u64, wall_ms: i64) {
     if s.started { return }
@@ -86,287 +137,1228 @@ priv fn Model.start(mut s: Model, now_ns: u64, wall_ms: i64) {
     s.base_wall_ms = wall_ms
     s.base_host_ns = now_ns
     s.wall_ms = wall_ms
-    s.calls = openhub.port.frame.Calls.starting_at(now_ns)
-    let first = openhub.app.headless.begin_boot(mut s.app)
-    s.enqueue_db(first)
+    openhub.app.runner.begin(mut s.runner, mut s.app, now_ns)
 }
 
-// --- Bridge requests
-
-priv fn Model.enqueue_db(mut s: Model, calls: Vec<openhub.app.headless.DbCall>) {
-    for i in 0..calls.len() {
-        let job = calls[i].job
-        let op = calls[i].op
-        let payload = calls[i].payload.clone()
-        s.send_db(job, op, payload)
+/// One timer for each adapter that waits, and none otherwise (I-12).
+priv fn Model.arm_timers(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    let due = std.mem.take(mut s.runner.timers)
+    for timer in due {
+        cmds.after(std.time.millis(timer.wait), Msg.Wake { source: timer.source.clone(), generation: timer.generation })
     }
 }
 
-priv fn Model.send_db(mut s: Model, job: openhub.app.headless.DbJob, op: u32, payload: Vec<u8>) {
-    let id = s.calls.begin()
-    s.db_pending.push(DbPending { id, job })
-    let .Some(frames) = openhub.port.frame.encode(op, id, payload) else {
-        s.rejected += 1
-        if !s.app.ready() {
-            s.app.boot = openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_TOO_LARGE }
-            s.app.revision += 1
-        } else {
-            s.save_failed = true
-        }
-        return
-    }
-    for i in 0..frames.len() { s.outbox.push(frames[i].clone()) }
-}
-
-priv fn Model.take_db(mut s: Model, id: u64) -> Option<openhub.app.headless.DbJob> {
-    for i in 0..s.db_pending.len() {
-        if s.db_pending[i].id == id {
-            let job = s.db_pending[i].job
-            let _ = s.db_pending.remove(i) catch { NotFound {} => return .None }
-            return .Some(job)
-        }
-    }
-    .None
-}
-
-// --- Messages from Java and timers
-
-/// A DB save answer changes no visible state. It is handled without the scene dispatcher so it cannot
-/// mark the scene for a frame (I-12). A single frame with a known Save id is enough to recognise it.
-priv fn Model.is_save_reply(s: Model, bytes: [u8]) -> bool {
-    if bytes.len() < 16u64 || bytes.len() > 16u64 + openhub.port.frame.MAX_PAYLOAD { return false }
-    let word = std.bytes.load_u32_le(bytes, 4u64)
-    let op = word & 0xFFFFu32
-    let more = (word >> 31u32) == 1u32
-    if more || (op != openhub.port.frame.SYSTEM_DONE && op != openhub.port.frame.SYSTEM_FAIL) { return false }
-    let id = std.bytes.load_u64_le(bytes, 8u64)
-    for i in 0..s.db_pending.len() {
-        if s.db_pending[i].id == id && s.db_pending[i].job == openhub.app.headless.DbJob.Save { return true }
-    }
-    false
-}
-
-priv fn Model.absorb_save_reply(mut s: Model, bytes: Vec<u8>) {
-    let .Some(message) = s.frames.accept(bytes) else { return }
-    let id = message.id
-    let .Some(end) = s.calls.end(message) else {
-        s.rejected += 1
-        return
-    }
-    let _ = s.take_db(id)
-    match end {
-        .Done { .. } => s.save_failed = false
-        .Fail { .. } => s.save_failed = true
+priv fn Model.arm_clock(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if !s.app.ready() || s.clock_armed { return }
+    let .Session { source, session } = s.app.route.current() else { return }
+    if s.app.hub.sessions.running(source, session) {
+        s.clock_armed = true
+        let wait = openhub.ui.tokens.STEP_CLOCK_MS
+        cmds.after(std.time.millis(wait), Msg.ClockTick)
     }
 }
 
-pub fn Model.receive_external(mut s: Model, bytes: Vec<u8>, mut cmds: ui.Cmds<Msg>) {
-    let .Some(message) = s.frames.accept(bytes) else { return }
-    if message.id == 0 {
-        let .Some(event) = openhub.port.system.read(message) else {
-            s.rejected += 1
-            return
-        }
-        match event {
-            .Theme { dark } => {
-                let out = openhub.app.headless.App.apply(
-                    mut s.app, openhub.app.headless.Msg.SystemDark { dark }, s.wall_ms, s.mono_ms()
-                )
-                s.process_outcome(out, mut cmds)
-            }
-        }
-        return
-    }
-    let id = message.id
-    let .Some(end) = s.calls.end(message) else {
-        s.rejected += 1
-        return
-    }
-    let .Some(job) = s.take_db(id) else {
-        s.rejected += 1
-        return
-    }
-    match job {
-        .Save => {
-            match end {
-                .Done { .. } => s.save_failed = false
-                .Fail { .. } => s.save_failed = true
-            }
-        }
-        _ => {
-            let result = match end {
-                .Done { payload } => openhub.app.headless.DbResult.Done { payload }
-                .Fail { code } => openhub.app.headless.DbResult.Fail { code }
-            }
-            let out = openhub.app.headless.boot_reply(mut s.app, job, result, s.wall_ms)
-            s.enqueue_db(out.db)
-            if s.app.ready() && !s.seeded { s.seed_samples(mut cmds) }
-        }
-    }
-}
-
-priv fn Model.wake(mut s: Model, source: str, generation: u64, mut cmds: ui.Cmds<Msg>) {
-    let .Some(ri) = s.runtime_index(source) else { return }
-    if s.runtimes[ri].generation != generation || s.runtimes[ri].due_ms is .None { return }
-    s.runtimes[ri].due_ms = .None
-    let reply = openhub.adapter.registry.Runtime.wake(mut s.runtimes[ri].runtime, s.wall_ms)
-    s.schedule_wake(ri, reply.wake_in, mut cmds)
-    for i in 0..reply.events.len() {
-        let event = reply.events[i].clone()
-        s.ingest(event, mut cmds)
-    }
-}
-
-priv fn Model.runtime_index(s: Model, source: str) -> Option<u64> {
-    for i in 0..s.runtimes.len() {
-        if s.runtimes[i].source == source { return .Some(i) }
-    }
-    .None
-}
-
-priv fn Model.schedule_wake(mut s: Model, ri: u64, wake_in: Option<i64>, mut cmds: ui.Cmds<Msg>) {
-    match wake_in {
-        .Some(ms) => {
-            let wait = if ms < 0i64 { 0i64 } else { ms }
-            let due = s.mono_ms() + wait
-            let same = s.runtimes[ri].due_ms is .Some(old) && old == due && s.runtimes[ri].generation > 0
-            if same { return }
-            s.runtimes[ri].generation += 1
-            let generation = s.runtimes[ri].generation
-            s.runtimes[ri].due_ms = .Some(due)
-            let source = s.runtimes[ri].source.clone()
-            cmds.after(std.time.millis(wait), Msg.Wake { source, generation })
-        }
-        .None => {
-            if s.runtimes[ri].due_ms is .Some(_) {
-                s.runtimes[ri].generation += 1
-                s.runtimes[ri].due_ms = .None
-            }
-        }
-    }
-}
-
-// --- App outcomes and adapter calls
-
-priv fn Model.process_outcome(mut s: Model, out: openhub.app.headless.Outcome, mut cmds: ui.Cmds<Msg>) {
-    s.enqueue_db(out.db)
-    for i in 0..out.asks.len() {
-        let ask = out.asks[i].clone()
-        s.run_ask(ask, mut cmds)
-    }
-}
+// --- State
 
 priv fn Model.dispatch_hub(mut s: Model, msg: openhub.state.hub.Msg, mut cmds: ui.Cmds<Msg>) {
-    let out = openhub.app.headless.App.apply(
-        mut s.app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, s.wall_ms, s.mono_ms()
-    )
-    s.process_outcome(out, mut cmds)
+    let _ = s.dispatch_hub_changed(msg, mut cmds)
 }
 
-priv fn Model.run_ask(mut s: Model, ask: openhub.state.source.Ask, mut cmds: ui.Cmds<Msg>) {
-    let .Some(ri) = s.runtime_index(ask.source.clone()) else { return }
-    s.next_adapter_call += 1
-    let call = s.next_adapter_call
-    let kind = match ask.command.clone() {
-        .ReadOutput { output } => CallKind.ReadOutput { output }
-        .Answer { request, .. } => CallKind.Answer { request }
-        .Probe { .. } => CallKind.Connect
-        .SignIn { .. } => CallKind.Connect
-        .OpenSession(session) => CallKind.Open { session }
-        .ReadHistory { session, .. } => CallKind.History { session }
-        .Prompt { session, text, .. } => CallKind.Prompt { session, text }
-        _ => CallKind.Other
-    }
-    s.pending.push(PendingCall { call, source: ask.source.clone(), kind })
-    let reply = openhub.adapter.registry.Runtime.run(mut s.runtimes[ri].runtime, call, ask.command.clone(), s.wall_ms)
-    s.schedule_wake(ri, reply.wake_in, mut cmds)
-    for i in 0..reply.events.len() {
-        let event = reply.events[i].clone()
-        s.ingest(event, mut cmds)
-    }
+priv fn Model.dispatch_hub_changed(mut s: Model, msg: openhub.state.hub.Msg, mut cmds: ui.Cmds<Msg>) -> bool {
+    let changed = s.apply_hub_quiet(msg)
+    s.arm_timers(mut cmds)
+    changed
 }
 
-priv fn Model.ingest(mut s: Model, event: openhub.adapter.contract.Event, mut cmds: ui.Cmds<Msg>) {
-    let owned = event.clone()
-    let source = owned.source.clone()
-    match owned.fact {
-        .Ended { call, end } => s.finish_pending(call, end, source, mut cmds)
-        fact => {
-            let out = openhub.app.headless.App.apply(mut s.app, openhub.app.headless.Msg.Hub {
-                msg: openhub.state.hub.Msg.Fact { source, fact }
-            }, s.wall_ms, s.mono_ms())
-            s.process_outcome(out, mut cmds)
+/// Outside of a message of the view. What it needs from a timer waits for `arm_timers`.
+priv fn Model.apply_hub_quiet(mut s: Model, msg: openhub.state.hub.Msg) -> bool {
+    let now = s.now()
+    openhub.app.runner.Runner.dispatch(mut s.runner, mut s.app, msg, now)
+}
+
+priv fn Model.dispatch_route(mut s: Model, move msg: openhub.app.route.Msg, mut cmds: ui.Cmds<Msg>) -> bool {
+    let before = s.app.revision
+    let now = s.now()
+    openhub.app.runner.Runner.apply(mut s.runner, mut s.app, openhub.app.headless.Msg.Route { msg }, now)
+    s.arm_timers(mut cmds)
+    s.app.revision != before
+}
+
+priv fn Model.emit(mut s: Model, move frame: Vec<u8>) { s.runner.emit(move frame) }
+
+/// One frame from Java. Most of them change nothing that is visible, so they draw nothing.
+priv fn Model.accept(mut s: Model, bytes: [u8]) {
+    let now = s.now()
+    openhub.app.runner.Runner.accept(mut s.runner, mut s.app, bytes.to_vec(), now)
+    if s.app.ready() && !s.restored { s.restore_route() }
+    s.follow()
+}
+
+priv fn Model.restore_route(mut s: Model) {
+    s.restored = true
+    if s.restore.len() == 0 { return }
+    let bytes = std.mem.take(mut s.restore)
+    let .Some(route) = openhub.app.route.decode(bytes) else { return }
+    s.app.route = route
+    s.app.revision += 1
+    // Not only the one on top: a screen about a session leads back to it.
+    for screen in s.app.route.screens() {
+        if screen is .Session { source, session } {
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.OpenSession { source: source.clone(), session: session.clone() })
         }
     }
 }
 
-priv fn Model.finish_pending(mut s: Model, call: u64, end: openhub.adapter.contract.End, source: str, mut cmds: ui.Cmds<Msg>) {
-    let idx = s.pending_index(call)
-    let .Some(i) = idx else { return }
-    let pending = s.pending.remove(i) catch { NotFound {} => return }
-    match pending.kind {
-        .Other => ()
-        .ReadOutput { output } => s.dispatch_hub(openhub.state.hub.Msg.OutputFailed { source: source.clone(), output }, mut cmds)
-        .Answer { request } => {
-            match end {
-                .Done => ()
-                .Unavailable => s.dispatch_hub(openhub.state.hub.Msg.RequestGone { source: source.clone(), request }, mut cmds)
-                _ => s.dispatch_hub(openhub.state.hub.Msg.AnswerFailed { source: source.clone(), request }, mut cmds)
+// --- The screens about a session or a source
+
+/// A route without a message of the view. The caller sees to the timers.
+priv fn Model.go(mut s: Model, move msg: openhub.app.route.Msg) {
+    let now = s.now()
+    openhub.app.runner.Runner.apply(mut s.runner, mut s.app, openhub.app.headless.Msg.Route { msg }, now)
+}
+
+priv fn Model.act(mut s: Model, source: str, move command: openhub.adapter.contract.Command) {
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Act { source: source.clone(), command })
+}
+
+/// The source of the screen that is shown. A new session can be for any source that starts some.
+priv fn Model.subject(s: Model) -> (str, str) {
+    let screen = s.app.route.current()
+    if screen is .New { .. } { return (s.start_source.clone(), "") }
+    screen.about()
+}
+
+/// Runs after everything that can change the state: it notices another screen, leaves one whose subject is gone, goes to
+/// a session that has just started, and asks for what the screen shows. It ends without work when nothing changed.
+priv fn Model.follow(mut s: Model) {
+    if !s.app.ready() { return }
+    s.arrive()
+    s.leave()
+    s.enter()
+    s.read_screen()
+}
+
+priv fn Model.enter(mut s: Model) {
+    let screen = s.app.route.current()
+    if s.shown is .Some(old) && old == screen { return }
+    let before = s.shown.clone()
+    s.shown = .Some(screen.clone())
+    // Nobody looks at the terminal any more.
+    if before is .Some(.Terminal { source, id, .. }) { s.act(source, openhub.adapter.contract.Command.LeaveTerminal(id.clone())) }
+    s.let_go()
+    s.asked = openhub.screen.manage.Asked.Nothing
+    s.shown_all = []
+    s.read = []
+    s.was_busy = false
+    s.starting = .None
+    s.note = ""
+    s.picked = ""
+    s.with_files = true
+    s.against = openhub.model.change.Against.Commit
+    s.unfolded = []
+    s.pages = 1
+    if screen is .Find { text, .. } { s.note = text.clone() }
+    if screen is .Files { text, .. } { s.note = text.clone() }
+    if screen is .Details { source, session } {
+        if s.app.hub.sessions.find_session(source, session) is .Some(i) { s.note = s.app.hub.sessions.sessions[i].session.title.clone() }
+    }
+    if screen is .New { source } {
+        s.start_source = source.clone()
+        if source == "" {
+            let sources = openhub.screen.start.able(s.app.hub)
+            if sources.len() > 0 { s.start_source = sources[0].id.clone() }
+        }
+        s.suggest_folder()
+    }
+}
+
+/// Closes every session that no screen is about any more. One session can be on several screens, so leaving one of them
+/// does not close it by itself.
+priv fn Model.let_go(mut s: Model) {
+    let gone: Vec<(str, str)> = []
+    for talk in s.app.hub.sessions.transcripts {
+        let kept = false
+        for screen in s.app.route.screens() { if screen.about() == (talk.source.clone(), talk.session.clone()) { kept = true } }
+        if !kept { gone.push((talk.source.clone(), talk.session.clone())) }
+    }
+    for each in gone {
+        let (source, session) = each
+        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.CloseSession { source: source.clone(), session: session.clone() })
+    }
+}
+
+/// The folder with the latest work, because the next session is most often there too.
+priv fn Model.suggest_folder(mut s: Model) {
+    let folders = openhub.screen.start.folders(s.app.hub, s.start_source)
+    s.folder = if folders.len() > 0 { folders[0].id.clone() } else { "" }
+}
+
+/// A session that was started from the screen in front of the user opens by itself. So does a copy, and the answer to a
+/// question that was asked beside a session.
+priv fn Model.arrive(mut s: Model) {
+    let .Some(before) = s.starting.clone() else { return }
+    if s.app.hub.catalog.created == before { return }
+    let .Some(made) = s.app.hub.catalog.created.clone() else { return }
+    let screen = openhub.app.route.Screen.Session { source: made.source.clone(), session: made.session.clone() }
+    match s.app.route.current() {
+        .New { .. } | .Rewind { .. } => s.go(openhub.app.route.Msg.Replace { screen })
+        // The list of such questions is one step back.
+        .Related { .. } => s.go(openhub.app.route.Msg.Open { screen })
+        _ => return
+    }
+    s.starting = .None
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.OpenSession { source: made.source.clone(), session: made.session.clone() })
+}
+
+/// Opens a session above what is shown. It need not be in the index.
+priv fn Model.open_session(mut s: Model, source: str, session: str) {
+    s.go(openhub.app.route.Msg.Open {
+        screen: openhub.app.route.Screen.Session { source: source.clone(), session: session.clone() }
+    })
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.OpenSession { source: source.clone(), session: session.clone() })
+}
+
+/// Back to the session that the screen is about, where the result of what was done stands.
+priv fn Model.to_session(mut s: Model) {
+    while s.app.route.can_back() {
+        if s.app.route.current() is .Session { .. } { return }
+        s.go(openhub.app.route.Msg.Back)
+    }
+}
+
+/// The screens of a source or a session that is gone have nothing to say.
+priv fn Model.leave(mut s: Model) {
+    if s.leaving.clone() is .Some((source, session)) {
+        if s.app.hub.sessions.find_session(source, session) is .None {
+            s.leaving = .None
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.CloseSession { source: source.clone(), session: session.clone() })
+            for screen in s.app.route.screens() {
+                if screen.about() == (source.clone(), session.clone()) {
+                    s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Hub })
+                    break
+                }
+            }
+        } else if !s.app.hub.catalog.sending(source) && openhub.screen.common.has_problem(s.app.hub, source) {
+            s.leaving = .None
+        }
+    }
+    let screen = s.app.route.current()
+    if screen is .Session { .. } { return }
+    let (source, _) = screen.about()
+    if source != "" && s.app.hub.sources.find(source) is .None {
+        s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Hub })
+    }
+}
+
+/// Asks once for what the screen shows: when it opens, when its source is heard again, when a turn starts or ends, and
+/// when something was changed. What failed is asked again only by the user.
+priv fn Model.read_screen(mut s: Model) {
+    let (source, session) = s.subject()
+    if source == "" { return }
+    if !s.app.hub.live(source) {
+        s.read = []
+        return
+    }
+    if s.app.hub.catalog.busy(source) {
+        s.was_busy = true
+        return
+    }
+    if s.was_busy {
+        s.was_busy = false
+        if !openhub.screen.common.has_problem(s.app.hub, source) { s.read = [] }
+    }
+    let caps = s.app.hub.capabilities(source)
+    let running = s.app.hub.sessions.running(source, session)
+    match s.app.route.current() {
+        .Details { .. } => {
+            if caps.models || caps.agents { s.read_once("choices", source, openhub.adapter.contract.Command.ReadChoices(session.clone())) }
+            if caps.usage { s.read_once("usage $running", source, openhub.adapter.contract.Command.ReadUsage(session.clone())) }
+            if caps.limits { s.read_once("limits $running", source, openhub.adapter.contract.Command.ReadLimits(session.clone())) }
+        }
+        .Models { .. } | .Agents { .. } => s.read_once("choices", source, openhub.adapter.contract.Command.ReadChoices(session.clone()))
+        .Tools { .. } | .Commands { .. } | .Run { .. } => {
+            if caps.items { s.read_once("items", source, openhub.adapter.contract.Command.ReadItems(session.clone())) }
+        }
+        .Find { text, .. } => {
+            if text != "" { s.read_once("find", source, openhub.adapter.contract.Command.FindSessions(.Title { text: text.clone() })) }
+        }
+        .Archived { .. } => s.read_once("archived", source, openhub.adapter.contract.Command.FindSessions(.Archived))
+        .Files { path, text, .. } => {
+            let query: openhub.model.file.Query = if text != "" { .Name { text: text.clone() } } else { .Folder { path: path.clone() } }
+            s.read_once("files", source, openhub.adapter.contract.Command.FindFiles { session: session.clone(), query })
+        }
+        .File { path, .. } => s.read_once("file", source, openhub.adapter.contract.Command.ReadFile { session: session.clone(), path: path.clone() })
+        // A turn that ends may have changed something.
+        .Changes { .. } => {
+            let at = match s.against {
+                .Commit => "commit"
+                .Branch => "branch"
+                .Session => "session"
+            }
+            s.read_once("changes $at $running", source, openhub.adapter.contract.Command.ReadChanges { session: session.clone(), against: s.against })
+        }
+        .Move { .. } => if caps.worktrees { s.read_once("trees", source, openhub.adapter.contract.Command.ReadWorktrees(session.clone())) }
+        .Related { .. } => {
+            if caps.children {
+                s.read_once("children $running", source, openhub.adapter.contract.Command.FindSessions(.Children { session: session.clone() }))
+            }
+            if caps.beside { s.read_once("beside", source, openhub.adapter.contract.Command.FindSessions(.Beside { session: session.clone() })) }
+        }
+        .Jobs { .. } => s.read_once("jobs $running", source, openhub.adapter.contract.Command.ReadJobs(session.clone()))
+        .Rules { .. } => {
+            if caps.rules { s.read_once("rules", source, openhub.adapter.contract.Command.ReadRules(session.clone())) }
+            if caps.instructions { s.read_once("instructions", source, openhub.adapter.contract.Command.ReadInstructions(session.clone())) }
+        }
+        .Item { kind, id, .. } => {
+            if caps.items { s.read_once("items", source, openhub.adapter.contract.Command.ReadItems(session.clone())) }
+            if caps.details {
+                s.read_once("detail", source, openhub.adapter.contract.Command.ReadDetail { session: session.clone(), kind, id: id.clone() })
             }
         }
-        .Connect => s.dispatch_hub(openhub.state.hub.Msg.ConnectEnded { source: source.clone(), end: end.clone() }, mut cmds)
-        .Open { session } => {
-            if !(end is .Done) { s.dispatch_hub(openhub.state.hub.Msg.OpenFailed { source: source.clone(), session }, mut cmds) }
+        .Terminals { .. } => {
+            if s.app.hub.has_terminals(source) {
+                s.read_once("terminals", source, openhub.adapter.contract.Command.ReadTerminals(session.clone()))
+            }
         }
-        .History { session } => {
-            if !(end is .Done) { s.dispatch_hub(openhub.state.hub.Msg.HistoryFailed { source: source.clone(), session }, mut cmds) }
+        .Terminal { id, .. } => {
+            if s.app.hub.has_terminals(source) {
+                if !s.app.hub.workspace.knows_terminals(source, session) {
+                    s.read_once("terminals", source, openhub.adapter.contract.Command.ReadTerminals(session.clone()))
+                }
+                s.read_once("watch", source, openhub.adapter.contract.Command.WatchTerminal { session: session.clone(), terminal: id.clone() })
+            }
         }
-        .Prompt { session, text } => {
-            if !(end is .Done) {
-                s.dispatch_hub(openhub.state.hub.Msg.ComposeRestore { source: source.clone(), session, text }, mut cmds)
+        // Not a command of the catalog: the state keeps the text, and says itself when it could not be read.
+        .Output { output, .. } => {
+            if !s.read.contains("output") {
+                s.read.push("output")
+                let _ = s.apply_hub_quiet(openhub.state.hub.Msg.ReadOutput { source: source.clone(), output: output.clone() })
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Model.read_once(mut s: Model, key: str, source: str, move command: openhub.adapter.contract.Command) {
+    if s.read.contains(key) { return }
+    s.read.push(key.clone())
+    s.act(source, move command)
+}
+
+priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: ui.Cmds<Msg>) {
+    let (source, session) = s.subject()
+    match msg {
+        .Back => s.go(openhub.app.route.Msg.Back)
+        .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .Reload => {
+            s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+            s.read = []
+        }
+        .Ask { what } => s.asked = what
+        .Confirm { what } => s.confirmed(what, source, session)
+        .OpenModels => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Models { source, session } })
+        .OpenAgents => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Agents { source, session } })
+        .OpenTools => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Tools { source, session } })
+        .OpenNew => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.New { source } })
+        .OpenRun { name } => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Run { source, session, name: name.clone() } })
+        .SignIn => {
+            let address = s.runner.address_of(source)
+            if address != "" {
+                s.dispatch_hub(openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Edit { text: address } }, mut cmds)
+            }
+            s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect })
+        }
+        .Rename => {
+            let title = s.note.trim().clone()
+            if title.len() > 0 { s.act(source, openhub.adapter.contract.Command.Rename { session, title }) }
+        }
+        .SetModel { id } => {
+            s.act(source, openhub.adapter.contract.Command.SetModel { session, model: id.clone() })
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .SetAgent { id } => {
+            s.act(source, openhub.adapter.contract.Command.SetAgent { session, agent: id.clone() })
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .Switch { kind, id, on } => {
+            s.act(source, openhub.adapter.contract.Command.SetItem { session, kind, id: id.clone(), on })
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .ShowAll { kind } => if !s.shown_all.contains(kind) { s.shown_all.push(kind) }
+        .Run => s.run_command()
+        .PickSource { source: other } => {
+            s.start_source = other.clone()
+            s.suggest_folder()
+        }
+        .PickFolder { folder } => s.folder = folder.clone()
+        .Start => s.start_session()
+        .Go { to } => s.go(openhub.app.route.Msg.Open { screen: goal_screen(to, source, session) })
+        .OpenSession { session: other } => s.open_session(source, other)
+        .Pick { id } => {
+            s.picked = if s.picked == id { "" } else { id.clone() }
+            s.asked = openhub.screen.manage.Asked.Nothing
+        }
+        .Search => s.search()
+        .Restore { session: other } => s.carry_out(source, openhub.adapter.contract.Command.Unarchive(other.clone()))
+        .Copy => {
+            if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) || s.picked == "" { return }
+            s.starting = .Some(s.app.hub.catalog.created.clone())
+            let before: Option<str> = if s.picked == openhub.screen.rewind.ALL { .None } else { .Some(s.picked.clone()) }
+            s.carry_out(source, openhub.adapter.contract.Command.Fork { client_id: "", session, before })
+        }
+        .WithFiles { on } => s.with_files = on
+        .UndoBack => s.carry_out(source, openhub.adapter.contract.Command.Unrevert(session.clone()))
+        .MoveSession => {
+            let typed = s.note.trim().clone()
+            let folder = if typed != "" { typed } else { s.picked.clone() }
+            if folder == "" { return }
+            s.carry_out(source, openhub.adapter.contract.Command.Move { session, folder })
+            s.note = ""
+            s.picked = ""
+        }
+        .AskBeside => {
+            let text = s.note.trim().clone()
+            if text == "" || !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+            s.starting = .Some(s.app.hub.catalog.created.clone())
+            s.carry_out(source, openhub.adapter.contract.Command.AskBeside { client_id: "", session, text })
+        }
+        .Compare { against } => {
+            s.against = against
+            s.unfolded = []
+        }
+        .Unfold { key } => if s.unfolded.contains(key) { s.unfolded.retain { k => k != key } } else { s.unfolded.push(key.clone()) }
+        .MoreText => s.pages += 1
+        .AttachThis => s.attach_shown()
+        .DetachStep => s.carry_out(source, openhub.adapter.contract.Command.Detach(session.clone()))
+        .CheckItems => s.carry_out(source, openhub.adapter.contract.Command.CheckItems(session.clone()))
+        .GiveSkill { id } => {
+            if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+            s.carry_out(source, openhub.adapter.contract.Command.RunSkill { session, skill: id.clone() })
+            s.to_session()
+        }
+        .RefuseTerminal => {
+            s.dispatch_hub(openhub.state.hub.Msg.AllowTerminal { source, on: false }, mut cmds)
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .NewTerminal => s.carry_out(source, openhub.adapter.contract.Command.NewTerminal(session.clone()))
+        .Enter => {
+            // The Send key of the keyboard is there before the terminal is. What was typed stays until it can go.
+            let .Terminal { id, .. } = s.app.route.current() else { return }
+            let .Some(i) = s.app.hub.workspace.watched_at(source, id) else { return }
+            let now = s.app.hub.workspace.watched[i].clone()
+            if !s.app.hub.live(source) || now.ended || now.screen is .None { return }
+            // Exactly what was typed. A line break of the phone is the Enter key of the terminal.
+            let text = s.note.clone()
+            text.push("\r")
+            s.type_keys(text)
+            s.note = ""
+        }
+        .Press { key } => s.type_keys(match key {
+            .Tab => "\t"
+            .Escape => "\u{1B}"
+            .Stop => "\u{3}"
+            .Up => "\u{1B}[A"
+            .Down => "\u{1B}[B"
+        })
+        .RunShell => {
+            let text = s.note.trim().clone()
+            if text == "" || !s.app.hub.has_shell(source) || !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+            s.carry_out(source, openhub.adapter.contract.Command.RunShell { session, text })
+            s.to_session()
+        }
+        .RetryPicture { media } => s.retry_picture(source, media, mut cmds)
+        .CopyOutput => {
+            let .Output { output, .. } = s.app.route.current() else { return }
+            let .Some(text) = s.app.hub.sessions.output(source, output) else { return }
+            if text.len() > openhub.screen.output.COPIED { return }
+            s.emit(openhub.port.system.clipboard(text))
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .RunItem { kind, id } => s.carry_out(source, openhub.adapter.contract.Command.RunItem { session, kind, id: id.clone() })
+    }
+}
+
+priv fn goal_screen(to: openhub.screen.manage.Goal, source: str, session: str) -> openhub.app.route.Screen {
+    let source = source.clone()
+    let session = session.clone()
+    match to {
+        .Find => .Find { source, text: "" }
+        .Archived => .Archived { source }
+        .Files { path } => .Files { source, session, path: path.clone(), text: "" }
+        .File { path } => .File { source, session, path: path.clone() }
+        .Changes => .Changes { source, session }
+        .Move => .Move { source, session }
+        .Related => .Related { source, session }
+        .Rewind => .Rewind { source, session }
+        .Jobs => .Jobs { source, session }
+        .Rules => .Rules { source, session }
+        .Item { kind, id } => .Item { source, session, kind, id: id.clone() }
+        .Terminals => .Terminals { source, session }
+        .Terminal { id } => .Terminal { source, session, id: id.clone() }
+        .Shell => .Shell { source, session }
+        .Picture { media, name } => .Picture { source, session, media: media.clone(), name: name.clone() }
+    }
+}
+
+/// The next frame asks for it, if it is still on the screen.
+priv fn Model.retry_picture(mut s: Model, source: str, media: str, mut cmds: ui.Cmds<Msg>) {
+    s.dispatch_hub(openhub.state.hub.Msg.Pictures {
+        msg: openhub.state.picture.Msg.Retry { source: source.clone(), media: media.clone() }
+    }, mut cmds)
+}
+
+/// Something the user has just asked for, with a light answer of the phone.
+priv fn Model.carry_out(mut s: Model, source: str, move command: openhub.adapter.contract.Command) {
+    s.act(source, move command)
+    s.emit(openhub.port.system.haptic(false))
+}
+
+/// What was looked for belongs to the place, so that the list is still there on the way back from what it led to.
+priv fn Model.search(mut s: Model) {
+    let text = s.note.trim().clone()
+    match s.app.route.current() {
+        .Find { source, .. } => s.go(openhub.app.route.Msg.Replace { screen: openhub.app.route.Screen.Find { source, text } })
+        .Files { source, session, path, .. } => s.go(openhub.app.route.Msg.Replace {
+            screen: openhub.app.route.Screen.Files { source, session, path, text }
+        })
+        _ => ()
+    }
+}
+
+/// The file on the screen goes with the next message. It is on the computer already, so only its path is sent.
+priv fn Model.attach_shown(mut s: Model) {
+    let .File { source, session, path } = s.app.route.current() else { return }
+    let name = path.clone()
+    for part in path.split("/") { name = part.clone() }
+    let file = openhub.model.file.Upload { name, mime: "", origin: .Path { path: path.clone() } }
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Attach { source: source.clone(), session: session.clone(), file })
+    s.emit(openhub.port.system.haptic(false))
+    s.to_session()
+}
+
+/// Keys for the terminal on the screen, and for no other.
+priv fn Model.type_keys(mut s: Model, text: str) {
+    let .Terminal { source, id, .. } = s.app.route.current() else { return }
+    s.act(source, openhub.adapter.contract.Command.Type { terminal: id.clone(), text: text.clone() })
+}
+
+priv fn Model.confirmed(mut s: Model, what: openhub.screen.manage.Asked, source: str, session: str) {
+    s.asked = openhub.screen.manage.Asked.Nothing
+    match what {
+        .Nothing => return
+        .Compact => s.act(source, openhub.adapter.contract.Command.Compact(session.clone()))
+        .Archive => {
+            s.leaving = .Some((source.clone(), session.clone()))
+            s.act(source, openhub.adapter.contract.Command.Archive(session.clone()))
+        }
+        .Delete => {
+            s.leaving = .Some((source.clone(), session.clone()))
+            s.act(source, openhub.adapter.contract.Command.Delete(session.clone()))
+        }
+        .Remove => {
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.RemoveSource { source: source.clone() })
+            s.go(openhub.app.route.Msg.Back)
+        }
+        .Allow => { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.AllowTerminal { source: source.clone(), on: true }) }
+        .GoBack => {
+            if s.picked == "" || s.picked == openhub.screen.rewind.ALL { return }
+            s.act(source, openhub.adapter.contract.Command.Revert { session: session.clone(), block: s.picked.clone(), files: s.with_files })
+            s.picked = ""
+        }
+        .Keep => s.act(source, openhub.adapter.contract.Command.KeepRevert(session.clone()))
+        .Export => s.act(source, openhub.adapter.contract.Command.ExportSession(session.clone()))
+        .Forget => {
+            s.act(source, openhub.adapter.contract.Command.ForgetRule { session: session.clone(), rule: s.picked.clone() })
+            s.picked = ""
+        }
+        .StopJob => {
+            s.act(source, openhub.adapter.contract.Command.StopJob { session: session.clone(), job: s.picked.clone() })
+            s.picked = ""
+        }
+        .EndTerminal => {
+            let .Terminal { id, .. } = s.app.route.current() else { return }
+            s.act(source, openhub.adapter.contract.Command.EndTerminal { session: session.clone(), terminal: id.clone() })
+            s.go(openhub.app.route.Msg.Back)
+        }
+    }
+    s.emit(openhub.port.system.haptic(true))
+}
+
+/// The command goes to the session, and so does the user, who sees there what it does.
+priv fn Model.run_command(mut s: Model) {
+    let .Run { source, session, name } = s.app.route.current() else { return }
+    if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+    s.act(source, openhub.adapter.contract.Command.RunCommand { session: session.clone(), name: name.clone(), text: s.note.trim().clone() })
+    s.emit(openhub.port.system.haptic(false))
+    while s.app.route.can_back() {
+        if s.app.route.current() is .Session { .. } { break }
+        s.go(openhub.app.route.Msg.Back)
+    }
+}
+
+priv fn Model.start_session(mut s: Model) {
+    let source = s.start_source.clone()
+    if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
+    s.starting = .Some(s.app.hub.catalog.created.clone())
+    s.act(source, openhub.adapter.contract.Command.Create { client_id: "", folder: s.folder.clone(), title: s.note.trim().clone() })
+    s.emit(openhub.port.system.haptic(false))
+}
+
+// --- Look helpers
+
+priv fn Model.words(s: Model) -> openhub.text.format.Words {
+    openhub.text.format.words(s.app.language())
+}
+
+priv fn Model.look(s: Model) -> openhub.ui.look.Look {
+    let mode = if s.app.ready() { s.app.mode() } else { openhub.ui.tokens.Mode.Dark }
+    let accent = if s.app.ready() { s.effective_accent(s.app.hub.settings.scheme(s.app.system_dark)) } else { openhub.ui.tokens.ACCENT_DARK }
+    let colors = openhub.ui.tokens.palette(mode, accent)
+    let curve = s.text_scale.clone()
+    let sizes = openhub.ui.typography.Sizes.scaled(|sp| openhub.port.system.sp_to_dp(curve.clone(), sp))
+    let lang = s.app.language()
+    openhub.ui.look.Look {
+        colors
+        sizes
+        rtl: lang == openhub.text.format.Language.Persian
+        reduced: s.reduce_motion || s.app.power_save
+    }
+}
+
+priv fn Model.effective_accent(s: Model, scheme: openhub.state.settings.Scheme) -> u32 {
+    if s.preview_scheme is .Some(sc) && sc == scheme { return s.preview_rgb }
+    match s.app.hub.settings.accent(scheme) {
+        .Some(rgb) => rgb
+        .None => {
+            let mode = if scheme == openhub.state.settings.Scheme.Light {
+                openhub.ui.tokens.Mode.Light
+            } else {
+                openhub.ui.tokens.Mode.Dark
+            }
+            openhub.ui.tokens.default_accent(mode)
+        }
+    }
+}
+
+// --- Screens messages
+
+priv fn Model.on_hub(mut s: Model, msg: openhub.screen.hub.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .OpenSettings => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Settings }, mut cmds) }
+        .OpenConnect => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds) }
+        .OpenSession { source, session } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open {
+                screen: openhub.app.route.Screen.Session { source: source.clone(), session: session.clone() }
+            }, mut cmds)
+            s.dispatch_hub(openhub.state.hub.Msg.OpenSession { source: source.clone(), session: session.clone() }, mut cmds)
+        }
+        .OpenNew => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.New { source: "" } }, mut cmds) }
+        .OpenSource { source } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
+        }
+        .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .Card { msg } => s.on_card(msg, mut cmds)
+    }
+}
+
+priv fn Model.on_card(mut s: Model, msg: openhub.screen.request_card.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Answer { source, request, decision } => {
+            if s.dispatch_hub_changed(openhub.state.hub.Msg.Answer {
+                source: source.clone(), request: request.clone(), decision: decision.clone()
+            }, mut cmds) {
+                s.emit(openhub.port.system.haptic(true))
+            }
+        }
+        .ShowAll { source, request } => {
+            s.dispatch_hub(openhub.state.hub.Msg.ShowAll { source: source.clone(), request: request.clone() }, mut cmds)
+        }
+        .Choose { source, request, field, option } => {
+            if s.app.hub.approvals.entry(source.clone(), request.clone()) is .Some(entry) {
+                match entry.request.kind {
+                    .Question { fields } => {
+                        if field < fields.len() {
+                            let f = fields[field].clone()
+                            let current = openhub.screen.common.draft_values(entry.draft.clone(), f.id.clone())
+                            let values = openhub.screen.common.choice_values(f.clone(), current, option)
+                            s.dispatch_hub(openhub.state.hub.Msg.QuestionDraft {
+                                source: source.clone(), request: request.clone(), field: f.id.clone(), values
+                            }, mut cmds)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        .SubmitQuestion { source, request } => {
+            if s.dispatch_hub_changed(openhub.state.hub.Msg.SubmitQuestion {
+                source: source.clone(), request: request.clone()
+            }, mut cmds) {
+                s.emit(openhub.port.system.haptic(true))
             }
         }
     }
 }
 
-priv fn Model.pending_index(s: Model, call: u64) -> Option<u64> {
-    for i in 0..s.pending.len() {
-        if s.pending[i].call == call { return .Some(i) }
+priv fn Model.on_settings(mut s: Model, msg: openhub.screen.settings.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Back => { let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds) }
+        .SetAppearance { appearance } => {
+            s.dispatch_hub(openhub.state.hub.Msg.Settings {
+                msg: openhub.state.settings.Msg.SetAppearance { appearance }
+            }, mut cmds)
+        }
+        .SetLanguage { language } => {
+            s.dispatch_hub(openhub.state.hub.Msg.Settings {
+                msg: openhub.state.settings.Msg.SetLanguage { language }
+            }, mut cmds)
+        }
+        .SelectScheme { scheme } => {
+            s.dispatch_hub(openhub.state.hub.Msg.Settings {
+                msg: openhub.state.settings.Msg.SelectScheme { scheme }
+            }, mut cmds)
+        }
+        .DragAccent { color } => {
+            let scheme = s.app.hub.settings.editing
+            s.set_hsv(scheme, color)
+            s.preview_scheme = .Some(scheme)
+            s.preview_rgb = color.to_rgb()
+        }
+        .CommitAccent { color } => {
+            let scheme = s.app.hub.settings.editing
+            s.set_hsv(scheme, color)
+            let rgb = color.to_rgb()
+            if s.preview_scheme is .Some(sc) && sc == scheme { s.preview_scheme = .None }
+            s.dispatch_hub(openhub.state.hub.Msg.Settings {
+                msg: openhub.state.settings.Msg.SetAccent { scheme, rgb }
+            }, mut cmds)
+        }
+        .ResetAccent => {
+            let scheme = s.app.hub.settings.editing
+            if s.preview_scheme is .Some(sc) && sc == scheme { s.preview_scheme = .None }
+            let mode = if scheme == openhub.state.settings.Scheme.Light {
+                openhub.ui.tokens.Mode.Light
+            } else {
+                openhub.ui.tokens.Mode.Dark
+            }
+            s.set_hsv(scheme, openhub.ui.tokens.Hsv.from_rgb(openhub.ui.tokens.default_accent(mode)))
+            s.dispatch_hub(openhub.state.hub.Msg.Settings {
+                msg: openhub.state.settings.Msg.ResetAccent { scheme }
+            }, mut cmds)
+        }
+        .OpenConnect => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds) }
+        .OpenSource { source } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
+        }
+    }
+}
+
+priv fn Model.set_hsv(mut s: Model, scheme: openhub.state.settings.Scheme, color: openhub.ui.tokens.Hsv) {
+    if scheme == openhub.state.settings.Scheme.Light { s.hsv_light = color } else { s.hsv_dark = color }
+}
+
+priv fn Model.on_connect(mut s: Model, msg: openhub.screen.connect.Msg, mut cmds: ui.Cmds<Msg>) {
+    let source = if s.app.hub.connect.source.len() > 0 { s.app.hub.connect.source.clone() } else { "connect".clone() }
+    match msg {
+        .Back => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Reset }, mut cmds)
+            let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+        .Probe => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.Probe { source: "connect".clone() }
+            }, mut cmds)
+        }
+        .SignInStart => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn { source, answer: openhub.adapter.contract.SignInAnswer.Start }
+            }, mut cmds)
+        }
+        .SignInAddress => {
+            let text = s.app.hub.connect.address.clone()
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn {
+                    source, answer: openhub.adapter.contract.SignInAnswer.Address { text }
+                }
+            }, mut cmds)
+        }
+        .SignInFields => {
+            let empty: Vec<openhub.adapter.contract.FieldValue> = []
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn {
+                    source, answer: openhub.adapter.contract.SignInAnswer.Fields { values: empty }
+                }
+            }, mut cmds)
+        }
+        .SignInCheck => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn { source, answer: openhub.adapter.contract.SignInAnswer.Check }
+            }, mut cmds)
+        }
+        .SignInStop => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn { source, answer: openhub.adapter.contract.SignInAnswer.Stop }
+            }, mut cmds)
+        }
+        .Done => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Reset }, mut cmds)
+            let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+        .EditAddress => {
+            let text = s.app.hub.connect.address.clone()
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.Edit { text }
+            }, mut cmds)
+            cmds.focus(openhub.screen.fields.connect_address())
+        }
+        .CopyReport => {
+            let something = s.app.hub.connect.failure
+            match something {
+                .Some(f) => {
+                    let report = openhub.screen.common.failure_text(f.clone(), shown_address(s.app.hub.connect.address), s.words())
+                    s.emit(openhub.port.system.clipboard(report))
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+/// An address without what follows the computer: a link can hold a code that signs in (I-9).
+priv fn shown_address(text: str) -> str {
+    let clean = text.trim().clone()
+    if clean.starts_with("{") { return "" }
+    let from = (std.text.find(clean, "://") catch { NotFound {} => 0u64 })
+    if from > 0 { from += 3 }
+    for i in from..clean.len() {
+        let c = clean.byte(i)
+        if c == '/' || c == '?' || c == '#' { return clean[0..i].clone() }
+    }
+    clean
+}
+
+priv fn Model.on_session(mut s: Model, msg: openhub.screen.session.Msg, mut cmds: ui.Cmds<Msg>) {
+    let .Session { source, session } = s.app.route.current() else {
+        return
+    }
+    match msg {
+        .Back => {
+            // `let_go` closes it, unless another screen below is about it too.
+            let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+        .RetryOpen => { s.dispatch_hub(openhub.state.hub.Msg.OpenSession { source, session }, mut cmds) }
+        .LoadHistory | .RetryHistory => { s.dispatch_hub(openhub.state.hub.Msg.LoadHistory { source, session }, mut cmds) }
+        .ToggleGroup { key } => {
+            if s.open_groups.contains(key.clone()) {
+                s.open_groups.retain { k => k != key.clone() }
+            } else {
+                s.open_groups.push(key.clone())
+            }
+        }
+        .Send => {
+            if s.dispatch_hub_changed(openhub.state.hub.Msg.Send { source, session }, mut cmds) {
+                s.emit(openhub.port.system.haptic(false))
+            }
+        }
+        .Stop => {
+            let _ = s.dispatch_hub(openhub.state.hub.Msg.Stop { source, session }, mut cmds)
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .Steer { on } => s.dispatch_hub(openhub.state.hub.Msg.Steer { source, session, on }, mut cmds)
+        .TakeBack { client_id } => {
+            s.act(source, openhub.adapter.contract.Command.Unqueue { session, client_id: client_id.clone() })
+            s.emit(openhub.port.system.haptic(false))
+        }
+        .SendNow { client_id } => s.carry_out(source, openhub.adapter.contract.Command.SendNow { session, client_id: client_id.clone() })
+        .Attach => s.dispatch_hub(openhub.state.hub.Msg.PickFile { source, session }, mut cmds)
+        .DropFile { at } => s.dispatch_hub(openhub.state.hub.Msg.Detach { source, session, at }, mut cmds)
+        .OpenChild { session: child } => s.open_session(source, child)
+        .OpenRewind => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Rewind { source, session } }, mut cmds)
+        }
+        .OpenDetails => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Details { source, session } }, mut cmds)
+        }
+        .OpenCommands => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Commands { source, session } }, mut cmds)
+        }
+        .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .OpenOutput { output } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open {
+                screen: openhub.app.route.Screen.Output { source, session, output: output.clone() }
+            }, mut cmds)
+        }
+        .OpenPicture { media, name } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open {
+                screen: openhub.app.route.Screen.Picture { source, session, media: media.clone(), name: name.clone() }
+            }, mut cmds)
+        }
+        .RetryPicture { media } => s.retry_picture(source, media, mut cmds)
+        .Card { msg } => s.on_card(msg, mut cmds)
+    }
+}
+
+priv fn Model.on_editor_submit(mut s: Model, id: u64, mut cmds: ui.Cmds<Msg>) {
+    let target = s.target_for(ui.Id { bits: id })
+    match target {
+        .Some(.Composer { source, session }) => {
+            if s.dispatch_hub_changed(openhub.state.hub.Msg.Send { source, session }, mut cmds) {
+                s.emit(openhub.port.system.haptic(false))
+            }
+        }
+        .Some(.Address) => {
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.Probe { source: "connect".clone() }
+            }, mut cmds)
+        }
+        .Some(.Form { .. }) => {
+            let source = if s.app.hub.connect.source.len() > 0 { s.app.hub.connect.source.clone() } else { "connect".clone() }
+            let empty: Vec<openhub.adapter.contract.FieldValue> = []
+            s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                msg: openhub.state.connect.Msg.SignIn {
+                    source, answer: openhub.adapter.contract.SignInAnswer.Fields { values: empty }
+                }
+            }, mut cmds)
+        }
+        .Some(.Question { source, request, .. }) => {
+            let _ = s.dispatch_hub(openhub.state.hub.Msg.SubmitQuestion { source, request }, mut cmds)
+        }
+        .Some(.Note) => match s.app.route.current() {
+            .Find { .. } | .Files { .. } => s.search()
+            .Terminal { .. } => s.on_manage(openhub.screen.manage.Msg.Enter, mut cmds)
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+// --- Editors
+
+priv fn slot_index(mut list: Vec<EditorSlot>, key: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i].key == key { return i }
+    }
+    list.push(EditorSlot { key: key.clone(), editor: ui.android.Editor {} })
+    list.len() - 1
+}
+
+priv fn sync_slot(mut slot: EditorSlot, wanted: str, focused: bool) {
+    let _ = focused
+    if slot.ready && slot.known == wanted { return }
+    if slot.ready && slot.editor.value == wanted {
+        slot.known = wanted.clone()
+        return
+    }
+    let at = wanted.len()
+    ui.android.Editor.set(mut slot.editor, wanted.clone(), at, at)
+    slot.known = wanted.clone()
+    slot.ready = true
+}
+
+priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
+    if !s.app.ready() { return }
+    let lang = s.app.language()
+    let words = openhub.text.format.words(lang)
+    match s.app.route.current() {
+        .Settings => {
+            let scheme = s.app.hub.settings.editing
+            let rgb = s.effective_accent(scheme)
+            if !(s.preview_scheme is .Some(sc) && sc == scheme) {
+                let hsv = if scheme == openhub.state.settings.Scheme.Light { s.hsv_light } else { s.hsv_dark }
+                if hsv.to_rgb() != rgb { s.set_hsv(scheme, openhub.ui.tokens.Hsv.from_rgb(rgb)) }
+            }
+            let wanted = openhub.ui.tokens.hex(rgb)
+            sync_slot(mut s.hex_slot, wanted, focused == openhub.screen.fields.settings_hex())
+        }
+        .Connect => {
+            let wanted = s.app.hub.connect.address.clone()
+            sync_slot(mut s.address_slot, wanted, focused == openhub.screen.fields.connect_address())
+            match s.app.hub.connect.step.clone() {
+                .Some(.Form { fields }) => {
+                    let i: u64 = 0
+                    for f in fields {
+                        let key = "connect.form.$i"
+                        let idx = slot_index(mut s.form_slots, key)
+                        let wanted = ""
+                        for v in s.app.hub.connect.fields.clone() {
+                            if v.id == f.id { wanted = v.value.clone() }
+                        }
+                        sync_slot(mut s.form_slots[idx], wanted, focused == openhub.screen.fields.connect_form(i))
+                        i += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+        .Session { source, session } => {
+            let draft = s.app.hub.compose.draft(source.clone(), session.clone())
+            sync_slot(mut s.composer_slot, draft, focused == openhub.screen.fields.composer())
+        }
+        .Hub => sync_slot(mut s.composer_slot, "".clone(), false)
+        _ => sync_slot(mut s.note_slot, s.note.clone(), !focused.is_none())
+    }
+    // Question text fields on Hub and Session.
+    let route = s.app.route.current()
+    let k: u64 = 0
+    for entry in s.app.hub.approvals.entries.clone() {
+        if entry.request.kind is .Question { fields } {
+            let j: u64 = 0
+            for field in fields {
+                if field.kind == openhub.model.request.FieldKind.Text {
+                    let key = openhub.screen.common.question_key(entry.source.clone(), entry.request.id.clone(), field.id.clone())
+                    let idx = slot_index(mut s.question_slots, key)
+                    let values = openhub.screen.common.draft_values(entry.draft.clone(), field.id.clone())
+                    let wanted = ""
+                    if values.len() > 0 { wanted = values[0].clone() }
+                    let focused_here = false
+                    if route is .Hub {
+                        focused_here = focused == openhub.screen.fields.hub_question(k, j)
+                    } else if route is .Session { source: rs, session: rse } {
+                        if entry.source == rs && entry.request.session == rse {
+                            focused_here = focused == openhub.screen.fields.session_question(k, j)
+                        }
+                    }
+                    sync_slot(mut s.question_slots[idx], wanted, focused_here)
+                }
+                j += 1
+            }
+        }
+        k += 1
+    }
+    let _ = words
+}
+
+priv fn Model.target_for(mut s: Model, id: ui.Id) -> Option<FieldTarget> {
+    if id.is_none() { return .None }
+    if s.app.hub.connect.step is .Some(.Form { fields }) {
+        let i: u64 = 0
+        for f in fields {
+            if id == openhub.screen.fields.connect_form(i) {
+                let key = "connect.form.$i"
+                let idx = slot_index(mut s.form_slots, key)
+                return .Some(FieldTarget.Form { index: i, slot: idx })
+            }
+            i += 1
+        }
+    }
+    let route = s.app.route.current()
+    match route {
+        .Settings => {
+            if id == openhub.screen.fields.settings_hex() { return .Some(FieldTarget.Hex) }
+        }
+        .Connect => {
+            if id == openhub.screen.fields.connect_address() { return .Some(FieldTarget.Address) }
+        }
+        .Session { source, session } => {
+            if id == openhub.screen.fields.composer() {
+                return .Some(FieldTarget.Composer { source: source.clone(), session: session.clone() })
+            }
+        }
+        .Details { .. } => if id == openhub.screen.fields.session_name() { return .Some(FieldTarget.Note) }
+        .Models { .. } | .Agents { .. } => if id == openhub.screen.fields.choose_find() { return .Some(FieldTarget.Note) }
+        .Run { .. } => if id == openhub.screen.fields.run_text() { return .Some(FieldTarget.Note) }
+        .New { .. } => if id == openhub.screen.fields.new_name() { return .Some(FieldTarget.Note) }
+        .Find { .. } | .Files { .. } => if id == openhub.screen.fields.search_text() { return .Some(FieldTarget.Note) }
+        .Related { .. } => if id == openhub.screen.fields.beside_text() { return .Some(FieldTarget.Note) }
+        .Move { .. } => if id == openhub.screen.fields.move_folder() { return .Some(FieldTarget.Note) }
+        .Terminal { .. } => if id == openhub.screen.fields.terminal_text() { return .Some(FieldTarget.Note) }
+        .Shell { .. } => if id == openhub.screen.fields.run_text() { return .Some(FieldTarget.Note) }
+        _ => ()
+    }
+    let k: u64 = 0
+    for entry in s.app.hub.approvals.entries.clone() {
+        if entry.request.kind is .Question { fields } {
+            let j: u64 = 0
+            for field in fields {
+                if field.kind == openhub.model.request.FieldKind.Text {
+                    let match_hub = route is .Hub && id == openhub.screen.fields.hub_question(k, j)
+                    let match_session = false
+                    if route is .Session { source: rs, session: rse } {
+                        if entry.source == rs && entry.request.session == rse {
+                            match_session = id == openhub.screen.fields.session_question(k, j)
+                        }
+                    }
+                    if match_hub || match_session {
+                        let key = openhub.screen.common.question_key(entry.source.clone(), entry.request.id.clone(), field.id.clone())
+                        let idx = slot_index(mut s.question_slots, key)
+                        return .Some(FieldTarget.Question {
+                            source: entry.source.clone(), request: entry.request.id.clone(), field: field.id.clone(), slot: idx
+                        })
+                    }
+                }
+                j += 1
+            }
+        }
+        k += 1
     }
     .None
 }
 
-priv fn Model.seed_samples(mut s: Model, mut cmds: ui.Cmds<Msg>) {
-    if s.seeded || !s.app.ready() { return }
-    s.seeded = true
-    let fixture = openhub.adapter.registry.sample_fixture()
-    if fixture.len() == 0 { return }
-    let sources = openhub.adapter.registry.sample_sources(fixture)
-    for i in 0..sources.len() {
-        let info = sources[i].clone()
-        let caps = match openhub.adapter.registry.find(info.adapter.clone()) {
-            .Some(descriptor) => descriptor.capabilities
-            .None => openhub.model.capability.Capabilities {}
+priv fn Model.prepare_editor(mut s: Model, target: FieldTarget) {
+    let look = s.look()
+    let words = s.words()
+    let colors = look.colors
+    let body = openhub.ui.typography.Style.Body
+    let code = openhub.ui.typography.Style.Code
+    let style = body
+    let keyboard = ui.android.Keyboard.Text
+    let action = ui.android.ReturnKey.Done
+    let title = ""
+    match target.clone() {
+        .Hex => { style = code; title = words.settings_hex.clone() }
+        .Address => { style = code; title = words.connect_address.clone() }
+        .Composer { .. } => { style = body; keyboard = ui.android.Keyboard.Text; action = ui.android.ReturnKey.Send; title = words.composer_hint.clone() }
+        .Form { index, .. } => {
+            keyboard = ui.android.Keyboard.Text
+            if s.app.hub.connect.step is .Some(.Form { fields }) && index < fields.len() {
+                let kind = fields[index].kind
+                match kind {
+                    .Secret => keyboard = ui.android.Keyboard.Password
+                    _ => ()
+                }
+            }
         }
-        let rt = openhub.adapter.registry.runtime(fixture, info.id.clone())
-        s.runtimes.push(SourceRuntime { source: info.id.clone(), runtime: rt })
-        s.dispatch_hub(openhub.state.hub.Msg.AddSource { info, capabilities: caps }, mut cmds)
+        .Question { source, request, field: fid, .. } => {
+            keyboard = ui.android.Keyboard.Text
+            title = words.question_text_hint.clone()
+            let _ = (source, request, fid)
+        }
+        .Note => {
+            match s.app.route.current() {
+                .Details { .. } => title = words.details_name.clone()
+                .Run { .. } => title = words.run_text.clone()
+                .New { .. } => title = words.new_name.clone()
+                .Find { .. } => { title = words.find_hint.clone(); action = ui.android.ReturnKey.Search }
+                .Files { .. } => { title = words.files_find.clone(); action = ui.android.ReturnKey.Search }
+                .Related { .. } => title = words.beside_hint.clone()
+                // Nothing is corrected in what a computer reads.
+                .Move { .. } => { style = code; keyboard = ui.android.Keyboard.Plain; title = words.move_other.clone() }
+                .Terminal { .. } => {
+                    style = code
+                    keyboard = ui.android.Keyboard.Plain
+                    action = ui.android.ReturnKey.Send
+                    title = words.terminal_type.clone()
+                }
+                .Shell { .. } => { style = code; keyboard = ui.android.Keyboard.Plain; title = words.shell_hint.clone() }
+                _ => title = words.choose_find.clone()
+            }
+        }
+    }
+    let is_code = style == code
+    let size = look.sizes.of(style)
+    let line = look.sizes.line(style)
+    let face = if is_code { ui.FACE_MONO } else { openhub.ui.look.face(openhub.ui.typography.spec(style).weight) }
+    let rgb = colors.ink
+    let hint_rgb = colors.quiet
+    let caret = colors.accent_text
+    match target {
+        .Hex => configure(mut s.hex_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Address => configure(mut s.address_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Composer { .. } => configure(mut s.composer_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Note => configure(mut s.note_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Form { slot, .. } => configure(mut s.form_slots[slot].editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Question { slot, .. } => configure(mut s.question_slots[slot].editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
     }
 }
 
-// --- Drawing (a minimal B5 view; B6 replaces it with the real screens)
+priv fn configure(
+    mut editor: ui.android.Editor, size: f32, line: f32, face: u8, rgb: u32, hint_rgb: u32, caret: u32,
+    title: str, keyboard: ui.android.Keyboard, action: ui.android.ReturnKey,
+) {
+    editor.size = size
+    editor.line_height = line
+    editor.face = face
+    editor.rgb = rgb
+    editor.hint_rgb = hint_rgb
+    editor.caret_rgb = .Some(caret)
+    editor.placeholder = title.clone()
+    editor.keyboard = keyboard
+    editor.action = action
+}
+
+priv fn Model.live_of(s: Model, slot: EditorSlot, hint: str) -> openhub.ui.components.field.Live {
+    openhub.ui.components.field.Live {
+        value: slot.editor.value.clone()
+        anchor: slot.editor.selection.anchor
+        caret: slot.editor.selection.caret
+        revision: slot.editor.revision
+        hint: hint.clone()
+    }
+}
+
+
+// --- Drawing the screens
+
+priv fn source_marks(s: Model) -> openhub.screen.common.Marks {
+    let items: Vec<openhub.screen.common.SourceMark> = []
+    for entry in s.app.hub.sources.entries {
+        match openhub.adapter.registry.find(entry.adapter.clone()) {
+            .Some(d) => {
+                items.push(openhub.screen.common.SourceMark {
+                    id: entry.id.clone()
+                    name: entry.name.clone()
+                    mark: d.mark.clone()
+                    slot: d.mark_color
+                })
+            }
+            .None => ()
+        }
+    }
+    openhub.screen.common.Marks { items }
+}
+
+priv fn question_lives(s: Model) -> openhub.screen.common.Lives {
+    let items: Vec<openhub.screen.common.LiveEntry> = []
+    for entry in s.app.hub.approvals.entries {
+        if entry.request.kind is .Question { fields } {
+            for field in fields {
+                if field.kind == openhub.model.request.FieldKind.Text {
+                    let key = openhub.screen.common.question_key(
+                        entry.source.clone(), entry.request.id.clone(), field.id.clone(),
+                    )
+                    for slot in s.question_slots {
+                        if slot.key == key {
+                            items.push(openhub.screen.common.LiveEntry {
+                                key: key.clone(), live: s.live_of(slot.clone(), "")
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    openhub.screen.common.Lives { items }
+}
+
+priv fn images_of(s: Model) -> openhub.screen.common.Images {
+    let items: Vec<openhub.screen.common.HeldImage> = []
+    for each in s.images {
+        items.push(openhub.screen.common.HeldImage { source: each.source.clone(), media: each.media.clone(), image: each.image })
+    }
+    openhub.screen.common.Images { items }
+}
+
+priv fn draw_failed(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: openhub.text.format.Words) {
+    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.ground)) })
+    let root = v.open_col("screen", ui.Box {
+        w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN), style: ground
+    })
+    openhub.ui.components.notice.draw(
+        look, mut v, "failed", words.boot_failed, openhub.ui.tokens.Signal.Failed, "", .None,
+    )
+    v.end(move root)
+}
+
 
 priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
-    let ready = s.app.ready()
-    let mode = if ready { s.app.mode() } else { openhub.ui.tokens.Mode.Dark }
-    let accent = if ready { s.app.accent() } else { openhub.ui.tokens.ACCENT_DARK }
-    let colors = openhub.ui.tokens.palette(mode, accent)
-    let lang = if ready { s.app.language() } else { openhub.text.format.Language.English }
-    let rtl = lang == openhub.text.format.Language.Persian
-    let sizes = openhub.ui.typography.Sizes.scaled(|sp| ui.android.scaled_size(s.text_scale.view_of(), sp))
-    let look = openhub.ui.look.Look { colors, sizes, rtl, reduced: s.reduce_motion }
-    let words = openhub.text.format.words(lang)
-    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(colors.ground)) })
+    let look = s.look()
+    let words = openhub.text.format.words(s.app.language())
+    let lang = s.app.language()
+    if !s.app.ready() {
+        if openhub.app.headless.App.failed(s.app) { draw_failed(look, mut v, words) }
+        return
+    }
+    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.ground)) })
     let margin = openhub.ui.tokens.SCREEN_MARGIN
     let safe = ui.Insets {
         left: s.insets.left + margin
@@ -374,62 +1366,330 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
         right: s.insets.right + margin
         bottom: s.insets.bottom + margin
     }
-    let screen = v.open_col("screen", ui.Box {
-        w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: safe, style: ground
+    // A page that ends in its scrolling part runs on below the navigation bar and leaves the inset at its own end. Not
+    // with the keyboard, which would cover a field, and not where a request can be: what the bar covers was not shown (I-8).
+    let route = s.app.route.current()
+    if !(route is .Hub || route is .Session { .. } || s.keyboard) {
+        look.foot = safe.bottom
+        safe.bottom = 0.0
+    }
+    let root = v.open_col("screen", ui.Box {
+        w: .Fill, h: .Fill, gap: openhub.ui.tokens.SPACE_12, pad: safe, style: ground
     })
-    if ready {
-        let island_style = v.style(look.surface(colors.island, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_24))
-        let island = v.open_col("island", ui.Box {
-            w: .Fill, max_w: openhub.ui.tokens.ISLAND_MAX_W, gap: openhub.ui.tokens.SPACE_12, style: island_style
-        })
-        let title_style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, colors.ink)
-        v.text("title", words.app_name, title_style)
-        v.describe_heading()
-        if s.app.hub.any_sample() {
-            let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, colors.quiet)
-            v.text("sample", words.sample_data, note)
+    match s.app.route.current() {
+        .Hub => {
+            v.scope("route", |move m| Msg.ScreenHub { msg: m }, |mut sv| {
+                draw_hub_route(mut sv, s, look, words, lang)
+            })
         }
-        let entries = s.app.hub.sessions.ordered()
-        let shown: u64 = if entries.len() > 8u64 { 8u64 } else { entries.len() }
-        if entries.len() == 0 && s.app.hub.sources.entries.len() == 0 {
-            let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, colors.quiet)
-            v.text("empty", words.source_idle.clone(), note)
+        .Settings => {
+            v.scope("route", |move m| Msg.ScreenSettings { msg: m }, |mut sv| {
+                draw_settings_route(mut sv, s, look, words, lang)
+            })
         }
-        for i in 0..shown {
-            let entry = entries[i].clone()
-            let source_name: str = ""
-            if s.app.hub.sources.entry(entry.source.clone()) is .Some(src) { source_name = src.name.clone() }
-            let row_words = openhub.ui.components.row.Words {
-                title: entry.session.title.clone()
-                note: source_name
-                value: state_word(entry.session.state.clone(), words, lang)
-                signal: state_signal(entry.session.state.clone())
-                selected: false
+        .Connect => {
+            v.scope("route", |move m| Msg.ScreenConnect { msg: m }, |mut sv| {
+                draw_connect_route(mut sv, s, look, words)
+            })
+        }
+        .Session { source, session } => {
+            v.scope("route", |move m| Msg.ScreenSession { msg: m }, |mut sv| {
+                draw_session_route(mut sv, s, source, session, look, words, lang)
+            })
+        }
+        screen => {
+            v.scope("route", |move m| Msg.ScreenManage { msg: m }, |mut sv| {
+                draw_manage_route(mut sv, s, screen, look, words, lang)
+            })
+        }
+    }
+    v.end(move root)
+}
+
+// --- Editors, presentation and frame
+
+priv fn Model.editor_write_target(mut s: Model, focus: ui.Id) -> Option<FieldTarget> {
+    s.target_for(focus)
+}
+
+priv fn Model.receive_edit(mut s: Model, focus: ui.Id, target: FieldTarget, ev: ui.engine.HostEvent, data: [u8]) -> ui.android.EditResult {
+    match target {
+        .Hex => ui.android.Editor.receive_checked(mut s.hex_slot.editor, focus, ev, data),
+        .Address => ui.android.Editor.receive_checked(mut s.address_slot.editor, focus, ev, data),
+        .Composer { .. } => ui.android.Editor.receive_checked(mut s.composer_slot.editor, focus, ev, data),
+        .Note => ui.android.Editor.receive_checked(mut s.note_slot.editor, focus, ev, data),
+        .Form { slot, .. } => ui.android.Editor.receive_checked(mut s.form_slots[slot].editor, focus, ev, data),
+        .Question { slot, .. } => ui.android.Editor.receive_checked(mut s.question_slots[slot].editor, focus, ev, data),
+    }
+}
+
+priv fn Model.slot_value(s: Model, target: FieldTarget) -> str {
+    match target {
+        .Hex => s.hex_slot.editor.value.clone()
+        .Address => s.address_slot.editor.value.clone()
+        .Composer { .. } => s.composer_slot.editor.value.clone()
+        .Note => s.note_slot.editor.value.clone()
+        .Form { slot, .. } => s.form_slots[slot].editor.value.clone()
+        .Question { slot, .. } => s.question_slots[slot].editor.value.clone(),
+    }
+}
+
+priv fn Model.reset_slot(mut s: Model, target: FieldTarget) {
+    match target {
+        .Hex => { s.hex_slot.known = ""; s.hex_slot.ready = false }
+        .Address => { s.address_slot.known = ""; s.address_slot.ready = false }
+        .Composer { .. } => { s.composer_slot.known = ""; s.composer_slot.ready = false }
+        .Note => { s.note_slot.known = ""; s.note_slot.ready = false }
+        .Form { slot, .. } => { s.form_slots[slot].known = ""; s.form_slots[slot].ready = false }
+        .Question { slot, .. } => { s.question_slots[slot].known = ""; s.question_slots[slot].ready = false }
+    }
+}
+
+priv fn Model.editor_edit(mut s: Model, focus: ui.Id, ev: ui.engine.HostEvent, data: [u8]) -> bool {
+    if !s.app.ready() || focus.is_none() { return false }
+    s.sync_editors(focus)
+    let .Some(target) = s.target_for(focus) else { return false }
+    let result = s.receive_edit(focus, target.clone(), ev, data)
+    match result {
+        .Ignored => false
+        .Conflict { .. } => {
+            s.reset_slot(target.clone())
+            s.sync_editors(focus)
+            true
+        }
+        .Applied => {
+            if ev.kind == ui.android.EV_EDITOR_HEIGHT { return true }
+            let value = s.slot_value(target.clone())
+            match target {
+                .Hex => {
+                    let scheme = s.app.hub.settings.editing
+                    let clean = value.trim()
+                    match openhub.ui.tokens.parse_hex(clean) {
+                        .Some(rgb) => {
+                            if s.preview_scheme is .Some(sc) && sc == scheme { s.preview_scheme = .None }
+                            s.set_hsv(scheme, openhub.ui.tokens.Hsv.from_rgb(rgb))
+                            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Settings {
+                                msg: openhub.state.settings.Msg.SetAccent { scheme, rgb }
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                .Address => {
+                    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
+                        msg: openhub.state.connect.Msg.Edit { text: value }
+                    })
+                }
+                .Composer { source, session } => {
+                    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.ComposeSet { source, session, text: value })
+                }
+                .Note => s.note = value
+                .Form { index, .. } => {
+                    if s.app.hub.connect.step is .Some(.Form { fields }) && index < fields.len() {
+                        let id = fields[index].id.clone()
+                        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
+                            msg: openhub.state.connect.Msg.Field { id, value }
+                        })
+                    }
+                }
+                .Question { source, request, field, .. } => {
+                    let values: Vec<str> = []
+                    if value.len() > 0 { values.push(value) }
+                    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.QuestionDraft { source, request, field, values })
+                }
             }
-            openhub.ui.components.row.draw(look, mut v, "row$i", row_words, Option.None, |mut _v| {})
+            true
         }
-        v.end(move island)
-    }
-    v.end(move screen)
-}
-
-priv fn state_word(state: openhub.model.session.State, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> str {
-    match state {
-        .NeedsYou => words.session_needs_you.clone()
-        .Working => words.session_working.clone()
-        .Queued { count } => openhub.text.format.count(lang, count, words.session_queued_one, words.session_queued_many)
-        .NewReply => words.session_new_reply.clone()
-        .Failed => words.session_failed.clone()
-        .Idle => words.session_idle.clone()
     }
 }
 
-priv fn state_signal(state: openhub.model.session.State) -> openhub.ui.tokens.Signal {
-    match state {
-        .NeedsYou => openhub.ui.tokens.Signal.Needs
-        .Failed => openhub.ui.tokens.Signal.Failed
-        .Working | .Queued { .. } | .NewReply => openhub.ui.tokens.Signal.Live
-        .Idle => openhub.ui.tokens.Signal.Quiet
+priv fn Model.editor_revision(mut s: Model, focus: ui.Id) -> u64 {
+    let .Some(target) = s.target_for(focus) else { return 0u64 }
+    match target {
+        .Hex => s.hex_slot.editor.revision
+        .Address => s.address_slot.editor.revision
+        .Composer { .. } => s.composer_slot.editor.revision
+        .Note => s.note_slot.editor.revision
+        .Form { slot, .. } => s.form_slots[slot].editor.revision
+        .Question { slot, .. } => s.question_slots[slot].editor.revision
+    }
+}
+
+priv fn ViewState.node_area(s: ViewState, id: ui.Id) -> Option<(ui.Rect, ui.Rect)> {
+    let win = s.surface.inner.window
+    let .Some(ix) = win.slab.v.decl.find(id) else { return .None }
+    let u = ix.to_u64()
+    let shown = win.slab.shown
+    if u >= shown.presented.len() || u >= shown.id.len() || shown.id[u] != id { return .None }
+    let r = shown.presented[u]
+    if !(r.w > 0.0 && r.h > 0.0) { return .None }
+    let clip = shown.clip[u]
+    let area = if clip.w > 0.0 && clip.h > 0.0 {
+        clip
+    } else {
+        ui.Rect { x: 0.0, y: 0.0, w: win.slab.v.vw, h: win.slab.v.vh }
+    }
+    .Some((r, area))
+}
+
+/// Nothing is seen while it still fades in. Every frame of the fade asks again, and so does the last one.
+priv fn ViewState.opaque(s: ViewState, id: ui.Id) -> bool {
+    let win = s.surface.inner.window
+    let .Some(ix) = win.slab.v.decl.find(id) else { return false }
+    let u = ix.to_u64()
+    u < win.slab.shown.alpha.len() && win.slab.shown.alpha[u] * win.slab.shown.group_alpha_at(u) > 0.99
+}
+
+/// The whole card need only have appeared; for an approval the end of the action text must be inside
+/// the visible clip (I-8).
+priv fn ViewState.card_seen(s: ViewState, id: ui.Id, end: bool) -> bool {
+    if !s.opaque(id) { return false }
+    let .Some((r, area)) = s.node_area(id) else { return false }
+    let top = std.num.max<f32>(r.y, area.y)
+    let bottom = std.num.min<f32>(r.y + r.h, area.y + area.h)
+    let left = std.num.max<f32>(r.x, area.x)
+    let right = std.num.min<f32>(r.x + r.w, area.x + area.w)
+    if right - left <= 0.0 || bottom - top <= 0.0 { return false }
+    if end { bottom >= r.y + r.h - 0.5 } else { true }
+}
+
+priv fn ViewState.mark_presented(mut s: ViewState) -> bool {
+    if !s.model.app.ready() || s.model.app.hub.approvals.covered { return false }
+    let route = s.model.app.route.current()
+    let entries = s.model.app.hub.approvals.entries.clone()
+    let changed = false
+    let k: u64 = 0
+    for entry in entries {
+        let visible = match route {
+            .Hub => true
+            .Session { source, session } => entry.source == source && entry.request.session == session
+            _ => false
+        }
+        if visible {
+            let card_id = openhub.screen.fields.request_card(k)
+            if s.card_seen(card_id, false) {
+                let source = entry.source.clone()
+                let request = entry.request.id.clone()
+                if !entry.appeared {
+                    let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Appeared { source: source.clone(), request: request.clone() })
+                    changed = true
+                }
+                let is_approval = entry.request.kind is .Approval { .. }
+                if is_approval && entry.stage == openhub.model.approval_gate.Stage.Open && entry.complete() && !entry.end_shown
+                    && s.card_seen(openhub.screen.fields.request_action(k), true) {
+                    let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Shown { source, request, end: true })
+                    changed = true
+                }
+            }
+        }
+        k += 1
+    }
+    changed
+}
+
+// --- Pictures
+
+/// Where the pixels go. Tests have another one, because their host draws nothing.
+service PictureHost {
+    /// The number of the picture, or 0 when there is no room.
+    fn put(handle: u64, rgba: [u8], width: u64, height: u64) -> u32
+    fn drop(handle: u64, image: u32)
+}
+
+/// The surface borrows the host of BloodView, so `Window.upload_image` has none.
+layer PictureHost.Live: PictureHost needs { ui.WindowHost } {
+    fn put(handle: u64, rgba: [u8], width: u64, height: u64) -> u32 { ui.WindowHost.image(handle, 0, rgba, width, height).to_u32() }
+    fn drop(handle: u64, image: u32) { let _ = ui.WindowHost.release_image(handle, image.to_u64()) }
+}
+
+/// Gives new pixels to the toolkit, and takes back those that the state has let go of. The toolkit holds pictures only for
+/// this view and only during an event, so it cannot be done where the pixels arrive.
+fn ViewState.place_pictures(mut s: ViewState, handle: u64) needs { PictureHost } {
+    if s.model.runner.made.len() > 0 {
+        let made = std.mem.take(mut s.model.runner.made)
+        for each in made {
+            let source = each.source.clone()
+            let media = each.media.clone()
+            let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Pictures { msg: openhub.state.picture.Msg.Made {
+                source: source.clone(), media: media.clone(), width: each.pixels.width, height: each.pixels.height
+            } })
+            // First what makes room for it.
+            s.drop_pictures(handle)
+            if !s.model.app.hub.pictures.is_ready(source, media) { continue }
+            let image = ui.ImageId { raw: PictureHost.put(handle, each.pixels.rgba, each.pixels.width, each.pixels.height) }
+            if image.is_none() {
+                let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Pictures { msg: openhub.state.picture.Msg.Failed { source, media } })
+            } else {
+                s.model.images.push(openhub.screen.common.HeldImage { source, media, image })
+            }
+        }
+    }
+    s.drop_pictures(handle)
+}
+
+priv fn ViewState.drop_pictures(mut s: ViewState, handle: u64) needs { PictureHost } {
+    let i: u64 = 0
+    while i < s.model.images.len() {
+        if s.model.app.hub.pictures.is_ready(s.model.images[i].source, s.model.images[i].media) {
+            i += 1
+            continue
+        }
+        PictureHost.drop(handle, s.model.images[i].image.raw)
+        let _ = s.model.images.remove(i) catch { NotFound {} => return }
+    }
+}
+
+/// Says which pictures the last frame has shown, so that only those are read. It does nothing when they are the same.
+priv fn ViewState.see_pictures(mut s: ViewState) {
+    let route = s.model.app.route.current()
+    let (source, session) = route.about()
+    let media: Vec<str> = []
+    match route {
+        .Session { .. } => {
+            let talk = ui.key("screen").child("route").child("scroll").child("page").child("deck").child("talk")
+            for i in 0..s.model.app.hub.sessions.transcripts.len() {
+                if s.model.app.hub.sessions.transcripts[i].source != source || s.model.app.hub.sessions.transcripts[i].session != session { continue }
+                for block in s.model.app.hub.sessions.transcripts[i].blocks {
+                    if block.body is .Image { media: found, mime, .. } && found is .Some(id) && openhub.model.file.is_picture(mime)
+                        && s.is_in_view(talk.child("b_${block.id}")) && !media.contains(id) { media.push(id.clone()) }
+                }
+            }
+        }
+        .Picture { media: id, .. } => media.push(id.clone())
+        .File { path, .. } => {
+            if s.model.app.hub.workspace.file_of(source, session) is .Some(content) && content.path == path
+                && content.media is .Some(id) && openhub.model.file.is_picture_name(path) { media.push(id.clone()) }
+        }
+        _ => ()
+    }
+    if media.len() == 0 {
+        source = ""
+        session = ""
+    }
+    let able = s.model.app.hub.has_pictures(source)
+    if !s.model.app.hub.pictures.stirs(source, session, media, able) { return }
+    let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Pictures { msg: openhub.state.picture.Msg.Shown { source, session, media } })
+}
+
+priv fn ViewState.is_in_view(s: ViewState, id: ui.Id) -> bool {
+    let .Some((r, area)) = s.node_area(id) else { return false }
+    r.y < area.y + area.h && r.y + r.h > area.y
+}
+
+priv fn Model.update_bars(mut s: Model) {
+    if !s.app.ready() { return }
+    let dark_icons = s.app.mode() == openhub.ui.tokens.Mode.Light
+    if s.bars_sent is .Some(old) && old == dark_icons { return }
+    s.bars_sent = .Some(dark_icons)
+    let frame = openhub.port.system.bars(dark_icons)
+    s.runner.emit(frame)
+}
+
+priv fn Model.supported_editor_count(mut s: Model, focus: ui.Id) -> u32 {
+    if !s.app.ready() || focus.is_none() { return 0u32 }
+    match s.target_for(focus) {
+        .Some(_) => 1u32
+        .None => 0u32
     }
 }
 
@@ -450,9 +1710,17 @@ pub fn load(vm: u64, reserved: u64) -> i32 needs { Bridge } {
 
 @export("blood_android_open")
 pub fn open(snapshot: [u8]) -> u64 {
-    let _ = snapshot
+    let model = Model {
+        hex_slot: EditorSlot { key: "hex".clone(), editor: ui.android.Editor {} }
+        address_slot: EditorSlot { key: "address".clone(), editor: ui.android.Editor {} }
+        composer_slot: EditorSlot { key: "composer".clone(), editor: ui.android.Editor {} }
+        note_slot: EditorSlot { key: "note".clone(), editor: ui.android.Editor {} }
+        hsv_light: openhub.ui.tokens.Hsv.from_rgb(openhub.ui.tokens.ACCENT_LIGHT)
+        hsv_dark: openhub.ui.tokens.Hsv.from_rgb(openhub.ui.tokens.ACCENT_DARK)
+    }
+    model.restore = snapshot.to_vec()
     std.hot.box_new<ViewState>(ViewState {
-        model: Model {}
+        model
         surface: ui.android.Surface.new<Msg>(128u64, ui.tokens.Theme.Dark)
     })
 }
@@ -473,72 +1741,134 @@ pub fn event(
     let wall = openhub.port.clock.HostClock.wall_ms()
     s.model.host_ns = now_ns
     s.model.reduce_motion = reduce_motion
-    s.surface.inner.window.prefer(if reduce_motion { .Reduced } else { .Full })
+    // Already with battery saver, so that a tick never steps one frame of full motion first.
+    s.surface.inner.window.prefer(if reduce_motion || s.model.app.power_save { .Reduced } else { .Full })
     if !s.model.started {
         s.model.start(now_ns, wall)
     } else {
         let elapsed_ns = if now_ns > s.model.base_host_ns { now_ns - s.model.base_host_ns } else { 0u64 }
         s.model.wall_ms = s.model.base_wall_ms + (elapsed_ns / 1_000_000u64).to_i64()
     }
-
     let before_rev = s.model.app.revision
+    let was_ready = s.model.app.ready()
+    let was_failed = openhub.app.headless.App.failed(s.model.app)
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    // `Surface.step` draws at the scene's own time and only routing a tick moves that time: without it a spring, a
+    // fade and a `cmds.after` stand still until the next touch, which `ui.android.route` stamps by itself. An event
+    // that is dispatched here instead of routed needs the time as well, or its timers count from the last frame.
+    if kind == ui.engine.EV_TICK || kind == ui.android.EV_EXTERNAL || kind == ui.android.EV_SUBMIT {
+        let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: now_ns }
+        ui.android.route(mut s.surface.inner.window, mut s.model, tick)
+    }
     if kind == ui.android.EV_EXTERNAL {
-        if s.model.is_save_reply(text) {
-            let bytes = text.to_vec()
-            s.model.absorb_save_reply(bytes)
-        } else {
-            ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.External { bytes: text.to_vec() })
+        s.model.accept(text)
+        if s.model.runner.timers.len() > 0 || s.model.app.revision != before_rev {
+            ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived)
         }
     } else if kind == ui.android.EV_EDGES {
-        if system_edges_decode(text) is .Some(edges) {
-            s.model.insets = edges
-            s.surface.inner.window.invalidate()
+        match openhub.port.system.edges(text) {
+            .Some(e) => {
+                s.model.insets = ui.android.Insets { left: e.left, top: e.top, right: e.right, bottom: e.bottom }
+                s.model.keyboard = e.keyboard
+                let _ = s.surface.set_insets(s.model.insets)
+                s.surface.inner.window.invalidate()
+            }
+            .None => ()
         }
     } else if kind == ui.android.EV_TEXT_SCALE {
-        s.model.text_scale = text.to_vec()
+        s.model.text_scale = openhub.port.system.font_scale(text)
+        s.surface.inner.window.invalidate()
+    } else if kind == ui.android.EV_ACCESS {
+        s.model.reader_on = s.surface.reader_enabled(ev)
+        s.model.reader_deferred = s.model.reader_on && ev.b != 0
         s.surface.inner.window.invalidate()
     } else if kind == ui.engine.EV_TICK {
-        if s.model.app.ready() {
-            ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        if s.model.app.ready() || openhub.app.headless.App.failed(s.model.app) {
+            let focus_before = s.surface.inner.window.focused()
+            s.model.sync_editors(focus_before)
+            s.surface.step(s.model, handle)
+            let focused = s.surface.inner.window.focused()
+            if s.model.app.ready() && s.model.target_for(focused) is .Some(_) {
+                let _ = s.surface.overlay(focused)
+            }
+            s.surface.show(handle)
+            if s.model.app.ready() {
+                s.model.sync_editors(focused)
+                let presented = s.mark_presented()
+                s.model.update_bars()
+                if presented { s.surface.inner.window.invalidate() }
+                s.see_pictures()
+                // Only a message of the view can start a timer.
+                if s.model.runner.timers.len() > 0 { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
+            }
             s.flush_outbox()
-            s.surface.frame(s.model, handle)
+        }
+    } else if kind == ui.android.EV_EDIT || kind == ui.android.EV_EDITOR_HEIGHT {
+        if s.model.app.ready() {
+            let focus = s.surface.inner.window.focused()
+            if s.model.editor_edit(focus, ev, text) {
+                s.surface.inner.window.invalidate()
+            }
+        }
+    } else if kind == ui.android.EV_SUBMIT {
+        if s.model.app.ready() && text.len() >= 16u64 {
+            let bits = std.bytes.load_u64_le(text, 0u64)
+            let revision = std.bytes.load_u64_le(text, 8u64)
+            let focus = s.surface.inner.window.focused()
+            if focus.bits == bits && s.model.editor_revision(focus) == revision {
+                ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.EditorSubmit { id: bits })
+            }
+        }
+    } else if kind == ui.android.EV_ACCESS_ACTION {
+        if s.model.app.ready() {
+            let _ = s.surface.scroll_page(ev)
         }
     } else {
         ui.android.route(mut s.surface.inner.window, mut s.model, ev)
     }
-
+    s.surface.inner.window.prefer(if s.model.reduce_motion || s.model.app.power_save { .Reduced } else { .Full })
+    if s.model.app.ready() { provide { PictureHost.Live } { s.place_pictures(handle) } }
     s.flush_outbox()
-    if !s.model.app.ready() { return 0u32 }
+
+    let ready_now = s.model.app.ready()
+    let failed_now = openhub.app.headless.App.failed(s.model.app)
+    if !ready_now && !failed_now { return 0u32 }
+    let focus = s.surface.inner.window.focused()
+    let editor_bytes = s.model.supported_editor_count(focus)
     let dirty = s.model.app.revision != before_rev
-    let flags = s.surface.view_requests(handle, 0u32, dirty)
-    let out = flags
-    if kind == ui.android.EV_EXTERNAL && s.model.app.ready() && s.model.app.revision != before_rev {
+    let out = s.surface.view_requests(handle, editor_bytes, dirty)
+    if (ready_now || failed_now) && !(was_ready || was_failed) {
         s.surface.inner.window.invalidate()
         out = out | ui.android.REQ_WANTS_FRAME
-    } else if (kind == ui.android.EV_EDGES || kind == ui.android.EV_TEXT_SCALE) && s.model.app.ready() {
+    }
+    if kind == ui.android.EV_EXTERNAL && ready_now && dirty {
+        s.surface.inner.window.invalidate()
         out = out | ui.android.REQ_WANTS_FRAME
+    } else if (kind == ui.android.EV_EDGES || kind == ui.android.EV_TEXT_SCALE) && ready_now {
+        out = out | ui.android.REQ_WANTS_FRAME
+    }
+    if s.model.app.route.can_back() {
+        out = out | ui.android.REQ_BACK
     }
     out
 }
 
-/// Edge insets from Android arrive as one packed value and are decoded by `ui.android.Edges`.
-/// Kept as a small helper so this file has no raw payload logic.
+/// Edge insets from Android arrive as one packed value and are decoded by the system port.
 pub fn system_edges_decode(text: [u8]) -> Option<ui.android.Insets> {
-    let .Some(edges) = ui.android.Edges.decode(text) else { return .None }
-    .Some(edges.combined())
+    let .Some(e) = openhub.port.system.edges(text) else { return .None }
+    .Some(ui.android.Insets { left: e.left, top: e.top, right: e.right, bottom: e.bottom })
 }
 
 priv fn ViewState.flush_outbox(mut s: ViewState) needs { Bridge } {
-    while s.model.outbox.len() > 0 {
-        let frame = s.model.outbox.remove(0) catch { NotFound {} => break }
+    while s.model.runner.outbox.len() > 0 {
+        let frame = s.model.runner.outbox.remove(0) catch { NotFound {} => break }
         if !Bridge.send(frame) {
-            s.model.rejected += 1
+            s.model.runner.rejected += 1
             if !s.model.app.ready() {
                 s.model.app.boot = openhub.app.headless.Boot.Failed { code: openhub.port.frame.FAIL_INTERNAL }
                 s.model.app.revision += 1
             } else {
-                s.model.save_failed = true
+                s.model.runner.save_failed = true
             }
         }
     }
@@ -555,23 +1885,234 @@ priv fn bind_font(handle: u64, weight: openhub.ui.typography.Weight) needs { ui.
     let _ = ui.android.font(handle, openhub.ui.look.face(weight), openhub.ui.typography.font_file(weight), 0, false)
 }
 
-/// No serialized state yet; a process restarts at Hub with the stored settings. B6 adds the current route.
 @export("blood_android_snapshot")
 pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
-    let _ = (handle, out)
-    0u64
+    let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u64 }
+    defer { std.hot.box_put<ViewState>(handle, move s) }
+    let bytes = s.model.app.route.encode()
+    if out.len() < bytes.len() { return bytes.len() }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len()
 }
 
-/// No text field exists yet.
 @export("blood_android_editor")
 pub fn editor(handle: u64, mut out: [u8]) -> u64 {
-    let _ = (handle, out)
-    0u64
+    let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u64 }
+    defer { std.hot.box_put<ViewState>(handle, move s) }
+    if !s.model.app.ready() { return 0u64 }
+    let focus = s.surface.inner.window.focused()
+    if focus.is_none() { return 0u64 }
+    s.model.sync_editors(focus)
+    let .Some(target) = s.model.target_for(focus) else { return 0u64 }
+    s.model.prepare_editor(target.clone())
+    match target {
+        .Hex => ui.android.Editor.write(s.model.hex_slot.editor.clone(), s.surface, focus, mut out),
+        .Address => ui.android.Editor.write(s.model.address_slot.editor.clone(), s.surface, focus, mut out),
+        .Composer { .. } => ui.android.Editor.write(s.model.composer_slot.editor.clone(), s.surface, focus, mut out),
+        .Note => ui.android.Editor.write(s.model.note_slot.editor.clone(), s.surface, focus, mut out),
+        .Form { slot, .. } => ui.android.Editor.write(s.model.form_slots[slot].editor.clone(), s.surface, focus, mut out),
+        .Question { slot, .. } => ui.android.Editor.write(s.model.question_slots[slot].editor.clone(), s.surface, focus, mut out),
+    }
 }
 
-/// TalkBack projection arrives with B6.
 @export("blood_android_reader")
 pub fn reader(handle: u64, mut out: [u8]) -> u64 {
-    let _ = (handle, out)
-    0u64
+    let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u64 }
+    defer { std.hot.box_put<ViewState>(handle, move s) }
+    if !s.model.reader_on || s.model.reader_deferred { return 0u64 }
+    let actions: Vec<ui.android.ReaderAction> = []
+    let bytes = s.surface.project_reader(actions.view_of())
+    if out.len() < bytes.len() { return bytes.len() }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len()
+}
+
+
+priv fn draw_hub_route(mut sv: ui.View<openhub.screen.hub.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let view = openhub.screen.hub.View {
+        hub: s.app.hub.clone()
+        marks: source_marks(s)
+        lives: question_lives(s)
+        can_connect: openhub.adapter.registry.descriptors().len() > 0
+        recovered: s.app.recovered
+        save_failed: s.runner.save_failed
+    }
+    openhub.screen.hub.draw(look, mut sv, view, words, lang, s.wall_ms)
+}
+
+priv fn draw_settings_route(mut sv: ui.View<openhub.screen.settings.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let scheme = s.app.hub.settings.editing
+    let mode = if scheme == openhub.state.settings.Scheme.Light {
+        openhub.ui.tokens.Mode.Light
+    } else {
+        openhub.ui.tokens.Mode.Dark
+    }
+    let accent = s.effective_accent(scheme)
+    let live = s.live_of(s.hex_slot.clone(), "")
+    let problem = if live.value.len() > 0 && openhub.ui.tokens.parse_hex(live.value.clone()) is .None {
+        words.settings_hex_problem.clone()
+    } else { "" }
+    let hsv = if scheme == openhub.state.settings.Scheme.Light { s.hsv_light } else { s.hsv_dark }
+    let edit = openhub.ui.components.color_picker.Edit {
+        mode
+        accent
+        color: hsv
+        live
+    }
+    let view = openhub.screen.settings.View {
+        settings: s.app.hub.settings
+        sources: s.app.hub.sources.entries.clone()
+        any_sample: s.app.hub.any_sample()
+        marks: source_marks(s)
+        edit
+        hex_problem: problem
+        recovered: s.app.recovered
+        save_failed: s.runner.save_failed
+        can_connect: openhub.adapter.registry.descriptors().len() > 0
+    }
+    openhub.screen.settings.draw(look, mut sv, view, words, lang, s.wall_ms)
+}
+
+priv fn mask_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 10 { out.push_scalar(10) } else { out.push_scalar(0x2022) }
+    }
+    out
+}
+
+priv fn draw_connect_route(mut sv: ui.View<openhub.screen.connect.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words) {
+    let lives: Vec<openhub.screen.common.LiveEntry> = []
+    lives.push(openhub.screen.common.LiveEntry {
+        key: "connect.address".clone()
+        live: s.live_of(s.address_slot.clone(), "")
+    })
+    if s.app.hub.connect.step is .Some(.Form { fields }) {
+        let i: u64 = 0
+        for field in fields {
+            let key = "connect.form.$i"
+            for slot in s.form_slots.clone() {
+                if slot.key == key {
+                    let live = s.live_of(slot.clone(), "")
+                    if field.kind is .Secret { live.value = mask_text(live.value.clone()) }
+                    lives.push(openhub.screen.common.LiveEntry { key: key.clone(), live })
+                }
+            }
+            i += 1
+        }
+    }
+    let view = openhub.screen.connect.View {
+        connect: s.app.hub.connect.clone()
+        lives: openhub.screen.common.Lives { items: lives }
+    }
+    openhub.screen.connect.draw(look, mut sv, view, words)
+}
+
+priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model, source: str, session: str, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let title = match s.app.hub.session_of(source, session) {
+        .Some(known) => known.title.clone()
+        .None => session.clone()
+    }
+    let source_entry = s.app.hub.sources.entry(source.clone())
+    let source_name = match source_entry {
+        .Some(e) => e.name.clone()
+        .None => source.clone()
+    }
+    let source_state = match source_entry {
+        .Some(e) => e.state.clone()
+        .None => openhub.model.source.State.Idle
+    }
+    let source_sample = match source_entry {
+        .Some(e) => e.sample
+        .None => false
+    }
+    let has_transcript = s.app.hub.sessions.transcript(source.clone(), session.clone()) is .Some(_)
+    let transcript = match s.app.hub.sessions.transcript(source.clone(), session.clone()) {
+        .Some(t) => t.clone()
+        .None => openhub.state.session.Transcript { source: source.clone(), session: session.clone() }
+    }
+    let view = openhub.screen.session.View {
+        hub: s.app.hub.clone()
+        source: source.clone()
+        session: session.clone()
+        title
+        source_name
+        source_state
+        transcript
+        has_transcript
+        open_groups: s.open_groups.clone()
+        compose_live: s.live_of(s.composer_slot.clone(), words.composer_hint.clone())
+        marks: source_marks(s)
+        lives: question_lives(s)
+        any_sample: source_sample
+        now: s.wall_ms
+        images: images_of(s)
+        side: s.insets.left + s.insets.right
+    }
+    openhub.screen.session.draw(look, mut sv, view, words, lang)
+}
+
+priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, screen: openhub.app.route.Screen, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let (source, session) = s.subject()
+    let view = openhub.screen.manage.View {
+        hub: s.app.hub.clone()
+        marks: source_marks(s)
+        source, session
+        name: match screen {
+            .Run { name, .. } | .Picture { name, .. } => name.clone()
+            _ => ""
+        }
+        text: s.live_of(s.note_slot.clone(), "")
+        asked: s.asked
+        shown_all: s.shown_all.clone()
+        folder: s.folder.clone()
+        at: match screen {
+            .Files { path, .. } | .File { path, .. } => path.clone()
+            .Item { id, .. } | .Terminal { id, .. } => id.clone()
+            .Output { output, .. } => output.clone()
+            .Picture { media, .. } => media.clone()
+            _ => ""
+        }
+        kind: if screen is .Item { kind, .. } { kind } else { .Mcp }
+        wanted: match screen {
+            .Find { text, .. } | .Files { text, .. } => text.clone()
+            _ => ""
+        }
+        picked: s.picked.clone()
+        with_files: s.with_files
+        against: s.against
+        unfolded: s.unfolded.clone()
+        pages: s.pages
+        now: s.wall_ms
+        images: images_of(s)
+        side: s.insets.left + s.insets.right
+    }
+    match screen {
+        .New { .. } => openhub.screen.start.draw(look, mut sv, view, words)
+        .Source { .. } => openhub.screen.source.draw(look, mut sv, view, words, lang)
+        .Details { .. } => openhub.screen.details.draw(look, mut sv, view, words, lang)
+        .Models { .. } => openhub.screen.choose.draw(look, mut sv, view, false, words, lang)
+        .Agents { .. } => openhub.screen.choose.draw(look, mut sv, view, true, words, lang)
+        .Tools { .. } => openhub.screen.tools.draw(look, mut sv, view, false, words, lang)
+        .Commands { .. } => openhub.screen.tools.draw(look, mut sv, view, true, words, lang)
+        .Run { .. } => openhub.screen.tools.run(look, mut sv, view, words)
+        .Find { .. } => openhub.screen.find.draw(look, mut sv, view, words, lang)
+        .Archived { .. } => openhub.screen.find.archived(look, mut sv, view, words, lang)
+        .Files { .. } => openhub.screen.files.draw(look, mut sv, view, words, lang)
+        .File { .. } => openhub.screen.files.file(look, mut sv, view, words, lang)
+        .Changes { .. } => openhub.screen.files.changes(look, mut sv, view, words, lang)
+        .Move { .. } => openhub.screen.files.relocate(look, mut sv, view, words)
+        .Related { .. } => openhub.screen.related.draw(look, mut sv, view, words, lang)
+        .Rewind { .. } => openhub.screen.rewind.draw(look, mut sv, view, words, lang)
+        .Jobs { .. } => openhub.screen.jobs.draw(look, mut sv, view, words, lang)
+        .Rules { .. } => openhub.screen.jobs.rules(look, mut sv, view, words, lang)
+        .Item { .. } => openhub.screen.item.draw(look, mut sv, view, words, lang)
+        .Terminals { .. } => openhub.screen.terminal.list(look, mut sv, view, words)
+        .Terminal { .. } => openhub.screen.terminal.one(look, mut sv, view, words)
+        .Shell { .. } => openhub.screen.terminal.shell(look, mut sv, view, words)
+        .Output { .. } => openhub.screen.output.draw(look, mut sv, view, words)
+        .Picture { .. } => openhub.screen.files.picture(look, mut sv, view, words)
+        // These have a message of their own (`draw_app`).
+        .Hub | .Connect | .Session { .. } | .Settings => ()
+    }
 }

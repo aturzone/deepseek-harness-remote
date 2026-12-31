@@ -30,9 +30,10 @@ The contract suite includes: repeated events are harmless; a gap ends in the sam
 **How the host suites run.** Work files go to the ignored `build/test/`.
 
 - Java: `tools/check` compiles the classes without Android together with `android/app/src/test/` and runs `HostTests` (D-28). `android.jar` is not on the class path.
-- Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store`, `core/state`, `core/app/{route,headless}.blood` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy. The parts of `core/ui` that are plain numbers are in it too: tokens, type, motion and shape. `core/app/main.blood` and the Android host are not in this package.
+- Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store`, `core/state`, `core/app/{route,headless}.blood` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy. The parts of `core/ui` that are plain numbers are in it too: tokens, type, motion and shape. `core/app/main.blood` is not in this package; the app frames below run it.
 - State and app tests: `core/test/state_tests.blood`, `approval_tests.blood` and `hub_tests.blood` cover settings, sources, sessions, compose, connect, routes, boot/restore, approval rules, revisions and the sample fixture loaded through the root reducer.
 - Component frames: a second package with `core/ui`, `core/model`, `core/test/ui` and the vendored UI. It lays out each component off-screen and checks sizes, places, messages and warnings, and that two runs agree. It paints nothing and measures text with fixed widths, so it does not replace §4.
+- App frames: a third package with the whole of `core/` and `core/test/app`. It sends events to `blood_android_event` the way `BloodView` does and runs a frame only when the app asked for one, so a screen that needs a touch to finish, or that keeps drawing at rest, fails. Pictures are given to a stand-in for the toolkit (`PictureHost` in `core/app/main.blood`), so what is held and given back is tested, and not what is drawn. The host symbols are empty C stand-ins that `tools/check` writes into its copy; the Java loop, the GPU, real text widths and TalkBack are not covered.
 - Contract: `core/test/contract_suite.blood` knows only the contract. The test file of each adapter opens the adapter on its own fixtures and calls the `check_` functions. The suite cannot see whether a caller asks for capabilities; it tests `allows`, which the reducers of B5 must use.
 - SQL: `tools/guard/_sql.py` runs the schema of `core/store/` and prepares every other statement on the SQLite of the host's Python, which is newer than Android's.
 - Not covered on the host: `Bridge.java`, `bridge.c` and `Db.java`, which means write-ahead logging, the replacement of the file in a migration, cancelling a running query and the mapping of SQLite errors. They need a phone.
@@ -146,9 +147,9 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | `tools/check` | Everything that needs no phone |
 | `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, Java and Blood host tests, SQL check |
 | `tools/check guards` | Version lock and guards with their self-tests; needs only Python and Git |
-| `tools/check golden` | Component frames, and the state of the image goldens |
+| `tools/check golden` | Component and app frames, and the state of the image goldens |
 | `tools/measure/<case>` | One measurement from PERFORMANCE §7 |
 
-The full `tools/check` adds the inspection of the built APK and the state of the image goldens to `fast`, which includes the component frames. Image goldens print "NOT RUN" with the reason. As soon as an image is in `fixtures/golden/`, the same step fails until `tools/check` compares it.
+The full `tools/check` adds the inspection of the built APK and the state of the image goldens to `fast`, which includes the component and app frames. Image goldens print "NOT RUN" with the reason. As soon as an image is in `fixtures/golden/`, the same step fails until `tools/check` compares it.
 
 CI runs `tools/check` on every change. A skipped or flaky test is a failure until it is fixed or removed with a reason.

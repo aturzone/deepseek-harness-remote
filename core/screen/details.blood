@@ -1,0 +1,268 @@
+/// One session: what it runs with, how full its context is, its name, and putting it away.
+namespace openhub.screen.details
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Details)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.details_open, view.title(), words)
+    let caps = view.caps()
+    if caps.models || caps.agents || caps.items { setup(look, mut v, view, words, opened) }
+    work(look, mut v, view, words, opened)
+    history(look, mut v, view, words, opened)
+    if caps.usage || caps.compact { context(look, mut v, view, words, lang, opened) }
+    if caps.limits { limits(look, mut v, view, words, lang, opened) }
+    if caps.rename { name(look, mut v, view, words, opened) }
+    if caps.export { copy(look, mut v, view, words, opened) }
+    if caps.archive || caps.delete { away(look, mut v, view, words, opened) }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn setup(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let caps = view.caps()
+    let choices = view.hub.catalog.choices_of(view.source, view.session)
+    let section = openhub.ui.system.layout.section_open(look, mut v, "setup", words.details_setup, opened, 0)
+    let group = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let some = false
+    if caps.models {
+        let now = match choices {
+            .Some(c) => chosen(c.models, c.model, words)
+            .None => ""
+        }
+        line(look, mut v, "model", words.details_model, now, openhub.ui.icon.Icon.Settings, .OpenModels)
+        some = true
+    }
+    if caps.agents {
+        let now = match choices {
+            .Some(c) => chosen(c.agents, c.agent, words)
+            .None => ""
+        }
+        if some { openhub.ui.components.row.rule(look, mut v, "rule_agent") }
+        line(look, mut v, "agent", words.details_agent, now, openhub.ui.icon.Icon.Hub, .OpenAgents)
+        some = true
+    }
+    if caps.items {
+        if some { openhub.ui.components.row.rule(look, mut v, "rule_tools") }
+        line(look, mut v, "tools", words.tools_title, "", openhub.ui.icon.Icon.Command, .OpenTools)
+    }
+    v.end(move group)
+    v.end(move section)
+}
+
+priv fn line(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, key: str, title: str, note: str,
+    icon: openhub.ui.icon.Icon, move msg: openhub.screen.manage.Msg,
+) {
+    let said = openhub.ui.components.item_row.Words { title: title.clone(), note: note.clone() }
+    openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon }, .Open, .Some(move msg))
+}
+
+/// What the session works on: files, changes, the background, and its terminals when they are allowed here.
+priv fn work(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let caps = view.caps()
+    let terminals = view.hub.has_terminals(view.source) || view.hub.has_shell(view.source)
+    let ways: Vec<(bool, str, str, openhub.ui.icon.Icon, openhub.screen.manage.Goal)> = [
+        (caps.files, "files", words.files_title.clone(), .Folder, .Files { path: "" })
+        (caps.changes, "changes", words.changes_title.clone(), .Changes, .Changes)
+        (caps.jobs, "jobs", words.jobs_title.clone(), .Clock, .Jobs)
+        (terminals, "terminals", words.terminal_title.clone(), .Command, .Terminals)
+        (caps.rules || caps.instructions, "rules", words.rules_title.clone(), .Check, .Rules)
+    ]
+    list(look, mut v, "work", words.details_work, ways, opened)
+}
+
+/// Where the session comes from, where it can go back to, and where it works.
+priv fn history(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let caps = view.caps()
+    let ways: Vec<(bool, str, str, openhub.ui.icon.Icon, openhub.screen.manage.Goal)> = [
+        (caps.fork || caps.revert, "rewind", words.rewind_title.clone(), .Undo, .Rewind)
+        (caps.children || caps.beside, "related", words.related_title.clone(), .Fork, .Related)
+        (caps.relocate || caps.worktrees, "move", words.move_title.clone(), .Folder, .Move)
+    ]
+    list(look, mut v, "history", words.details_history, ways, opened)
+}
+
+priv fn list(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, key: str, title: str,
+    ways: Vec<(bool, str, str, openhub.ui.icon.Icon, openhub.screen.manage.Goal)>, opened: f32,
+) {
+    let some = false
+    for each in ways {
+        let (can, _, _, _, _) = each
+        if can { some = true }
+    }
+    if !some { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, key, title, opened, 1)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let first = true
+    for each in ways {
+        let (can, name, words, icon, to) = each
+        if !can { continue }
+        if !first { openhub.ui.components.row.rule(look, mut v, "rule_$name") }
+        first = false
+        openhub.screen.manage.way(look, mut v, name, words, "", icon, to.clone())
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+/// How much of the limits of the account is used. Nothing is drawn until the source has said it.
+priv fn limits(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let all = view.hub.workspace.limits_of(view.source)
+    if all.len() == 0 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "limits", words.details_limits, opened, 2)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        for i in 0..all.len() {
+            let each = all[i].clone()
+            let said = openhub.text.format.fill(words.settings_percent, "{n}", openhub.text.format.number(lang, each.percent))
+            // A line that was passed is full, never longer than its track.
+            let share = if each.percent >= WHOLE { 1.0 } else { each.percent.to_f32() / WHOLE.to_f32() }
+            openhub.ui.components.meter.draw(look, mut v, "limit$i", each.name, each.name, .Some(share), if each.reached { words.limit_reached.clone() } else { said })
+            if each.resets is .Some(at) {
+                let line = openhub.text.format.fill(words.limit_resets, "{date}", openhub.text.format.date(lang, at, 0))
+                let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+                v.text_box("resets$i", openhub.text.format.fill(line, "{time}", openhub.text.format.time(lang, at, 0)), .Fill, .Hug, quiet)
+            }
+        }
+    })
+    v.end(move section)
+}
+
+priv const WHOLE: u64 = 100
+
+/// The name of what is chosen. A chosen id can have a variant behind it that the list does not name.
+priv fn chosen(list: Vec<openhub.model.item.Choice>, id: Option<str>, words: openhub.text.format.Words) -> str {
+    let .Some(now) = id else { return words.details_unset.clone() }
+    for each in list { if openhub.screen.choose.is_chosen(each.id, now) { return each.name.clone() } }
+    now.clone()
+}
+
+priv fn context(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let caps = view.caps()
+    let usage = view.hub.catalog.usage_of(view.source, view.session)
+    let asking = view.asked == openhub.screen.manage.Asked.Compact
+    // Nothing is known yet and nothing can be done.
+    if usage is .None && !caps.compact { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "context", words.details_context, opened, 1)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        if usage is .Some(u) {
+            let used = openhub.text.format.number(lang, u.used)
+            let amount = openhub.text.format.fill(words.details_used, "{used}", used.clone())
+            let percent = ""
+            let share: Option<f32> = .None
+            if u.limit is .Some(limit) && limit > 0 {
+                let s = openhub.text.format.fill(words.details_used_of, "{used}", used)
+                amount = openhub.text.format.fill(s, "{limit}", openhub.text.format.number(lang, limit))
+                let part = u.used.to_f32() / limit.to_f32()
+                share = .Some(part)
+                let hundred = std.f32.round(part * 100.0).to_u64()
+                percent = openhub.text.format.fill(words.settings_percent, "{n}", openhub.text.format.number(lang, hundred))
+            }
+            openhub.ui.components.meter.draw(look, mut v, "usage", words.details_context, amount, share, percent)
+        }
+        if caps.compact {
+            if asking {
+                openhub.screen.manage.confirm(
+                    look, mut v, view, .Compact, words.details_compact_ask, words.details_compact, words,
+                )
+            } else {
+                openhub.ui.components.action.draw(
+                    look, mut v, "compact", words.details_compact, openhub.ui.components.action.Tone.Raised,
+                    openhub.ui.tokens.TARGET_DECISION, view.when(true, .Ask { what: .Compact }),
+                )
+            }
+        }
+    })
+    v.end(move section)
+}
+
+priv fn name(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "name", words.details_name, opened, 2)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+    openhub.screen.manage.input(look, mut v, view, words.details_name)
+    v.end(move body)
+    let typed = view.text.value.trim()
+    let changed = typed.len() > 0 && typed != view.title()
+    openhub.ui.components.notch_island.dock(
+        look, mut v, words.details_save, words.details_save, openhub.ui.icon.Icon.Check, opened, view.when(changed, .Rename),
+    )
+    v.end(move island)
+    v.end(move section)
+}
+
+/// Two ways to put a session away. The one that was pressed asks once more in its place.
+/// The whole session as a file on this phone. What is in it can be private, so it takes a second press.
+priv fn copy(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "copy", words.export_title, opened, 3)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        if view.asked == openhub.screen.manage.Asked.Export {
+            openhub.screen.manage.confirm(look, mut v, view, .Export, words.export_ask, words.export_go, words)
+        } else {
+            openhub.ui.components.action.draw(
+                look, mut v, "export", words.export_go, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                view.when(true, .Ask { what: .Export }),
+            )
+        }
+        if view.hub.workspace.saved_of(view.source, view.session) is .Some(how) {
+            let (text, signal): (str, openhub.ui.tokens.Signal) = match how {
+                .Done => (words.export_done.clone(), .Done)
+                .Failed => (words.export_failed.clone(), .Failed)
+                .TooLarge => (words.export_too_large.clone(), .Failed)
+            }
+            openhub.ui.components.notice.draw(look, mut v, "saved", text, signal, "", .None)
+        }
+    })
+    v.end(move section)
+}
+
+priv fn away(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let caps = view.caps()
+    let section = openhub.ui.system.layout.section_open(look, mut v, "away", words.details_manage, opened, 3)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        if view.asked == openhub.screen.manage.Asked.Archive && caps.archive {
+            openhub.screen.manage.confirm(look, mut v, view, .Archive, words.details_archive_ask, words.details_archive, words)
+        } else if view.asked == openhub.screen.manage.Asked.Delete && caps.delete {
+            openhub.screen.manage.confirm(look, mut v, view, .Delete, words.details_delete_ask, words.details_delete, words)
+        } else {
+            let line = openhub.ui.components.action.Tone.Line
+            let least = openhub.ui.tokens.TARGET_DECISION
+            if caps.archive {
+                openhub.ui.components.action.draw(
+                    look, mut v, "archive", words.details_archive, line, least, view.when(true, .Ask { what: .Archive }),
+                )
+            }
+            if caps.delete {
+                openhub.ui.components.action.draw(
+                    look, mut v, "delete", words.details_delete, line, least, view.when(true, .Ask { what: .Delete }),
+                )
+            }
+        }
+    })
+    v.end(move section)
+}

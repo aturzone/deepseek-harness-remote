@@ -1,0 +1,2711 @@
+/// The OpenCode adapter: one server, driven only by commands, by what arrives from the network and by the
+/// clock. It has no I/O (ADAPTERS §2 and §5).
+///
+/// The event stream of the server is volatile. After every connection the index, the running sessions, the
+/// open requests and the open transcripts are read again, and events that arrive meanwhile wait.
+namespace openhub.adapter.opencode
+
+priv const PAGE: u64 = 50
+priv const SESSIONS: u64 = 100
+/// Pages of the session list. Older sessions are left out.
+priv const SESSION_PAGES: u64 = 3
+/// One answer. More than this is refused instead of filling the memory of the phone.
+priv const MAX_BODY: u64 = 25165824
+/// An action longer than this is cut, and Allow waits for the whole (I-8).
+priv const MAX_ACTION: u64 = 16384
+priv const FIRST_RETRY: i64 = 1000
+priv const LAST_RETRY: i64 = 60000
+/// A file that is shown as text, and one that is shown as a picture. More is cut or refused.
+priv const MAX_FILE: u64 = 1048576
+priv const MAX_MEDIA: u64 = 8388608
+/// Exchanges at one time. A phone that has more is stuck, and another one would not help it.
+priv const MAX_OPEN: u64 = 64
+/// A terminal is drawn at most this often.
+priv const REDRAW: i64 = 250
+/// Several changes of a list are read once.
+priv const SETTLE: i64 = 500
+/// How long the stream stays open after nobody looks.
+priv const REST_AFTER: i64 = 30000
+/// The major version whose API this adapter knows.
+priv const WANTED: str = "2"
+
+/// What a call wants to know. The body of the answer becomes one fact.
+priv enum Topic {
+    Found { filter: openhub.model.session.Filter }
+    Jobs { session: str }
+    Files { session: str, query: openhub.model.file.Query }
+    Worktrees { session: str }
+    Terminals { session: str }
+    Detail { session: str, kind: openhub.model.item.Kind, id: str }
+    Rules { session: str }
+    Instructions { session: str }
+    Limits { session: str }
+    Media { media: str }
+    Export { session: str }
+}
+
+priv enum Use {
+    /// Is it this kind of server? Without the credential.
+    Look
+    Redeem
+    Verify { call: u64 }
+    /// The same question before a stored credential goes to an address that did not work last.
+    Greet
+    Info
+    Stream
+    Sessions { page: u64 }
+    Active
+    Projects
+    Permissions { session: str }
+    Forms { session: str }
+    One { session: str }
+    Input { request: str }
+    Newest { session: str }
+    Inbox { session: str }
+    Older { call: u64, session: str }
+    Output { call: u64, output: str }
+    Prompt { call: u64, session: str, client: str, body: str, again: bool }
+    Reply { call: u64, request: str }
+    /// `beside` is the session of a question beside it, or empty.
+    Create { call: u64, client: str, beside: str }
+    /// A call whose only result is whether it worked.
+    Plain { call: u64 }
+    Switch { call: u64, session: str }
+    Usage { call: u64, session: str }
+    Models { call: u64 }
+    Agents { call: u64 }
+    Items { call: u64, kind: openhub.model.item.Kind }
+    Topic { call: u64, topic: Topic }
+    /// After it worked, the other command answers the call.
+    Then { call: u64, next: openhub.adapter.contract.Command }
+    /// Bytes of a file. With `media` they go there, otherwise they are shown as text.
+    Bytes { call: u64, session: str, path: str, media: str }
+    /// Whether a copied session is a question beside another one. The session itself does not say it.
+    Kin { info: openhub.adapter.opencode.read.Info }
+    Branch { call: u64 }
+    Base { call: u64 }
+    Diff { call: u64 }
+    /// The first prompt of a session, from which its changes are counted.
+    First { call: u64, session: str }
+    Socket { terminal: str }
+    Screen { terminal: str }
+    /// Nobody waits for it.
+    Quiet
+}
+
+/// The call that waits for the exchange, or 0.
+priv fn call_of(use: Use) -> u64 {
+    match use {
+        .Verify(call) | .Plain(call) | .Models(call) | .Agents(call) | .Branch(call) | .Base(call) | .Diff(call) => call
+        .Older { call, .. } | .Output { call, .. } | .Prompt { call, .. } | .Reply { call, .. } | .Create { call, .. }
+        | .Switch { call, .. } | .Usage { call, .. } | .Items { call, .. } | .Topic { call, .. } | .Then { call, .. }
+        | .Bytes { call, .. } | .First { call, .. } => call
+        _ => 0
+    }
+}
+
+priv struct Open {
+    id: u64
+    use: Use
+    status: u32 = 0
+    headers: Vec<openhub.model.wire.Header> = []
+    body: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Not asked to connect, or stopped by a refusal that only the user can lift.
+    Off
+    Greeting
+    Asking
+    /// The stream is asked for.
+    Joining
+    /// The stream is open and the state is being read.
+    Reading
+    Live
+    /// Until `retry_at`.
+    Waiting
+    /// Nobody looks.
+    Resting
+}
+
+priv struct Talk {
+    session: str
+    blocks: Vec<openhub.model.block.Block> = []
+    earlier: Option<str> = Option.None
+    queue: Vec<openhub.adapter.contract.Queued> = []
+    /// `Newest` and `Inbox` have not both arrived.
+    left: u64 = 0
+    /// Something changed that events do not describe, while it was being read.
+    stale: bool = false
+    page: Option<openhub.adapter.opencode.read.Page> = Option.None
+    inbox: Vec<openhub.adapter.opencode.read.Prompt> = []
+    failure: Option<openhub.adapter.contract.End> = Option.None
+    held: Vec<str> = []
+    calls: Vec<u64> = []
+    /// Waiting prompts whose files are only in the message.
+    with_files: Vec<str> = []
+}
+
+priv enum What {
+    Permission { permission: openhub.adapter.opencode.read.Permission }
+    Form { form: openhub.adapter.opencode.read.Form }
+}
+
+priv struct Ask {
+    id: str
+    /// The session that waits. For a subagent this is not the one that is shown.
+    session: str
+    what: What
+    opened: i64
+    /// None until the exact input of the tool is known.
+    request: Option<openhub.model.request.Request> = Option.None
+    /// The whole action, when `request` has only a part of it.
+    full: str = ""
+    /// This phone has answered.
+    answered: bool = false
+    /// Found in the last reading.
+    seen: bool = true
+}
+
+priv struct Sign {
+    reach: openhub.adapter.opencode.reach.Reach
+    at: u64 = 0
+    /// The call that ends when an address was found, or 0.
+    call: u64
+    failure: Option<openhub.model.failure.Failure> = Option.None
+    credential: str = ""
+}
+
+/// Several answers for one call.
+priv struct Batch {
+    call: u64
+    /// The answer is `Choices`, not `Items`.
+    choices: bool
+    session: str
+    left: u64
+    items: Vec<openhub.model.item.Item> = []
+    models: Vec<openhub.model.item.Choice> = []
+    agents: Vec<openhub.model.item.Choice> = []
+    failed: Option<openhub.adapter.contract.End> = Option.None
+}
+
+/// The answers about the changes of one folder.
+priv struct Compare {
+    call: u64
+    session: str
+    against: openhub.model.change.Against
+    left: u64
+    branch: Option<str> = Option.None
+    base: Option<str> = Option.None
+    files: Vec<openhub.model.change.FileChange> = []
+    failed: Option<openhub.adapter.contract.End> = Option.None
+}
+
+/// A terminal on the screen. The socket tells that something changed and takes the keys; what is shown is
+/// the picture that the server draws, so this phone needs no terminal of its own.
+priv struct Watch {
+    terminal: str
+    /// Ends with the first picture.
+    call: u64
+    /// The exchange of the socket, or 0.
+    socket: u64 = 0
+    reading: bool = false
+    changed: bool = false
+    /// Not before.
+    next_at: i64 = 0
+}
+
+priv struct Sent {
+    client: str
+    id: str
+}
+
+pub struct State {
+    priv source: str
+    priv setup: openhub.adapter.contract.Setup
+    priv sign: Option<Sign> = Option.None
+    priv phase: Phase = Phase.Off
+    /// The address in use.
+    priv at: u64 = 0
+    /// Addresses that failed since the last success.
+    priv tried: u64 = 0
+    priv retry_at: i64 = 0
+    priv retry_wait: i64 = 0
+    priv rest_at: i64 = 0
+    priv paused: bool = false
+    priv next: u64 = 1
+    priv open: Vec<Open> = []
+    /// Answers that `Reading` still waits for.
+    priv left: u64 = 0
+    priv held: Vec<str> = []
+    priv infos: Vec<openhub.adapter.opencode.read.Info> = []
+    priv fresh: Vec<openhub.adapter.opencode.read.Info> = []
+    /// The sessions as they were reported, so that nothing is reported twice.
+    priv shown: Vec<openhub.model.session.Session> = []
+    priv projects: Vec<openhub.model.project.Project> = []
+    priv folders: Map<str, str> = []
+    priv running: Vec<str> = []
+    /// Sessions that ended a turn while this adapter watched.
+    priv ended: Vec<str> = []
+    priv asks: Vec<Ask> = []
+    priv talks: Vec<Talk> = []
+    priv batches: Vec<Batch> = []
+    priv sent: Vec<Sent> = []
+    priv watching: bool = false
+    priv index_calls: Vec<u64> = []
+    priv request_calls: Vec<u64> = []
+    /// Questions beside a session, and that session.
+    priv besides: Map<str, str> = []
+    priv compares: Vec<Compare> = []
+    priv watches: Vec<Watch> = []
+    /// The server keeps terminals.
+    priv persistent: bool = false
+    /// The sessions whose lists are on the screen, or empty, and when to read them again.
+    priv items_of: str = ""
+    priv jobs_of: str = ""
+    priv items_at: i64 = 0
+    priv jobs_at: i64 = 0
+}
+
+/// `setup` has no address while the source is being connected.
+pub fn open(source: str, setup: openhub.adapter.contract.Setup) -> State {
+    State { source: source.clone(), setup: openhub.adapter.contract.Setup {
+        name: setup.name.clone()
+        addresses: setup.addresses.clone()
+        credential: setup.credential.clone()
+        last_contact: setup.last_contact
+    } }
+}
+
+/// What one turn of the state machine produces.
+priv struct Out {
+    now: i64
+    events: Vec<openhub.adapter.contract.Event> = []
+    needs: Vec<openhub.adapter.contract.Need> = []
+}
+
+impl openhub.adapter.contract.Adapter for State {
+    fn run(mut a: State, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        if openhub.adapter.contract.allows(openhub.adapter.opencode.about.capabilities(), command) {
+            a.carry_out(call, command, mut out)
+        } else {
+            a.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+        }
+        a.reply(move out)
+    }
+
+    fn wake(mut a: State, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        if a.rest_at > 0 && now >= a.rest_at {
+            a.rest_at = 0
+            a.rest(mut out)
+        }
+        if a.phase == Phase.Waiting && a.retry_at > 0 && now >= a.retry_at { a.connect(mut out) }
+        a.catch_up(mut out)
+        a.reply(move out)
+    }
+
+    fn receive(mut a: State, id: u64, move event: openhub.model.wire.Event, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        a.arrived(id, event, mut out)
+        a.reply(move out)
+    }
+}
+
+priv fn State.reply(s: State, move out: Out) -> openhub.adapter.contract.Reply {
+    let due: i64 = 0
+    if s.phase == Phase.Waiting { due = s.retry_at }
+    let others: Vec<i64> = [s.rest_at, s.items_at, s.jobs_at]
+    for each in s.watches {
+        if each.changed && !each.reading { others.push(if each.next_at > 0 { each.next_at } else { out.now }) }
+    }
+    for at in others {
+        if at > 0 && (due == 0 || at < due) { due = at }
+    }
+    let wait: Option<i64> = .None
+    if due > 0 { wait = .Some(if due > out.now { due - out.now } else { 0 }) }
+    openhub.adapter.contract.Reply { events: std.mem.take(mut out.events), needs: std.mem.take(mut out.needs), wake_in: wait }
+}
+
+priv fn State.tell(s: State, move fact: openhub.adapter.contract.Fact, mut out: Out) {
+    out.events.push(openhub.adapter.contract.Event { source: s.source.clone(), fact })
+}
+
+/// Call 0 is nobody.
+priv fn State.finish(s: State, call: u64, move end: openhub.adapter.contract.End, mut out: Out) {
+    if call == 0 { return }
+    s.tell(openhub.adapter.contract.Fact.Ended { call, end }, mut out)
+}
+
+priv fn failed(failure: openhub.model.failure.Failure) -> openhub.adapter.contract.End {
+    openhub.adapter.contract.End.Failed(failure.clone())
+}
+
+// --- The network
+
+priv fn State.door(s: State) -> openhub.adapter.opencode.api.Door {
+    openhub.adapter.opencode.api.Door {
+        address: if s.at < s.setup.addresses.len() { s.setup.addresses[s.at].clone() } else { "" }
+        credential: s.setup.credential.clone()
+    }
+}
+
+priv fn State.start(mut s: State, move use: Use, move request: openhub.model.wire.Request, mut out: Out) {
+    let id = s.next
+    s.next += 1
+    s.open.push(Open { id, use })
+    out.needs.push(openhub.adapter.contract.Need.Start { id, request })
+}
+
+priv fn State.get(mut s: State, move use: Use, path: str, mut out: Out) {
+    let request = openhub.adapter.opencode.api.get(s.door(), path)
+    s.start(move use, move request, mut out)
+}
+
+priv fn State.post(mut s: State, move use: Use, path: str, body: str, mut out: Out) {
+    let request = openhub.adapter.opencode.api.post(s.door(), path, body)
+    s.start(move use, move request, mut out)
+}
+
+priv fn State.position(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.open.len() {
+        if s.open[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.arrived(mut s: State, id: u64, event: openhub.model.wire.Event, mut out: Out) {
+    // What was stopped may still arrive.
+    let .Some(i) = s.position(id) else { return }
+    match event {
+        .Head { status, headers } => {
+            s.open[i].status = status
+            s.open[i].headers = headers.clone()
+            if status == 200 && s.open[i].use is .Stream { s.joined(mut out) }
+        }
+        .Chunk { bytes } => {
+            if s.open[i].body.len() + bytes.len() > MAX_BODY {
+                out.needs.push(openhub.adapter.contract.Need.Stop { id })
+                let gone = s.open.remove(i) catch { NotFound {} => return }
+                s.broke(gone.use.clone(), openhub.model.wire.Why.TooLarge, mut out)
+                return
+            }
+            s.open[i].body.push_bytes(bytes)
+        }
+        .Events { events } => {
+            for each in events { s.told(each.data, mut out) }
+        }
+        .Message { text, bytes } => {
+            let use = s.open[i].use.clone()
+            if use is .Socket(terminal) { s.terminal_event(terminal, text, bytes, mut out) }
+        }
+        .Done => {
+            let gone = s.open.remove(i) catch { NotFound {} => return }
+            if gone.use is .Bytes { call, session, path, media } && (gone.status == 200 || gone.status == 206) {
+                s.took_bytes(call, session, path, media, gone.headers, gone.body, mut out)
+                return
+            }
+            let body = std.text.from_utf8_slice(gone.body) catch { std.Malformed { .. } => "" }
+            s.answered(gone.use.clone(), gone.status, gone.headers, body, mut out)
+        }
+        .Failed { why } => {
+            let gone = s.open.remove(i) catch { NotFound {} => return }
+            s.broke(gone.use.clone(), why, mut out)
+        }
+    }
+}
+
+/// Stops every exchange that belongs to the connection. Calls that wait for one end as failed.
+priv fn State.drop_all(mut s: State, end: openhub.adapter.contract.End, mut out: Out) {
+    let all = std.mem.take(mut s.open)
+    for each in all {
+        match each.use {
+            .Look | .Redeem | .Verify { .. } => {
+                s.open.push(Open {
+                    id: each.id, use: each.use.clone(), status: each.status, headers: each.headers.clone(), body: each.body.clone()
+                })
+                continue
+            }
+            _ => ()
+        }
+        out.needs.push(openhub.adapter.contract.Need.Stop { id: each.id })
+        s.lost(each.use, end, mut out)
+    }
+    let batches = std.mem.take(mut s.batches)
+    for batch in batches { s.finish(batch.call, end.clone(), mut out) }
+    let compares = std.mem.take(mut s.compares)
+    for each in compares { s.finish(each.call, end.clone(), mut out) }
+    // They stay on the screen and are joined again with the next connection.
+    for w in 0..s.watches.len() {
+        s.finish(s.watches[w].call, end.clone(), mut out)
+        s.watches[w].call = 0
+        s.watches[w].socket = 0
+        s.watches[w].reading = false
+        s.watches[w].changed = false
+    }
+    s.items_at = 0
+    s.jobs_at = 0
+    s.left = 0
+    s.held = []
+    s.fresh = []
+    let calls = std.mem.take(mut s.index_calls)
+    for call in calls { s.finish(call, end.clone(), mut out) }
+    calls = std.mem.take(mut s.request_calls)
+    for call in calls { s.finish(call, end.clone(), mut out) }
+    for t in 0..s.talks.len() {
+        s.talks[t].left = 0
+        s.talks[t].held = []
+        s.talks[t].page = .None
+        calls = std.mem.take(mut s.talks[t].calls)
+        for call in calls { s.finish(call, end.clone(), mut out) }
+    }
+}
+
+/// Ends the call of an exchange that will bring nothing more.
+priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mut out: Out) {
+    match use {
+        .Reply { call, request } => {
+            if s.ask_at(request) is .Some(i) { s.asks[i].answered = false }
+            s.finish(call, end.clone(), mut out)
+        }
+        // The batch ends for all of its parts.
+        .Models(_) | .Agents(_) | .Items { .. } | .Branch(_) | .Base(_) | .Diff(_) | .First { .. } => ()
+        other => s.finish(call_of(other), end.clone(), mut out)
+    }
+}
+
+priv fn State.broke(mut s: State, move use: Use, why: openhub.model.wire.Why, mut out: Out) {
+    let failure = openhub.adapter.opencode.api.broken(why)
+    match use {
+        .Look => s.not_here(failure, mut out)
+        .Redeem => s.sign_failed(failure, mut out)
+        .Verify(call) => {
+            if call == 0 { s.sign_failed(failure, mut out) } else { s.finish(call, failed(failure), mut out) }
+        }
+        .Greet | .Info | .Stream | .Sessions { .. } | .Active | .Projects | .Permissions { .. } | .Forms { .. } => s.offline(failure, mut out)
+        .Prompt { call, session, client, body, again } => {
+            // The id makes a second sending harmless, so one lost answer is not a lost prompt.
+            if why == openhub.model.wire.Why.Unreachable && !again && s.phase == Phase.Live {
+                s.post(Use.Prompt { call, session: session.clone(), client, body: body.clone(), again: true },
+                    openhub.adapter.opencode.api.session(session, "/prompt"), body, mut out)
+            } else {
+                s.forget(client)
+                s.finish(call, failed(failure), mut out)
+            }
+        }
+        .Newest(session) => s.landed(session, .Some(failed(failure)), mut out)
+        .Inbox(session) => s.landed(session, .None, mut out)
+        .Input(request) => s.settle(request, "", mut out)
+        .Models { call } | .Agents { call } | .Items { call, .. } => s.gather(call, .Some(failed(failure)), mut out)
+        .Branch(call) | .Base(call) | .Diff(call) | .First { call, .. } => s.compared(call, .Some(failed(failure)), mut out)
+        .Kin(info) => s.know(info, mut out)
+        .Socket(terminal) => s.terminal_over(terminal, mut out)
+        .Screen(terminal) => s.terminal_over(terminal, mut out)
+        other => s.lost(other, failed(failure), mut out)
+    }
+}
+
+priv fn State.answered(
+    mut s: State, move use: Use, status: u32, headers: Vec<openhub.model.wire.Header>, body: str, mut out: Out,
+) {
+    let refusal = openhub.adapter.opencode.api.refusal(status, headers, body, out.now)
+    let good = status >= 200 && status < 300
+    match use.clone() {
+        .Look => {
+            s.looked(status, body, refusal, mut out)
+            return
+        }
+        .Redeem => {
+            s.redeemed(status, body, refusal, mut out)
+            return
+        }
+        .Verify(call) => {
+            s.verified(call, good, body, refusal, mut out)
+            return
+        }
+        .Greet => {
+            if is_server(status, body) { s.ask_info(mut out) } else {
+                s.offline(refusal ?? openhub.model.failure.Failure.NotThisServer, mut out)
+            }
+            return
+        }
+        _ => ()
+    }
+    // The credential does not work any more, whatever was asked.
+    if refusal is .Some(.ExpiredSignIn) {
+        s.lost(use, failed(openhub.model.failure.Failure.ExpiredSignIn), mut out)
+        s.offline(openhub.model.failure.Failure.ExpiredSignIn, mut out)
+        return
+    }
+    let end = if refusal is .Some(why) {
+        failed(why)
+    } else if status == 404 || status == 409 || status == 410 {
+        openhub.adapter.contract.End.Unavailable
+    } else {
+        failed(openhub.model.failure.Failure.Protocol("status $status"))
+    }
+    if good && status != 204 && !openhub.adapter.opencode.read.is_json(body) {
+        good = false
+        end = failed(openhub.model.failure.Failure.Protocol("json"))
+    }
+    match use {
+        .Info => {
+            if !good {
+                s.offline(refusal ?? openhub.model.failure.Failure.NotThisServer, mut out)
+                return
+            }
+            s.greeted(body, mut out)
+        }
+        .Stream => s.offline(refusal ?? openhub.model.failure.Failure.Unreachable, mut out)
+        .Sessions(page) => {
+            if !good {
+                s.offline(refusal ?? openhub.model.failure.Failure.Protocol("sessions"), mut out)
+                return
+            }
+            s.listed(page, body, mut out)
+        }
+        .Active => {
+            if !good {
+                s.offline(refusal ?? openhub.model.failure.Failure.Protocol("active"), mut out)
+                return
+            }
+            s.running = openhub.adapter.opencode.read.active(body)
+            // Only a running session can wait for an answer.
+            for session in s.running.clone() {
+                s.left += 2
+                s.get(Use.Permissions(session.clone()), openhub.adapter.opencode.api.session(session, "/permission"), mut out)
+                s.get(Use.Forms(session.clone()), openhub.adapter.opencode.api.session(session, "/form"), mut out)
+            }
+            s.one_less(mut out)
+        }
+        .Projects => {
+            if good { s.take_projects(body) }
+            s.one_less(mut out)
+        }
+        .Permissions(session) => {
+            let _ = session
+            // Without this answer "nothing waits" would be invented. A session that is gone waits for nothing.
+            if !good && status != 404 {
+                s.offline(refusal ?? openhub.model.failure.Failure.Protocol("permissions"), mut out)
+                return
+            }
+            if good {
+                for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+                    s.asked(std.json.Cursor.new(each), 0, mut out)
+                }
+            }
+            s.one_less(mut out)
+        }
+        .Forms(session) => {
+            let _ = session
+            // Without this answer "nothing waits" would be invented. A session that is gone waits for nothing.
+            if !good && status != 404 {
+                s.offline(refusal ?? openhub.model.failure.Failure.Protocol("forms"), mut out)
+                return
+            }
+            if good {
+                for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+                    s.formed(std.json.Cursor.new(each), 0, mut out)
+                }
+            }
+            s.one_less(mut out)
+        }
+        .One(session) => {
+            if !good {
+                if status == 404 { s.gone(session, mut out) }
+                return
+            }
+            if openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                let .Some(info) = openhub.adapter.opencode.read.info(c) else { return }
+                if info.fork != "" && info.parent == "" && s.besides.lookup(info.id) is .None {
+                    s.get(Use.Kin(info.clone()), "/api/experimental/session/${openhub.adapter.opencode.api.escape(info.id)}/side/metadata", mut out)
+                } else {
+                    s.know(info, mut out)
+                }
+            }
+        }
+        .Input(request) => {
+            let input = ""
+            if good && s.ask_at(request) is .Some(i) {
+                if s.asks[i].what is .Permission(p) { input = openhub.adapter.opencode.read.tool_input(body, p.source_call) }
+            }
+            s.settle(request, input, mut out)
+        }
+        .Newest(session) => {
+            if !good {
+                s.landed(session, .Some(end), mut out)
+                return
+            }
+            if s.talk_at(session) is .Some(t) { s.talks[t].page = .Some(openhub.adapter.opencode.read.page(body, session)) }
+            s.landed(session, .None, mut out)
+        }
+        .Inbox(session) => {
+            if good && s.talk_at(session) is .Some(t) { s.talks[t].inbox = openhub.adapter.opencode.read.inbox(body) }
+            s.landed(session, .None, mut out)
+        }
+        .Older { call, session } => {
+            if good {
+                let page = openhub.adapter.opencode.read.page(body, session)
+                s.tell(openhub.adapter.contract.Fact.HistoryPage {
+                    session, blocks: s.settled(page.blocks), earlier: earlier_of(page)
+                }, mut out)
+                end = openhub.adapter.contract.End.Done
+            }
+            s.finish(call, end, mut out)
+        }
+        .Output { call, output } => {
+            if good {
+                let parts = parts_of(output)
+                match openhub.adapter.opencode.read.output(body, parts[0], parts[3]) {
+                    .Some(text) => {
+                        s.tell(openhub.adapter.contract.Fact.OutputText { output, text }, mut out)
+                        end = openhub.adapter.contract.End.Done
+                    }
+                    .None => end = openhub.adapter.contract.End.Unavailable
+                }
+            }
+            s.finish(call, end, mut out)
+        }
+        .Prompt { call, client, .. } => {
+            if good { end = openhub.adapter.contract.End.Done } else { s.forget(client) }
+            s.finish(call, end, mut out)
+        }
+        .Reply { call, request } => {
+            if good {
+                s.close(request, openhub.model.request.ClosedBy.ThisPhone, mut out)
+                end = openhub.adapter.contract.End.Done
+            } else if status == 404 || status == 409 {
+                s.close(request, openhub.model.request.ClosedBy.AnotherClient, mut out)
+            } else if s.ask_at(request) is .Some(i) {
+                s.asks[i].answered = false
+            }
+            s.finish(call, end, mut out)
+        }
+        .Create { call, client, beside } => {
+            if !good { s.forget(client.clone()) }
+            if good && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                if openhub.adapter.opencode.read.info(c) is .Some(info) {
+                    let session = info.id.clone()
+                    if beside != "" { let _ = s.besides.insert(session.clone(), beside) }
+                    s.know(info, mut out)
+                    s.tell(openhub.adapter.contract.Fact.Created { client_id: client, session }, mut out)
+                    end = openhub.adapter.contract.End.Done
+                }
+            }
+            s.finish(call, end, mut out)
+        }
+        .Plain(call) => s.finish(call, if good { openhub.adapter.contract.End.Done } else { end }, mut out)
+        .Switch { call, session } => {
+            if good { s.read_items(call, session, mut out) } else { s.finish(call, end, mut out) }
+        }
+        .Usage { call, session } => {
+            if good && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                let limit: Option<u64> = .None
+                let used = openhub.adapter.opencode.read.number(c, "estimatedTotal")
+                if openhub.adapter.opencode.read.child(c, "window") is .Some(window) {
+                    let most = openhub.adapter.opencode.read.number(window, "limit")
+                    if most > 0 { limit = .Some(most.to_u64()) }
+                    let measured = openhub.adapter.opencode.read.number(window, "measured")
+                    if measured > 0 { used = measured }
+                }
+                s.tell(openhub.adapter.contract.Fact.Usage { session, used: used.to_u64(), limit }, mut out)
+                end = openhub.adapter.contract.End.Done
+            }
+            s.finish(call, end, mut out)
+        }
+        .Models(call) => {
+            if good && s.batch_at(call) is .Some(b) { s.batches[b].models = openhub.adapter.opencode.read.choices(body) }
+            s.gather(call, if good { .None } else { .Some(end) }, mut out)
+        }
+        .Agents(call) => {
+            if good && s.batch_at(call) is .Some(b) { s.batches[b].agents = openhub.adapter.opencode.read.choices(body) }
+            s.gather(call, if good { .None } else { .Some(end) }, mut out)
+        }
+        .Items { call, kind } => {
+            if good && s.batch_at(call) is .Some(b) {
+                let list = if kind == openhub.model.item.Kind.Provider {
+                    openhub.adapter.opencode.extra.providers(body)
+                } else if kind == openhub.model.item.Kind.Automation {
+                    openhub.adapter.opencode.extra.automations(body)
+                } else {
+                    openhub.adapter.opencode.read.items(kind, body)
+                }
+                for item in list { s.batches[b].items.push(item.clone()) }
+            }
+            // Older and newer servers may be without these two. Nothing of theirs exists there.
+            let extra = kind == openhub.model.item.Kind.Provider || kind == openhub.model.item.Kind.Automation
+            s.gather(call, if good || (extra && status == 404) { .None } else { .Some(end) }, mut out)
+        }
+        .Topic { call, topic } => {
+            if good {
+                match s.learned(move topic, body) {
+                    .Some(fact) => {
+                        s.tell(fact, mut out)
+                        end = openhub.adapter.contract.End.Done
+                    }
+                    .None => end = openhub.adapter.contract.End.Unavailable
+                }
+            }
+            s.finish(call, end, mut out)
+        }
+        .Then { call, next } => {
+            if good { s.act(call, next, mut out) } else { s.finish(call, end, mut out) }
+        }
+        .Bytes { call, .. } => s.finish(call, end, mut out)
+        .Kin(info) => {
+            if good && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                let main = openhub.adapter.opencode.read.text(c, "mainSessionID")
+                if main != "" { let _ = s.besides.insert(info.id.clone(), main) }
+            }
+            s.know(info, mut out)
+        }
+        .Branch(call) => {
+            if good && s.compare_at(call) is .Some(at) && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                if openhub.adapter.opencode.read.child(c, "branch") is .Some(b) {
+                    let name = openhub.adapter.opencode.read.text(b, "current")
+                    if name != "" { s.compares[at].branch = .Some(name) }
+                }
+            }
+            s.compared(call, if good { .None } else { .Some(end) }, mut out)
+        }
+        .Base(call) => {
+            if good && s.compare_at(call) is .Some(at) && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
+                let name = openhub.adapter.opencode.read.text(c, "name")
+                if name != "" { s.compares[at].base = .Some(name) }
+            }
+            s.compared(call, if good { .None } else { .Some(end) }, mut out)
+        }
+        .Diff(call) => {
+            if good && s.compare_at(call) is .Some(at) {
+                s.compares[at].files = openhub.adapter.opencode.extra.changes(std.json.Cursor.new(body), "data")
+            }
+            s.compared(call, if good { .None } else { .Some(end) }, mut out)
+        }
+        .First { call, session } => {
+            let first = if good { openhub.adapter.opencode.extra.first_prompt(body) } else { "" }
+            if first == "" {
+                // Nothing was asked yet, so nothing was changed.
+                s.compared(call, if good { .None } else { .Some(end) }, mut out)
+            } else {
+                s.get(Use.Diff(call), openhub.adapter.opencode.api.session(session, "/diff?from=${openhub.adapter.opencode.api.escape(first)}"), mut out)
+            }
+        }
+        // An answer that is no socket, or the end of one.
+        .Socket(terminal) => s.terminal_over(terminal, mut out)
+        .Screen(terminal) => {
+            let shown: Option<openhub.model.terminal.Screen> = if good { openhub.adapter.opencode.extra.screen(body) } else { Option.None }
+            s.drew(terminal, shown, openhub.adapter.opencode.extra.printed(body), mut out)
+        }
+        _ => ()
+    }
+}
+
+/// It asks for a sign-in in its own words, or it is open and says its version.
+priv fn is_server(status: u32, body: str) -> bool {
+    if status == 401 { return openhub.adapter.opencode.api.tag(body) == "UnauthorizedError" }
+    status == 200 && openhub.adapter.opencode.read.is_json(body)
+        && openhub.adapter.opencode.read.text(std.json.Cursor.new(body), "version") != ""
+}
+
+// --- Commands
+
+priv fn State.carry_out(mut s: State, call: u64, command: openhub.adapter.contract.Command, mut out: Out) {
+    let done = openhub.adapter.contract.End.Done
+    match command {
+        .Probe(address) => s.probe(call, address, mut out)
+        .SignIn(answer) => s.sign_step(call, answer, mut out)
+        .WatchIndex => {
+            s.watching = true
+            if s.phase == Phase.Live {
+                let index = s.snapshot()
+                s.tell(index, mut out)
+                s.finish(call, done, mut out)
+                return
+            }
+            s.index_calls.push(call)
+            if s.phase == Phase.Off || s.phase == Phase.Waiting { s.connect(mut out) }
+        }
+        .WatchRequests => {
+            if s.phase == Phase.Live {
+                s.tell(s.requests(), mut out)
+                s.finish(call, done, mut out)
+                return
+            }
+            s.request_calls.push(call)
+            if s.phase == Phase.Off || s.phase == Phase.Waiting { s.connect(mut out) }
+        }
+        .Pause => {
+            s.paused = true
+            if s.phase != Phase.Off && s.phase != Phase.Resting { s.rest_at = out.now + REST_AFTER }
+            s.finish(call, done, mut out)
+        }
+        .Resume => {
+            s.paused = false
+            s.rest_at = 0
+            if s.phase == Phase.Resting || s.phase == Phase.Waiting {
+                s.retry_wait = 0
+                s.connect(mut out)
+            }
+            s.finish(call, done, mut out)
+        }
+        .Abort(target) => {
+            s.abort(target, mut out)
+            s.finish(call, done, mut out)
+        }
+        other => {
+            if s.phase != Phase.Live {
+                // Opening keeps the wish: the transcript is read as soon as the server is back.
+                if other is .OpenSession(session) {
+                    if s.talk_at(session) is .None { s.talks.push(Talk { session: session.clone() }) }
+                }
+                if other is .CloseSession(session) {
+                    s.talks.retain { t => t.session != session }
+                    s.finish(call, done, mut out)
+                    return
+                }
+                if other is .LeaveTerminal(terminal) {
+                    s.leave_terminal(terminal, mut out)
+                    s.finish(call, done, mut out)
+                    return
+                }
+                if other is .OpenSession(session) && s.phase != Phase.Off && s.phase != Phase.Waiting && s.phase != Phase.Resting {
+                    if s.talk_at(session) is .Some(t) { s.talks[t].calls.push(call) }
+                    return
+                }
+                s.finish(call, failed(openhub.model.failure.Failure.Unreachable), mut out)
+                return
+            }
+            s.act(call, other.clone(), mut out)
+        }
+    }
+}
+
+/// A command that needs the server.
+priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contract.Command, mut out: Out) {
+    let missing = openhub.adapter.contract.End.Unavailable
+    let place = ""
+    if s.open.len() >= MAX_OPEN {
+        s.finish(call, failed(openhub.model.failure.Failure.RateLimited(.None)), mut out)
+        return
+    }
+    match command {
+        .OpenSession(session) => {
+            // Archived, of a subagent, or older than the list. The transcript says whether it exists.
+            if s.info_at(session) is .None && !s.asks_one(session) {
+                s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+            }
+            if s.talk_at(session) is .None { s.talks.push(Talk { session: session.clone() }) }
+            let .Some(t) = s.talk_at(session) else { return }
+            s.talks[t].calls.push(call)
+            s.read_talk(session, mut out)
+            s.mark_viewed(session, mut out)
+        }
+        .CloseSession(session) => {
+            if s.talk_at(session) is .Some(t) {
+                let calls = std.mem.take(mut s.talks[t].calls)
+                for each in calls { s.finish(each, openhub.adapter.contract.End.Cancelled, mut out) }
+            }
+            s.talks.retain { t => t.session != session }
+            if s.items_of == session { s.items_of = "" }
+            if s.jobs_of == session { s.jobs_of = "" }
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .ReadHistory { session, cursor } => {
+            let path = openhub.adapter.opencode.api.session(session, "/message?limit=$PAGE&cursor=${openhub.adapter.opencode.api.escape(cursor)}")
+            s.get(Use.Older { call, session }, path, mut out)
+        }
+        .ReadOutput(output) => s.read_output(call, output, mut out)
+        .Prompt { client_id, session, text, mode, files } => {
+            // The same prompt again: it was accepted or is on its way.
+            if s.sent_id(client_id) is .Some(_) {
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+                return
+            }
+            let id = "msg_oh${out.now}${plain_id(client_id)}"
+            let list: Vec<str> = []
+            for file in files {
+                let uri = match file.origin {
+                    .Bytes(bytes) => "data:${file.mime};base64,${openhub.adapter.opencode.extra.base64(bytes)}"
+                    .Path(path) => {
+                        let folder = s.folder_of(session)
+                        if folder == "" || !openhub.model.file.is_below(path) {
+                            s.finish(call, missing, mut out)
+                            return
+                        }
+                        openhub.adapter.opencode.api.file_uri(folder, path)
+                    }
+                }
+                list.push("{\"uri\":${openhub.adapter.opencode.api.quote(uri)},\"name\":${openhub.adapter.opencode.api.quote(file.name)}}")
+            }
+            let with = if list.len() == 0 { "" } else { ",\"files\":[${std.text.join(list, ",")}]" }
+            s.sent.push(Sent { client: client_id.clone(), id: id.clone() })
+            let delivery = if mode == openhub.adapter.contract.Mode.Steer { "steer" } else { "queue" }
+            let body = "{\"id\":\"$id\",\"text\":${openhub.adapter.opencode.api.quote(text)},\"delivery\":\"$delivery\"$with}"
+            s.post(Use.Prompt { call, session: session.clone(), client: client_id.clone(), body: body.clone(), again: false },
+                openhub.adapter.opencode.api.session(session, "/prompt"), body, mut out)
+        }
+        .Answer { request, decision } => s.answer(call, request, decision, mut out)
+        .Cancel(session) => s.post(Use.Plain(call), openhub.adapter.opencode.api.session(session, "/interrupt"), "", mut out)
+        .Create { client_id, folder, title } => {
+            if s.sent_id(client_id) is .Some(_) {
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+                return
+            }
+            s.sent.push(Sent { client: client_id.clone(), id: "" })
+            place = s.folders.get(folder) ?? folder.clone()
+            let parts: Vec<str> = []
+            if place != "" { parts.push("\"location\":{\"directory\":${openhub.adapter.opencode.api.quote(place)}}") }
+            if title != "" { parts.push("\"title\":${openhub.adapter.opencode.api.quote(title)}") }
+            s.post(Use.Create { call, client: client_id.clone(), beside: "" }, "/api/session", "{${std.text.join(parts, ",")}}", mut out)
+        }
+        .Rename { session, title } => s.change(call, "PATCH", session, "", "{\"title\":${openhub.adapter.opencode.api.quote(title)}}", mut out)
+        .Archive(session) => s.change(call, "PATCH", session, "", "{\"archived\":true}", mut out)
+        .Delete(session) => s.change(call, "DELETE", session, "", "", mut out)
+        .Unqueue { session, client_id } => {
+            let id = s.sent_id(client_id) ?? client_id.clone()
+            s.change(call, "DELETE", session, "/inbox/${openhub.adapter.opencode.api.escape(id)}", "", mut out)
+        }
+        .SetModel { session, model } => {
+            let reference = openhub.adapter.opencode.read.model_ref(model)
+            if reference == "" {
+                s.finish(call, missing, mut out)
+                return
+            }
+            s.change(call, "POST", session, "/model", "{\"model\":$reference}", mut out)
+        }
+        .SetAgent { session, agent } => s.change(call, "POST", session, "/agent", "{\"agent\":${openhub.adapter.opencode.api.quote(agent)}}", mut out)
+        .RunCommand { session, name, text } => {
+            let body = "{\"name\":${openhub.adapter.opencode.api.quote(name)},\"text\":${openhub.adapter.opencode.api.quote(text)}}"
+            s.change(call, "POST", session, "/command", body, mut out)
+        }
+        .Compact(session) => s.change(call, "POST", session, "/compact", "{}", mut out)
+        .ReadUsage(session) => {
+            s.get(Use.Usage { call, session: session.clone() },
+                "/api/experimental/session/${openhub.adapter.opencode.api.escape(session)}/context/usage", mut out)
+        }
+        .ReadChoices(session) => {
+            place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+            s.batches.push(Batch { call, choices: true, session: session.clone(), left: 2 })
+            s.get(Use.Models(call), "/api/model$place", mut out)
+            s.get(Use.Agents(call), "/api/agent$place", mut out)
+        }
+        .ReadItems(session) => {
+            s.items_of = session.clone()
+            s.read_items(call, session, mut out)
+        }
+        .SetItem { session, kind, id, on } => {
+            if kind == openhub.model.item.Kind.Automation {
+                let verb = if on { "resume" } else { "pause" }
+                s.post(Use.Switch { call, session: session.clone() }, "/api/experimental/automation/${openhub.adapter.opencode.api.escape(id)}/$verb", "", mut out)
+                return
+            }
+            if kind != openhub.model.item.Kind.Mcp {
+                s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+                return
+            }
+            let verb = if on { "connect" } else { "disconnect" }
+            place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+            s.post(Use.Switch { call, session: session.clone() }, "/api/experimental/mcp/${openhub.adapter.opencode.api.escape(id)}/$verb$place", "", mut out)
+        }
+        .RunItem { session, kind, id } => {
+            if kind != openhub.model.item.Kind.Automation {
+                s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+                return
+            }
+            s.post(Use.Switch { call, session: session.clone() }, "/api/experimental/automation/${openhub.adapter.opencode.api.escape(id)}/run", "", mut out)
+        }
+        .ExportSession(session) => s.ask(call, Topic.Export(session.clone()), s.lab(session, "/export"), mut out)
+        .Unarchive(session) => s.change(call, "PATCH", session, "", "{\"archived\":false}", mut out)
+        .FindSessions(filter) => {
+            let path = match filter {
+                .Title(text) => "/api/session?limit=$SESSIONS&order=desc&archived=false&search=${openhub.adapter.opencode.api.escape(text)}"
+                .Archived => "/api/session?limit=$SESSIONS&order=desc&archived=true"
+                .Children(session) => "/api/session?limit=$SESSIONS&order=desc&parentID=${openhub.adapter.opencode.api.escape(session)}"
+                .Beside(session) => s.lab(session, "/side")
+            }
+            s.ask(call, Topic.Found(filter), path, mut out)
+        }
+        .Fork { client_id, session, before } => {
+            if s.claimed(call, client_id, mut out) { return }
+            let body = if before is .Some(block) { "{\"before\":${openhub.adapter.opencode.api.quote(message_of(block))}}" } else { "{}" }
+            s.post(Use.Create { call, client: client_id, beside: "" }, openhub.adapter.opencode.api.session(session, "/fork"), body, mut out)
+        }
+        .AskBeside { client_id, session, text } => {
+            if s.claimed(call, client_id, mut out) { return }
+            s.post(Use.Create { call, client: client_id, beside: session.clone() }, s.lab(session, "/side"),
+                "{\"question\":${openhub.adapter.opencode.api.quote(text)}}", mut out)
+        }
+        .Revert { session, block, files } => s.change(call, "POST", session, "/revert/stage",
+            "{\"messageID\":${openhub.adapter.opencode.api.quote(message_of(block))},\"files\":$files}", mut out)
+        .Unrevert(session) => s.change(call, "DELETE", session, "/revert", "", mut out)
+        .KeepRevert(session) => s.change(call, "POST", session, "/revert/commit", "{}", mut out)
+        .Move { session, folder } => s.change(call, "POST", session, "/move", "{\"directory\":${openhub.adapter.opencode.api.quote(folder)}}", mut out)
+        .SendNow { session, client_id } => {
+            let id = s.sent_id(client_id) ?? client_id.clone()
+            s.change(call, "PATCH", session, "/inbox/${openhub.adapter.opencode.api.escape(id)}", "{\"delivery\":\"steer\"}", mut out)
+        }
+        .Detach(session) => s.change(call, "POST", session, "/background", "", mut out)
+        .RunShell { session, text } => s.change(call, "POST", session, "/shell", "{\"command\":${openhub.adapter.opencode.api.quote(text)}}", mut out)
+        .RunSkill { session, skill } => s.post(Use.Plain(call), s.lab(session, "/skill"), "{\"id\":${openhub.adapter.opencode.api.quote(skill)}}", mut out)
+        .ReadJobs(session) => {
+            s.jobs_of = session.clone()
+            s.ask(call, Topic.Jobs(session.clone()), "/api/experimental/job?descendants=true&sessionID=${openhub.adapter.opencode.api.escape(session)}", mut out)
+        }
+        .StopJob { session, job } => s.post(Use.Then { call, next: openhub.adapter.contract.Command.ReadJobs(session) },
+            "/api/experimental/job/${openhub.adapter.opencode.api.escape(job)}/cancel", "", mut out)
+        .FindFiles { session, query } => {
+            place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+            let path = match query {
+                .Folder(path) => {
+                    if !openhub.model.file.is_below(path) {
+                        s.finish(call, missing, mut out)
+                        return
+                    }
+                    "/api/fs/list${openhub.adapter.opencode.api.with(place, "path=${openhub.adapter.opencode.api.escape(path)}")}"
+                }
+                .Name(text) => "/api/fs/find${openhub.adapter.opencode.api.with(place, "limit=100&query=${openhub.adapter.opencode.api.escape(text)}")}"
+            }
+            s.ask(call, Topic.Files { session, query }, path, mut out)
+        }
+        .ReadFile { session, path } => s.read_bytes(call, session, path, "", mut out)
+        .ReadMedia(media) => {
+            let parts = parts_of(media)
+            if parts[0] == "x" {
+                s.read_bytes(call, parts[1], parts[3], media, mut out)
+            } else if (parts[0] == "f" || parts[0] == "m") && parts[1] != "" && parts[2] != "" {
+                s.ask(call, Topic.Media(media), openhub.adapter.opencode.api.session(parts[1], "/message/${openhub.adapter.opencode.api.escape(parts[2])}"), mut out)
+            } else {
+                s.finish(call, missing, mut out)
+            }
+        }
+        .ReadChanges { session, against } => s.compare(call, session, against, mut out)
+        .ReadWorktrees(session) => {
+            let project = ""
+            if s.info_at(session) is .Some(i) { project = s.infos[i].project.clone() }
+            if project == "" {
+                s.finish(call, missing, mut out)
+                return
+            }
+            s.ask(call, Topic.Worktrees(session), "/api/worktree?projectID=${openhub.adapter.opencode.api.escape(project)}", mut out)
+        }
+        .ReadTerminals(session) => s.ask(call, Topic.Terminals(session.clone()), s.lab(session, "/terminal"), mut out)
+        .NewTerminal(session) => {
+            let folder = s.folder_of(session)
+            // Without a folder it would start in the root of the computer.
+            if folder == "" {
+                s.finish(call, missing, mut out)
+                return
+            }
+            s.post(Use.Then { call, next: openhub.adapter.contract.Command.ReadTerminals(session.clone()) }, s.lab(session, "/terminal"),
+                "{\"title\":\"\",\"args\":[],\"env\":{},\"cwd\":${openhub.adapter.opencode.api.quote(folder)},\"size\":{\"cols\":80,\"rows\":24}}", mut out)
+        }
+        .WatchTerminal { terminal, .. } => {
+            s.leave_terminal(terminal, mut out)
+            s.watches.push(Watch { terminal: terminal.clone(), call })
+            s.join_terminal(s.watches.len() - 1, mut out)
+        }
+        .LeaveTerminal(terminal) => {
+            s.leave_terminal(terminal, mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        }
+        .Type { terminal, text } => {
+            for each in s.watches {
+                if each.terminal == terminal && each.socket > 0 && text != "" {
+                    let bytes: Vec<u8> = []
+                    bytes.push_bytes(text)
+                    out.needs.push(openhub.adapter.contract.Need.Send { id: each.socket, text: false, bytes })
+                    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+                    return
+                }
+            }
+            s.finish(call, missing, mut out)
+        }
+        .EndTerminal { session, terminal } => {
+            let request = openhub.adapter.opencode.api.build(s.door(), "DELETE", terminal_path(terminal, ""), "")
+            s.start(Use.Then { call, next: openhub.adapter.contract.Command.ReadTerminals(session) }, move request, mut out)
+        }
+        .ReadDetail { session, kind, id } => {
+            place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+            let path = match kind {
+                .Mcp => "/api/mcp/resource$place"
+                .Automation => "/api/experimental/automation"
+                _ => "${list_path(kind)}$place"
+            }
+            s.ask(call, Topic.Detail { session, kind, id }, path, mut out)
+        }
+        .CheckItems(session) => s.post(Use.Then { call, next: openhub.adapter.contract.Command.ReadItems(session.clone()) },
+            "/api/plugin/check${openhub.adapter.opencode.api.at_folder(s.folder_of(session))}", "{}", mut out)
+        .ReadRules(session) => {
+            // The rules of one project. Without it they are those of all.
+            if s.info_at(session) is .Some(i) && s.infos[i].project != "" {
+                place = "?projectID=${openhub.adapter.opencode.api.escape(s.infos[i].project)}"
+            }
+            s.ask(call, Topic.Rules(session), "/api/permission/saved$place", mut out)
+        }
+        .ForgetRule { session, rule } => {
+            let request = openhub.adapter.opencode.api.build(s.door(), "DELETE", "/api/permission/saved/${openhub.adapter.opencode.api.escape(rule)}", "")
+            s.start(Use.Then { call, next: openhub.adapter.contract.Command.ReadRules(session) }, move request, mut out)
+        }
+        .ReadInstructions(session) => s.ask(call, Topic.Instructions(session.clone()), s.lab(session, "/instructions/entries"), mut out)
+        .ReadLimits(session) => s.ask(call, Topic.Limits(session.clone()),
+            "/api/experimental/usage/limits${openhub.adapter.opencode.api.at_folder(s.folder_of(session))}", mut out)
+        _ => s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+    }
+}
+
+/// The message that a block is a part of.
+priv fn message_of(block: str) -> str {
+    let end = block.find("/") catch { NotFound {} => block.len() }
+    block[0..end].clone()
+}
+
+priv fn list_path(kind: openhub.model.item.Kind) -> str {
+    match kind {
+        .Mcp => "/api/mcp"
+        .Plugin => "/api/plugin"
+        .Skill => "/api/skill"
+        .Command => "/api/command"
+        .Agent => "/api/agent"
+        // Not /api/provider, whose answer holds keys.
+        .Provider => "/api/integration"
+        .Automation => "/api/experimental/automation"
+    }
+}
+
+/// An operation that the server still calls experimental.
+priv fn State.lab(s: State, session: str, rest: str) -> str {
+    let _ = s
+    "/api/experimental/session/${openhub.adapter.opencode.api.escape(session)}$rest"
+}
+
+priv fn State.ask(mut s: State, call: u64, move topic: Topic, path: str, mut out: Out) {
+    s.get(Use.Topic { call, topic }, path, mut out)
+}
+
+/// A client id is used once. True when this one was, and the call has ended.
+priv fn State.claimed(mut s: State, call: u64, client: str, mut out: Out) -> bool {
+    if s.sent_id(client) is .Some(_) {
+        s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        return true
+    }
+    s.sent.push(Sent { client: client.clone(), id: "" })
+    false
+}
+
+priv fn State.asks_one(s: State, session: str) -> bool {
+    for each in s.open {
+        if each.use is .One(id) && id == session { return true }
+        if each.use is .Kin(info) && info.id == session { return true }
+    }
+    false
+}
+
+priv fn State.learned(s: State, move topic: Topic, body: str) -> Option<openhub.adapter.contract.Fact> {
+    match move topic {
+        .Found(filter) => {
+            let sessions: Vec<openhub.model.session.Session> = []
+            for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+                if openhub.adapter.opencode.read.info(std.json.Cursor.new(each)) is .Some(info) {
+                    if filter is .Beside(main) { info.parent = main.clone() }
+                    sessions.push(s.session_of(info))
+                }
+            }
+            .Some(openhub.adapter.contract.Fact.Sessions { filter, sessions })
+        }
+        .Jobs(session) => .Some(openhub.adapter.contract.Fact.Jobs { session, jobs: openhub.adapter.opencode.extra.jobs(body) })
+        .Files { session, query } => .Some(openhub.adapter.contract.Fact.Files { session, query, entries: openhub.adapter.opencode.extra.entries(body) })
+        .Worktrees(session) => {
+            let worktrees = openhub.adapter.opencode.extra.worktrees(body, s.folder_of(session))
+            .Some(openhub.adapter.contract.Fact.Worktrees { session, worktrees })
+        }
+        .Terminals(session) => .Some(openhub.adapter.contract.Fact.Terminals { session, terminals: openhub.adapter.opencode.extra.terminals(body) })
+        .Detail { session, kind, id } => {
+            let .Some(detail) = openhub.adapter.opencode.extra.detail(kind, id, body) else { return .None }
+            .Some(openhub.adapter.contract.Fact.Detail { session, detail })
+        }
+        .Rules(session) => .Some(openhub.adapter.contract.Fact.Rules { session, rules: openhub.adapter.opencode.extra.rules(body) })
+        .Instructions(session) => .Some(openhub.adapter.contract.Fact.Instructions { session, entries: openhub.adapter.opencode.extra.instructions(body) })
+        .Limits(session) => .Some(openhub.adapter.contract.Fact.Limits { session, limits: openhub.adapter.opencode.extra.limits(body) })
+        .Export(session) => {
+            // What `import` of the same server takes: the session itself, without the envelope of the answer.
+            let .Some(data) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
+            if openhub.adapter.opencode.read.child(data, "info") is .None { return .None }
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(openhub.adapter.opencode.read.raw(data))
+            .Some(openhub.adapter.contract.Fact.Exported { session: session.clone(), name: "$session.json", mime: "application/json", bytes })
+        }
+        .Media(media) => {
+            let parts = parts_of(media)
+            let .Some(blob) = openhub.adapter.opencode.extra.blob(body, parts[0], parts[3]) else { return .None }
+            if blob.bytes.len() > MAX_MEDIA { return .None }
+            .Some(openhub.adapter.contract.Fact.MediaRead { media, mime: blob.mime.clone(), bytes: blob.bytes.clone() })
+        }
+    }
+}
+
+// --- Files
+
+priv fn State.read_bytes(mut s: State, call: u64, session: str, path: str, media: str, mut out: Out) {
+    if path == "" || !openhub.model.file.is_below(path) {
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    let place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+    let most = if media == "" { MAX_FILE } else { MAX_MEDIA }
+    let request = openhub.adapter.opencode.api.bytes(s.door(), "/api/fs/read/${openhub.adapter.opencode.api.escape(path)}$place", most)
+    s.start(Use.Bytes { call, session: session.clone(), path: path.clone(), media: media.clone() }, move request, mut out)
+}
+
+priv fn State.took_bytes(
+    mut s: State, call: u64, session: str, path: str, media: str, headers: Vec<openhub.model.wire.Header>, bytes: Vec<u8>, mut out: Out,
+) {
+    let size = openhub.adapter.opencode.extra.whole_size(openhub.model.wire.header(headers, "content-range")) ?? bytes.len()
+    if media != "" {
+        if size > bytes.len() {
+            s.finish(call, failed(openhub.model.failure.Failure.Protocol("size")), mut out)
+            return
+        }
+        let mime = openhub.model.wire.header(headers, "content-type")
+        s.tell(openhub.adapter.contract.Fact.MediaRead { media: media.clone(), mime, bytes: bytes.clone() }, mut out)
+    } else {
+        let text = openhub.adapter.opencode.extra.as_text(bytes)
+        let more: Option<str> = if text is .None && size <= MAX_MEDIA { .Some("x|$session||$path") } else { .None }
+        s.tell(openhub.adapter.contract.Fact.FileRead { session: session.clone(), file: openhub.model.file.Content {
+            path: path.clone(), text, size: .Some(size), cut: size > bytes.len(), media: more
+        } }, mut out)
+    }
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+// --- Changes
+
+priv fn State.compare_at(s: State, call: u64) -> Option<u64> {
+    for i in 0..s.compares.len() {
+        if s.compares[i].call == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.compare(mut s: State, call: u64, session: str, against: openhub.model.change.Against, mut out: Out) {
+    let place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+    let branch = against == openhub.model.change.Against.Branch
+    s.compares.push(Compare { call, session: session.clone(), against, left: if branch { 3 } else { 2 } })
+    s.get(Use.Branch(call), "/api/vcs$place", mut out)
+    if branch { s.get(Use.Base(call), "/api/vcs/base$place", mut out) }
+    if against == openhub.model.change.Against.Session {
+        s.get(Use.First { call, session: session.clone() }, openhub.adapter.opencode.api.session(session, "/message?limit=10&order=asc"), mut out)
+    } else {
+        let mode = if branch { "branch" } else { "working" }
+        s.get(Use.Diff(call), "/api/vcs/diff${openhub.adapter.opencode.api.with(place, "mode=$mode")}", mut out)
+    }
+}
+
+/// One more of its answers. A part that is missing would look like "nothing changed", so it fails them all.
+priv fn State.compared(mut s: State, call: u64, failure: Option<openhub.adapter.contract.End>, mut out: Out) {
+    let .Some(i) = s.compare_at(call) else { return }
+    if failure is .Some(_) { s.compares[i].failed = failure.clone() }
+    s.compares[i].left -= 1
+    if s.compares[i].left > 0 { return }
+    let all = s.compares.remove(i) catch { NotFound {} => return }
+    if all.failed is .Some(end) {
+        s.finish(call, end.clone(), mut out)
+        return
+    }
+    s.tell(openhub.adapter.contract.Fact.Changes {
+        session: all.session.clone(), against: all.against, branch: all.branch.clone(), base: all.base.clone(), files: all.files.clone()
+    }, mut out)
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+// --- Terminals
+
+priv fn terminal_path(terminal: str, rest: str) -> str { "/api/experimental/persistent-pty/${openhub.adapter.opencode.api.escape(terminal)}$rest" }
+
+priv fn State.watch_at(s: State, terminal: str) -> Option<u64> {
+    for i in 0..s.watches.len() {
+        if s.watches[i].terminal == terminal { return .Some(i) }
+    }
+    .None
+}
+
+/// First the picture, and then the socket from the place in the output where the picture was taken: what is
+/// older is in it, and the server refuses a place that does not exist yet.
+priv fn State.join_terminal(mut s: State, w: u64, mut out: Out) {
+    s.watches[w].socket = 0
+    s.watches[w].next_at = 0
+    s.draw_terminal(w, mut out)
+}
+
+/// As an observer: the size of the terminal stays the one of the computer. Keys make this phone its
+/// controller, and the server does that by itself.
+priv fn State.listen_terminal(mut s: State, w: u64, from: i64, mut out: Out) {
+    let terminal = s.watches[w].terminal.clone()
+    s.watches[w].socket = s.next
+    let path = terminal_path(terminal, "/connect?role=observer&cursor=$from")
+    s.start(Use.Socket(terminal), openhub.adapter.opencode.api.socket(s.door(), path), mut out)
+}
+
+priv fn State.draw_terminal(mut s: State, w: u64, mut out: Out) {
+    if s.watches[w].reading || out.now < s.watches[w].next_at {
+        s.watches[w].changed = true
+        return
+    }
+    s.watches[w].reading = true
+    s.watches[w].changed = false
+    let terminal = s.watches[w].terminal.clone()
+    s.get(Use.Screen(terminal.clone()), terminal_path(terminal, "/snapshot"), mut out)
+}
+
+priv fn State.terminal_event(mut s: State, terminal: str, text: bool, bytes: Vec<u8>, mut out: Out) {
+    let .Some(w) = s.watch_at(terminal) else { return }
+    if text {
+        let kind = openhub.adapter.opencode.read.text(std.json.Cursor.new(bytes), "type")
+        if kind == "exited" {
+            s.terminal_over(terminal, mut out)
+            return
+        }
+        if kind != "resized" { return }
+    }
+    s.draw_terminal(w, mut out)
+}
+
+priv fn State.drew(mut s: State, terminal: str, shown: Option<openhub.model.terminal.Screen>, printed: i64, mut out: Out) {
+    let .Some(w) = s.watch_at(terminal) else { return }
+    let .Some(screen) = shown else {
+        s.terminal_over(terminal, mut out)
+        return
+    }
+    s.watches[w].reading = false
+    s.watches[w].next_at = out.now + REDRAW
+    if s.watches[w].socket == 0 { s.listen_terminal(w, printed, mut out) }
+    s.tell(openhub.adapter.contract.Fact.TerminalShown { terminal: terminal.clone(), screen: screen.clone() }, mut out)
+    s.finish(s.watches[w].call, openhub.adapter.contract.End.Done, mut out)
+    s.watches[w].call = 0
+}
+
+priv fn State.terminal_over(mut s: State, terminal: str, mut out: Out) {
+    let .Some(w) = s.watch_at(terminal) else { return }
+    let call = s.watches[w].call
+    s.leave_terminal(terminal, mut out)
+    s.tell(openhub.adapter.contract.Fact.TerminalEnded(terminal.clone()), mut out)
+    s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+}
+
+priv fn State.leave_terminal(mut s: State, terminal: str, mut out: Out) {
+    s.watches.retain { w => w.terminal != terminal }
+    let all = std.mem.take(mut s.open)
+    for each in move all {
+        let mine = (each.use is .Socket(t) && t == terminal) || (each.use is .Screen(t) && t == terminal)
+        if mine {
+            out.needs.push(openhub.adapter.contract.Need.Stop { id: each.id })
+        } else {
+            s.open.push(move each)
+        }
+    }
+}
+
+/// What waited for its moment.
+priv fn State.catch_up(mut s: State, mut out: Out) {
+    if s.phase != Phase.Live { return }
+    for w in 0..s.watches.len() {
+        if s.watches[w].changed && !s.watches[w].reading && out.now >= s.watches[w].next_at { s.draw_terminal(w, mut out) }
+    }
+    if s.items_at > 0 && out.now >= s.items_at {
+        s.items_at = 0
+        if s.items_of != "" && s.batch_at(0) is .None { s.read_items(0, s.items_of.clone(), mut out) }
+    }
+    if s.jobs_at > 0 && out.now >= s.jobs_at {
+        s.jobs_at = 0
+        if s.jobs_of != "" { s.act(0, openhub.adapter.contract.Command.ReadJobs(s.jobs_of.clone()), mut out) }
+    }
+}
+
+priv fn State.change(mut s: State, call: u64, method: str, session: str, rest: str, body: str, mut out: Out) {
+    let request = openhub.adapter.opencode.api.build(s.door(), method, openhub.adapter.opencode.api.session(session, rest), body)
+    s.start(Use.Plain(call), move request, mut out)
+}
+
+priv fn State.abort(mut s: State, target: u64, mut out: Out) {
+    let end = openhub.adapter.contract.End.Cancelled
+    if target == 0 { return }
+    for i in 0..s.open.len() {
+        // The parts of a batch arrive and find nobody.
+        let part = s.batch_at(target) is .Some(_) || s.compare_at(target) is .Some(_)
+        if call_of(s.open[i].use) == target && !part {
+            let gone = s.open.remove(i) catch { NotFound {} => return }
+            out.needs.push(openhub.adapter.contract.Need.Stop { id: gone.id })
+            if gone.use is .Verify { .. } { s.finish(target, end, mut out) } else { s.lost(gone.use, end, mut out) }
+            return
+        }
+    }
+    if s.sign is .Some(sign) && sign.call == target {
+        s.stop_sign(mut out)
+        s.finish(target, end, mut out)
+        return
+    }
+    if s.batch_at(target) is .Some(b) {
+        let _ = s.batches.remove(b) catch { NotFound {} => return }
+        s.finish(target, end, mut out)
+        return
+    }
+    if s.compare_at(target) is .Some(b) {
+        let _ = s.compares.remove(b) catch { NotFound {} => return }
+        s.finish(target, end, mut out)
+        return
+    }
+    for w in 0..s.watches.len() {
+        if s.watches[w].call == target {
+            let terminal = s.watches[w].terminal.clone()
+            s.leave_terminal(terminal, mut out)
+            s.finish(target, end, mut out)
+            return
+        }
+    }
+    if take_call(mut s.index_calls, target) || take_call(mut s.request_calls, target) {
+        s.finish(target, end, mut out)
+        return
+    }
+    for t in 0..s.talks.len() {
+        if take_call(mut s.talks[t].calls, target) {
+            s.finish(target, end, mut out)
+            return
+        }
+    }
+}
+
+priv fn take_call(mut calls: Vec<u64>, target: u64) -> bool {
+    let before = calls.len()
+    calls.retain { c => c != target }
+    calls.len() != before
+}
+
+// --- Signing in
+
+priv fn State.probe(mut s: State, call: u64, text: str, mut out: Out) {
+    s.stop_sign(mut out)
+    let .Some(reach) = openhub.adapter.opencode.reach.parse(text) else {
+        s.finish(call, failed(openhub.model.failure.Failure.NotThisServer), mut out)
+        return
+    }
+    s.sign = .Some(Sign { reach, call })
+    s.look(mut out)
+}
+
+priv fn State.look(mut s: State, mut out: Out) {
+    let .Some(sign) = s.sign else { return }
+    let door = openhub.adapter.opencode.api.Door { address: sign.reach.addresses[sign.at].clone(), credential: "" }
+    s.start(Use.Look, openhub.adapter.opencode.api.get(door, "/api/info"), mut out)
+}
+
+priv fn State.looked(mut s: State, status: u32, body: str, refusal: Option<openhub.model.failure.Failure>, mut out: Out) {
+    if !is_server(status, body) {
+        s.not_here(refusal ?? openhub.model.failure.Failure.NotThisServer, mut out)
+        return
+    }
+    if s.sign is .None { return }
+    let sign = std.mem.replace(mut s.sign, .None)
+    let .Some(now) = move sign else { return }
+    let call = now.call
+    now.call = 0
+    let code = now.reach.code.clone()
+    let address = now.reach.addresses[now.at].clone()
+    // The code works once, so from here on nobody has it.
+    now.reach.code = ""
+    s.sign = .Some(move now)
+    if status == 200 {
+        s.tell(openhub.adapter.contract.Fact.SignIn(openhub.adapter.contract.SignInStep.Waiting), mut out)
+        s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        s.verify(0, "", mut out)
+        return
+    }
+    if code == "" {
+        s.tell(openhub.adapter.contract.Fact.SignIn(password_form()), mut out)
+        s.finish(call, openhub.adapter.contract.End.Done, mut out)
+        return
+    }
+    s.tell(openhub.adapter.contract.Fact.SignIn(openhub.adapter.contract.SignInStep.Waiting), mut out)
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+    let door = openhub.adapter.opencode.api.Door { address, credential: "" }
+    s.start(Use.Redeem, openhub.adapter.opencode.api.get(door, "/auth/connect/$code"), mut out)
+}
+
+priv fn password_form() -> openhub.adapter.contract.SignInStep {
+    let fields: Vec<openhub.adapter.contract.SignInField> = []
+    fields.push(openhub.adapter.contract.SignInField { id: "password", kind: openhub.adapter.contract.SignInKind.Secret })
+    openhub.adapter.contract.SignInStep.Form(fields)
+}
+
+/// The next address, or the end of the search. An answer says more than silence.
+priv fn State.not_here(mut s: State, failure: openhub.model.failure.Failure, mut out: Out) {
+    let sign = std.mem.replace(mut s.sign, .None)
+    let .Some(now) = move sign else { return }
+    let silent = now.failure is .None || now.failure is .Some(.Unreachable)
+    if silent { now.failure = .Some(failure.clone()) }
+    now.at += 1
+    if now.at < now.reach.addresses.len() {
+        s.sign = .Some(move now)
+        s.look(mut out)
+        return
+    }
+    let why = now.failure ?? openhub.model.failure.Failure.Unreachable
+    s.finish(now.call, failed(why), mut out)
+}
+
+priv fn State.redeemed(mut s: State, status: u32, body: str, refusal: Option<openhub.model.failure.Failure>, mut out: Out) {
+    if status == 200 {
+        let token = openhub.adapter.opencode.read.text(std.json.Cursor.new(body), "token")
+        if token != "" {
+            s.verify(0, token, mut out)
+            return
+        }
+        s.sign_failed(openhub.model.failure.Failure.Protocol("token"), mut out)
+        return
+    }
+    if status == 410 || refusal is .Some(.ExpiredSignIn) {
+        s.sign_failed(openhub.model.failure.Failure.ExpiredCode, mut out)
+        return
+    }
+    s.sign_failed(refusal ?? openhub.model.failure.Failure.NotThisServer, mut out)
+}
+
+/// Nothing is kept before the server has accepted it once.
+priv fn State.verify(mut s: State, call: u64, credential: str, mut out: Out) {
+    let sign = std.mem.replace(mut s.sign, .None)
+    let .Some(now) = move sign else { return }
+    now.credential = credential.clone()
+    let door = openhub.adapter.opencode.api.Door { address: now.reach.addresses[now.at].clone(), credential: credential.clone() }
+    s.sign = .Some(move now)
+    s.start(Use.Verify(call), openhub.adapter.opencode.api.get(door, "/api/info"), mut out)
+}
+
+priv fn State.verified(mut s: State, call: u64, good: bool, body: str, refusal: Option<openhub.model.failure.Failure>, mut out: Out) {
+    let version = if good { openhub.adapter.opencode.read.text(std.json.Cursor.new(body), "version") } else { "" }
+    let failure: Option<openhub.model.failure.Failure> = .None
+    if version == "" {
+        failure = .Some((refusal ?? openhub.model.failure.Failure.NotThisServer).clone())
+    } else if !fits(version) {
+        failure = .Some(openhub.model.failure.Failure.Incompatible { found: version.clone(), wanted: WANTED.clone() })
+    }
+    if failure is .Some(why) {
+        if call == 0 { s.sign_failed(why, mut out) } else { s.finish(call, failed(why), mut out) }
+        return
+    }
+    let .Some(sign) = std.mem.replace(mut s.sign, .None) else { return }
+    let addresses: Vec<str> = []
+    addresses.push(sign.reach.addresses[sign.at].clone())
+    for each in sign.reach.addresses {
+        if !addresses.contains(each) { addresses.push(each.clone()) }
+    }
+    let name = openhub.adapter.opencode.read.text(std.json.Cursor.new(body), "hostname")
+    if name == "" { name = openhub.adapter.opencode.reach.name_of(addresses[0]) }
+    s.tell(openhub.adapter.contract.Fact.Found { version, capabilities: openhub.adapter.opencode.about.capabilities_of(is_persistent(body)) }, mut out)
+    out.needs.push(openhub.adapter.contract.Need.Keep { setup: openhub.adapter.contract.Setup {
+        name, addresses, credential: sign.credential.clone(), last_contact: .Some(out.now)
+    } })
+    s.tell(openhub.adapter.contract.Fact.SignIn(openhub.adapter.contract.SignInStep.Done), mut out)
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+priv fn is_item_event(kind: str) -> bool {
+    kind == "mcp.status.changed" || kind == "mcp.resources.changed" || kind == "plugin.updated" || kind == "skill.updated"
+        || kind == "command.updated" || kind == "agent.updated"
+}
+
+priv fn is_persistent(info: str) -> bool {
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(info), "capabilities") else { return false }
+    openhub.adapter.opencode.read.flag(c, "persistentPty")
+}
+
+priv fn fits(version: str) -> bool { version == WANTED || version.starts_with("$WANTED.") }
+
+/// Outside a call, because the call that began it has ended. The address stays, for a password or a new link.
+priv fn State.sign_failed(s: State, failure: openhub.model.failure.Failure, mut out: Out) {
+    s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+}
+
+priv fn State.stop_sign(mut s: State, mut out: Out) {
+    let all = std.mem.take(mut s.open)
+    for each in move all {
+        if each.use is .Look || each.use is .Redeem || each.use is .Verify { .. } {
+            out.needs.push(openhub.adapter.contract.Need.Stop { id: each.id })
+        } else {
+            s.open.push(move each)
+        }
+    }
+    s.sign = .None
+}
+
+priv fn State.sign_step(mut s: State, call: u64, answer: openhub.adapter.contract.SignInAnswer, mut out: Out) {
+    let done = openhub.adapter.contract.End.Done
+    match answer {
+        .Address(text) => s.probe(call, text, mut out)
+        .Start | .Check => {
+            // Without an address there is nothing to sign in to. A used code needs a new one.
+            let step = if s.sign is .Some(_) { password_form() } else { openhub.adapter.contract.SignInStep.Address }
+            s.tell(openhub.adapter.contract.Fact.SignIn(step), mut out)
+            s.finish(call, done, mut out)
+        }
+        .Fields(values) => {
+            if s.sign is .None {
+                s.tell(openhub.adapter.contract.Fact.SignIn(openhub.adapter.contract.SignInStep.Address), mut out)
+                s.finish(call, done, mut out)
+                return
+            }
+            let password = ""
+            for value in values {
+                if value.id == "password" { password = value.value.clone() }
+            }
+            s.verify(call, password, mut out)
+        }
+        .Stop => {
+            s.stop_sign(mut out)
+            s.finish(call, done, mut out)
+        }
+    }
+}
+
+// --- The connection
+
+priv fn State.connect(mut s: State, mut out: Out) {
+    if s.setup.addresses.len() == 0 {
+        s.drop_all(openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    s.retry_at = 0
+    s.tried = 0
+    // While old data is on the screen it is stale, not "connecting".
+    let state = if s.setup.last_contact is .Some(since) {
+        openhub.model.source.State.Stale(since)
+    } else {
+        openhub.model.source.State.Connecting
+    }
+    s.tell(openhub.adapter.contract.Fact.SourceState(state), mut out)
+    s.dial(mut out)
+}
+
+priv fn State.dial(mut s: State, mut out: Out) {
+    if s.at == 0 && s.tried == 0 {
+        s.ask_info(mut out)
+        return
+    }
+    // Another computer may answer at this address today. It gets no credential before it has said what it is.
+    s.phase = Phase.Greeting
+    let door = s.door()
+    door.credential = ""
+    s.start(Use.Greet, openhub.adapter.opencode.api.get(door, "/api/info"), mut out)
+}
+
+priv fn State.ask_info(mut s: State, mut out: Out) {
+    s.phase = Phase.Asking
+    s.get(Use.Info, "/api/info", mut out)
+}
+
+priv fn State.greeted(mut s: State, body: str, mut out: Out) {
+    let version = openhub.adapter.opencode.read.text(std.json.Cursor.new(body), "version")
+    if version == "" {
+        s.offline(openhub.model.failure.Failure.NotThisServer, mut out)
+        return
+    }
+    if !fits(version) {
+        s.offline(openhub.model.failure.Failure.Incompatible { found: version, wanted: WANTED.clone() }, mut out)
+        return
+    }
+    s.persistent = is_persistent(body)
+    s.tell(openhub.adapter.contract.Fact.Found { version, capabilities: openhub.adapter.opencode.about.capabilities_of(s.persistent) }, mut out)
+    s.phase = Phase.Joining
+    let request = openhub.adapter.opencode.api.stream(s.door())
+    s.start(Use.Stream, move request, mut out)
+}
+
+/// The stream is open, so nothing that is read from now on can miss a change.
+priv fn State.joined(mut s: State, mut out: Out) {
+    s.phase = Phase.Reading
+    s.left = 3
+    s.fresh = []
+    for i in 0..s.asks.len() { s.asks[i].seen = false }
+    s.get(Use.Sessions(1), "/api/session?limit=$SESSIONS&order=desc&archived=false", mut out)
+    s.get(Use.Active, "/api/session/active", mut out)
+    s.get(Use.Projects, "/api/project", mut out)
+}
+
+priv fn State.listed(mut s: State, page: u64, body: str, mut out: Out) {
+    let c = std.json.Cursor.new(body)
+    let rows = openhub.adapter.opencode.read.elements(c, "data")
+    for row in rows {
+        if openhub.adapter.opencode.read.info(std.json.Cursor.new(row)) is .Some(info) { s.fresh.push(info) }
+    }
+    let next = ""
+    if openhub.adapter.opencode.read.child(c, "cursor") is .Some(cursor) { next = openhub.adapter.opencode.read.text(cursor, "next") }
+    if rows.len() >= SESSIONS && page < SESSION_PAGES && next != "" {
+        s.get(Use.Sessions(page + 1), "/api/session?limit=$SESSIONS&cursor=${openhub.adapter.opencode.api.escape(next)}", mut out)
+        return
+    }
+    s.one_less(mut out)
+}
+
+priv fn State.take_projects(mut s: State, body: str) {
+    s.projects = openhub.adapter.opencode.read.projects(body)
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new("{\"data\":$body}"), "data") {
+        let c = std.json.Cursor.new(each)
+        let _ = s.folders.insert(openhub.adapter.opencode.read.text(c, "id"), openhub.adapter.opencode.read.text(c, "canonical"))
+    }
+}
+
+/// The last answer of the reading makes the source live.
+priv fn State.one_less(mut s: State, mut out: Out) {
+    if s.phase != Phase.Reading || s.left == 0 { return }
+    s.left -= 1
+    if s.left > 0 { return }
+    s.infos = std.mem.take(mut s.fresh)
+    s.asks.retain { a => a.seen }
+    s.phase = Phase.Live
+    s.retry_wait = 0
+    s.tried = 0
+    if s.at > 0 {
+        let good = s.setup.addresses.remove(s.at) catch { NotFound {} => "" }
+        s.setup.addresses.insert(0, good) catch { NotFound {} => () }
+        s.at = 0
+    }
+    s.setup.last_contact = .Some(out.now)
+    // A running session that the list left out, such as one of a subagent.
+    for session in s.running.clone() {
+        if s.info_at(session) is .None { s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out) }
+    }
+    let index = s.snapshot()
+    s.tell(index, mut out)
+    s.tell(s.requests(), mut out)
+    s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Live), mut out)
+    let calls = std.mem.take(mut s.index_calls)
+    for call in calls { s.finish(call, openhub.adapter.contract.End.Done, mut out) }
+    calls = std.mem.take(mut s.request_calls)
+    for call in calls { s.finish(call, openhub.adapter.contract.End.Done, mut out) }
+    let held = std.mem.take(mut s.held)
+    for t in 0..s.talks.len() {
+        let session = s.talks[t].session.clone()
+        s.read_talk(session, mut out)
+    }
+    for w in 0..s.watches.len() { s.join_terminal(w, mut out) }
+    for each in held { s.told(each, mut out) }
+}
+
+/// The connection is lost or was refused. Some failures heal by themselves, the others wait for the user.
+priv fn State.offline(mut s: State, failure: openhub.model.failure.Failure, mut out: Out) {
+    if s.phase == Phase.Off || s.phase == Phase.Waiting || s.phase == Phase.Resting { return }
+    let was_live = s.phase == Phase.Live
+    let connecting = s.phase == Phase.Greeting || s.phase == Phase.Asking
+    if was_live { s.setup.last_contact = .Some(out.now) }
+    let heals = failure is .Unreachable || failure is .RateLimited { .. }
+    let elsewhere = heals || failure is .NotThisServer || failure is .GatewaySignIn { .. } || failure is .Insecure || failure is .Certificate { .. }
+    if connecting && elsewhere && s.tried + 1 < s.setup.addresses.len() {
+        s.tried += 1
+        s.at = (s.at + 1) % s.setup.addresses.len()
+        s.dial(mut out)
+        return
+    }
+    s.drop_all(failed(failure), mut out)
+    s.tried = 0
+    if s.at >= s.setup.addresses.len() { s.at = 0 }
+    if failure is .ExpiredSignIn {
+        s.phase = Phase.Off
+        s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.NeedsSignIn), mut out)
+        return
+    }
+    if !heals {
+        s.phase = Phase.Off
+        s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Refused(failure.clone())), mut out)
+        return
+    }
+    if s.paused {
+        s.rest(mut out)
+        return
+    }
+    s.phase = Phase.Waiting
+    // A connection that worked is tried again at once.
+    s.retry_wait = if was_live { FIRST_RETRY } else if s.retry_wait == 0 { FIRST_RETRY } else { s.retry_wait * 2 }
+    if s.retry_wait > LAST_RETRY { s.retry_wait = LAST_RETRY }
+    s.retry_at = out.now + s.retry_wait - spread(s.source, out.now, s.retry_wait)
+    if failure is .RateLimited(until) {
+        if until is .Some(at) && at > s.retry_at { s.retry_at = at }
+    }
+    let state = if s.setup.last_contact is .Some(since) {
+        openhub.model.source.State.Stale(since)
+    } else {
+        openhub.model.source.State.Refused(failure.clone())
+    }
+    s.tell(openhub.adapter.contract.Fact.SourceState(state), mut out)
+}
+
+/// Up to a quarter less, so that the phones of a server that comes back do not all arrive at once. The first
+/// try after a loss is not moved.
+priv fn spread(source: str, now: i64, wait: i64) -> i64 {
+    if wait <= FIRST_RETRY { return 0 }
+    let mixed: u64 = now.to_u64() % 1000003
+    for i in 0..source.len() { mixed = (mixed * 131 + source.byte(i).to_u64()) % 1000003 }
+    (mixed % (wait.to_u64() / 4)).to_i64()
+}
+
+/// Lets go of the stream while nobody looks.
+priv fn State.rest(mut s: State, mut out: Out) {
+    if s.phase == Phase.Live { s.setup.last_contact = .Some(out.now) }
+    s.drop_all(openhub.adapter.contract.End.Cancelled, mut out)
+    s.phase = Phase.Resting
+    s.rest_at = 0
+    s.retry_at = 0
+    if s.setup.last_contact is .Some(since) {
+        s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Stale(since)), mut out)
+    }
+}
+
+// --- Index
+
+priv fn State.info_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.infos.len() {
+        if s.infos[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.folder_of(s: State, session: str) -> str {
+    if s.info_at(session) is .Some(i) { return s.infos[i].folder.clone() }
+    ""
+}
+
+/// The session that the user knows: for a subagent the one that started it.
+priv fn State.root_of(s: State, session: str) -> str {
+    let at = session.clone()
+    for _ in 0..16 {
+        let .Some(i) = s.info_at(at) else { return at }
+        if s.infos[i].parent == "" { return at }
+        at = s.infos[i].parent.clone()
+    }
+    at
+}
+
+priv fn State.is_running(s: State, session: str) -> bool { s.running.contains(session) }
+
+priv fn State.session_of(s: State, info: openhub.adapter.opencode.read.Info) -> openhub.model.session.Session {
+    let waits = false
+    for ask in s.asks {
+        if s.root_of(ask.session) == info.id { waits = true }
+    }
+    // A server that nobody looks at from a client marks nothing as seen. Only an end that this phone watched
+    // counts then.
+    let unread = info.idle > 0 && info.idle > info.viewed && (info.viewed > 0 || s.ended.contains(info.id))
+    let state = if waits {
+        openhub.model.session.State.NeedsYou
+    } else if s.is_running(info.id) {
+        openhub.model.session.State.Working
+    } else if info.outcome == "failed" {
+        openhub.model.session.State.Failed
+    } else if unread && info.outcome == "succeeded" {
+        openhub.model.session.State.NewReply
+    } else {
+        openhub.model.session.State.Idle
+    }
+    openhub.model.session.Session {
+        id: info.id.clone()
+        project: if info.project == "" { .None } else { .Some(info.project.clone()) }
+        title: if info.title == "" { openhub.adapter.opencode.read.base(info.folder) } else { info.title.clone() }
+        state
+        unread
+        last_activity: if info.updated > 0 { .Some(info.updated) } else { .None }
+        folder: info.folder.clone()
+        parent: if info.parent == "" { .None } else { .Some(info.parent.clone()) }
+        copy_of: if info.fork == "" || info.parent != "" { .None } else { .Some(info.fork.clone()) }
+    }
+}
+
+/// Subagents are part of the session that started them, not entries of their own.
+priv fn State.snapshot(mut s: State) -> openhub.adapter.contract.Fact {
+    let sessions: Vec<openhub.model.session.Session> = []
+    for info in s.infos {
+        if info.parent == "" && !info.archived { sessions.push(s.session_of(info)) }
+    }
+    s.shown = sessions.clone()
+    openhub.adapter.contract.Fact.IndexSnapshot { projects: s.projects.clone(), sessions }
+}
+
+priv fn State.touch(mut s: State, session: str, mut out: Out) {
+    if s.phase != Phase.Live || !s.watching { return }
+    let .Some(i) = s.info_at(s.root_of(session)) else { return }
+    if s.infos[i].archived || s.infos[i].parent != "" { return }
+    let now = s.session_of(s.infos[i])
+    for known in s.shown {
+        if known == now { return }
+    }
+    let _ = openhub.model.session.put(mut s.shown, now.clone())
+    let sessions: Vec<openhub.model.session.Session> = []
+    sessions.push(now)
+    s.tell(openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions, removed: [] }, mut out)
+}
+
+priv fn State.know(mut s: State, move info: openhub.adapter.opencode.read.Info, mut out: Out) {
+    let id = info.id.clone()
+    // A question beside a session is a part of it, like the work of a subagent.
+    if s.besides.lookup(id) is .Some(main) { info.parent = main }
+    let before: Option<openhub.model.change.Revert> = if s.info_at(id) is .Some(i) { s.infos[i].revert.clone() } else { Option.None }
+    if info.revert != before { s.reverted(id, info.revert.clone(), mut out) }
+    if s.info_at(id) is .Some(i) { s.infos[i] = info.clone() } else { s.infos.push(info.clone()) }
+    // An archived one that is open stays known until it is closed.
+    if info.archived && s.talk_at(id) is .None { s.gone(id, mut out) } else { s.touch(id, mut out) }
+    s.child_changed(id, mut out)
+}
+
+priv fn State.reverted(mut s: State, session: str, revert: Option<openhub.model.change.Revert>, mut out: Out) {
+    if s.info_at(session) is .Some(i) { s.infos[i].revert = revert.clone() }
+    if s.talk_at(session) is .Some(_) { s.tell(openhub.adapter.contract.Fact.Reverted { session: session.clone(), revert: revert.clone() }, mut out) }
+}
+
+priv fn State.gone(mut s: State, session: str, mut out: Out) {
+    s.infos.retain { i => i.id != session }
+    s.shown.retain { x => x.id != session }
+    s.running.retain { r => r != session }
+    s.drop_asks(session, mut out)
+    if s.phase == Phase.Live && s.watching {
+        let removed: Vec<str> = []
+        removed.push(session.clone())
+        s.tell(openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions: [], removed }, mut out)
+    }
+}
+
+// --- Events of the stream
+
+priv fn State.told(mut s: State, data: str, mut out: Out) {
+    // One damaged event is skipped; the next reading repairs what it said.
+    if !openhub.adapter.opencode.read.is_json(data) { return }
+    if s.phase == Phase.Reading {
+        s.held.push(data.clone())
+        return
+    }
+    if s.phase != Phase.Live { return }
+    let c = std.json.Cursor.new(data)
+    let kind = openhub.adapter.opencode.read.text(c, "type")
+    let at = openhub.adapter.opencode.read.number(c, "created")
+    let .Some(d) = openhub.adapter.opencode.read.child(c, "data") else { return }
+    if kind == "permission.asked" {
+        s.asked(d, at, mut out)
+        return
+    }
+    if kind == "form.created" {
+        if openhub.adapter.opencode.read.child(d, "form") is .Some(form) { s.formed(form, at, mut out) }
+        return
+    }
+    if kind == "permission.replied" {
+        s.closed(openhub.adapter.opencode.read.text(d, "requestID"), mut out)
+        return
+    }
+    if kind == "form.replied" || kind == "form.cancelled" {
+        s.closed(openhub.adapter.opencode.read.text(d, "id"), mut out)
+        return
+    }
+    if kind == "project.updated" {
+        for project in openhub.adapter.opencode.read.projects("[${openhub.adapter.opencode.read.raw(d)}]") {
+            let _ = s.folders.insert(project.id.clone(), openhub.adapter.opencode.read.text(d, "canonical"))
+            let _ = openhub.model.project.put(mut s.projects, project.clone())
+            if s.watching {
+                let projects: Vec<openhub.model.project.Project> = []
+                projects.push(project.clone())
+                s.tell(openhub.adapter.contract.Fact.IndexDelta { projects, sessions: [], removed: [] }, mut out)
+            }
+        }
+        return
+    }
+    if s.items_of != "" && !s.paused && is_item_event(kind) {
+        if s.items_at == 0 { s.items_at = out.now + SETTLE }
+        return
+    }
+    if s.jobs_of != "" && !s.paused && kind == "experimental.job.updated" {
+        if s.jobs_at == 0 { s.jobs_at = out.now + SETTLE }
+        return
+    }
+    if !kind.starts_with("session.") { return }
+    let session = openhub.adapter.opencode.read.text(d, "sessionID")
+    if session == "" { return }
+    s.index_event(kind, session, d, at, mut out)
+    if s.talk_at(session) is .Some(t) {
+        if s.talks[t].left > 0 { s.talks[t].held.push(data.clone()) } else { s.talk_event(t, kind, d, at, mut out) }
+    }
+}
+
+priv fn State.index_event(mut s: State, kind: str, session: str, d: std.json.Cursor, at: i64, mut out: Out) {
+    if kind == "session.deleted" || kind == "session.archived" {
+        s.gone(session, mut out)
+        return
+    }
+    let .Some(i) = s.info_at(session) else {
+        // New, or older than the list. Pieces of its answers do not say what it is.
+        let asked = s.asks_one(session)
+        if kind == "session.execution.started" && !s.is_running(session) { s.running.push(session.clone()) }
+        // It can end before its details are here.
+        if kind == "session.execution.succeeded" || kind == "session.execution.failed" || kind == "session.execution.interrupted" {
+            s.running.retain { r => r != session }
+        }
+        if !asked && kind != "session.text.delta" && kind != "session.reasoning.delta" && kind != "session.tool.input.delta" {
+            s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+        }
+        return
+    }
+    if kind == "session.revert.staged" {
+        s.reverted(session, openhub.adapter.opencode.extra.revert(d), mut out)
+        return
+    }
+    if kind == "session.revert.cleared" || kind == "session.revert.committed" {
+        s.reverted(session, .None, mut out)
+        return
+    }
+    if kind == "session.moved" || kind == "session.unarchived" {
+        s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+        return
+    }
+    if kind == "session.renamed" {
+        s.infos[i].title = openhub.adapter.opencode.read.text(d, "title")
+    } else if kind == "session.viewed" {
+        s.infos[i].viewed = openhub.adapter.opencode.read.number(d, "idle")
+    } else if kind == "session.model.selected" {
+        if openhub.adapter.opencode.read.child(d, "model") is .Some(model) { s.infos[i].model = openhub.adapter.opencode.read.model_id(model) }
+        return
+    } else if kind == "session.agent.selected" {
+        s.infos[i].agent = openhub.adapter.opencode.read.text(d, "agent")
+        return
+    } else if kind == "session.inbox.enqueued" {
+        s.infos[i].updated = at
+    } else if kind == "session.execution.started" {
+        if !s.is_running(session) { s.running.push(session.clone()) }
+        s.infos[i].updated = at
+        s.infos[i].outcome = ""
+    } else if kind == "session.execution.succeeded" || kind == "session.execution.failed" || kind == "session.execution.interrupted" {
+        s.running.retain { r => r != session }
+        s.infos[i].idle = at
+        s.infos[i].updated = at
+        s.infos[i].outcome = kind[18..kind.len()].clone()
+        if !s.ended.contains(session) { s.ended.push(session.clone()) }
+        // Nothing waits in a turn that has ended.
+        s.drop_asks(session, mut out)
+        if s.talk_at(session) is .Some(_) && !s.paused { s.mark_viewed(session, mut out) }
+    } else {
+        return
+    }
+    if kind.starts_with("session.execution.") { s.child_changed(session, mut out) }
+    s.touch(session, mut out)
+}
+
+/// The user sees the session here, so the other clients need not show it as new.
+priv fn State.mark_viewed(mut s: State, session: str, mut out: Out) {
+    let .Some(i) = s.info_at(session) else { return }
+    if s.infos[i].idle == 0 || s.infos[i].viewed >= s.infos[i].idle { return }
+    s.infos[i].viewed = s.infos[i].idle
+    let body = "{\"idle\":${s.infos[i].idle}}"
+    s.post(Use.Quiet, openhub.adapter.opencode.api.session(session, "/view"), body, mut out)
+    s.touch(session, mut out)
+}
+
+/// The state of a session that works for another one, as a step of that one.
+priv fn State.child_state(s: State, child: str) -> openhub.model.block.StepState {
+    if s.is_running(child) { return openhub.model.block.StepState.Running }
+    if s.info_at(child) is .Some(i) && (s.infos[i].outcome == "failed" || s.infos[i].outcome == "interrupted") {
+        return openhub.model.block.StepState.Failed
+    }
+    openhub.model.block.StepState.Done
+}
+
+/// The step that started a child ends long before the child does, and it says nothing afterwards.
+priv fn State.child_changed(mut s: State, child: str, mut out: Out) {
+    let now = s.child_state(child)
+    let name = s.title_of(child)
+    for t in 0..s.talks.len() {
+        for b in 0..s.talks[t].blocks.len() {
+            let block = s.talks[t].blocks[b].clone()
+            if block.body is .Child { session, title, step, .. } && session == child {
+                let same = if name == "" { title } else { name.clone() }
+                s.put(t, block.id, 0, openhub.model.block.Body.Child { session, title: same, state: now, step }, mut out)
+            }
+        }
+    }
+}
+
+/// Empty for a session that is not known.
+priv fn State.title_of(s: State, session: str) -> str {
+    if s.info_at(session) is .Some(i) { s.infos[i].title.clone() } else { "" }
+}
+
+priv fn State.settled(s: State, blocks: Vec<openhub.model.block.Block>) -> Vec<openhub.model.block.Block> {
+    let out = blocks.clone()
+    for i in 0..out.len() {
+        if out[i].body is .Child { session, title, step, .. } {
+            let state = s.child_state(session)
+            let name = s.title_of(session)
+            if name == "" { name = title.clone() }
+            out[i].body = openhub.model.block.Body.Child { session: session.clone(), title: name, state, step: step.clone() }
+        }
+    }
+    out
+}
+
+// --- Transcripts
+
+priv fn State.talk_at(s: State, session: str) -> Option<u64> {
+    for i in 0..s.talks.len() {
+        if s.talks[i].session == session { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads the newest page and the waiting prompts. While that runs, events of the session wait.
+priv fn State.read_talk(mut s: State, session: str, mut out: Out) {
+    let .Some(t) = s.talk_at(session) else { return }
+    if s.talks[t].left > 0 {
+        s.talks[t].stale = true
+        return
+    }
+    s.talks[t].left = 2
+    s.talks[t].stale = false
+    s.talks[t].page = .None
+    s.talks[t].inbox = []
+    s.talks[t].failure = .None
+    s.get(Use.Newest(session.clone()), openhub.adapter.opencode.api.session(session, "/message?limit=$PAGE&order=desc"), mut out)
+    s.get(Use.Inbox(session.clone()), openhub.adapter.opencode.api.session(session, "/inbox"), mut out)
+}
+
+priv fn earlier_of(page: openhub.adapter.opencode.read.Page) -> Option<str> {
+    // The server gives a cursor even after the last page.
+    if page.count < PAGE || page.next == "" { .None } else { .Some(page.next.clone()) }
+}
+
+priv fn State.landed(mut s: State, session: str, failure: Option<openhub.adapter.contract.End>, mut out: Out) {
+    let .Some(t) = s.talk_at(session) else { return }
+    if s.talks[t].left == 0 { return }
+    if failure is .Some(_) { s.talks[t].failure = failure.clone() }
+    s.talks[t].left -= 1
+    if s.talks[t].left > 0 { return }
+    let held = std.mem.take(mut s.talks[t].held)
+    let calls = std.mem.take(mut s.talks[t].calls)
+    let taken = std.mem.replace(mut s.talks[t].page, .None)
+    let .Some(page) = move taken else {
+        let end = s.talks[t].failure ?? openhub.adapter.contract.End.Unavailable
+        for call in calls { s.finish(call, end.clone(), mut out) }
+        return
+    }
+    page.blocks = s.settled(page.blocks)
+    s.talks[t].blocks = page.blocks.clone()
+    s.talks[t].earlier = earlier_of(page)
+    let queue: Vec<openhub.adapter.contract.Queued> = []
+    for each in s.talks[t].inbox {
+        if openhub.model.block.position(page.blocks, each.id) is .None {
+            queue.push(openhub.adapter.contract.Queued { client_id: s.client_of(each.id), text: each.text.clone() })
+        }
+    }
+    s.talks[t].queue = queue.clone()
+    s.tell(openhub.adapter.contract.Fact.SessionSnapshot {
+        session: session.clone()
+        blocks: page.blocks.clone()
+        earlier: s.talks[t].earlier.clone()
+        running: s.is_running(session)
+        queue
+    }, mut out)
+    s.talks[t].with_files = []
+    for each in s.talks[t].inbox {
+        if each.files { s.talks[t].with_files.push(each.id.clone()) }
+    }
+    if s.info_at(session) is .Some(i) && s.infos[i].revert is .Some(_) { s.reverted(session, s.infos[i].revert.clone(), mut out) }
+    for call in calls { s.finish(call, openhub.adapter.contract.End.Done, mut out) }
+    let skips = already_there(page.blocks, held)
+    for each in held {
+        let c = std.json.Cursor.new(each)
+        let kind = openhub.adapter.opencode.read.text(c, "type")
+        let .Some(d) = openhub.adapter.opencode.read.child(c, "data") else { continue }
+        // The state of the turn was taken from the index, which has seen these.
+        if kind.starts_with("session.execution.") { continue }
+        if kind == "session.text.delta" {
+            let id = text_block(d)
+            let left = skips.get(id) ?? 0u64
+            if left > 0 {
+                let _ = skips.insert(id, left - 1)
+                continue
+            }
+        }
+        s.talk_event(t, kind, d, openhub.adapter.opencode.read.number(c, "created"), mut out)
+    }
+    if s.talks[t].stale { s.read_talk(session, mut out) }
+}
+
+priv fn text_block(d: std.json.Cursor) -> str {
+    openhub.adapter.opencode.read.text_id(
+        openhub.adapter.opencode.read.text(d, "assistantMessageID"), openhub.adapter.opencode.read.number(d, "ordinal"),
+    )
+}
+
+/// For each text, how many of the waiting pieces the page already has. The pieces carry no position, but the
+/// page ends with the ones it has.
+priv fn already_there(blocks: Vec<openhub.model.block.Block>, held: Vec<str>) -> Map<str, u64> {
+    let out: Map<str, u64> = []
+    let joined: Map<str, str> = []
+    let counts: Map<str, u64> = []
+    for each in held {
+        let c = std.json.Cursor.new(each)
+        if openhub.adapter.opencode.read.text(c, "type") != "session.text.delta" { continue }
+        let .Some(d) = openhub.adapter.opencode.read.child(c, "data") else { continue }
+        let id = text_block(d)
+        let .Some(i) = openhub.model.block.position(blocks, id) else { continue }
+        let .Text(have) = blocks[i].body else { continue }
+        let sum = joined.get(id) ?? ""
+        sum.push(openhub.adapter.opencode.read.text(d, "delta"))
+        let count = (counts.get(id) ?? 0u64) + 1
+        if have.ends_with(sum) { let _ = out.insert(id.clone(), count) }
+        let _ = joined.insert(id.clone(), sum)
+        let _ = counts.insert(id, count)
+    }
+    out
+}
+
+/// One event of an open session whose page is there.
+priv fn State.talk_event(mut s: State, t: u64, kind: str, d: std.json.Cursor, at: i64, mut out: Out) {
+    let session = s.talks[t].session.clone()
+    let message = openhub.adapter.opencode.read.text(d, "assistantMessageID")
+    if kind == "session.text.delta" {
+        let id = text_block(d)
+        let more = openhub.adapter.opencode.read.text(d, "delta")
+        let .Some(i) = openhub.model.block.position(s.talks[t].blocks, id) else {
+            s.read_talk(session, mut out)
+            return
+        }
+        let size: u64 = 0
+        if s.talks[t].blocks[i].body is .Text(have) { size = have.len() }
+        if openhub.model.block.append(mut s.talks[t].blocks, id, size, more) == openhub.model.block.Joined.Added {
+            s.tell(openhub.adapter.contract.Fact.BlockAppended { session, block: id, at: size, text: more }, mut out)
+        }
+        return
+    }
+    if kind == "session.text.started" {
+        if openhub.model.block.position(s.talks[t].blocks, text_block(d)) is .None {
+            s.put(t, text_block(d), at, openhub.model.block.Body.Text(""), mut out)
+        }
+        return
+    }
+    if kind == "session.text.ended" {
+        s.put(t, text_block(d), at, openhub.model.block.Body.Text(openhub.adapter.opencode.read.text(d, "text")), mut out)
+        return
+    }
+    if kind == "session.reasoning.ended" {
+        let words = openhub.adapter.opencode.read.text(d, "text")
+        let ordinal = openhub.adapter.opencode.read.number(d, "ordinal")
+        if words.trim().len() > 0 {
+            s.put(t, openhub.adapter.opencode.read.thought_id(message, ordinal), at,
+                openhub.adapter.opencode.read.thought(words, session, message, ordinal, false), mut out)
+        }
+        return
+    }
+    if kind.starts_with("session.tool.") {
+        s.tool_event(t, kind, d, at, mut out)
+        return
+    }
+    if kind.starts_with("session.inbox.") {
+        s.inbox_event(t, kind, d, at, mut out)
+        return
+    }
+    if kind == "session.step.failed" {
+        let words = openhub.adapter.opencode.read.error_text(d)
+        if words != "" && !openhub.adapter.opencode.read.aborted(d) {
+            s.put(t, "$message/e", at, openhub.model.block.Body.Notice { text: words, failed: true }, mut out)
+        }
+        return
+    }
+    if kind == "session.retry.scheduled" {
+        let words = openhub.adapter.opencode.read.error_text(d)
+        let attempt = openhub.adapter.opencode.read.number(d, "attempt")
+        if words != "" { s.put(t, "$message/w", at, openhub.model.block.Body.Notice { text: "$words ($attempt)", failed: false }, mut out) }
+        return
+    }
+    if kind.starts_with("session.execution.") {
+        s.tell(openhub.adapter.contract.Fact.TurnState { session, running: kind == "session.execution.started" }, mut out)
+        return
+    }
+    let changes: Vec<str> = [
+        "session.synthetic", "session.skill.activated", "session.shell.started", "session.shell.ended"
+        "session.compaction.started", "session.compaction.ended", "session.compaction.failed", "session.revert.staged", "session.revert.cleared"
+        "session.revert.committed", "session.agent.selected", "session.model.selected", "session.moved"
+    ]
+    if changes.contains(kind) { s.read_talk(session, mut out) }
+}
+
+/// Adds the block, or replaces it when it has changed.
+priv fn State.put(mut s: State, t: u64, id: str, at: i64, body: openhub.model.block.Body, mut out: Out) {
+    let session = s.talks[t].session.clone()
+    let author = openhub.model.block.Author.Agent
+    if openhub.model.block.position(s.talks[t].blocks, id) is .Some(i) {
+        if s.talks[t].blocks[i].body == body { return }
+        s.talks[t].blocks[i].body = body.clone()
+        s.tell(openhub.adapter.contract.Fact.BlockReplaced { session, block: s.talks[t].blocks[i].clone() }, mut out)
+        return
+    }
+    let block = openhub.model.block.Block { id: id.clone(), author, at: if at > 0 { .Some(at) } else { .None }, body: body.clone() }
+    s.talks[t].blocks.push(block.clone())
+    s.tell(openhub.adapter.contract.Fact.BlockAdded { session, block }, mut out)
+}
+
+priv fn State.tool_event(mut s: State, t: u64, kind: str, d: std.json.Cursor, at: i64, mut out: Out) {
+    let message = openhub.adapter.opencode.read.text(d, "assistantMessageID")
+    let call = openhub.adapter.opencode.read.text(d, "id")
+    let id = openhub.adapter.opencode.read.tool_id(message, call)
+    let session = s.talks[t].session.clone()
+    if kind == "session.tool.input.started" {
+        if openhub.model.block.position(s.talks[t].blocks, id) is .Some(_) { return }
+        let name = openhub.adapter.opencode.read.text(d, "name")
+        s.put(t, id, at, openhub.model.block.Body.Step {
+            title: name.clone(), kind: openhub.adapter.opencode.read.tool_kind(name), state: openhub.model.block.StepState.Running
+            origin: .None, parent: .None, started: .Some(at), duration: .None, output: .None
+        }, mut out)
+        return
+    }
+    if kind == "session.tool.progress" {
+        s.put_results(t, d, message, call, at, true, mut out)
+        return
+    }
+    let called = kind == "session.tool.called"
+    let ended = kind == "session.tool.success" || kind == "session.tool.failed"
+    if !called && !ended { return }
+    let .Some(i) = openhub.model.block.position(s.talks[t].blocks, id) else {
+        s.read_talk(session, mut out)
+        return
+    }
+    let .Step { title, kind: what, state, origin, parent, started, .. } = s.talks[t].blocks[i].body.clone() else { return }
+    if called {
+        // A repeated event does not start a finished step again.
+        if state != openhub.model.block.StepState.Running { return }
+        if openhub.adapter.opencode.read.child(d, "input") is .Some(input) {
+            if !title.contains(": ") { title = openhub.adapter.opencode.read.tool_title(title, input) }
+        }
+        s.put(t, id, at, openhub.model.block.Body.Step {
+            title, kind: what, state, origin, parent, started: .Some(at), duration: .None, output: .None
+        }, mut out)
+        return
+    }
+    let duration: Option<u64> = .None
+    if started is .Some(from) && at >= from { duration = .Some((at - from).to_u64()) }
+    s.put(t, id, at, openhub.model.block.Body.Step {
+        title
+        kind: what
+        state: if kind == "session.tool.success" { openhub.model.block.StepState.Done } else { openhub.model.block.StepState.Failed }
+        origin, parent, started, duration
+        output: .Some("c|$session|$message|$call")
+    }, mut out)
+    s.put_results(t, d, message, call, at, false, mut out)
+}
+
+/// Changes, tasks, files and subagents of a tool. The newest report replaces the one before.
+priv fn State.put_results(mut s: State, t: u64, d: std.json.Cursor, message: str, call: str, at: i64, running: bool, mut out: Out) {
+    for each in openhub.adapter.opencode.extra.results(d, s.talks[t].session, message, call, .Some(at)) {
+        let body = each.body.clone()
+        if body is .Child { session, title, step, .. } {
+            let name = s.title_of(session)
+            if name == "" { name = title.clone() }
+            // One that nobody has heard of yet is just starting.
+            let state = if running || s.info_at(session) is .None { openhub.model.block.StepState.Running } else { s.child_state(session) }
+            body = openhub.model.block.Body.Child { session: session.clone(), title: name, state, step: step.clone() }
+        }
+        s.put(t, each.id, at, body, mut out)
+    }
+}
+
+priv fn State.inbox_event(mut s: State, t: u64, kind: str, d: std.json.Cursor, at: i64, mut out: Out) {
+    let id = openhub.adapter.opencode.read.text(d, "inboxID")
+    let session = s.talks[t].session.clone()
+    let client = s.client_of(id)
+    let position: Option<u64> = .None
+    for i in 0..s.talks[t].queue.len() {
+        if s.talks[t].queue[i].client_id == client { position = .Some(i) }
+    }
+    if kind == "session.inbox.enqueued" {
+        if position is .Some(_) || openhub.model.block.position(s.talks[t].blocks, id) is .Some(_) { return }
+        let .Some(item) = openhub.adapter.opencode.read.child(d, "item") else { return }
+        if openhub.adapter.opencode.read.text(item, "type") != "user" { return }
+        let .Some(payload) = openhub.adapter.opencode.read.child(item, "payload") else { return }
+        s.talks[t].queue.push(openhub.adapter.contract.Queued { client_id: client, text: openhub.adapter.opencode.read.text(payload, "text") })
+        if openhub.adapter.opencode.read.elements(payload, "files").len() > 0 { s.talks[t].with_files.push(id.clone()) }
+    } else if kind == "session.inbox.delivered" {
+        let .Some(i) = position else {
+            if openhub.model.block.position(s.talks[t].blocks, id) is .None { s.read_talk(session, mut out) }
+            return
+        }
+        let item = s.talks[t].queue.remove(i) catch { NotFound {} => return }
+        if openhub.model.block.position(s.talks[t].blocks, id) is .None {
+            let block = openhub.model.block.Block {
+                id: id.clone(), author: openhub.model.block.Author.User, at: if at > 0 { .Some(at) } else { .None }
+                body: openhub.model.block.Body.Text(item.text.clone())
+            }
+            s.talks[t].blocks.push(block.clone())
+            s.tell(openhub.adapter.contract.Fact.BlockAdded { session: session.clone(), block }, mut out)
+        }
+        if s.talks[t].with_files.contains(id) { s.read_talk(session, mut out) }
+    } else if kind == "session.inbox.cancelled" {
+        let .Some(i) = position else { return }
+        let _ = s.talks[t].queue.remove(i) catch { NotFound {} => return }
+    } else {
+        return
+    }
+    // A prompt that starts a turn passes the queue in a moment. It is not shown as waiting.
+    if s.is_running(session) { s.tell(openhub.adapter.contract.Fact.QueueState { session, queue: s.talks[t].queue.clone() }, mut out) }
+}
+
+// --- Prompts of this phone
+
+/// Letters and digits only, as in the ids of the server.
+priv fn plain_id(client: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..client.len() {
+        let c = client.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push(c) }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+priv fn State.sent_id(s: State, client: str) -> Option<str> {
+    for each in s.sent {
+        if each.client == client { return .Some(each.id.clone()) }
+    }
+    .None
+}
+
+/// The name that the phone gave a prompt, or the id of the server for one of another client.
+priv fn State.client_of(s: State, id: str) -> str {
+    for each in s.sent {
+        if each.id == id { return each.client.clone() }
+    }
+    id.clone()
+}
+
+/// It was not accepted, so the same client id may be used again.
+priv fn State.forget(mut s: State, client: str) { s.sent.retain { each => each.client != client } }
+
+// --- Requests
+
+priv fn State.ask_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.asks.len() {
+        if s.asks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.requests(s: State) -> openhub.adapter.contract.Fact {
+    let requests: Vec<openhub.model.request.Request> = []
+    for ask in s.asks {
+        if ask.request is .Some(request) { requests.push(request.clone()) }
+    }
+    openhub.adapter.contract.Fact.RequestsSnapshot(requests)
+}
+
+priv fn State.asked(mut s: State, c: std.json.Cursor, at: i64, mut out: Out) {
+    let .Some(p) = openhub.adapter.opencode.read.permission(c) else { return }
+    let id = p.id.clone()
+    let session = p.session.clone()
+    let message = p.source_message.clone()
+    if s.ask_at(id) is .Some(i) {
+        s.asks[i].seen = true
+        // The connection was lost while its input was being read.
+        if s.asks[i].request is .None && !s.reads_input(id) { s.read_input(id, session, message, mut out) }
+        return
+    }
+    s.asks.push(Ask { id: id.clone(), session: session.clone(), what: What.Permission(p), opened: at })
+    s.touch(session, mut out)
+    s.read_input(id, session, message, mut out)
+}
+
+priv fn State.reads_input(s: State, id: str) -> bool {
+    for each in s.open {
+        if each.use is .Input(request) && request == id { return true }
+    }
+    false
+}
+
+priv fn State.read_input(mut s: State, id: str, session: str, message: str, mut out: Out) {
+    if message == "" {
+        s.settle(id, "", mut out)
+        return
+    }
+    s.get(Use.Input(id.clone()), openhub.adapter.opencode.api.session(session, "/message/${openhub.adapter.opencode.api.escape(message)}"), mut out)
+}
+
+/// The request is shown now. Without the input of its tool it is not complete, and Allow stays off (I-8).
+priv fn State.settle(mut s: State, id: str, input: str, mut out: Out) {
+    let .Some(i) = s.ask_at(id) else { return }
+    let .Permission(p) = s.asks[i].what.clone() else { return }
+    let whole = openhub.adapter.opencode.read.action_text(p, input)
+    let known = p.source_message == "" || input != ""
+    let cut = whole.len() > MAX_ACTION
+    let scopes: Vec<openhub.model.request.Scope> = [openhub.model.request.Scope.Once]
+    if p.save.len() > 0 { scopes.push(openhub.model.request.Scope.Always) }
+    let folder = s.folder_of(p.session)
+    s.asks[i].full = if known { whole.clone() } else { "" }
+    let request = openhub.model.request.Request {
+        id: id.clone()
+        session: s.root_of(p.session)
+        opened: if s.asks[i].opened > 0 { .Some(s.asks[i].opened) } else { .None }
+        kind: openhub.model.request.Kind.Approval {
+            action: openhub.adapter.opencode.read.head(whole, MAX_ACTION)
+            folder: if folder == "" { .None } else { .Some(folder) }
+            scopes
+            complete: known && !cut
+            output: if known && !cut { .None } else { .Some("p|${p.session}|${p.source_message}|$id") }
+        }
+    }
+    s.asks[i].request = .Some(request.clone())
+    if s.phase == Phase.Live { s.tell(openhub.adapter.contract.Fact.RequestOpened(request), mut out) }
+}
+
+priv fn State.formed(mut s: State, c: std.json.Cursor, at: i64, mut out: Out) {
+    let session = openhub.adapter.opencode.read.text(c, "sessionID")
+    let opened: Option<i64> = if at > 0 { .Some(at) } else { .None }
+    let .Some(form) = openhub.adapter.opencode.read.form(c, s.root_of(session), opened) else { return }
+    if s.ask_at(form.id) is .Some(i) {
+        s.asks[i].seen = true
+        return
+    }
+    let request = form.request.clone()
+    s.asks.push(Ask { id: form.id.clone(), session: session.clone(), what: What.Form(form), opened: at, request: .Some(request.clone()) })
+    s.touch(session, mut out)
+    if s.phase == Phase.Live { s.tell(openhub.adapter.contract.Fact.RequestOpened(request), mut out) }
+}
+
+priv fn State.close(mut s: State, id: str, by: openhub.model.request.ClosedBy, mut out: Out) {
+    let .Some(i) = s.ask_at(id) else { return }
+    let gone = s.asks.remove(i) catch { NotFound {} => return }
+    if gone.request is .Some(_) { s.tell(openhub.adapter.contract.Fact.RequestClosed { request: id.clone(), by }, mut out) }
+    s.touch(gone.session, mut out)
+}
+
+/// The stream says it is answered. It does not say by whom, but this phone knows its own answer.
+priv fn State.closed(mut s: State, id: str, mut out: Out) {
+    let .Some(i) = s.ask_at(id) else { return }
+    let mine = s.asks[i].answered
+    s.close(id, if mine { openhub.model.request.ClosedBy.ThisPhone } else { openhub.model.request.ClosedBy.AnotherClient }, mut out)
+}
+
+priv fn State.drop_asks(mut s: State, session: str, mut out: Out) {
+    let ids: Vec<str> = []
+    for ask in s.asks {
+        if ask.session == session { ids.push(ask.id.clone()) }
+    }
+    for id in ids { s.close(id, openhub.model.request.ClosedBy.Harness, mut out) }
+}
+
+priv fn State.answer(mut s: State, call: u64, id: str, decision: openhub.model.request.Decision, mut out: Out) {
+    let .Some(i) = s.ask_at(id) else {
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    let offered = if s.asks[i].request is .Some(request) { request.accepts(decision) } else { false }
+    if !offered || s.asks[i].answered {
+        s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+        return
+    }
+    let part = "/permission/"
+    let body = ""
+    match decision {
+        .Allow(scope) => body = if scope == openhub.model.request.Scope.Always { "{\"decision\":\"always\"}" } else { "{\"decision\":\"once\"}" }
+        .Deny => body = "{\"decision\":\"reject\"}"
+        .Answers(answers) => {
+            part = "/form/"
+            if s.asks[i].what is .Form(form) {
+                if openhub.adapter.opencode.read.form_answer(form, answers) is .Some(text) { body = text }
+            }
+        }
+    }
+    if body == "" {
+        s.finish(call, failed(openhub.model.failure.Failure.Protocol("answer")), mut out)
+        return
+    }
+    s.asks[i].answered = true
+    let path = openhub.adapter.opencode.api.session(s.asks[i].session, "$part${openhub.adapter.opencode.api.escape(id)}/reply")
+    // It is sent once. After a lost answer the next reading says whether the request is still open.
+    s.post(Use.Reply { call, request: id.clone() }, path, body, mut out)
+}
+
+// --- Results on request
+
+/// `kind|session|message|rest`. The last part may hold anything.
+priv fn parts_of(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..output.len() {
+        if out.len() < 3 && output.byte(i) == '|' {
+            out.push(output[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(output[from..output.len()].clone())
+    while out.len() < 4 { out.push("") }
+    out
+}
+
+priv fn State.read_output(mut s: State, call: u64, output: str, mut out: Out) {
+    let parts = parts_of(output)
+    if parts[0] == "p" {
+        let .Some(i) = s.ask_at(parts[3]) else {
+            s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+            return
+        }
+        if s.asks[i].full != "" {
+            let text = s.asks[i].full.clone()
+            s.tell(openhub.adapter.contract.Fact.OutputText { output: output.clone(), text }, mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            return
+        }
+        // Read the input again. A new RequestOpened then replaces the incomplete one.
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        s.get(Use.Input(parts[3].clone()), openhub.adapter.opencode.api.session(parts[1], "/message/${openhub.adapter.opencode.api.escape(parts[2])}"), mut out)
+        return
+    }
+    if parts[1] == "" || parts[2] == "" {
+        s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
+        return
+    }
+    let path = openhub.adapter.opencode.api.session(parts[1], "/message/${openhub.adapter.opencode.api.escape(parts[2])}")
+    s.get(Use.Output { call, output: output.clone() }, path, mut out)
+}
+
+priv fn State.batch_at(s: State, call: u64) -> Option<u64> {
+    for i in 0..s.batches.len() {
+        if s.batches[i].call == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.read_items(mut s: State, call: u64, session: str, mut out: Out) {
+    let place = openhub.adapter.opencode.api.at_folder(s.folder_of(session))
+    s.batches.push(Batch { call, choices: false, session: session.clone(), left: 7 })
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Mcp }, "/api/mcp$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Plugin }, "/api/plugin$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Skill }, "/api/skill$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Command }, "/api/command$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Agent }, "/api/agent$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Provider }, "${list_path(openhub.model.item.Kind.Provider)}$place", mut out)
+    s.get(Use.Items { call, kind: openhub.model.item.Kind.Automation }, list_path(openhub.model.item.Kind.Automation), mut out)
+}
+
+/// One more answer of a batch. A list with a missing part would look complete, so one failure fails it.
+priv fn State.gather(mut s: State, call: u64, failure: Option<openhub.adapter.contract.End>, mut out: Out) {
+    let .Some(b) = s.batch_at(call) else { return }
+    if failure is .Some(_) { s.batches[b].failed = failure.clone() }
+    s.batches[b].left -= 1
+    if s.batches[b].left > 0 { return }
+    let batch = s.batches.remove(b) catch { NotFound {} => return }
+    if batch.failed is .Some(end) {
+        s.finish(call, end.clone(), mut out)
+        return
+    }
+    if batch.choices {
+        let model: Option<str> = .None
+        let agent: Option<str> = .None
+        if s.info_at(batch.session) is .Some(i) {
+            if s.infos[i].model != "" { model = .Some(s.infos[i].model.clone()) }
+            if s.infos[i].agent != "" { agent = .Some(s.infos[i].agent.clone()) }
+        }
+        s.tell(openhub.adapter.contract.Fact.Choices {
+            session: batch.session.clone(), models: batch.models.clone(), agents: batch.agents.clone(), model, agent
+        }, mut out)
+    } else {
+        s.tell(openhub.adapter.contract.Fact.Items(batch.items.clone()), mut out)
+    }
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}

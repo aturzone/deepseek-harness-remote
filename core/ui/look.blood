@@ -1,4 +1,5 @@
-/// What every component gets besides its own values, and how tokens become styles of the UI toolkit.
+/// What every component gets besides its own values, and how tokens become text. Surfaces, movement, states and pages
+/// are in core/ui/system/.
 namespace openhub.ui.look
 
 @derive(Copy)
@@ -9,6 +10,8 @@ pub struct Look {
     pub rtl: bool = false
     /// Android's setting for reduced motion.
     pub reduced: bool = false
+    /// What a scrolling page leaves free at its end, so that it can run on below the navigation bar.
+    pub foot: f32 = 0.0
 }
 
 pub fn paint(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
@@ -28,13 +31,38 @@ pub fn face(weight: openhub.ui.typography.Weight) -> u8 {
 pub fn Look.direction(look: Look) -> ui.Direction { if look.rtl { .RightToLeft } else { .LeftToRight } }
 
 pub fn Look.font(look: Look, style: openhub.ui.typography.Style) -> ui.Font {
-    let slot = if style == openhub.ui.typography.Style.Code { ui.FACE_MONO } else { face(openhub.ui.typography.spec(style).weight) }
-    ui.Font { line_height: look.sizes.line(style), tabular_digits: true, ..ui.Font.sized(look.sizes.of(style), slot) }
+    let spec = openhub.ui.typography.spec(style)
+    let slot = if style == openhub.ui.typography.Style.Code { ui.FACE_MONO } else { face(spec.weight) }
+    let letter_spacing = if look.rtl { 0.0 } else { spec.tracking * look.sizes.of(style) }
+    ui.Font { line_height: look.sizes.line(style), tabular_digits: true, letter_spacing, ..ui.Font.sized(look.sizes.of(style), slot) }
+}
+
+/// A path beside a name: code in the size of a note.
+pub fn Look.small_code(look: Look) -> ui.Font {
+    let note = openhub.ui.typography.Style.Note
+    ui.Font { line_height: look.sizes.line(note), tabular_digits: true, ..ui.Font.sized(look.sizes.of(note), ui.FACE_MONO) }
 }
 
 /// Text in the direction of its container.
 pub fn text<Msg>(look: Look, mut v: ui.View<Msg>, style: openhub.ui.typography.Style, color: u32) -> ui.StyleId {
     v.style(ui.Style { color: .Some(paint(color)), font: look.font(style) })
+}
+
+/// The same for a text of a source. One that is only Latin keeps its order in a Persian layout too, also when it starts
+/// with a digit: "5 hours" and not "hours 5". It still stands where the lines around it start.
+pub fn foreign<Msg>(look: Look, mut v: ui.View<Msg>, style: openhub.ui.typography.Style, color: u32, words: str) -> ui.StyleId {
+    if !look.rtl || !is_latin(words) { return text(look, mut v, style, color) }
+    v.style(ui.Style { direction: .LeftToRight, color: .Some(paint(color)), font: look.font(style), text_align: .Some(.Right) })
+}
+
+/// It has a Latin letter and none of a script that runs from right to left.
+pub fn is_latin(words: str) -> bool {
+    let some = false
+    for c in words.chars() {
+        if (c >= 0x0590u32 && c <= 0x08FFu32) || (c >= 0xFB1Du32 && c <= 0xFDFFu32) || (c >= 0xFE70u32 && c <= 0xFEFFu32) { return false }
+        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { some = true }
+    }
+    some
 }
 
 /// Code, paths, commands and addresses: left-to-right in every language (DESIGN §5).
@@ -46,40 +74,5 @@ pub fn code<Msg>(look: Look, mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
     })
 }
 
-/// A flat squircle: no border, shadow or gradient (DESIGN §2).
-pub fn Look.surface(look: Look, color: u32, corner: f32, inset: f32) -> ui.Style {
-    ui.Style {
-        direction: look.direction()
-        bg: .Some(paint(color))
-        radius: corner
-        squircle: true
-        pad: ui.Insets.all(inset)
-    }
-}
-
-pub fn Look.transition(look: Look, moment: openhub.ui.motion.Moment) -> ui.Transition {
-    let t = openhub.ui.motion.timing(moment, look.reduced)
-    .Curve(motion.Spring { duration: t.seconds, bounce: t.bounce })
-}
-
-/// Padding above and below one line, so that the control is at least `least` high and grows with its text.
-pub fn Look.pad_to(look: Look, style: openhub.ui.typography.Style, least: f32) -> f32 {
-    std.num.max<f32>((least - look.sizes.line(style)) / 2.0, openhub.ui.tokens.SPACE_8)
-}
-
-/// Cuts the trailing bottom corner out of what lies below, by painting it in the colour `behind`. Only the corner of
-/// the cut towards the middle is round; two sharp shapes square off the others. For a stack of its own size.
-pub fn cut<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, side: f32, corner: f32, behind: u32) {
-    let round = v.style(ui.Style { bg: .Some(paint(behind)), radius: corner, squircle: true })
-    let sharp = v.style(ui.Style { bg: .Some(paint(behind)) })
-    place(mut v, "cut_round", x, y, side, side, round)
-    place(mut v, "cut_side", x + corner, y, side - corner, side, sharp)
-    place(mut v, "cut_low", x, y + corner, side, side - corner, sharp)
-}
-
-/// A box at a fixed place of a stack.
-pub fn place<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, width: f32, height: f32, style: ui.StyleId) {
-    let g = v.open_col(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } })
-    v.rect("box", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style })
-    v.end(move g)
-}
+/// Only the direction of the app language, for a container without a surface. Everything inside mirrors with it.
+pub fn flow<Msg>(look: Look, mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { direction: look.direction() }) }

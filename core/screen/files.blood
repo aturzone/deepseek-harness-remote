@@ -1,0 +1,254 @@
+/// The files of a session, read from the computer: its folders, one file, what has changed, and in which folder it works.
+/// Nothing here writes a file.
+namespace openhub.screen.files
+
+/// Entries of a folder that are drawn at once.
+pub const MOST: u64 = 100
+/// Bytes of a file that one page holds.
+pub const PAGE: u64 = 12000
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Files)
+    let about = if view.at == "" { words.files_root.clone() } else { view.at.clone() }
+    let frame = openhub.screen.manage.open(look, mut v, view, words.files_title, about, words)
+    openhub.screen.manage.search(look, mut v, view, words.files_find, words)
+    let looking = view.wanted != ""
+    let query: openhub.model.file.Query = if looking { .Name { text: view.wanted.clone() } } else { .Folder { path: view.at.clone() } }
+    match view.hub.workspace.files_for(view.source, view.session, query) {
+        .Some(files) => {
+            if files.entries.len() == 0 {
+                openhub.screen.manage.say(look, mut v, "none", if looking { words.files_none } else { words.files_empty })
+            } else {
+                entries(look, mut v, files.entries, looking, view, words, lang)
+            }
+        }
+        .None => openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn entries(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, list: Vec<openhub.model.file.Entry>, looking: bool,
+    view: openhub.screen.manage.View, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let most = MOST * view.pages
+    let i: u64 = 0
+    // Folders first, as in every file manager.
+    for folders in [true, false] {
+        for each in list {
+            if each.folder != folders || i == most { continue }
+            if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+            let said = openhub.ui.components.item_row.Words {
+                title: each.name.clone()
+                // Where it is matters only when it was searched for.
+                note: if looking { each.path.clone() } else if folders { words.files_folder.clone() } else { "" }
+                exact: looking
+            }
+            let to: openhub.screen.manage.Goal = if folders { .Files { path: each.path.clone() } } else { .File { path: each.path.clone() } }
+            openhub.ui.components.item_row.draw(
+                look, mut v, "row$i", said, .Icon { icon: if folders { .Folder } else { .File } }, .Open, .Some(.Go { to }),
+            )
+            i += 1
+        }
+    }
+    if list.len() > most {
+        let seat = v.open_col("more", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "all", openhub.text.format.fill(words.tools_show_all, "{n}", openhub.text.format.number(lang, list.len())),
+            openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET, .Some(.MoreText),
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+}
+
+priv fn name_of(path: str) -> str {
+    let name = path.clone()
+    for part in path.split("/") { name = part.clone() }
+    name
+}
+
+/// One file. Text is shown as it is; for anything else there is a card that says what is known.
+pub fn file(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .File)
+    let frame = openhub.screen.manage.open(look, mut v, view, name_of(view.at), view.at, words)
+    let read = view.hub.workspace.file_of(view.source, view.session)
+    if read is .Some(content) && content.path == view.at {
+        let note = match content.size {
+            .Some(n) => openhub.screen.parts.size(n, words, lang)
+            .None => ""
+        }
+        let is_text = content.text is .Some(_)
+        let is_picture = content.media is .Some(_) && openhub.model.file.is_picture_name(view.at) && view.caps().media
+        let said = openhub.ui.components.file_tile.Words {
+            name: name_of(view.at), note, more: if is_text || is_picture { "" } else { words.media_on_computer.clone() }
+        }
+        openhub.ui.components.file_tile.draw(look, mut v, "card", said, .File, .None)
+        if !is_text && content.media is .Some(own) && openhub.model.file.is_picture_name(view.at) {
+            let shot = shot_of(mut v, view, own, name_of(view.at), openhub.ui.tokens.PICTURE_MAX_H)
+            openhub.screen.parts.picture(
+                look, mut v, "picture", shot, view.hub, view.images, words,
+                .Some(.Go { to: .Picture { media: own.clone(), name: openhub.screen.common.brief(name_of(view.at), words) } }), .RetryPicture { media: own.clone() },
+            )
+        }
+        if view.caps().uploads {
+            openhub.ui.components.action.draw(
+                look, mut v, "attach", words.files_attach, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION,
+                .Some(.AttachThis),
+            )
+        }
+        if content.text is .Some(text) && text != "" {
+            let (shown, whole) = openhub.screen.parts.beginning(text, PAGE * view.pages)
+            openhub.ui.components.code_well.draw(look, mut v, "text", shown)
+            if !whole {
+                openhub.ui.components.action.draw(
+                    look, mut v, "more", words.file_more, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                    .Some(.MoreText),
+                )
+            } else if content.cut {
+                openhub.screen.manage.say(look, mut v, "cut", words.file_cut)
+            }
+        }
+    } else {
+        openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn shot_of(
+    mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, media: str, name: str, high: f32,
+) -> openhub.screen.parts.Shot {
+    openhub.screen.parts.Shot {
+        source: view.source.clone(), media: .Some(media.clone()), name: name.clone(), mime: ""
+        room: openhub.ui.system.layout.room(mut v, view.side, false), high
+    }
+}
+
+/// One picture alone, as large as the screen lets it be.
+pub fn picture(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Picture)
+    let title = if view.name == "" { words.image_title.clone() } else { view.name.clone() }
+    let frame = openhub.screen.manage.open(look, mut v, view, title, view.title(), words)
+    let high = v.vp().h * openhub.ui.tokens.PICTURE_SHARE
+    let shot = shot_of(mut v, view, view.at, view.name, high)
+    openhub.screen.parts.picture(
+        look, mut v, "picture", shot, view.hub, view.images, words, .None, .RetryPicture { media: view.at.clone() },
+    )
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+/// What differs from the last commit, from the branch, or from before the session.
+pub fn changes(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let _ = openhub.screen.common.opening(look, mut v, .Changes)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.changes_title, view.title(), words)
+    let at: u64 = match view.against {
+        .Commit => 0
+        .Branch => 1
+        .Session => 2
+    }
+    openhub.ui.components.chip.segments(
+        look, mut v, "against", [words.changes_commit.clone(), words.changes_branch.clone(), words.changes_session.clone()], at,
+        |i| .Compare { against: if i == 0 { .Commit } else if i == 1 { .Branch } else { .Session } },
+    )
+    match view.hub.workspace.changes_of(view.source, view.session, view.against) {
+        .Some(found) => {
+            if found.branch is .Some(branch) && branch != "" {
+                let line = openhub.text.format.fill(words.changes_on, "{branch}", branch)
+                if found.base is .Some(base) && base != "" {
+                    let s = openhub.text.format.fill(words.changes_on_from, "{branch}", branch)
+                    line = openhub.text.format.fill(s, "{base}", base)
+                }
+                openhub.screen.manage.say(look, mut v, "branch", line)
+            }
+            if found.files.len() == 0 { openhub.screen.manage.say(look, mut v, "none", words.changes_none) } else {
+                let added: u64 = 0
+                let removed: u64 = 0
+                for each in found.files {
+                    added += each.added
+                    removed += each.removed
+                }
+                let count = openhub.text.format.count(lang, found.files.len(), words.diff_one, words.diff_many)
+                sum(look, mut v, count, "+$added -$removed")
+                openhub.screen.parts.changes(look, mut v, "files", "changes", found.files, view.unfolded, words, |move key| .Unfold { key })
+                openhub.screen.manage.say(look, mut v, "why", words.changes_read_only)
+            }
+        }
+        .None => openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+/// How much changed. The signs are set apart from the words, so that they stay before their digits in Persian too.
+priv fn sum(look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, count: str, lines: str) {
+    let inset = openhub.ui.tokens.SPACE_24
+    let flow = openhub.ui.look.flow(look, mut v)
+    let box = ui.Box { gap: openhub.ui.tokens.SPACE_12, pad: ui.Insets { left: inset, right: inset }, align: if look.sizes.is_large() { .Start } else { .Center }, style: flow }
+    let g = if look.sizes.is_large() { v.open_col("sum", box) } else { v.open_row("sum", box) }
+    let words = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+    v.text("count", count, words)
+    let code = v.style(ui.Style { direction: .LeftToRight, color: .Some(openhub.ui.look.paint(look.colors.quiet)), font: look.small_code() })
+    v.text("lines", lines, code)
+    v.end(move g)
+}
+
+/// Letting a session go on in another folder: a worktree of the project, or a path that is typed.
+pub fn relocate(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Move)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.move_title, view.title(), words)
+    let can = view.caps().relocate
+    if view.caps().worktrees {
+        let section = openhub.ui.system.layout.section_open(look, mut v, "trees", words.move_folders, opened, 0)
+        if view.hub.workspace.knows_worktrees(view.source, view.session) {
+            let trees = view.hub.workspace.worktrees_of(view.source, view.session)
+            if trees.len() == 0 { openhub.screen.manage.say(look, mut v, "none", words.move_none) } else {
+                let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+                let i: u64 = 0
+                for each in trees {
+                    if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+                    let said = openhub.ui.components.item_row.Words {
+                        title: name_of(each.folder), note: each.folder.clone(), exact: true
+                        value: if each.current { words.move_now.clone() } else { "" }
+                    }
+                    let act: openhub.ui.components.item_row.Act = if can && !each.current { .Choice { chosen: view.picked == each.folder } } else { .None }
+                    let msg: Option<openhub.screen.manage.Msg> = if can && !each.current { .Some(.Pick { id: each.folder.clone() }) } else { .None }
+                    openhub.ui.components.item_row.draw(look, mut v, "row$i", said, .Icon { icon: .Folder }, act, move msg)
+                    i += 1
+                }
+                v.end(move panel)
+            }
+        } else {
+            openhub.screen.manage.missing(look, mut v, view, words)
+        }
+        v.end(move section)
+    }
+    if can {
+        let section = openhub.ui.system.layout.section_open(look, mut v, "other", words.move_other, opened, 1)
+        let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+        let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+        openhub.screen.manage.exact(look, mut v, view, words.move_other)
+        v.end(move body)
+        let some = view.text.value.trim().len() > 0 || view.picked != ""
+        openhub.ui.components.notch_island.dock(
+            look, mut v, words.move_go, words.move_go, openhub.ui.icon.Icon.Check, opened, view.when(some, .MoveSession),
+        )
+        v.end(move island)
+        v.end(move section)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}

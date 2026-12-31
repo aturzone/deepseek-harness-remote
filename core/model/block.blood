@@ -1,7 +1,7 @@
 /// One piece of a transcript.
 ///
-/// M0 has the kinds its screens draw. Diff, Table, Image, File and Tasks of ADAPTERS §3 come with the
-/// milestone that draws them; until then an adapter sends `Unknown` with a readable summary.
+/// A tool of an agent is a `Step`. What it produced besides text follows as blocks of their own that name the
+/// step, so that a screen can put them together (ADAPTERS §3, D-46).
 namespace openhub.model.block
 
 @derive(Copy, Eq, std.Json)
@@ -13,6 +13,16 @@ pub enum StepKind { Read, Edit, Run, Search, Web, Tool, Skill, Hook, Agent, Brow
 @derive(Copy, Eq, std.Json)
 pub enum StepState { Running, Done, Failed }
 
+@derive(Copy, Eq, std.Json)
+pub enum TaskState { Waiting, Running, Done, Dropped }
+
+@derive(Eq, std.Json)
+pub struct Task {
+    pub text: str
+    pub state: TaskState
+}
+
+/// In `step`: id of the block of the step it came from.
 @derive(Eq, std.Json)
 pub enum Body {
     /// Markdown; core/text/markdown.blood reads it.
@@ -38,6 +48,16 @@ pub enum Body {
     Request { request: str }
     /// A message about the session, not from the agent.
     Notice { text: str, failed: bool }
+    Diff { files: Vec<openhub.model.change.FileChange>, step: Option<str> }
+    /// Every row has as many cells as `columns`.
+    Table { columns: Vec<str>, rows: Vec<Vec<str>> }
+    /// `media` is what `ReadMedia` wants. None when the source keeps no copy.
+    Image { name: str, mime: str, media: Option<str>, step: Option<str> }
+    File { name: str, mime: str, media: Option<str>, step: Option<str> }
+    /// The whole list of the agent, in its order.
+    Tasks { tasks: Vec<Task>, step: Option<str> }
+    /// A session that works for this one, such as one of a subagent. It can be opened like any other.
+    Child { session: str, title: str, state: StepState, step: Option<str> }
     /// A kind this version does not know. Never dropped.
     Unknown { summary: str }
 }
@@ -50,6 +70,31 @@ pub struct Block {
     /// Unix milliseconds.
     pub at: Option<i64>
     pub body: Body
+}
+
+/// One readable line for any block, for a place that does not draw its kind.
+pub fn summary(body: Body) -> str {
+    match body {
+        .Text(markdown) => markdown.clone()
+        .Code { text, .. } => text.clone()
+        .Step { title, .. } => title.clone()
+        .Request(request) => request.clone()
+        .Notice { text, .. } => text.clone()
+        .Diff { files, .. } => {
+            let names: Vec<str> = []
+            for each in files { names.push("${each.path} +${each.added} -${each.removed}") }
+            std.text.join(names, ", ")
+        }
+        .Table { columns, .. } => std.text.join(columns, ", ")
+        .Image { name, .. } | .File { name, .. } => name.clone()
+        .Tasks { tasks, .. } => {
+            let names: Vec<str> = []
+            for each in tasks { names.push(each.text.clone()) }
+            std.text.join(names, ", ")
+        }
+        .Child { title, .. } => title.clone()
+        .Unknown(summary) => summary.clone()
+    }
 }
 
 pub fn position(blocks: Vec<Block>, id: str) -> Option<u64> {

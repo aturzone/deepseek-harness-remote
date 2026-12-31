@@ -9,50 +9,157 @@ pub struct Step {
     /// A duration or a result. May be empty.
     pub note: str
     pub state: State
+    /// There is more to read about it, and a press goes there.
+    pub opens: bool = false
 }
 
-/// `summary` counts the steps in words.
+/// `summary` counts the steps in words. `on_open` gets the place of a step that opens.
 pub fn draw<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, summary: str, steps: Vec<Step>, open: bool, move on_toggle: Msg,
+    on_open: |u64| -> Msg,
 ) {
     let inset = openhub.ui.tokens.SPACE_8
-    let surface = v.style(look.surface(look.colors.island, openhub.ui.tokens.RADIUS_TILE, inset))
-    let g = v.open_col(key, ui.Box { style: surface })
-    let word = openhub.ui.typography.Style.Label
-    let head = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        color: .Some(openhub.ui.look.paint(look.colors.ink))
-        font: look.font(word)
-        radius: openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_TILE, inset)
-        squircle: true
-        pad: ui.Insets.xy(inset, look.pad_to(word, openhub.ui.tokens.TARGET))
-        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    let listed = open && steps.len() > 0
+    for step in steps { if step.state == State.Failed { listed = true } }
+    // The last step stands as far from the lower edge as the head from the upper one.
+    let low = if listed { openhub.ui.tokens.SPACE_16 } else { inset }
+    let surface = v.style(ui.Style {
+        pad: ui.Insets { left: inset, top: inset, right: inset, bottom: low }
+        ..openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_TILE, inset)
     })
-    v.button_box("head", summary, .Fill, .Hug, head, move on_toggle)
-    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+    let g = v.open_col(key, ui.Box { style: surface })
+    head(look, mut v, summary, steps, open, move on_toggle)
     let at: u64 = 0
     for step in steps {
-        if open || step.state == State.Failed { line(look, mut v, at, step) }
+        if open || step.state == State.Failed {
+            let go: Option<Msg> = if step.opens { .Some(on_open(at)) } else { .None }
+            line(look, mut v, at, step, open && at > 0, move go)
+        }
         at += 1
     }
     v.end(move g)
 }
 
-priv fn line<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, at: u64, step: Step) {
-    let ink = if step.state == State.Failed { look.colors.failed } else { look.colors.ink }
-    let icon = match step.state {
-        .Running => openhub.ui.icon.Icon.Clock
-        .Done => openhub.ui.icon.Icon.Check
-        .Failed => openhub.ui.icon.Icon.Alert
-    }
-    let gap = openhub.ui.tokens.SPACE_8
-    v.row_ix(at, ui.Box { gap, align: .Center, pad: ui.Insets.all(gap) }) { mut v =>
-        openhub.ui.icon.draw(look, mut v, "icon", icon, openhub.ui.tokens.ICON_GRID, ink, false)
-        let label = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, ink)
-        v.text_box("label", step.label, .Fill, .Hug, label)
-        if step.note != "" {
-            let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
-            v.text("note", step.note, note)
+// A short line from the tile of one step to that of the next: they followed each other. Only an open group has it,
+// because a closed one leaves steps out.
+priv fn thread<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>) {
+    let wide = openhub.ui.tokens.STROKE
+    let left = openhub.ui.tokens.SPACE_8 + (openhub.ui.tokens.STEP_TILE - wide) / 2.0
+    let g = v.open_col("thread", ui.Box { pad: ui.Insets { left } })
+    let style = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.line)) })
+    v.rect("line", ui.Box { style, ..ui.Box.fixed(wide, openhub.ui.tokens.SPACE_12) })
+    v.decorative()
+    v.end(move g)
+}
+
+// The state of the group, the number of steps, and what runs now. The sign at the end says whether a press opens or
+// closes the group.
+priv fn head<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, summary: str, steps: Vec<Step>, open: bool, move on_toggle: Msg,
+) {
+    let inset = openhub.ui.tokens.SPACE_8
+    let state = State.Done
+    let now = ""
+    let time = ""
+    for step in steps {
+        if step.state == State.Failed { state = State.Failed }
+        if step.state == State.Running {
+            if state != State.Failed { state = State.Running }
+            now = step.label.clone()
+            time = step.note.clone()
         }
     }
+    let style = v.style(ui.Style {
+        direction: look.direction()
+        bg: .Some(ui.Color.clear())
+        radius: openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_TILE, inset)
+        squircle: true
+        pad: ui.Insets.all(inset)
+        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    })
+    let g = v.open_row("head", ui.Box { min_h: openhub.ui.tokens.TARGET, gap: openhub.ui.tokens.SPACE_12, align: .Center, style })
+    v.on_click(move on_toggle)
+    let spoken = summary.clone()
+    if now != "" {
+        spoken.push("\n")
+        spoken.push(now)
+    }
+    v.describe_label(spoken)
+    v.describe(if open { ui.EXPANDED } else { 0u8 }, "")
+    tile(look, mut v, state)
+    let words = v.open_col("words", ui.Box {})
+    let label = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+    v.text_box("summary", summary, .Fill, .Hug, label)
+    let small = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    if !open && now != "" { v.text_box("now", now, .Fill, .Hug, small) }
+    v.end(move words)
+    if !open && time != "" { v.text_box("time", time, .Hug, .Hug, small) }
+    sign(look, mut v, open)
+    v.end(move g)
+}
+
+// A plus, of which only the level line stays while the group is open. Not a cross: that is the sign of a failure.
+priv fn sign<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, open: bool) {
+    let share = openhub.ui.system.moving.follow(look, mut v, "more", if open { 0.0 } else { 1.0 }, openhub.ui.motion.Moment.Change)
+    let side = openhub.ui.tokens.SPACE_16
+    let middle = side / 2.0
+    let reach = side * 0.3
+    let style = ui.canvas.StrokeStyle {
+        width: openhub.ui.tokens.STROKE, ink: openhub.ui.look.paint(look.colors.quiet), caps: ui.CAP_ROUND
+    }
+    v.canvas_static("sign", ui.Size.new(side, side)) { mut c =>
+        c.line(ui.canvas.Pt.new(middle - reach, middle), ui.canvas.Pt.new(middle + reach, middle), style)
+        if share > 0.0 {
+            c.line(ui.canvas.Pt.new(middle, middle - reach * share), ui.canvas.Pt.new(middle, middle + reach * share), style)
+        }
+    }
+    v.decorative()
+}
+
+// Running is the small cube, done the full tile with a tick, failed the outline with a cross. When a step ends, its cube
+// grows into the seat.
+priv fn tile<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, state: State) {
+    openhub.ui.system.tile.draw(look, mut v, "state", signal(state), openhub.ui.tokens.STEP_TILE)
+}
+
+priv fn signal(state: State) -> openhub.ui.tokens.Signal {
+    match state {
+        .Running => .Live
+        .Done => .Done
+        .Failed => .Failed
+    }
+}
+
+priv fn line<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, at: u64, step: Step, follows: bool, move go: Option<Msg>) {
+    let side = openhub.ui.tokens.SPACE_8
+    let low = openhub.ui.tokens.SPACE_4 / 2.0
+    // A step that comes in while the group is open rises into its place.
+    let style = v.style(openhub.ui.system.moving.entering(look, ui.Style { direction: look.direction() }))
+    let g = v.open_col_at("step", at, ui.Box { style })
+    if follows { thread(look, mut v) }
+    let leads = go is .Some(_)
+    let press = v.style(ui.Style {
+        direction: look.direction(), radius: openhub.ui.tokens.RADIUS_CONTROL, squircle: true
+        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    })
+    let row = v.open_row("row", ui.Box {
+        min_h: if leads { openhub.ui.tokens.TARGET } else { 0.0 }, gap: openhub.ui.tokens.SPACE_12, align: .Center
+        pad: ui.Insets.xy(side, low), style: press
+    })
+    if move go is .Some(msg) {
+        v.on_click(move msg)
+        v.describe_label(if step.note == "" { step.label.clone() } else { "${step.label}\n${step.note}" })
+    }
+    tile(look, mut v, step.state)
+    let label = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Label, signal(step.state))
+    v.text_box("label", step.label, .Fill, .Hug, label)
+    if step.note != "" {
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text("note", step.note, note)
+    }
+    if leads {
+        openhub.ui.icon.draw(look, mut v, "go", openhub.ui.icon.Icon.Open, openhub.ui.tokens.ICON_GRID, look.colors.quiet, false)
+    }
+    v.end(move row)
+    v.end(move g)
 }

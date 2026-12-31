@@ -9,7 +9,36 @@ priv fn answer(move value: openhub.port.db.Value) -> openhub.port.db.Rows {
 
 test "a new file gets every step and the version" {
     let plan = openhub.store.migrate.plan(0)
-    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(0).len() + 1
+    let steps: u64 = 0
+    for at in 0..openhub.store.schema.VERSION { steps += openhub.store.schema.step(at).len() }
+    assert plan is .Migrate(statements) && statements.len() == steps + 1
+}
+
+test "a phone of the first version gets only what is new" {
+    let plan = openhub.store.migrate.plan(1)
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(1).len() + openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + 1
+    for sql in openhub.store.schema.step(1) { assert !sql.starts_with("CREATE TABLE sources") }
+}
+
+test "a phone of the second version keeps its rows and gets only the new tables" {
+    let plan = openhub.store.migrate.plan(2)
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + 1
+    for sql in openhub.store.schema.step(2) { assert sql.starts_with("CREATE ") }
+}
+
+test "a phone of the third version gets the table of allowed terminals, empty, and nothing else changes" {
+    assert openhub.store.schema.VERSION == 4 && openhub.store.schema.step(3).len() == 1
+    assert openhub.store.schema.step(3)[0].starts_with("CREATE TABLE terminal_access ")
+    let plan = openhub.store.migrate.plan(3)
+    assert plan is .Migrate(statements) && statements.len() == 2
+        && statements[0].sql == openhub.store.schema.step(3)[0] && statements[1].sql.starts_with("INSERT OR REPLACE INTO meta ")
+}
+
+test "allowing a terminal binds the source and never fails for one that is not saved" {
+    let on = openhub.store.queries.allow_terminal("s1")
+    assert on.sql.contains("SELECT id FROM sources WHERE id = ?") && on.args.len() == 1 && on.args[0] is .Text(id) && id == "s1"
+    let off = openhub.store.queries.refuse_terminal("s1")
+    assert off.sql.starts_with("DELETE FROM terminal_access ") && off.args.len() == 1
 }
 
 test "a current file is left alone" {

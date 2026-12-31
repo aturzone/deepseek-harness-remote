@@ -1,19 +1,131 @@
-/// System port: the SYSTEM events in typed form. B6 adds locale and font scale.
+/// System port: the SYSTEM events and Android view inputs that come from the platform, in typed form.
 namespace openhub.port.system
 
 pub enum Event {
     /// The system appearance. Only the System mode follows it (D-31).
     Theme { dark: bool }
+    /// The BCP-47 tag of the system language. M0 keeps the app language as an explicit setting.
+    Locale { tag: str }
+    /// Another window covers the app.
+    Covered { covered: bool }
+    /// Battery saver stops the working mark (DESIGN §7).
+    PowerSave { on: bool }
+    /// The phone has a network again, or has lost it.
+    Network { usable: bool }
 }
 
 /// None for a message that is no known system event; the caller counts it.
 pub fn read(message: openhub.port.frame.Message) -> Option<Event> {
-    if message.id != 0 || message.op != openhub.port.frame.SYSTEM_THEME { return .None }
-    let .Some(dark) = openhub.port.frame.read_flag(message.payload) else { return .None }
-    .Some(Event.Theme(dark))
+    if message.id != 0 { return .None }
+    if message.op == openhub.port.frame.SYSTEM_THEME {
+        let .Some(dark) = openhub.port.frame.read_flag(message.payload) else { return .None }
+        return .Some(Event.Theme { dark })
+    }
+    if message.op == openhub.port.frame.SYSTEM_POWER_SAVE {
+        let .Some(on) = openhub.port.frame.read_flag(message.payload) else { return .None }
+        return .Some(Event.PowerSave { on })
+    }
+    if message.op == openhub.port.frame.SYSTEM_NETWORK {
+        let .Some(usable) = openhub.port.frame.read_flag(message.payload) else { return .None }
+        return .Some(Event.Network { usable })
+    }
+    if message.op == openhub.port.frame.SYSTEM_COVERED {
+        let .Some(covered) = openhub.port.frame.read_flag(message.payload) else { return .None }
+        return .Some(Event.Covered { covered })
+    }
+    if message.op == openhub.port.frame.SYSTEM_LOCALE {
+        let tag = try { std.text.from_utf8_slice(message.payload)? } catch { std.Malformed { .. } => return .None }
+        if tag.len() == 0 { return .None }
+        return .Some(Event.Locale { tag })
+    }
+    .None
 }
 
 /// The frame that sets the icons of the system bars.
 pub fn bars(dark_icons: bool) -> Vec<u8> {
     openhub.port.frame.flag(openhub.port.frame.SYSTEM_BARS, dark_icons)
+}
+
+/// The frame that copies `text` to the phone's clipboard. Empty when it does not fit one event.
+pub fn clipboard(text: str) -> Vec<u8> {
+    let frames = openhub.port.frame.encode(openhub.port.frame.SYSTEM_CLIPBOARD, 0u64, text)
+    let .Some(list) = frames else { return [] }
+    if list.len() != 1 { return [] }
+    list[0].clone()
+}
+
+/// A light or strong haptic tap.
+pub fn haptic(strong: bool) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(if strong { 1u8 } else { 0u8 })
+    let frames = openhub.port.frame.encode(openhub.port.frame.SYSTEM_HAPTIC, 0u64, payload)
+    let .Some(list) = frames else { return [] }
+    if list.len() != 1 { return [] }
+    list[0].clone()
+}
+
+// --- View inputs
+
+/// Android's sp-to-dp curve for text (EV_TEXT_SCALE). The table holds 101 little-endian f32 values.
+pub struct FontScale {
+    priv bytes: Vec<u8>
+}
+
+pub fn font_scale(data: [u8]) -> Option<FontScale> {
+    if data.len() != 404u64 { return .None }
+    for i in 0u64..101u64 {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data, i * 4u64))
+        if !std.f32.is_finite(value) || value < 0.0 { return .None }
+    }
+    .Some(FontScale { bytes: data.to_vec() })
+}
+
+/// Converts `sp` to dp with the curve. A missing curve keeps the nominal size.
+pub fn sp_to_dp(curve: Option<FontScale>, sp: f32) -> f32 {
+    let .Some(f) = curve else { return sp }
+    if !std.f32.is_finite(sp) || sp <= 0.0 { return sp }
+    if sp >= 100.0 {
+        return sp * std.f32.from_bits(std.bytes.load_u32_le(f.bytes, 400u64)) / 100.0
+    }
+    let whole = sp.to_u64()
+    let a = std.f32.from_bits(std.bytes.load_u32_le(f.bytes, whole * 4u64))
+    let b = std.f32.from_bits(std.bytes.load_u32_le(f.bytes, whole * 4u64 + 4u64))
+    a + (b - a) * (sp - whole.to_f32())
+}
+
+/// The visible edges in dp: status, navigation, cutout and IME combined by taking the widest side.
+@derive(Copy, Eq)
+pub struct Insets {
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+    /// The keyboard is there, and `bottom` is its height.
+    pub keyboard: bool = false
+}
+
+pub fn no_insets() -> Insets { Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+
+/// Decodes the 64-byte EV_EDGES payload (four rectangles in sixteenths of a dp) into one combined inset.
+pub fn edges(data: [u8]) -> Option<Insets> {
+    if data.len() != 64u64 { return .None }
+    let out = Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    for part in 0u64..4u64 {
+        let at = part * 16u64
+        let l = sixth(data, at)
+        let t = sixth(data, at + 4u64)
+        let r = sixth(data, at + 8u64)
+        let b = sixth(data, at + 12u64)
+        if l < 0.0 || t < 0.0 || r < 0.0 || b < 0.0 { return .None }
+        if l > out.left { out.left = l }
+        if t > out.top { out.top = t }
+        if r > out.right { out.right = r }
+        if b > out.bottom { out.bottom = b }
+        if part == 3 { out.keyboard = b > 0.0 }
+    }
+    .Some(out)
+}
+
+priv fn sixth(data: [u8], at: u64) -> f32 {
+    std.bytes.load_u32_le(data, at).to_f32() / 16.0
 }

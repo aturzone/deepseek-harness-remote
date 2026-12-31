@@ -1,0 +1,104 @@
+/// One tool of a source: what it is, in the words of the source, and what can be done with it from a phone.
+namespace openhub.screen.item
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Item)
+    let found: Option<openhub.model.item.Item> = .None
+    for each in view.hub.catalog.items_of(view.source) { if each.kind == view.kind && each.id == view.at { found = .Some(each.clone()) } }
+    let name = match found {
+        .Some(item) => item.name.clone()
+        .None => view.at.clone()
+    }
+    let frame = openhub.screen.manage.open(look, mut v, view, name, openhub.screen.tools.title(view.kind, words), words)
+    if found is .Some(item) { about(look, mut v, view, item, words, opened) }
+    let detail = view.hub.workspace.detail_of(view.source, view.session)
+    if detail is .Some(d) && d.kind == view.kind && d.id == view.at {
+        facts(look, mut v, d, words, lang, opened, found is .Some(item) && item.detail.trim() == d.text.trim())
+    } else if view.caps().details {
+        openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn about(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    item: openhub.model.item.Item, words: openhub.text.format.Words, opened: f32,
+) {
+    let gives = item.kind == openhub.model.item.Kind.Skill && view.caps().skills && view.session != ""
+    let section = openhub.ui.system.layout.section_open(look, mut v, "about", words.item_about, opened, 0)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let signal = openhub.screen.manage.state_signal(item.state)
+    let said = openhub.ui.components.item_row.Words {
+        title: item.name.clone(), note: item.detail.trim().clone(), value: openhub.screen.tools.state_word(item, words), signal
+    }
+    let locked = !item.switchable || item.state == openhub.model.item.State.NeedsSignIn
+    let on = item.state == openhub.model.item.State.On || item.state == openhub.model.item.State.Starting
+    let msg: Option<openhub.screen.manage.Msg> = if locked { .None } else {
+        view.when(true, .Switch { kind: item.kind, id: item.id.clone(), on: !on })
+    }
+    let lead: openhub.ui.components.item_row.Lead = if item.state == openhub.model.item.State.Off { .Icon { icon: .Stop } } else { .Tile { signal } }
+    openhub.ui.components.item_row.draw(look, mut v, "state", said, lead, if locked { .None } else { .Switch { on } }, move msg)
+    if gives {
+        let seat = v.open_col("give", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "go", words.item_skill_go, openhub.ui.components.action.Tone.Accent, openhub.ui.tokens.TARGET_DECISION,
+            view.when(true, .GiveSkill { id: item.id.clone() }),
+        )
+        v.end(move seat)
+    }
+    let runs = item.runnable && view.caps().run_items
+    if runs {
+        let seat = v.open_col("run", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "go", words.item_run, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION,
+            view.when(true, .RunItem { kind: item.kind, id: item.id.clone() }),
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+    let why = if item.kind == openhub.model.item.Kind.Provider { words.item_provider.clone() } else if item.kind == openhub.model.item.Kind.Automation && !locked {
+        words.item_automation.clone()
+    } else if locked && !gives { words.tools_on_computer.clone() } else { "" }
+    if why != "" { openhub.screen.manage.say(look, mut v, "why", why) }
+    if runs { openhub.screen.manage.say(look, mut v, "once", words.item_run_note) }
+    v.end(move section)
+}
+
+/// Lines and text of the source. `said` when the text stands above already.
+priv fn facts(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, detail: openhub.model.item.Detail,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32, said: bool,
+) {
+    let has_text = detail.text.trim() != "" && !said
+    if detail.lines.len() == 0 && !has_text {
+        openhub.screen.manage.say(look, mut v, "nothing", words.item_nothing)
+        return
+    }
+    if detail.lines.len() > 0 {
+        let resources = detail.kind == openhub.model.item.Kind.Mcp
+        let title = if resources { words.item_resources.clone() } else { words.details_open.clone() }
+        let section = if resources { openhub.ui.system.layout.section_open(look, mut v, "facts", title, opened, 1) } else {
+            openhub.ui.system.layout.column_open(look, mut v, "facts")
+        }
+        openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+            for i in 0..detail.lines.len() {
+                if i > 0 { openhub.ui.system.surface.rule(look, mut v, "rule$i") }
+                let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+                let line = v.open_col("line$i", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+                v.text_box("name", detail.lines[i].name, .Fill, .Hug, quiet)
+                let value = openhub.ui.look.code(look, mut v, look.colors.ink)
+                v.text_box("value", detail.lines[i].value, .Fill, .Hug, value)
+                v.end(move line)
+            }
+        })
+        v.end(move section)
+    }
+    if has_text {
+        openhub.ui.components.island.draw(look, mut v, "text", |mut v| {
+            openhub.screen.parts.answer(look, mut v, "body", openhub.text.markdown.parse(detail.text), lang)
+        })
+    }
+}

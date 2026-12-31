@@ -1,0 +1,235 @@
+/// What agents made or did, put into words and drawn with the components. The transcript and the screens about files share it.
+namespace openhub.screen.parts
+
+/// Lines of a file that are drawn at once.
+pub const LINES: u64 = 300
+/// Rows of a table that are drawn at once.
+pub const ROWS: u64 = 30
+
+priv const KILO: u64 = 1000
+priv const MEGA: u64 = 1000000
+
+pub fn size(n: u64, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> str {
+    if n < KILO { return openhub.text.format.fill(words.size_bytes, "{n}", openhub.text.format.number(lang, n)) }
+    if n < MEGA { return openhub.text.format.fill(words.size_kilo, "{n}", openhub.text.format.number(lang, (n + KILO / 2) / KILO)) }
+    openhub.text.format.fill(words.size_mega, "{n}", openhub.text.format.number(lang, (n + MEGA / 2) / MEGA))
+}
+
+pub fn change_word(kind: openhub.model.change.Kind, words: openhub.text.format.Words) -> str {
+    match kind {
+        .Added => words.diff_added.clone()
+        .Changed => words.diff_changed.clone()
+        .Deleted => words.diff_deleted.clone()
+    }
+}
+
+/// `open` says whether the lines are needed: a closed file is not read.
+pub fn change(file: openhub.model.change.FileChange, open: bool, words: openhub.text.format.Words) -> openhub.ui.components.diff_well.File {
+    let parts: Vec<openhub.ui.components.diff_well.Part> = []
+    let note = ""
+    if open {
+        let read = openhub.text.diff.parse(file.patch, LINES)
+        for part in read.parts {
+            let kind: openhub.ui.components.diff_well.Kind = match part.kind {
+                .Same => .Same
+                .Added => .Added
+                .Removed => .Removed
+                .Place => .Place
+            }
+            parts.push(openhub.ui.components.diff_well.Part { kind, text: part.text.clone() })
+        }
+        if parts.len() == 0 { note = words.diff_none.clone() } else if file.cut || read.left > 0 { note = words.diff_cut.clone() }
+    }
+    openhub.ui.components.diff_well.File {
+        path: file.path.clone(), word: change_word(file.kind, words)
+        // As in the lines below: signs and digits of the source.
+        added: if file.added > 0 { "+${file.added}" } else { "" }, removed: if file.removed > 0 { "-${file.removed}" } else { "" }, parts, note
+    }
+}
+
+/// The files of one change. `toggle` gets the key of a file; `open` holds the keys of those that show their lines.
+pub fn changes<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, name: str, files: Vec<openhub.model.change.FileChange>,
+    open: Vec<str>, words: openhub.text.format.Words, toggle: |move str| -> Msg,
+) {
+    let g = openhub.ui.components.diff_well.open_group(look, mut v, key)
+    let i: u64 = 0
+    for file in files {
+        if i > 0 { openhub.ui.system.surface.rule(look, mut v, "rule$i") }
+        let own = "$name|${file.path}"
+        let is_open = open.contains(own)
+        openhub.ui.components.diff_well.line(look, mut v, "file$i", change(file, is_open, words), is_open, toggle(own.clone()))
+        i += 1
+    }
+    v.end(move g)
+}
+
+pub fn tasks<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, tasks: Vec<openhub.model.block.Task>,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let list: Vec<openhub.ui.components.task_list.Task> = []
+    let done: u64 = 0
+    for each in tasks {
+        let (state, word): (openhub.ui.components.task_list.State, str) = match each.state {
+            .Waiting => (.Waiting, words.task_waiting.clone())
+            .Running => (.Running, words.task_running.clone())
+            .Done => (.Done, words.task_done.clone())
+            .Dropped => (.Dropped, words.task_dropped.clone())
+        }
+        if each.state == openhub.model.block.TaskState.Done { done += 1 }
+        list.push(openhub.ui.components.task_list.Task { text: each.text.clone(), state, word })
+    }
+    let amount = openhub.text.format.fill(words.tasks_done, "{done}", openhub.text.format.number(lang, done))
+    amount = openhub.text.format.fill(amount, "{all}", openhub.text.format.number(lang, list.len()))
+    openhub.ui.components.task_list.draw(look, mut v, key, words.tasks_title, amount, list)
+}
+
+/// An image or a file of the source that is not shown. `more` says why, or where it is.
+pub fn media<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, name: str, mime: str, image: bool, more: str,
+    words: openhub.text.format.Words,
+) {
+    let kind = if image { words.image_title.clone() } else { words.file_title.clone() }
+    let note = if mime == "" { kind.clone() } else {
+        openhub.text.format.fill(openhub.text.format.fill(words.media_note, "{kind}", kind), "{type}", mime)
+    }
+    let said = openhub.ui.components.file_tile.Words { name: if name == "" { kind } else { name.clone() }, note, more: more.clone() }
+    openhub.ui.components.file_tile.draw(look, mut v, key, said, if image { .Image } else { .File }, .None)
+}
+
+/// One picture, and how much room there is for it.
+pub struct Shot {
+    pub source: str
+    pub media: Option<str>
+    pub name: str
+    pub mime: str
+    pub room: f32
+    pub high: f32
+}
+
+/// The picture itself when its pixels are here, its empty seat while they are on their way, and else a card that says why
+/// it is not shown. `open` goes with the picture and `retry` with a failure.
+pub fn picture<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, shot: Shot, hub: openhub.state.hub.State,
+    images: openhub.screen.common.Images, words: openhub.text.format.Words, move open: Option<Msg>, move retry: Msg,
+) {
+    let label = if shot.name == "" { words.image_title.clone() } else { shot.name.clone() }
+    let can = hub.capabilities(shot.source).media && openhub.model.file.is_picture(shot.mime)
+    let .Some(media_id) = shot.media else {
+        media(look, mut v, key, shot.name, shot.mime, true, words.media_on_computer, words)
+        return
+    }
+    if !can {
+        media(look, mut v, key, shot.name, shot.mime, true, words.media_on_computer, words)
+        return
+    }
+    let live = hub.has_pictures(shot.source)
+    let size = ui.Size.new(0.0, 0.0)
+    if hub.pictures.at(shot.source, media_id) is .Some(i) {
+        let known = hub.pictures.pictures[i].clone()
+        size = openhub.ui.components.picture.fit(known.width, known.height, shot.room, shot.high)
+        if known.phase == openhub.state.picture.Phase.Ready && images.find(shot.source, media_id) is .Some(image) {
+            openhub.ui.components.picture.draw(look, mut v, key, label, image, size, move open)
+            return
+        }
+        if known.phase == openhub.state.picture.Phase.Failed {
+            let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_8 })
+            media(look, mut v, "card", shot.name, shot.mime, true, words.picture_failed, words)
+            openhub.ui.components.action.short(
+                look, mut v, "retry", words.action_retry, openhub.ui.components.action.Tone.Line, if live { .Some(move retry) } else { .None },
+            )
+            v.end(move g)
+            return
+        }
+    }
+    if !live {
+        media(look, mut v, key, shot.name, shot.mime, true, words.picture_offline, words)
+        return
+    }
+    let high = if size.h > 0.0 { size.h } else { std.num.min<f32>(shot.high, openhub.ui.tokens.PICTURE_WAIT_H) }
+    let waits = openhub.text.format.fill(words.picture_loading, "{name}", label)
+    openhub.ui.components.picture.waiting(look, mut v, key, waits, std.num.max<f32>(high, openhub.ui.tokens.TARGET_DECISION))
+}
+
+pub fn table<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, columns: Vec<str>, rows: Vec<Vec<str>>,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let shown: Vec<Vec<str>> = []
+    for row in rows { if shown.len() < ROWS { shown.push(row.clone()) } }
+    let left = rows.len() - shown.len()
+    let more = if left > 0 { openhub.text.format.count(lang, left, words.table_more_one, words.table_more_many) } else { "" }
+    openhub.ui.components.table.draw(look, mut v, key, columns, shown, more)
+}
+
+/// A session that works for this one. It is opened like any other.
+pub fn child<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, title: str, state: openhub.model.block.StepState,
+    words: openhub.text.format.Words, move msg: Option<Msg>,
+) {
+    let (note, signal): (str, openhub.ui.tokens.Signal) = match state {
+        .Running => (words.child_running.clone(), .Live)
+        .Done => (words.child_done.clone(), .Done)
+        .Failed => (words.child_failed.clone(), .Failed)
+    }
+    let g = openhub.ui.system.layout.panel_open(look, mut v, key)
+    let said = openhub.ui.components.item_row.Words { title: title.clone(), value: note, signal }
+    openhub.ui.components.item_row.draw(look, mut v, "open", said, .Tile { signal }, .Open, move msg)
+    v.end(move g)
+}
+
+/// Markdown of a source. The parts of one answer stand closer to each other than to other blocks.
+pub fn answer<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, parts: Vec<openhub.text.markdown.Part>,
+    lang: openhub.text.format.Language,
+) {
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_8 })
+    let pi: u64 = 0
+    for part in parts {
+        let pkey = "part$pi"
+        match part {
+            .Paragraph { spans } => {
+                let text = spans_text(spans)
+                openhub.ui.components.bubble.answer(look, mut v, pkey, text.clone(), openhub.screen.common.rtl_text(text))
+            }
+            .Heading { spans, .. } => {
+                let text = spans_text(spans)
+                openhub.ui.components.bubble.heading(look, mut v, pkey, text.clone(), openhub.screen.common.rtl_text(text))
+            }
+            .Item { depth, number, spans } => {
+                let text = spans_text(spans)
+                let label = match number {
+                    .Some(n) => "${openhub.text.format.number(lang, n)}."
+                    .None => ""
+                }
+                openhub.ui.components.bubble.item(
+                    look, mut v, pkey, label, text.clone(), openhub.screen.common.rtl_text(text), depth.to_u32(),
+                )
+            }
+            .Quote { spans } => {
+                let text = spans_text(spans)
+                openhub.ui.components.bubble.quote(look, mut v, pkey, text.clone(), openhub.screen.common.rtl_text(text))
+            }
+            .Code { text, .. } => openhub.ui.components.code_well.draw(look, mut v, pkey, text),
+            .Rule => openhub.ui.system.surface.rule(look, mut v, pkey)
+        }
+        pi += 1
+    }
+    v.end(move g)
+}
+
+priv fn spans_text(spans: Vec<openhub.text.markdown.Span>) -> str {
+    let out = ""
+    for span in spans { out.push(span.text) }
+    out
+}
+
+/// The first `most` characters of a long text, and whether that is all of it.
+pub fn beginning(text: str, most: u64) -> (str, bool) {
+    if text.len() <= most { return (text.clone(), true) }
+    let at = most
+    // Never inside a character: its later bytes start with the bits 10.
+    while at > 0 && (text.byte(at) & 0xC0u8) == 0x80u8 { at -= 1 }
+    (text[0..at].clone(), false)
+}

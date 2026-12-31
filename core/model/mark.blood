@@ -1,11 +1,14 @@
-/// The glyph of a harness as plain geometry: no colour, no motion and no size on screen. Marks are original
-/// drawings, never the logo of a vendor (I-7).
+/// The glyph of a harness as plain geometry: no colour, no time and no size on screen. An adapter draws its own mark by
+/// hand from these shapes. It is never a copied file, and it is the only place where a vendor's logo may be recognised.
 namespace openhub.model.mark
 
 /// The side of the square that every mark is drawn in. The origin is the top left corner.
 pub const SIDE: u32 = 1000
 /// Colour slots, `mark.1` to `mark.8`. The colours are in core/ui/tokens.blood.
 pub const SLOTS: u8 = 8
+/// What one canvas can draw. A mark that needs more is not valid, because the rest would be missing without a word.
+pub const MOST_LINES: u64 = 256
+pub const MOST_TRIANGLES: u64 = 128
 
 @derive(Copy, Eq)
 pub enum Shape {
@@ -14,26 +17,152 @@ pub enum Shape {
     Ring { x: u32, y: u32, radius: u32, width: u32 }
     /// Round ends.
     Line { x1: u32, y1: u32, x2: u32, y2: u32, width: u32 }
+    /// A line that bends towards `cx`, `cy`. Round ends.
+    Bend { x1: u32, y1: u32, cx: u32, cy: u32, x2: u32, y2: u32, width: u32 }
+    /// Part of a ring, in degrees clockwise from the right. `to` is larger than `from`. Round ends.
+    Arc { x: u32, y: u32, radius: u32, from: u32, to: u32, width: u32 }
+    /// A filled area between two edges: `count` of the points of the mark, one of each edge in turn. The outline is
+    /// drawn with `width`, which rounds the corners. `Mark.band` adds one.
+    Band { start: u32, count: u32, width: u32 }
+}
+
+/// What a part of the mark does once when the state changes. Every act ends as it began, so a mark at rest is always the
+/// same drawing. Angles are clockwise in degrees, shares in percent.
+@derive(Copy, Eq)
+pub enum Act {
+    /// Goes there and comes back.
+    Shift { dx: i32, dy: i32 }
+    /// Swings to both sides about a point.
+    Swing { x: u32, y: u32, degrees: i32 }
+    /// Turns on. For a drawing that looks the same after `degrees`.
+    Turn { x: u32, y: u32, degrees: i32 }
+    /// Grows, or shrinks below zero, and comes back.
+    Grow { x: u32, y: u32, percent: i32 }
+    /// Closes towards the height `y` and opens again, like an eye.
+    Fold { y: u32, percent: i32 }
+    /// The same as `Grow`, but one shape after the other.
+    Ripple { x: u32, y: u32, percent: i32 }
+}
+
+/// `act` for the shapes from `start` up to and not including `end`.
+@derive(Copy, Eq)
+pub struct Move {
+    pub act: Act
+    pub start: u32
+    pub end: u32
 }
 
 @derive(Eq)
 pub struct Mark {
     /// Drawn in this order.
     pub shapes: Vec<Shape>
+    /// Corners of the bands, x and y in turn.
+    pub points: Vec<u32> = []
+    /// How many of the first shapes are fainter than the others.
+    pub soft: u32 = 0
+    /// How many of the last shapes are cut out of the others.
+    pub cuts: u32 = 0
+    /// The gesture of this mark.
+    pub moves: Vec<Move> = []
+    /// Lines that a light follows while the source is working. No bands.
+    pub route: Vec<Shape> = []
 }
 
-/// Whether there is something to draw and all of it lies inside the square.
+pub fn blank() -> Mark { Mark { shapes: [] } }
+
+// --- Drawing
+
+pub fn Mark.dot(mut m: Mark, x: u32, y: u32, radius: u32) { m.shapes.push(Shape.Dot { x, y, radius }) }
+
+pub fn Mark.ring(mut m: Mark, x: u32, y: u32, radius: u32, width: u32) { m.shapes.push(Shape.Ring { x, y, radius, width }) }
+
+pub fn Mark.line(mut m: Mark, x1: u32, y1: u32, x2: u32, y2: u32, width: u32) {
+    m.shapes.push(Shape.Line { x1, y1, x2, y2, width })
+}
+
+pub fn Mark.bend(mut m: Mark, x1: u32, y1: u32, cx: u32, cy: u32, x2: u32, y2: u32, width: u32) {
+    m.shapes.push(Shape.Bend { x1, y1, cx, cy, x2, y2, width })
+}
+
+pub fn Mark.arc(mut m: Mark, x: u32, y: u32, radius: u32, from: u32, to: u32, width: u32) {
+    m.shapes.push(Shape.Arc { x, y, radius, from, to, width })
+}
+
+/// `points` are x and y in turn, first of one edge, then of the other, and so on.
+pub fn Mark.band(mut m: Mark, width: u32, points: [u32]) {
+    let start = (m.points.len() / 2).to_u32()
+    for i in 0..points.len() { m.points.push(points[i]) }
+    m.shapes.push(Shape.Band { start, count: (points.len() / 2).to_u32(), width })
+}
+
+pub fn Mark.move_part(mut m: Mark, start: u32, end: u32, act: Act) { m.moves.push(Move { act, start, end }) }
+
+pub fn Mark.move_all(mut m: Mark, act: Act) { m.moves.push(Move { act, start: 0, end: m.shapes.len().to_u32() }) }
+
+/// Point `at` of the mark.
+pub fn Mark.point(m: Mark, at: u32) -> (u32, u32) {
+    let i = at.to_u64() * 2
+    (m.points[i], m.points[i + 1])
+}
+
+/// Where the cut shapes begin.
+pub fn Mark.cut_from(m: Mark) -> u32 { m.shapes.len().to_u32() - m.cuts }
+
+// --- Checking
+
+/// Whether there is something to draw, all of it lies inside the square at rest, and one canvas can hold it.
 pub fn Mark.is_valid(m: Mark) -> bool {
-    if m.shapes.len() == 0 { return false }
-    for shape in m.shapes {
-        let inside = match shape {
-            .Dot { x, y, radius } => radius > 0 && fits(x, y, radius)
-            .Ring { x, y, radius, width } => width > 0 && radius * 2 > width && fits(x, y, radius + width / 2)
-            .Line { x1, y1, x2, y2, width } => width > 0 && fits(x1, y1, width / 2) && fits(x2, y2, width / 2)
-        }
-        if !inside { return false }
+    let count = m.shapes.len().to_u32()
+    if count == 0 || m.points.len() % 2 != 0 || m.soft + m.cuts > count { return false }
+    for shape in m.shapes { if !m.holds(shape) { return false } }
+    for shape in m.route {
+        if shape is .Band { start: _, count: _, width: _ } { return false }
+        if !m.holds(shape) { return false }
     }
-    true
+    for part in m.moves { if part.start >= part.end || part.end > count { return false } }
+    let from = m.cut_from()
+    let (lines, triangles) = m.cost(0, from)
+    let (cut_lines, cut_triangles) = m.cost(from, count)
+    lines <= MOST_LINES && cut_lines <= MOST_LINES && triangles <= MOST_TRIANGLES && cut_triangles <= MOST_TRIANGLES
+}
+
+/// Lines and triangles of the shapes from `start` to `end`.
+pub fn Mark.cost(m: Mark, start: u32, end: u32) -> (u64, u64) {
+    let lines: u64 = 0
+    let triangles: u64 = 0
+    for i in start..end {
+        match m.shapes[i.to_u64()] {
+            .Band { start: _, count, width: _ } => {
+                lines += count.to_u64()
+                triangles += count.to_u64() - 2
+            }
+            _ => { lines += 1 }
+        }
+    }
+    (lines, triangles)
+}
+
+priv fn Mark.holds(m: Mark, shape: Shape) -> bool {
+    match shape {
+        .Dot { x, y, radius } => radius > 0 && fits(x, y, radius)
+        .Ring { x, y, radius, width } => width > 0 && radius * 2 > width && fits(x, y, radius + width / 2)
+        .Line { x1, y1, x2, y2, width } => width > 0 && fits(x1, y1, width / 2) && fits(x2, y2, width / 2)
+        // The curve stays between its ends and the point it bends to.
+        .Bend { x1, y1, cx, cy, x2, y2, width } => {
+            width > 0 && fits(x1, y1, width / 2) && fits(cx, cy, width / 2) && fits(x2, y2, width / 2)
+        }
+        .Arc { x, y, radius, from, to, width } => {
+            width > 0 && radius * 2 > width && from < to && to - from <= 360 && from < 360 && fits(x, y, radius + width / 2)
+        }
+        .Band { start, count, width } => {
+            if width == 0 || count < 3 || (start + count).to_u64() * 2 > m.points.len() { return false }
+            for i in start..start + count {
+                let (x, y) = m.point(i)
+                if !fits(x, y, width / 2) { return false }
+            }
+            true
+        }
+    }
 }
 
 priv fn fits(x: u32, y: u32, reach: u32) -> bool {

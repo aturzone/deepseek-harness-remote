@@ -1,0 +1,290 @@
+/// The app as BloodView drives it: whole events go through `blood_android_event`, and a frame runs only when the last
+/// answer asked for one. Nothing here touches the screen to make the next frame happen, so a screen that stops
+/// half-way through an animation fails. The host symbols are empty stand-ins made by tools/check.
+namespace openhub.test.app
+
+priv const WIDTH: f32 = 393.0
+priv const HEIGHT: f32 = 873.0
+priv const FRAME_NS: u64 = 16_666_667u64
+priv const BOOT_NS: u64 = 5_000_000_000u64
+/// Two seconds, well past the slowest movement of DESIGN §7.
+priv const SETTLED: u64 = 120
+
+bundle Host = { ui.WindowHost, ui.AndroidViewHost, openhub.app.Bridge, openhub.port.clock.HostClock }
+
+priv struct Phone {
+    handle: u64
+    now: u64 = BOOT_NS
+    reduced: bool = false
+    /// BloodView's `pending`: the last answer wanted the next vsync.
+    wants: bool = false
+    /// Its timer, for an app that sleeps until a deadline. Absolute.
+    wake: Option<u64> = Option.None
+}
+
+priv fn send(mut p: Phone, kind: u32, mods: u32, a: i32, b: i32, bytes: [u8]) needs { Host } {
+    let flags = openhub.app.event(p.handle, kind, mods, a, b, p.now, p.reduced, bytes)
+    let delay = look(p, |s| s.surface.next_wake_delay_ns()) ?? -1i64
+    p.wants = (flags & ui.android.REQ_WANTS_FRAME) != 0u32 || delay == 0i64
+    p.wake = if !p.wants && delay > 0i64 { .Some(p.now + delay.to_u64()) } else { .None }
+}
+
+priv fn look<T>(p: Phone, read: |openhub.app.ViewState| -> T) -> Option<T> {
+    let .Some(s) = std.hot.try_box_take<openhub.app.ViewState>(p.handle) else { return .None }
+    let out = read(s)
+    std.hot.box_put<openhub.app.ViewState>(p.handle, move s)
+    .Some(move out)
+}
+
+priv fn external(mut p: Phone, op: u32, id: u64, body: [u8]) needs { Host } {
+    for frame in openhub.port.frame.encode(op, id, body) ?? [] {
+        send(mut p, ui.android.EV_EXTERNAL, 0u32, 0i32, 0i32, frame)
+    }
+}
+
+/// Runs the display for `most` refreshes and returns how many of them drew. No event of the user happens here.
+priv fn run(mut p: Phone, most: u64) -> u64 needs { Host } {
+    let drawn: u64 = 0
+    for _ in 0..most {
+        p.now += FRAME_NS
+        let due = p.wake is .Some(at) && at <= p.now
+        if p.wants || due {
+            drawn += 1
+            send(mut p, ui.engine.EV_TICK, 0u32, 0i32, 0i32, [])
+        }
+    }
+    drawn
+}
+
+priv fn rows(columns: u16, numbers: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(columns)
+    out.push_u32_le((numbers.len() / columns.to_u64()).to_u32())
+    for n in numbers {
+        out.push(1u8)
+        out.push_u64_le(n.to_u64())
+    }
+    out
+}
+
+/// A status bar of 32 dp and a navigation bar of 16 dp.
+priv fn edges(mut p: Phone) needs { Host } {
+    let out: Vec<u8> = []
+    for i in 0u64..16u64 {
+        out.push_u32_le(if i == 1 { 32u32 * 16u32 } else if i == 7 { 16u32 * 16u32 } else { 0u32 })
+    }
+    send(mut p, ui.android.EV_EDGES, 0u32, 1000i32, 0i32, out)
+}
+
+/// A first start with an empty database, up to the first frame.
+priv fn phone(handle: u64, reduced: bool) -> Phone needs { Host } {
+    let p = Phone { handle, reduced }
+    send(mut p, ui.engine.EV_RESIZE, 0u32, (WIDTH * 16.0).to_i32(), (HEIGHT * 16.0).to_i32(), [])
+    edges(mut p)
+    // What HubActivity reports when the view is attached and the activity resumes.
+    external(mut p, openhub.port.frame.SYSTEM_THEME, 0, [1u8])
+    external(mut p, openhub.port.frame.SYSTEM_LOCALE, 0, "en-US")
+    external(mut p, openhub.port.frame.SYSTEM_COVERED, 0, [0u8])
+    external(mut p, openhub.port.frame.SYSTEM_POWER_SAVE, 0, [0u8])
+    let first = BOOT_NS + 1u64
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first, rows(1u16, [0i64]))
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 1u64, [])
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 2u64, rows(2u16, []))
+    // After boot the runner reads the kept sources, addresses, credentials, projects and sessions.
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 3u64, rows(6u16, []))
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 4u64, rows(2u16, []))
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 5u64, rows(2u16, []))
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 6u64, rows(4u16, []))
+    external(mut p, openhub.port.frame.SYSTEM_DONE, first + 7u64, rows(7u16, []))
+    assert p.wants && look(p, |s| s.model.app.ready()) == .Some(true)
+    p
+}
+
+priv fn deck() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck") }
+
+priv struct Seen { rect: ui.Rect, alpha: f32, pressable: bool }
+
+/// What the last frame showed of a node.
+priv fn seen(p: Phone, id: ui.Id) -> Seen {
+    let nothing = Seen { rect: ui.Rect.zero(), alpha: 0.0, pressable: false }
+    look(p, |s| {
+        let w = s.surface.inner.window
+        match w.slab.v.decl.find(id) {
+            .Some(ix) => {
+                let i = ix.to_u64()
+                Seen {
+                    rect: w.slab.shown.presented[i]
+                    alpha: w.slab.shown.alpha[i] * w.slab.shown.group_alpha_at(i)
+                    pressable: w.slab.v.decl.msg[i] is .Some(_)
+                }
+            }
+            .None => nothing
+        }
+    }) ?? nothing
+}
+
+/// Changes the app behind the view, for a state that the sample data does not reach.
+priv fn change(p: Phone, write: |mut openhub.app.ViewState| -> ()) {
+    let .Some(s) = std.hot.try_box_take<openhub.app.ViewState>(p.handle) else { return }
+    write(mut s)
+    std.hot.box_put<openhub.app.ViewState>(p.handle, move s)
+}
+
+/// One tap with the event times of a finger, between two refreshes.
+priv fn tap(mut p: Phone, id: ui.Id) needs { Host } {
+    let r = seen(p, id).rect
+    assert r.w > 0.0 && r.y + r.h / 2.0 < HEIGHT
+    let x = ((r.x + r.w / 2.0) * 16.0).to_i32()
+    let y = ((r.y + r.h / 2.0) * 16.0).to_i32()
+    p.now += 3_000_000u64
+    send(mut p, ui.engine.EV_DOWN, 0u32, x, y, [])
+    let _ = run(mut p, 3)
+    p.now += 3_000_000u64
+    send(mut p, ui.engine.EV_UP, 0u32, x, y, [])
+}
+
+/// Everything has arrived: no frame is asked for, and none comes.
+priv fn rests(mut p: Phone) -> bool needs { Host } { !p.wants && run(mut p, SETTLED) == 0 }
+
+/// A node that is drawn whole.
+priv fn shown(p: Phone, id: ui.Id) -> bool {
+    let s = seen(p, id)
+    s.alpha > 0.99 && s.rect.w > 0.0 && s.rect.h > 0.0
+}
+
+test "a fresh hub offers Allow by itself once the action has been shown, and then rests" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            assert look(p, |s| s.model.app.hub.approvals.entries[0].end_shown) == .Some(true)
+            assert shown(p, openhub.screen.fields.request_action(0))
+            assert seen(p, openhub.screen.fields.request_card(0).child("answers").child("second")).pressable
+            assert rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "every way to another screen and back shows the whole screen without another touch" {
+    provide { Host } {
+        let head = ui.key("screen").child("route").child("head")
+        let sessions = deck().child("rest").child("sessions")
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+
+            tap(mut p, head.child("settings"))
+            let drawn = run(mut p, SETTLED)
+            assert shown(p, head.child("back"))
+            assert shown(p, deck().child("main").child("look").child("island"))
+            assert shown(p, deck().child("colours").child("colour").child("island"))
+            assert rests(mut p)
+            // With reduced motion the screen is there at once; the toolkit still fades what is new.
+            if !reduced { assert drawn > 5 && drawn < SETTLED }
+
+            tap(mut p, head.child("back"))
+            let _ = run(mut p, SETTLED)
+            assert shown(p, sessions) && shown(p, openhub.screen.fields.request_action(0))
+            assert rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "a session and the connect screen show themselves too" {
+    let head = ui.key("screen").child("route").child("head")
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        let card = deck().child("needs").child("request").index(0)
+        tap(mut p, card.child("bottom").child("corner").child("notch").child("seat").child("tile"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.route.current() is .Session { .. }) == .Some(true)
+        assert shown(p, head.child("back")) && shown(p, openhub.screen.fields.composer())
+        tap(mut p, head.child("back"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, head.child("settings"))
+        let _ = run(mut p, SETTLED)
+        // Its button is below the edge of this phone.
+        change(p, |mut s| {
+            let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Connect })
+            s.surface.inner.window.invalidate()
+        })
+        send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+        let _ = run(mut p, SETTLED)
+        assert shown(p, openhub.screen.fields.connect_address())
+        assert rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a request is not taken for seen before its text is there" {
+    let head = ui.key("screen").child("route").child("head")
+    let allow = openhub.screen.fields.request_card(0).child("answers").child("second")
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        tap(mut p, head.child("settings"))
+        let _ = run(mut p, SETTLED)
+        change(p, |mut s| {
+            s.model.app.hub.approvals.entries[0].appeared = false
+            s.model.app.hub.approvals.entries[0].end_shown = false
+        })
+        // The design no longer fades islands in; they rise opaque. The gate must still wait for visible text.
+        tap(mut p, head.child("back"))
+        for _ in 0..SETTLED {
+            let _ = run(mut p, 1)
+            let there = seen(p, openhub.screen.fields.request_action(0)).alpha > 0.99
+            let told = look(p, |s| s.model.app.hub.approvals.entries[0].end_shown) ?? false
+            assert there || !told
+        }
+        assert look(p, |s| s.model.app.hub.approvals.entries[0].end_shown) == .Some(true)
+        assert seen(p, allow).pressable
+        assert rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "after a long rest a message from Java is handled at its own time" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        p.now += 60_000_000_000u64
+        external(mut p, openhub.port.frame.SYSTEM_POWER_SAVE, 0, [1u8])
+        // A timer that starts in this message counts from here.
+        assert look(p, |s| s.surface.inner.window.now_ns) == .Some(p.now)
+        // Battery saver stops everything that moves.
+        let _ = run(mut p, SETTLED)
+        assert rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a chosen appearance and language move the pill without another touch" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            tap(mut p, ui.key("screen").child("route").child("head").child("settings"))
+            let _ = run(mut p, SETTLED)
+            for name in ["mode", "language"] {
+                let choice = deck().child("main").child("look").child("island").child(name).child("choice")
+                let to = choice.child("row").child("part1")
+                assert (centre(p, choice.child("rail").child("pill")) - centre(p, to)).abs() > 20.0
+                tap(mut p, to)
+                let _ = run(mut p, SETTLED)
+                assert (centre(p, choice.child("rail").child("pill")) - centre(p, to)).abs() < 1.0
+                assert rests(mut p)
+            }
+            assert look(p, |s| s.model.app.mode()) == .Some(openhub.ui.tokens.Mode.Light)
+            assert look(p, |s| s.model.app.language()) == .Some(openhub.text.format.Language.Persian)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+priv fn centre(p: Phone, id: ui.Id) -> f32 {
+    let r = seen(p, id).rect
+    r.x + r.w / 2.0
+}

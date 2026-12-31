@@ -15,13 +15,16 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 `core/adapter/contract.blood` holds the signatures (D-39). An adapter is a state machine without I/O:
 
 ```text
-run(call, command, now) -> Reply      wake(now) -> Reply      Reply { events, wake_in }
+run(call, command, now) -> Reply      wake(now) -> Reply      receive(id, wire event, now) -> Reply
+Reply { events, needs, wake_in }
 ```
 
 - `call` is an id chosen by the app. Every call gets exactly one `Ended(call, end)`, after its results. `end` is `Done`, `Cancelled`, `Unsupported`, `Unavailable` or `Failed(failure)`. `abort(call)` gives up on one.
 - `wake_in` asks for one `wake` after that time. Without it no timer runs (I-12).
-- A command or event enters the code together with the first adapter that implements it. In M0 these are the commands from `probe` to `answer` below except `lookup`, and `cancel`; `mode` is send or queue. `recognise` is a plain function that the registry calls.
-- How an adapter hands requests to `core/port/net.blood` and receives bytes is added in M1.
+- `needs` is what the adapter asks of the app, in order (D-44): `Start(id, request)` begins an HTTP exchange, an event stream or a WebSocket, `Send(id, text, bytes)` puts one message on an open WebSocket, `Stop(id)` gives up on one, and `Keep(setup)` says that signing in succeeded. What arrives comes back through `receive`: `Head`, then `Chunk`, `Events` or `Message`, then one `Done` or `Failed(why)`. `core/model/wire.blood` holds these types.
+- `Setup` is name, addresses (the one that worked first), credential and last contact. The runner seals the credential before it is stored. An adapter gets it back when the source is opened and never puts it into an event.
+- A command or event enters the code together with the first adapter that implements it. `core/adapter/contract.blood` is the exact list. With OpenCode came `steer`, `Create`, `Rename`, `Archive`, `Delete`, `Unqueue`, `ReadChoices`, `SetModel`, `SetAgent`, `ReadItems`, `SetItem`, `RunCommand`, `Compact`, `ReadUsage`, `Pause` and `Resume`; other names in the table below are reserved. D-46 added what surrounds a session; the table after this one lists it. `recognise` is a plain function that the registry calls.
+- `Pause` and `Resume` say whether somebody looks. While paused, an adapter lets go of its stream after a short while.
 
 | Command | Required | Purpose |
 | --- | --- | --- |
@@ -42,7 +45,28 @@ run(call, command, now) -> Reply      wake(now) -> Reply      Reply { events, wa
 | `list_files`, `read_file`, `send_file` | if `files` | Files in folders the host allows |
 | `register_push(route)` / `revoke_push(route)` | if `push` | Closed-app alerts |
 
-Events in M0: `SourceState`, `Found(version, capabilities)`, `CapabilityChanged`, `SignIn(step)`, `IndexSnapshot`, `IndexDelta`, `RequestsSnapshot`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `HistoryPage`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `OutputText`, `Ended`, `Failed(failure)`. Later, with their capability: `ContextUsage`, `ItemsSnapshot`, `ItemChanged`, `StreamData`, `StreamClosed`.
+Commands of D-46. Each needs its capability, and `contract.allows` refuses it without. `catalog.manages` names the ones that a screen may send with `Act`.
+
+| Capability | Commands | Facts |
+| --- | --- | --- |
+| `archive` | `Unarchive` | `IndexDelta` |
+| `search` | `FindSessions(Title, Archived)` | `Sessions` |
+| `children`, `beside` | `FindSessions(Children, Beside)`, `AskBeside`; `OpenSession` works for these sessions too | `Sessions`, `Created` |
+| `fork`, `revert`, `relocate` | `Fork`, `Revert`, `Unrevert`, `KeepRevert`, `Move` | `Created`, `Reverted` |
+| `steer` | `SendNow` | `QueueState` |
+| `jobs` | `ReadJobs`, `StopJob`, `Detach` | `Jobs` |
+| `shell`, `skills` | `RunShell`, `RunSkill` | Blocks |
+| `uploads` | `files` of `Prompt`: bytes of the phone, or a path below the session's folder | – |
+| `files`, `media` | `FindFiles(Folder, Name)`, `ReadFile`, `ReadMedia` | `Files`, `FileRead`, `MediaRead` |
+| `run_items` (with `items`) | `RunItem`: once and now, for an item that says `runnable` | `Items`, read again |
+| `export` | `ExportSession` | `Exported` with a name, a type and the bytes, at most 16 MiB on a phone |
+| `changes`, `worktrees` | `ReadChanges(Commit, Branch, Session)`, `ReadWorktrees` | `Changes`, `Worktrees` |
+| `terminals` | `ReadTerminals`, `NewTerminal`, `WatchTerminal`, `LeaveTerminal`, `Type`, `EndTerminal` | `Terminals`, `TerminalShown`, `TerminalEnded` |
+| `details`, `rules`, `instructions`, `limits` | `ReadDetail`, `CheckItems`, `ReadRules`, `ForgetRule`, `ReadInstructions`, `ReadLimits` | `Detail`, `Rules`, `Instructions`, `Limits` |
+
+A result that a screen looked up goes to `core/state/workspace.blood`, which forgets it with its session or source.
+
+Events in M0: `SourceState`, `Found(version, capabilities)`, `CapabilityChanged`, `SignIn(step)`, `IndexSnapshot`, `IndexDelta`, `RequestsSnapshot`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `HistoryPage`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `OutputText`, `Ended`, `Failed(failure)`. With OpenCode came `Created`, `Choices`, `Items` and `Usage`. Later, with their capability: `StreamData`, `StreamClosed`.
 
 - Events carry the source id and a stable item id. A repeated event is harmless.
 - `BlockAppended` carries `at`, the length in bytes of the text before it. A repeated piece is recognised, and a missing one shows as a gap; the session is then opened again.
@@ -70,13 +94,13 @@ Slots and keys, rather than values, let a descriptor follow D-04 without breakin
 
 | Type | Variants |
 | --- | --- |
-| `Block` | `Text`, `Code`, `Diff`, `Table`, `Image`, `File`, `Tasks`, `Step`, `Request`, `Notice`, `Unknown(summary)` |
+| `Block` | `Text`, `Code`, `Diff`, `Table`, `Image`, `File`, `Tasks`, `Child`, `Step`, `Request`, `Notice`, `Unknown(summary)` |
 | `Step` | Title, kind (read, edit, run, search, web, tool, skill, hook, agent, browser, screen, other), origin, parent step, state, duration, output ref |
 | `Item` | One managed thing; see §13 |
 | `Request` | `Approval(action, folder, scopes, complete)` or `Question(fields)` |
 | `SessionState` | `needs_you`, `working`, `queued(n)`, `new_reply`, `failed`, `idle` |
 
-`Diff`, `Table`, `Image`, `File` and `Tasks` enter `core/model/block.blood` with the milestone that draws them. Until then an adapter sends `Unknown` with a readable summary (D-39).
+`Diff`, `Tasks`, `Child`, `Image` and `File` name the `step` that produced them, and follow it in the transcript. `Child` is a session that works for this one. `Image` and `File` hold a reference for `ReadMedia`, never the bytes. `block.summary` gives one readable line for every kind, for a screen that does not draw it. No adapter sends `Table` yet.
 
 `Approval.complete` is false when any part of the action was cut. The card then loads `read_output` and keeps Allow disabled until the full text has been shown (I-8). If the full text cannot be loaded, only Deny is offered.
 
@@ -102,7 +126,7 @@ DSH sends no push itself. Closed-app alerts use Link mode, or the gateway's watc
 
 ## 5. OpenCode (M4)
 
-Facts are from OpenCode CLI 2.6.7 and its docs **[V]** unless marked.
+Facts are from OpenCode CLI 2.6.7 and its docs **[V]** unless marked. On 2026-12-31 the parts under §5.1 and §5.2 were checked against the source of the fork at `7445d272a4`, its `openapi.json`, and an isolated server of version 2.7.0 with a scripted model. What the adapter covers is in [coverage/opencode.md](coverage/opencode.md).
 
 ### 5.1 Pairing and sign-in
 
@@ -115,9 +139,32 @@ Facts are from OpenCode CLI 2.6.7 and its docs **[V]** unless marked.
 
 ### 5.2 State and stream
 
-- `GET /api/info` returns version and capabilities. The contract is read from `/openapi.json` of the pinned version and recorded as a fixture.
-- `GET /api/event` is the live stream. It is volatile by contract: re-read `session.list` (cursor paged) and `/api/session/active` after every reconnect.
-- Permission and form events are known (`permission.asked`, `form.created`). The exact reply operations are **[U]** and are taken from `/openapi.json` in M4.
+**[V, 2.7.0]** unless marked. Signed-in calls carry `Authorization: Basic` for user `opencode`; a wrong or missing one gets `401` with `{"_tag": "UnauthorizedError"}`.
+
+| Topic | Fact |
+| --- | --- |
+| Version | `GET /api/info`. Only `2.x` is accepted (D-45) |
+| Live stream | `GET /api/event`, server-sent events with a heartbeat every 15 s. There is no replay: after every connection the adapter reads everything again and holds back events until it has |
+| Index | `GET /api/session?limit&order=desc&archived=false&cursor`, `GET /api/session/active`, `GET /api/project` |
+| Session | `GET /api/session/{id}/message?limit&order=desc&cursor` for pages, `/inbox` for prompts that wait |
+| Prompt | `POST /api/session/{id}/prompt`. The id is chosen by the client and starts with `msg_`; the same id twice returns the same record |
+| Approvals | `GET /api/session/{id}/permission`; `POST …/{request}/reply` with `once`, `always` or `reject` gives `204`, a second reply `404` |
+| Exact action | For a shell command `resources` holds the parsed parts, not the command. The exact input is read from the tool call in `GET …/message/{message}` |
+| Questions | `GET /api/session/{id}/form`; `POST …/{form}/reply` gives `204`, `400` for a wrong answer, `409` when it is closed |
+| Session actions | `PATCH` and `DELETE` on the session; `/interrupt`, `/view`, `/model`, `/agent`, `/command`, `/compact` |
+| Lists | `GET /api/model`, `/agent`, `/command`, `/skill`, `/mcp`, `/plugin` with `location[directory]` |
+| Never read | `/api/credential`, `/api/config` and `/api/provider` contain keys, and an agent has the headers of its requests. Providers are read from `/api/integration`, only those that are connected |
+| Tool results | `metadata` of a tool: `files` (path, patch, counts) for edits, `todos` for the task list, `sessionID` for a subagent. Its status stays `running` for ever, so the state comes from the child itself. Pictures are `content` parts with a `data:` address |
+| Files in a prompt | `files: [{uri, name}]` with `data:` or `file://`. The event of the prompt does not have them; the message does |
+| Finding sessions | `search=`, `archived=true` and `parentID=` on the list; `GET /api/experimental/session/{id}/side` for questions beside a session |
+| Copy, revert, move | `POST …/fork {before?}`; `POST …/revert/stage {messageID, files}`, `DELETE …/revert`, `POST …/revert/commit`; `POST …/move {directory}`. A side session looks like a copy; only `…/side/metadata` tells them apart |
+| Files | `GET /api/fs/list?path=`, `/fs/find?query=&limit=`, `/fs/read/{path}` with `Range`. The list accepts `..`, so the adapter refuses it |
+| Changes | `GET /api/vcs`, `/vcs/base`, `/vcs/diff?mode=working\|branch`; `GET /api/session/{id}/diff?from=` needs the first prompt, or it tells only the last turn |
+| Terminals | `GET` and `POST /api/experimental/session/{id}/terminal` (`title`, `args` and `env` are required, and without `cwd` it starts in `/`); `GET /api/experimental/persistent-pty/{id}/snapshot` is the screen as text; WebSocket `…/connect?role=observer&cursor=`. An offset past the end closes with 4404, `exited` arrives as text. Only when `/api/info` says `capabilities.persistentPty` |
+| The rest | `/api/experimental/job`, `/api/permission/saved`, `/api/experimental/session/{id}/instructions/entries`, `/api/experimental/usage/limits`, `/api/experimental/automation`, `/api/mcp/resource`, `/api/plugin/check`, `/api/worktree` |
+| Experimental | `POST /api/experimental/mcp/{server}/connect` and `/disconnect`, `GET /api/experimental/session/{id}/context/usage`. The server may change these without notice |
+
+Retries wait 1 s, then twice as long up to 60 s, from the second on up to a quarter shorter (D-46). A network that returns, or the app coming to the front, ends the wait. At most 64 exchanges are open for a source; one more ends in `rate_limited`. `404`, `409` and `410` mean that the thing is gone or already done, `5xx` that the server does not answer now.
 
 ### 5.3 Reach
 
@@ -142,11 +189,13 @@ How OpenHub uses it:
 
 To settle in M4 **[U]**:
 
-- The relay README names `mobile-notifications.pair`; CLI 2.6.7 exposes `PUT /api/experimental/push/device/:deviceID` with levels `all`, `attention`, `none`. Which one a given server version offers must be probed.
-- Whether the server accepts a UnifiedPush server's success code (the relay answers `202`) and forgets a route only on `410`.
+- Settled by the source of the fork **[V, 2.7.0]**: `PUT /api/experimental/push/device/{deviceID}` takes `callbackURL` (HTTPS, no user info), `expiresAt`, `publicKey`, `platform`, `name` and optional `settings`, and answers with the `publicKey` of the server. The salt is the device id.
+- Settled in the same way: any status below 300 is success; `404` and `410` forget the route; anything else is tried three times and then dropped. The plain text is at most 2600 bytes.
+- What a direct endpoint would have to do **[V, 2.7.0]**: accept a sealed JSON message of up to 2,600 bytes by HTTPS, within three attempts. Without an HTTPS callback the server refuses the registration (tried: `400`, "callbackURL must be an https URL"), so an address in the home network does not do.
+- Not proven: a delivery end to end. It needs an HTTPS distributor that this environment does not have, so push stays off.
 - Whether the chosen distributor accepts a plain JSON body rather than requiring Web Push encryption.
 
-If the last two fail, the fallback is a self-hosted forwarder in `openhubd` (M5), and OpenCode sources use Link mode until then.
+If the last one or the delivery fails, the fallback is a self-hosted forwarder in `openhubd` (M5), and OpenCode sources use Link mode until then.
 
 ## 6. Gateway `openhubd` (M5)
 
@@ -171,6 +220,15 @@ One host program, one phone adapter, protocol **OGP v1** (D-03, D-12). A design 
 **PTY limits.** A PTY cannot tell a prompt from ordinary output. PTY sessions are labelled "Terminal", have no approval card, no needs-you state derived from guessed text, no Allow in notifications and no structured steps. They offer output, input and stop only.
 
 ACP launch commands reported by OpenBot's README **[V, second-hand]**: `cursor-agent acp`, `cline --acp`, `kimi acp`, `devin acp`, `copilot --acp`, `vibe-acp`, `hermes acp`. ACP message names and the behaviour of each agent are **[U]** until the gate.
+
+**Where the gateway plugs in.** The phone has no stdio and starts no program, so an ACP agent is always reached through `openhubd`. For the app the gateway is one more adapter, and everything below exists since D-44:
+
+| Part | State |
+| --- | --- |
+| Contract, registry, sign-in steps, sealed credential, addresses, cached index | Used by `opencode`; nothing in them names a harness |
+| HTTP exchange and event stream through `Need.Start` | In use |
+| WebSocket (`net.socket`, `net.send`, `net.message`) | Works in Java and is tested there. The contract has no need for it yet: add `Need.Open` and `Need.Send` and a `Message` arm in `wire.Event` with the first adapter that uses them, and carry them in `runner.blood` |
+| Replay tests | `tools/replay_data.py <id>` turns recordings into tests |
 
 ## 7. Connectors
 
@@ -221,7 +279,7 @@ Phone-side plugins are data (D-13): a signed-in source may offer a manifest with
 | Harness | `providers`, `accounts`, `harness_settings` |
 | Platform | `push`, `voice_out`, `voice_live` |
 
-Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree; a flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
+Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
 
 ## 11. Failures
 
@@ -245,12 +303,24 @@ Failures keep the source, its cache and its drafts.
 ## 12. Adding an adapter
 
 1. Write the inventory `docs/coverage/<id>.md`: every surface of the pinned version, one outcome each (D-24).
-2. Record real traffic into `fixtures/<id>/`, redacted (TESTING §3).
+2. Record real traffic into `fixtures/<id>/`, redacted (TESTING §3 and below).
 3. Write the decoder and make the fixtures pass.
 4. Implement the contract; declare only capabilities that work.
 5. Add the descriptor, an original mark and one line in `registry.blood`.
 6. Run the shared contract suite and both guard sets.
 7. Change no file in `core/ui`, `core/screen`, `core/state`, `core/surface` or `android/`. If one must change, the contract is wrong: fix it for all adapters in a separate change.
+
+**Recorded cases.** One JSON object per line of `in.jsonl`, each of one of these forms:
+
+| Line | Meaning |
+| --- | --- |
+| `{"do": …}` | A command of the app |
+| `{"answer": "GET /path", "status": n, "body": …}` | The server's answer to that open request. Without `body` a stream has opened |
+| `{"event": …}` | One event of the live stream |
+| `{"lost": …}` | The connection broke |
+| `{"wait": ms}` | Time passes |
+
+`expect.jsonl` holds the neutral events in order. No header is recorded, so no credential can be. `tools/check` replays every folder.
 
 ## 13. Tools and other surfaces
 

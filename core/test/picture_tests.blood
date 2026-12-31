@@ -1,0 +1,113 @@
+/// Which pictures are asked for, how much of them stays, and the payloads that carry them. The two payloads that Java shares
+/// are the same bytes as in ImageCodecTest.java and SaveCodecTest.java.
+namespace openhub.test.picture
+
+priv struct Reads { state: openhub.state.picture.State = openhub.state.picture.State {}, asks: Vec<str> = [] }
+
+priv fn Reads.tell(mut r: Reads, move msg: openhub.state.picture.Msg, able: bool) -> bool {
+    let out: Vec<openhub.state.source.Ask> = []
+    let changed = openhub.state.picture.on(mut r.state, move msg, able, mut out)
+    r.asks = []
+    for each in out { if each.command is .ReadMedia(media) { r.asks.push(media.clone()) } }
+    changed
+}
+
+priv fn Reads.show(mut r: Reads, media: Vec<str>) { let _ = r.tell(.Shown { source: "a", session: "s", media: media.clone() }, true) }
+
+priv fn Reads.make(mut r: Reads, media: str, side: u64) -> bool { r.tell(.Made { source: "a", media: media.clone(), width: side, height: side }, false) }
+
+priv fn Reads.phase(r: Reads, media: str) -> Option<openhub.state.picture.Phase> {
+    let .Some(i) = r.state.at("a", media) else { return .None }
+    .Some(r.state.pictures[i].phase)
+}
+
+test "only what is on the screen is read, two at a time, and the next one when there is room" {
+    let r = Reads {}
+    r.show(["1", "2", "3"])
+    assert r.asks == ["1", "2"] && r.state.is_loading("a", "1") && r.phase("3") is .None
+    // The same frame again asks for nothing.
+    assert !r.state.stirs("a", "s", ["1", "2", "3"], true)
+    assert r.make("1", 10) && r.state.is_ready("a", "1")
+    assert r.state.stirs("a", "s", ["1", "2", "3"], true) && !r.state.stirs("a", "s", ["1", "2", "3"], false)
+    r.show(["1", "2", "3"])
+    assert r.asks == ["3"]
+    // Another screen, so nothing of it is shown any more.
+    assert r.state.stirs("", "", [], true)
+    r.show([])
+    assert !r.state.stirs("b", "t", [], true)
+}
+
+test "a source that cannot be asked is not asked, and what was lost is asked again" {
+    let r = Reads {}
+    let _ = r.tell(.Shown { source: "a", session: "s", media: ["1"] }, false)
+    assert r.asks.len() == 0 && r.phase("1") is .None
+    r.show(["1"])
+    let _ = r.tell(.Lost { source: "a" }, false)
+    assert r.phase("1") == .Some(openhub.state.picture.Phase.Away) && r.state.stirs("a", "s", ["1"], true)
+    // Pixels that come after that belong to nothing.
+    assert !r.make("1", 10) && !r.state.is_ready("a", "1")
+}
+
+test "a failure stays until the user asks again" {
+    let r = Reads {}
+    r.show(["1"])
+    assert r.tell(.Failed { source: "a", media: "1" }, false) && !r.tell(.Failed { source: "a", media: "1" }, false)
+    r.show(["1"])
+    assert r.asks.len() == 0 && !r.state.stirs("a", "s", ["1"], true)
+    assert r.tell(.Retry { source: "a", media: "1" }, false) && !r.tell(.Retry { source: "a", media: "1" }, false)
+    r.show(["1"])
+    assert r.asks == ["1"]
+}
+
+test "the oldest picture makes room, and one on the screen never does" {
+    let r = Reads {}
+    // 768 * 1024 pixels of four bytes: five fit.
+    for media in ["1", "2", "3", "4", "5"] {
+        r.show([media.clone()])
+        assert r.tell(.Made { source: "a", media: media.clone(), width: 768, height: 1024 }, false)
+    }
+    for media in ["1", "2", "3", "4", "5"] { assert r.state.is_ready("a", media) }
+    // Seen again, so it is not the oldest any more.
+    r.show(["1"])
+    r.show(["6"])
+    let _ = r.tell(.Made { source: "a", media: "6", width: 768, height: 1024 }, false)
+    assert r.state.is_ready("a", "1") && r.state.is_ready("a", "6")
+    assert r.phase("2") == .Some(openhub.state.picture.Phase.Away) && r.state.pictures[1].width == 768
+    let all: Vec<str> = ["1", "3", "4", "5", "6", "7"]
+    r.show(all)
+    assert r.asks == ["7"]
+    let _ = r.tell(.Made { source: "a", media: "7", width: 768, height: 1024 }, false)
+    assert r.phase("7") == .Some(openhub.state.picture.Phase.Failed)
+    for media in ["1", "3", "4", "5", "6"] { assert r.state.is_ready("a", media) }
+    let _ = r.tell(.CloseSession { source: "a", session: "s" }, false)
+    assert r.state.pictures.len() == 0
+}
+
+test "the payloads of a picture and of a file that is saved are those of Java" {
+    let ask: [u8; 12] = [3u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 12u8, 0u8]
+    assert openhub.port.file.decode(3, openhub.state.picture.SIDE, openhub.state.picture.PIXELS) == ask.to_vec()
+    let made: [u8; 16] = [2u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 128u8, 0u8, 0u8, 255u8, 255u8]
+    assert openhub.port.file.decoded(made, 2048, 786432) is .Some(p) && p.width == 2 && p.height == 1 && p.rgba.len() == 8 && p.rgba[3] == 128u8
+    // Cut, without pixels, and over a limit.
+    assert openhub.port.file.decoded(made[0..15], 2048, 786432) is .None && openhub.port.file.decoded(made[0..8], 2048, 786432) is .None
+    assert openhub.port.file.decoded(made, 1, 786432) is .None && openhub.port.file.decoded(made, 2048, 1) is .None
+    let save: [u8; 20] = [9u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 195u8, 169u8, 46u8, 106u8, 3u8, 0u8, 0u8, 0u8, 97u8, 47u8, 98u8]
+    assert openhub.port.file.save(9, "aé.j", "a/b") == save.to_vec()
+}
+
+test "only types a phone can decode are asked for" {
+    for mime in ["", "image/png", "image/jpeg"] { assert openhub.model.file.is_picture(mime) }
+    for mime in ["image/svg+xml", "image/webp", "text/html"] { assert !openhub.model.file.is_picture(mime) }
+    assert openhub.model.file.is_picture_name("out/Chart.PNG") && openhub.model.file.is_picture_name("a.jpeg") && !openhub.model.file.is_picture_name("a.svg")
+}
+
+test "an automation runs and a session is saved only where the source can" {
+    let none = openhub.model.capability.Capabilities { items: true }
+    let all = openhub.adapter.opencode.about.capabilities()
+    let commands: Vec<openhub.adapter.contract.Command> = [
+        openhub.adapter.contract.Command.RunItem { session: "s", kind: .Automation, id: "a" }, openhub.adapter.contract.Command.ExportSession("s")
+    ]
+    for command in commands {
+        assert !openhub.adapter.contract.allows(none, command) && openhub.adapter.contract.allows(all, command) && openhub.state.catalog.manages(command)
+    }
+}

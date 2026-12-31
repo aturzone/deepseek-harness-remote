@@ -358,3 +358,54 @@ test "capabilities guard every command, covered cards ignore taps, and connect k
     }, 3002)
     assert h2.connect.failure is .Some(f) && f == openhub.model.failure.Failure.Unreachable
 }
+
+// --- What a source offers around its sessions
+
+priv fn act(mut h: openhub.state.hub.State, move command: openhub.adapter.contract.Command) -> Vec<openhub.state.source.Ask> {
+    asks_of(fire(mut h, openhub.state.hub.Msg.Act { source: "a", command }, 200))
+}
+
+test "a screen can only send the commands that need no rule of their own" {
+    let h = openhub.state.hub.State {}
+    let caps = openhub.model.capability.Capabilities { approvals: true, create: true, rename: true }
+    let _ = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: caps }, 100)
+    let rename = openhub.adapter.contract.Command.Rename { session: "x", title: "y" }
+    // Not connected.
+    assert act(mut h, rename.clone()).len() == 0
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "a", fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 150)
+    assert act(mut h, rename.clone()).len() == 1
+    // Not offered.
+    assert act(mut h, openhub.adapter.contract.Command.Delete("x")).len() == 0
+    // An answer always goes through the approval reducer (I-8).
+    let allow = openhub.model.request.Decision.Allow { scope: openhub.model.request.Scope.Once }
+    assert act(mut h, openhub.adapter.contract.Command.Answer { request: "r", decision: allow }).len() == 0
+    let made = act(mut h, openhub.adapter.contract.Command.Create { client_id: "", folder: "", title: "" })
+    assert made.len() == 1 && made[0].command is .Create { client_id, .. } && client_id != ""
+}
+
+test "lists are replaced, repeated ones change nothing, and all go with their source" {
+    let h = openhub.state.hub.State {}
+    let _ = fire(mut h, openhub.state.hub.Msg.AddSource { info: source("a"), capabilities: openhub.model.capability.Capabilities {} }, 100)
+    let items: Vec<openhub.model.item.Item> = []
+    items.push(openhub.model.item.Item {
+        kind: openhub.model.item.Kind.Mcp, id: "m", name: "m", detail: "", state: openhub.model.item.State.On
+    })
+    let facts: Vec<openhub.adapter.contract.Fact> = []
+    facts.push(openhub.adapter.contract.Fact.Items { items })
+    facts.push(openhub.adapter.contract.Fact.Usage { session: "x", used: 5, limit: .Some(10) })
+    facts.push(openhub.adapter.contract.Fact.Choices { session: "x", models: [], agents: [], model: .None, agent: .Some("build") })
+    facts.push(openhub.adapter.contract.Fact.Created { client_id: "c1", session: "x" })
+    for fact in facts {
+        let before = h.revision
+        let _ = fire(mut h, openhub.state.hub.Msg.Fact { source: "a", fact: fact.clone() }, 200)
+        assert h.revision == before + 1
+        let _ = fire(mut h, openhub.state.hub.Msg.Fact { source: "a", fact: fact.clone() }, 201)
+        assert h.revision == before + 1
+    }
+    assert h.catalog.items_of("a").len() == 1 && h.catalog.usage_of("a", "x") is .Some(u) && u.used == 5
+    assert h.catalog.choices_of("a", "x") is .Some(c) && c.agent == .Some("build") && h.catalog.created is .Some(_)
+    let _ = fire(mut h, openhub.state.hub.Msg.RemoveSource { source: "a" }, 300)
+    assert h.catalog == openhub.state.catalog.State {}
+}

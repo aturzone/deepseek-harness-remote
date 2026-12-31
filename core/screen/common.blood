@@ -1,0 +1,426 @@
+/// Values and small helpers shared by the screens.
+namespace openhub.screen.common
+
+/// The places of the app that the user can be in.
+@derive(Copy, Eq)
+pub enum Place {
+    Hub, Settings, Connect, Session, New, Source, Details, Models, Agents, Tools, Commands, Run, Find, Archived, Files, File, Changes, Move, Related,
+    Rewind, Jobs, Rules, Item, Terminals, Terminal, Shell, Output, Picture
+}
+
+/// How far the screen has opened, from 0 to 1. The first thing every screen asks (`system/moving`).
+pub fn opening<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, place: Place) -> f32 {
+    let at: u64 = match place {
+        .Hub => 0
+        .Settings => 1
+        .Connect => 2
+        .Session => 3
+        .New => 4
+        .Source => 5
+        .Details => 6
+        .Models => 7
+        .Agents => 8
+        .Tools => 9
+        .Commands => 10
+        .Run => 11
+        .Find => 12
+        .Archived => 13
+        .Files => 14
+        .File => 15
+        .Changes => 16
+        .Move => 17
+        .Related => 18
+        .Rewind => 19
+        .Jobs => 20
+        .Rules => 21
+        .Item => 22
+        .Terminals => 23
+        .Terminal => 24
+        .Shell => 25
+        .Output => 26
+        .Picture => 27
+    }
+    openhub.ui.system.moving.opening(look, mut v, at, 28)
+}
+
+/// The mark of a session travels between its row in the Hub and the title bar of its screen, which both use this name.
+pub fn mark_tag(source: str, session: str) -> str { "mark|${source}|${session}" }
+
+@derive(Eq)
+pub struct LiveEntry {
+    pub key: str
+    pub live: openhub.ui.components.field.Live
+}
+
+/// Platform-editor state of every editable field on the current screen, keyed by a stable string.
+pub struct Lives {
+    pub items: Vec<LiveEntry> = []
+}
+
+pub fn Lives.find(lives: Lives, key: str) -> openhub.ui.components.field.Live {
+    for item in lives.items {
+        if item.key == key { return item.live.clone() }
+    }
+    openhub.ui.components.field.Live {}
+}
+
+/// A picture whose pixels the app has given to the toolkit. How large it is stands in the state of the hub.
+pub struct HeldImage {
+    pub source: str
+    pub media: str
+    pub image: ui.ImageId
+}
+
+pub struct Images {
+    pub items: Vec<HeldImage> = []
+}
+
+pub fn Images.find(images: Images, source: str, media: str) -> Option<ui.ImageId> {
+    for item in images.items { if item.media == media && item.source == source { return .Some(item.image) } }
+    .None
+}
+
+/// Logical key of one question field in `Lives`.
+pub fn question_key(source: str, request: str, field: str) -> str {
+    "q|${source}|${request}|${field}"
+}
+
+/// A source's mark and name, fetched by the app from the registry so screens never know adapters.
+pub struct SourceMark {
+    pub id: str
+    pub name: str
+    pub mark: openhub.model.mark.Mark
+    /// The colour slot of the descriptor. Nothing draws it: marks have no colour of their own.
+    pub slot: u8
+}
+
+pub struct Marks {
+    pub items: Vec<SourceMark> = []
+}
+
+pub fn Marks.find(marks: Marks, source: str) -> Option<openhub.screen.common.SourceMark> {
+    for item in marks.items {
+        if item.id == source { return .Some(item.clone()) }
+    }
+    .None
+}
+
+/// The sentence of a failure, with the source and details filled in. `source` may be empty.
+pub fn failure_text(f: openhub.model.failure.Failure, source: str, w: openhub.text.format.Words) -> str {
+    match f {
+        .Offline => w.failure_offline.clone()
+        .Unreachable => openhub.text.format.fill(w.failure_unreachable, "{source}", source)
+        .Insecure => w.failure_insecure.clone()
+        .Certificate { reason } => {
+            let s = openhub.text.format.fill(w.failure_certificate, "{source}", source)
+            openhub.text.format.fill(s, "{reason}", reason)
+        }
+        .NotThisServer => w.failure_not_this_server.clone()
+        .GatewaySignIn { supported } => {
+            if supported {
+                openhub.text.format.fill(w.failure_gateway, "{source}", source)
+            } else {
+                openhub.text.format.fill(w.failure_gateway_unsupported, "{source}", source)
+            }
+        }
+        .ExpiredSignIn => openhub.text.format.fill(w.failure_expired_sign_in, "{source}", source)
+        .ExpiredCode => w.failure_expired_code.clone()
+        .Forbidden => openhub.text.format.fill(w.failure_forbidden, "{source}", source)
+        .Incompatible { found, wanted } => {
+            let s = openhub.text.format.fill(w.failure_incompatible, "{source}", source)
+            let s = openhub.text.format.fill(s, "{found}", found)
+            openhub.text.format.fill(s, "{wanted}", wanted)
+        }
+        .RateLimited { .. } => w.failure_rate_limited.clone()
+        .Protocol { .. } => openhub.text.format.fill(w.failure_protocol, "{source}", source)
+    }
+}
+
+pub fn source_word(
+    state: openhub.model.source.State, name: str, now: i64, lang: openhub.text.format.Language,
+    w: openhub.text.format.Words,
+) -> str {
+    match state {
+        .Idle => w.source_idle.clone()
+        .Connecting => w.source_connecting.clone()
+        .Live => w.source_live.clone()
+        .Stale { since } => {
+            let age = openhub.text.format.age(lang, now - since)
+            openhub.text.format.fill(w.source_stale, "{age}", age)
+        }
+        .NeedsSignIn => w.source_needs_sign_in.clone()
+        .Refused { failure } => failure_text(failure, name, w)
+    }
+}
+
+pub fn source_signal(state: openhub.model.source.State) -> openhub.ui.tokens.Signal {
+    match state {
+        .Live => .Live
+        .Stale { .. } => .Needs
+        .Refused { .. } => .Failed
+        .Idle | .Connecting | .NeedsSignIn => .Quiet
+    }
+}
+
+pub fn source_mark(state: openhub.model.source.State) -> openhub.ui.shape.MarkState {
+    match state {
+        .Live => .Docked
+        .Connecting | .Stale { .. } => .Travelling
+        .NeedsSignIn => .Detached
+        .Idle | .Refused { .. } => .Offline
+    }
+}
+
+pub fn session_word(
+    state: openhub.model.session.State, lang: openhub.text.format.Language, w: openhub.text.format.Words,
+) -> str {
+    match state {
+        .NeedsYou => w.session_needs_you.clone()
+        .Working => w.session_working.clone()
+        .Queued { count } => openhub.text.format.count(lang, count, w.session_queued_one, w.session_queued_many),
+        .NewReply => w.session_new_reply.clone(),
+        .Failed => w.session_failed.clone(),
+        .Idle => w.session_idle.clone(),
+    }
+}
+
+pub fn session_signal(state: openhub.model.session.State) -> openhub.ui.tokens.Signal {
+    match state {
+        .NeedsYou => .Needs
+        .Failed => .Failed
+        .Working | .Queued { .. } | .NewReply => .Live
+        .Idle => .Quiet
+    }
+}
+
+/// The sites of the user's colour editing mode names.
+pub fn mode_word(lang: openhub.text.format.Language, w: openhub.text.format.Words, light: bool) -> str {
+    let _ = lang
+    if light { w.mode_name_light.clone() } else { w.mode_name_dark.clone() }
+}
+
+/// The new draft values after tapping one option of a choice field.
+pub fn choice_values(field: openhub.model.request.Field, old: Vec<str>, option_index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if option_index >= field.options.len() { return old.clone() }
+    let choice = field.options[option_index].clone()
+    match field.kind {
+        .Text => return old.clone(),
+        .Choice => {
+            out.push(choice)
+            out
+        }
+        .Choices => {
+            let had = false
+            for v in old {
+                if v == choice { had = true } else { out.push(v.clone()) }
+            }
+            if !had { out.push(choice) }
+            out
+        }
+    }
+}
+
+/// Values stored in a question draft for one field.
+pub fn draft_values(draft: Vec<openhub.model.request.Answer>, field: str) -> Vec<str> {
+    for answer in draft {
+        if answer.field == field { return answer.values.clone() }
+    }
+    []
+}
+
+/// Whether every field of a question has a usable answer.
+pub fn answer_complete(request: openhub.model.request.Request, draft: Vec<openhub.model.request.Answer>) -> bool {
+    request.accepts(openhub.model.request.Decision.Answers { answers: draft.clone() })
+}
+
+/// Receives the root screen container opened as "screen". Draws nothing itself.
+pub fn placeholder() {}
+
+pub fn session_moving(state: openhub.model.session.State) -> bool {
+    match state {
+        .Working | .Queued { .. } => true
+        _ => false
+    }
+}
+
+pub fn session_mark(state: openhub.model.session.State) -> openhub.ui.shape.MarkState {
+    match state {
+        .NeedsYou => .Detached
+        .Working | .Queued { .. } => .Travelling
+        .NewReply => .Docked
+        .Failed => .Offline
+        .Idle => .Docked
+    }
+}
+
+/// True when the first strong character is in an Arabic-script or Hebrew range (DESIGN §5).
+pub fn rtl_text(text: str) -> bool {
+    for c in text.chars() {
+        if c >= 0x0590u32 && c <= 0x08FFu32 {
+            if (c >= 0x0590u32 && c <= 0x05FFu32) || (c >= 0x0600u32 && c <= 0x06FFu32)
+                || (c >= 0x0750u32 && c <= 0x077Fu32) || (c >= 0x08A0u32 && c <= 0x08FFu32) {
+                return true
+            }
+        }
+        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { return false }
+    }
+    false
+}
+
+/// What a title bar says. `note` is a state below the title. `sample` is the words "Sample data", or empty.
+pub struct Bar {
+    pub title: str
+    pub note: str = ""
+    pub signal: openhub.ui.tokens.Signal = openhub.ui.tokens.Signal.Quiet
+    pub sample: str = ""
+}
+
+pub fn back<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, label: str, move msg: Msg) {
+    openhub.ui.components.action.icon(
+        look, mut v, "back", label, openhub.ui.icon.Icon.Back, openhub.ui.components.action.Tone.Quiet,
+        openhub.ui.tokens.TARGET, .Some(move msg),
+    )
+}
+
+/// The title with its state and the sample label. The label stays in view, because the bar does not scroll.
+pub fn bar_words<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, bar: Bar) {
+    let large = look.sizes.is_large()
+    // The bar stays on the screen, so a large title may not take half of it.
+    let kind = if large { openhub.ui.typography.Style.Label } else { openhub.ui.typography.Style.Title }
+    let beside = bar.note == "" && !large
+    let words = v.open_col("titles", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let title = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
+    v.text_box("title", bar.title, .Fill, .Hug, title)
+    v.describe_heading()
+    if bar.note != "" || (bar.sample != "" && !beside) {
+        let gap = openhub.ui.tokens.SPACE_8
+        let under = if large { v.open_col("under", ui.Box { gap }) } else { v.open_row("under", ui.Box { gap, align: .Center }) }
+        if bar.note != "" {
+            let note = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, bar.signal)
+            v.text_box("note", bar.note, .Hug, .Hug, note)
+        }
+        if bar.sample != "" { sample(look, mut v, bar.sample) }
+        v.end(move under)
+    }
+    v.end(move words)
+    if beside && bar.sample != "" { sample(look, mut v, bar.sample) }
+}
+
+priv fn sample<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: str) {
+    openhub.ui.components.chip.state(look, mut v, "sample", words, openhub.ui.tokens.Signal.Quiet)
+}
+
+/// Why the last thing that was asked of a source did not happen. It stays until the user closes it or something else
+/// works. `source` limits it to one source; empty shows it for all of them.
+pub fn problem_notice<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, hub: openhub.state.hub.State, source: str,
+    words: openhub.text.format.Words, move on_close: Msg,
+) {
+    let .Some(problem) = hub.catalog.problem else { return }
+    if source != "" && problem.source != source { return }
+    openhub.ui.components.notice.draw(
+        look, mut v, "problem", problem_text(hub, problem, words), openhub.ui.tokens.Signal.Failed, words.action_close,
+        .Some(move on_close),
+    )
+}
+
+pub fn has_problem(hub: openhub.state.hub.State, source: str) -> bool {
+    hub.catalog.problem is .Some(problem) && (source == "" || problem.source == source)
+}
+
+pub fn problem_text(
+    hub: openhub.state.hub.State, problem: openhub.state.catalog.Problem, words: openhub.text.format.Words,
+) -> str {
+    let name = match hub.sources.entry(problem.source.clone()) {
+        .Some(entry) => entry.name.clone()
+        .None => problem.source.clone()
+    }
+    match problem.end {
+        .Failed { failure } => failure_text(failure, name, words)
+        .Unsupported => openhub.text.format.fill(words.problem_unsupported, "{source}", name)
+        .Unavailable => openhub.text.format.fill(words.problem_unavailable, "{source}", name)
+        .Cancelled | .Done => words.problem_cancelled.clone()
+    }
+}
+
+/// The start of a text from a source, for a line in a list. The whole text is on the screen that the line leads to.
+pub fn brief(text: str, words: openhub.text.format.Words) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        if c == 10 || c == 13 { break }
+        if n == BRIEF { return openhub.text.format.fill(words.cut, "{text}", out) }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+priv const BRIEF: u64 = 120
+
+/// Damaged data that was set aside, and a setting that was not saved.
+pub fn storage_notices<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: openhub.text.format.Words, recovered: bool, save_failed: bool,
+) {
+    if recovered {
+        openhub.ui.components.notice.draw(
+            look, mut v, "recovered", words.settings_recovered, openhub.ui.tokens.Signal.Needs, "", .None,
+        )
+    }
+    if save_failed {
+        openhub.ui.components.notice.draw(
+            look, mut v, "save_failed", words.settings_save_failed, openhub.ui.tokens.Signal.Failed, "", .None,
+        )
+    }
+}
+
+/// The sources with their state, and "Connect a source" docked in the island. Hub and Settings show the same.
+pub fn sources_island<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, entries: Vec<openhub.state.source.Entry>, marks: Marks,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, now: i64, opened: f32, move on_connect: Option<Msg>,
+    on_source: |move str| -> Msg,
+) {
+    let g = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    if entries.len() == 0 {
+        let inside = v.open_col("body", openhub.ui.components.notch_island.inside(on_connect is .Some(_)))
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+        v.text_box("none", words.hub_no_sources, .Fill, .Hug, note)
+        v.end(move inside)
+    } else {
+        let list = v.open_col("list", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        let i: u64 = 0
+        for entry in entries {
+            let item = openhub.ui.components.row.Words {
+                title: entry.name.clone()
+                value: source_word(entry.state.clone(), entry.name.clone(), now, lang, words)
+                signal: source_signal(entry.state.clone())
+                below: true
+            }
+            if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+            marked_row(look, mut v, "row$i", item, .Some(on_source(entry.id.clone())), marks.find(entry.id.clone()), source_mark(entry.state.clone()), "")
+            i += 1
+        }
+        v.end(move list)
+    }
+    if move on_connect is .Some(msg) {
+        openhub.ui.components.notch_island.dock(
+            look, mut v, words.hub_connect, words.hub_connect, openhub.ui.icon.Icon.New, opened, .Some(move msg),
+        )
+    }
+    v.end(move g)
+}
+
+/// One row with an optional harness mark. It stands still: only the mark in the title bar may move (DESIGN §7).
+pub fn marked_row<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, item: openhub.ui.components.row.Words,
+    move msg: Option<Msg>, mark: Option<openhub.screen.common.SourceMark>, mark_state: openhub.ui.shape.MarkState,
+    tag: str,
+) {
+    match mark {
+        .Some(m) => openhub.ui.components.row.draw_mark(
+            look, mut v, key, item, move msg, m.name.clone(), m.mark.clone(), mark_state, tag,
+        ),
+        .None => openhub.ui.components.row.draw(look, mut v, key, item, move msg, |mut v| {}),
+    }
+}

@@ -9,16 +9,29 @@ pub struct Draft {
     pub source: str
     pub session: str
     pub text: str
+    pub files: Vec<openhub.model.file.Upload> = []
+}
+
+/// A session whose next message shall reach the running turn instead of waiting for its end.
+@derive(Eq)
+pub struct Steered {
+    pub source: str
+    pub session: str
 }
 
 @derive(Eq)
 pub struct State {
     pub drafts: Vec<Draft> = []
+    pub steered: Vec<Steered> = []
+    /// The last file did not fit any more. The next change of a draft clears it.
+    pub refused: bool = false
     pub next_client: u64 = 0
 }
 
 pub enum Msg {
     Set { source: str, session: str, text: str }
+    Attach { source: str, session: str, file: openhub.model.file.Upload }
+    Detach { source: str, session: str, at: u64 }
     Submit {
         source: str
         session: str
@@ -31,8 +44,10 @@ pub enum Msg {
         running: bool
         capabilities: openhub.model.capability.Capabilities
     }
+    /// How a message goes out while a turn runs. It holds until it is changed.
+    Steer { source: str, session: str, on: bool }
     /// Put a prompt back after its source refused it, unless the user has typed something new.
-    Restore { source: str, session: str, text: str }
+    Restore { source: str, session: str, text: str, files: Vec<openhub.model.file.Upload> }
     RemoveSource { source: str }
 }
 
@@ -48,6 +63,25 @@ pub fn State.draft(s: State, source: str, session: str) -> str {
     s.drafts[i].text.clone()
 }
 
+/// How a message would go out now. None: the source takes none while it works.
+pub fn State.mode(
+    s: State, source: str, session: str, running: bool, capabilities: openhub.model.capability.Capabilities,
+) -> Option<openhub.adapter.contract.Mode> {
+    if !running { return .Some(openhub.adapter.contract.Mode.Send) }
+    let steers = false
+    for each in s.steered {
+        if each.source == source && each.session == session { steers = true }
+    }
+    if capabilities.steer && (steers || !capabilities.queue) { return .Some(openhub.adapter.contract.Mode.Steer) }
+    if capabilities.queue { return .Some(openhub.adapter.contract.Mode.Queue) }
+    .None
+}
+
+pub fn State.files_of(s: State, source: str, session: str) -> Vec<openhub.model.file.Upload> {
+    let .Some(i) = s.find(source, session) else { return [] }
+    s.drafts[i].files.clone()
+}
+
 pub fn State.next_client_id(mut s: State) -> str {
     let id = "c${s.next_client + 1u64}"
     s.next_client += 1
@@ -55,6 +89,13 @@ pub fn State.next_client_id(mut s: State) -> str {
 }
 
 pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -> bool {
+    let told = s.refused
+    s.refused = false
+    let changed = change(mut s, move msg, mut out)
+    changed || told != s.refused
+}
+
+priv fn change(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -> bool {
     match msg {
         .Set { source, session, text } => {
             let .Some(i) = s.find(source, session) else {
@@ -63,18 +104,40 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -
                 return true
             }
             if s.drafts[i].text == text { return false }
-            if text.len() == 0 {
+            if text.len() == 0 && s.drafts[i].files.len() == 0 {
                 drop_draft(mut s, i)
             } else {
                 s.drafts[i].text = text
             }
             true
         }
+        .Attach { source, session, file } => {
+            let files = s.files_of(source, session)
+            if files.contains(file) { return false }
+            files.push(file)
+            if openhub.model.file.size(files) > openhub.model.file.MOST {
+                s.refused = true
+                return false
+            }
+            if s.find(source, session) is .Some(i) {
+                s.drafts[i].files = files
+            } else {
+                s.drafts.push(Draft { source, session, text: "", files })
+            }
+            true
+        }
+        .Detach { source, session, at } => {
+            let .Some(i) = s.find(source, session) else { return false }
+            if at >= s.drafts[i].files.len() { return false }
+            let _ = s.drafts[i].files.remove(at) catch { NotFound {} => return false }
+            if s.drafts[i].files.len() == 0 && s.drafts[i].text.len() == 0 { drop_draft(mut s, i) }
+            true
+        }
         .Submit { source, session, running, capabilities } => {
             let text = s.draft(source, session)
-            if text.trim().len() == 0 { return false }
-            if running && !capabilities.queue { return false }
-            let mode = if running { openhub.adapter.contract.Mode.Queue } else { openhub.adapter.contract.Mode.Send }
+            let files = s.files_of(source, session)
+            if text.trim().len() == 0 && files.len() == 0 { return false }
+            let .Some(mode) = s.mode(source, session, running, capabilities) else { return false }
             let client_id = s.next_client_id()
             out.push(openhub.state.source.Ask {
                 source: source.clone()
@@ -83,6 +146,7 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -
                     session: session.clone()
                     text
                     mode
+                    files
                 }
             })
             let .Some(i) = s.find(source, session) else { return true }
@@ -97,17 +161,21 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>) -
             })
             false
         }
-        .Restore { source, session, text } => {
-            if text.len() == 0 { return false }
-            if s.draft(source.clone(), session.clone()).len() > 0 { return false }
-            if s.find(source.clone(), session.clone()) is .Some(i) {
-                s.drafts[i].text = text
-            } else {
-                s.drafts.push(Draft { source, session, text })
-            }
+        .Steer { source, session, on } => {
+            let before = s.steered.len()
+            s.steered.retain { e => e.source != source || e.session != session }
+            let was = before != s.steered.len()
+            if on { s.steered.push(Steered { source, session }) }
+            was != on
+        }
+        .Restore { source, session, text, files } => {
+            if text.len() == 0 && files.len() == 0 { return false }
+            if s.find(source.clone(), session.clone()) is .Some(_) { return false }
+            s.drafts.push(Draft { source, session, text, files })
             true
         }
         .RemoveSource { source } => {
+            s.steered.retain { e => e.source != source }
             let before = s.drafts.len()
             s.drafts.retain { d => d.source != source }
             s.drafts.len() != before

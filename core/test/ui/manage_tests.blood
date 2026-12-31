@@ -1,0 +1,558 @@
+/// The controls of a session and of a source: what is offered with which capability, what a press sends, and that all of
+/// it fits. Text is measured with fixed widths, so this is not an image golden.
+namespace openhub.test.ui.manage
+
+@derive(Copy)
+priv enum Kind { Source, New, Details, Models, Agents, Tools, Commands, Run }
+
+priv fn kinds() -> Vec<Kind> { [.Source, .New, .Details, .Models, .Agents, .Tools, .Commands, .Run] }
+
+priv fn look(scale: f32, rtl: bool, light: bool) -> openhub.ui.look.Look {
+    let mode = if light { openhub.ui.tokens.Mode.Light } else { openhub.ui.tokens.Mode.Dark }
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale)
+        rtl
+        reduced: false
+    }
+}
+
+priv fn dark() -> openhub.ui.look.Look { look(1.0, false, false) }
+
+priv fn all_caps() -> openhub.model.capability.Capabilities {
+    openhub.model.capability.Capabilities {
+        history: true, output: true, cancel: true, queue: true, approvals: true, approval_scopes: true, questions: true, steer: true
+        create: true, rename: true, archive: true, delete: true, models: true, agents: true, items: true, commands: true
+        compact: true, usage: true
+    }
+}
+
+priv fn item(kind: openhub.model.item.Kind, name: str, state: openhub.model.item.State, switchable: bool) -> openhub.model.item.Item {
+    openhub.model.item.Item { kind, id: name.clone(), name: name.clone(), detail: "What $name does", state, switchable }
+}
+
+priv fn choice(id: str, name: str, group: str) -> openhub.model.item.Choice {
+    openhub.model.item.Choice { id: id.clone(), name: name.clone(), group: group.clone() }
+}
+
+priv fn hub(caps: openhub.model.capability.Capabilities) -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry {
+        id: "s1", name: "Studio", adapter: "a", state: .Live, capabilities: caps, version: "2.7.0"
+    })
+    h.sessions.sessions.push(openhub.state.session.SessionEntry {
+        source: "s1"
+        session: openhub.model.session.Session {
+            id: "x", project: .None, title: "Weekly water report", state: .Working, last_activity: .Some(1)
+        }
+    })
+    for each in [("/old", 1i64), ("/new", 9i64)] {
+        let (id, at) = each
+        h.sessions.projects.push(openhub.state.session.ProjectEntry {
+            source: "s1", project: openhub.model.project.Project { id: id.clone(), title: id.clone(), last_activity: .Some(at) }
+        })
+    }
+    h.catalog.choices.push(openhub.state.catalog.Choices {
+        source: "s1", session: "x"
+        models: [choice("one/fast", "Fast", "One"), choice("one/deep", "Deep", "One"), choice("two/deep", "Deep", "Two")]
+        agents: [choice("build", "Build", ""), choice("plan", "Plan", "")]
+        model: .Some("one/deep#high"), agent: .Some("build")
+    })
+    h.catalog.usage.push(openhub.state.catalog.Usage { source: "s1", session: "x", used: 50000, limit: .Some(200000) })
+    h.catalog.items.push(openhub.state.catalog.Items { source: "s1", items: [
+        item(.Mcp, "files", .On, true), item(.Mcp, "mail", .NeedsSignIn, true), item(.Mcp, "web", .Failed, true)
+        item(.Command, "review", .On, false), item(.Skill, "draw", .On, false), item(.Agent, "plan", .On, false)
+    ] })
+    h
+}
+
+priv fn mark() -> openhub.model.mark.Mark {
+    openhub.model.mark.Mark { shapes: [openhub.model.mark.Shape.Dot { x: 500, y: 500, radius: 300 }] }
+}
+
+priv fn view(h: openhub.state.hub.State) -> openhub.screen.manage.View {
+    openhub.screen.manage.View {
+        hub: h.clone(), source: "s1", session: "x", name: "review", folder: "/new"
+        marks: openhub.screen.common.Marks { items: [openhub.screen.common.SourceMark { id: "s1", name: "Studio", mark: mark(), slot: 0 }] }
+    }
+}
+
+priv struct Case { kind: Kind, look: openhub.ui.look.Look, view: openhub.screen.manage.View, lang: openhub.text.format.Language }
+
+priv fn draw(c: Case, mut v: ui.View<openhub.screen.manage.Msg>) {
+    let words = openhub.text.format.words(c.lang)
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.manage.Msg>| {
+        match c.kind {
+            .Source => openhub.screen.source.draw(c.look, mut sv, c.view, words, c.lang)
+            .New => openhub.screen.start.draw(c.look, mut sv, c.view, words)
+            .Details => openhub.screen.details.draw(c.look, mut sv, c.view, words, c.lang)
+            .Models => openhub.screen.choose.draw(c.look, mut sv, c.view, false, words, c.lang)
+            .Agents => openhub.screen.choose.draw(c.look, mut sv, c.view, true, words, c.lang)
+            .Tools => openhub.screen.tools.draw(c.look, mut sv, c.view, false, words, c.lang)
+            .Commands => openhub.screen.tools.draw(c.look, mut sv, c.view, true, words, c.lang)
+            .Run => openhub.screen.tools.run(c.look, mut sv, c.view, words)
+        }
+    })
+    v.end(move screen)
+}
+
+priv fn at(kind: Kind, l: openhub.ui.look.Look, move view: openhub.screen.manage.View, w: f32, h: f32) -> ui.Scene<openhub.screen.manage.Msg> {
+    let scene = ui.Scene.open<openhub.screen.manage.Msg>(256, w, h)
+    let shell = ui.FakeShell {}
+    let c = Case { kind, look: l, view, lang: if l.rtl { .Persian } else { .English } }
+    let _ = scene.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+    scene
+}
+
+priv fn shown(kind: Kind, move view: openhub.screen.manage.View) -> ui.Scene<openhub.screen.manage.Msg> { at(kind, dark(), move view, 360.0, 3000.0) }
+
+priv fn node<M>(w: ui.Scene<M>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn has<M>(w: ui.Scene<M>, id: ui.Id) -> bool { node(w, id) is .Some(_) }
+
+/// What a press sends. None when there is no such node or it is disabled.
+priv fn sent<M: std.Clone>(w: ui.Scene<M>, id: ui.Id) -> Option<M> {
+    let .Some(i) = node(w, id) else { return .None }
+    let .Some(m) = w.slab.v.decl.msg[i] else { return .None }
+    for b in w.bindings { if m.to_u64() < b.msgs.len() { return .Some(b.msgs[m.to_u64()].clone()) } }
+    .None
+}
+
+priv fn text_at<M>(w: ui.Scene<M>, id: ui.Id) -> str {
+    let .Some(i) = node(w, id) else { return "" }
+    let d = w.slab.v.decl
+    let out: Vec<u8> = []
+    for k in d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64() { out.push(d.bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
+
+priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
+    let least = openhub.ui.tokens.TARGET - 0.01
+    for i in 0..w.slab.laid.target.len() {
+        let r = w.slab.laid.target[i]
+        if r.x < -0.01 || r.x + r.w > width + 0.01 { return false }
+        if w.slab.v.decl.msg[i] is .Some(_) && (r.w < least || r.h < least) { return false }
+    }
+    true
+}
+
+priv fn route() -> ui.Id { ui.key("screen").child("route") }
+
+priv fn main() -> ui.Id { route().child("scroll").child("page").child("deck").child("main") }
+
+priv fn docked(island: ui.Id) -> ui.Id {
+    island.child("bottom").child("corner").child("notch").child("seat").child("tile").child("press")
+}
+
+test "every new screen fits and can be pressed, in each look and on each size" {
+    let sizes: Vec<(f32, f32)> = [(360.0, 780.0), (800.0, 360.0), (1280.0, 800.0)]
+    for l in [dark(), look(1.0, true, true), look(2.0, false, false), look(2.0, true, false)] {
+        for size in sizes {
+            let (w, h) = size
+            for kind in kinds() {
+                for asked in [openhub.screen.manage.Asked.Nothing, .Remove, .Delete] {
+                    let v = view(hub(all_caps()))
+                    v.asked = asked
+                    v.hub.catalog.problem = .Some(openhub.state.catalog.Problem { source: "s1", end: .Unsupported })
+                    assert sound(at(kind, l, move v, w, h), w)
+                }
+            }
+        }
+    }
+}
+
+test "a screen that rests draws nothing" {
+    for kind in kinds() {
+        let w = ui.Scene.open<openhub.screen.manage.Msg>(256, 360.0, 780.0)
+        let c = Case { kind, look: dark(), view: view(hub(all_caps())), lang: .English }
+        let last = ui.engine.FrameKind.Idle
+        for n in 1u64..120u64 {
+            let shell = ui.FakeShell {}
+            w.input_with(mut c, ui.Input.Tick { now_ns: n * 16000000u64 }, draw, |mut _s, move _m, move cmds| { cmds })
+            last = w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+        }
+        assert last == ui.engine.FrameKind.Idle && !w.wants_frame_now()
+    }
+}
+
+test "the text fields have the ids that the app looks for" {
+    let fields: Vec<(Kind, ui.Id)> = [
+        (.Details, openhub.screen.fields.session_name()), (.Models, openhub.screen.fields.choose_find())
+        (.Agents, openhub.screen.fields.choose_find()), (.Run, openhub.screen.fields.run_text()), (.New, openhub.screen.fields.new_name())
+    ]
+    for each in fields {
+        let (kind, id) = each
+        let w = shown(kind, view(hub(all_caps())))
+        let found = false
+        for f in w.slab.v.fields { if f.id == id { found = true } }
+        assert found
+    }
+}
+
+test "session options hold only what the source can do" {
+    let none = shown(.Details, view(hub(openhub.model.capability.Capabilities {})))
+    for key in ["setup", "context", "name", "away"] { assert !has(none, main().child(key)) }
+    let caps = openhub.model.capability.Capabilities { archive: true }
+    let some = shown(.Details, view(hub(caps)))
+    let away = main().child("away").child("island")
+    assert has(some, away.child("archive")) && !has(some, away.child("delete")) && !has(some, main().child("name"))
+
+    let w = shown(.Details, view(hub(all_caps())))
+    let setup = main().child("setup").child("island")
+    assert text_at(w, setup.child("model").child("words").child("note")) == "Deep"
+    assert text_at(w, setup.child("agent").child("words").child("note")) == "Build"
+    assert sent(w, setup.child("model")) is .Some(.OpenModels) && sent(w, setup.child("tools")) is .Some(.OpenTools)
+}
+
+test "archive and delete ask once more, and wait while the source is busy or away" {
+    let away = main().child("away").child("island")
+    let first = shown(.Details, view(hub(all_caps())))
+    assert sent(first, away.child("archive")) is .Some(.Ask { what: .Archive })
+    assert sent(first, away.child("delete")) is .Some(.Ask { what: .Delete })
+    let go = away.child("confirm").child("answers").child("second")
+    let asking = view(hub(all_caps()))
+    asking.asked = .Delete
+    let second = shown(.Details, asking.clone())
+    assert sent(second, go) is .Some(.Confirm { what: .Delete })
+    assert sent(second, away.child("confirm").child("answers").child("first")) is .Some(.Ask { what: .Nothing })
+    assert !has(second, away.child("archive"))
+
+    let busy = asking.clone()
+    busy.hub.catalog.sent.push(openhub.state.catalog.Sent { source: "s1", left: 1, acting: true })
+    assert sent(shown(.Details, move busy), go) is .None
+    let stale = asking.clone()
+    stale.hub.sources.entries[0].state = .Stale { since: 1 }
+    let old = shown(.Details, move stale)
+    assert sent(old, go) is .None && has(old, main().child("offline"))
+}
+
+test "a name is saved only when it is another one" {
+    let press = docked(main().child("name").child("island"))
+    for each in [("", false), ("Weekly water report", false), ("  ", false), ("Rain", true)] {
+        let (typed, can) = each
+        let v = view(hub(all_caps()))
+        v.text.value = typed.clone()
+        assert (sent(shown(.Details, move v), press) is .Some(.Rename)) == can
+    }
+}
+
+test "the context shows the numbers of the source and no others" {
+    let usage = main().child("context").child("island").child("usage")
+    let w = shown(.Details, view(hub(all_caps())))
+    assert text_at(w, usage.child("line").child("amount")) == "50,000 of 200,000 tokens"
+    assert text_at(w, usage.child("line").child("percent")) == "25%" && has(w, usage.child("bar"))
+    let open = view(hub(all_caps()))
+    open.hub.catalog.usage[0].limit = .None
+    let without = shown(.Details, move open)
+    assert text_at(without, usage.child("line").child("amount")) == "50,000 tokens"
+    assert !has(without, usage.child("bar")) && !has(without, usage.child("line").child("percent"))
+    let unknown = view(hub(all_caps()))
+    unknown.hub.catalog.usage = []
+    let bare = shown(.Details, move unknown)
+    assert !has(bare, usage) && sent(bare, main().child("context").child("island").child("compact")) is .Some(.Ask { what: .Compact })
+}
+
+test "a model is chosen from the list of the source, and the search reaches all of it" {
+    let list = main().child("island")
+    let w = shown(.Models, view(hub(all_caps())))
+    // The chosen one is first, also when it has a variant, and cannot be chosen again.
+    assert text_at(w, list.child("row0").child("words").child("title")) == "Deep" && sent(w, list.child("row0")) is .None
+    assert sent(w, list.child("row1")) is .Some(.SetModel { id }) && id == "one/fast"
+    let v = view(hub(all_caps()))
+    v.text.value = "DEEP two"
+    let found = shown(.Models, v.clone())
+    assert sent(found, list.child("row0")) is .Some(.SetModel { id }) && id == "two/deep"
+    assert !has(found, list.child("row1"))
+    v.text.value = "nothing like it"
+    assert has(shown(.Models, move v), main().child("none"))
+    assert sent(shown(.Agents, view(hub(all_caps()))), list.child("row1")) is .Some(.SetAgent { id }) && id == "plan"
+
+    let many = view(hub(all_caps()))
+    for i in 0u64..100u64 { many.hub.catalog.choices[0].models.push(choice("three/$i", "Model $i", "Three")) }
+    let long = shown(.Models, move many)
+    assert has(long, list.child("row39")) && !has(long, list.child("row40")) && has(long, main().child("more"))
+}
+
+test "what is missing is being read, or can be read again" {
+    for kind in [Kind.Models, .Tools, .Commands] {
+        let v = view(hub(all_caps()))
+        v.hub.catalog.choices = []
+        v.hub.catalog.items = []
+        assert sent(shown(kind, v.clone()), main().child("missing").child("action")) is .Some(.Reload)
+        v.hub.catalog.sent.push(openhub.state.catalog.Sent { source: "s1", left: 1 })
+        let w = shown(kind, move v)
+        assert has(w, main().child("loading")) && !has(w, main().child("missing"))
+    }
+}
+
+test "tools stand in their kinds, those that need attention first, and only a server has a switch" {
+    let w = shown(.Tools, view(hub(all_caps())))
+    let mcp = main().child("mcp").child("island")
+    assert text_at(w, mcp.child("row0").child("words").child("title")) == "web"
+    assert text_at(w, mcp.child("row1").child("words").child("title")) == "mail"
+    assert sent(w, mcp.child("row0")) is .Some(.Switch { id, on, .. }) && id == "web" && on
+    // Its sign-in is on the computer, so it has no switch here.
+    assert sent(w, mcp.child("row1")) is .None && !has(w, mcp.child("row1").child("track"))
+    assert sent(w, mcp.child("row2")) is .Some(.Switch { id, on, .. }) && id == "files" && !on
+    assert sent(w, main().child("skills").child("island").child("row0")) is .None
+    assert has(w, main().child("skills").child("why")) && !has(w, main().child("mcp").child("why"))
+    assert sent(w, main().child("commands").child("island").child("row0")) is .Some(.OpenRun { name }) && name == "review"
+    assert !has(shown(.Commands, view(hub(all_caps()))), mcp)
+
+    // A command needs a session.
+    let source_only = view(hub(all_caps()))
+    source_only.session = ""
+    let far = shown(.Tools, move source_only)
+    assert sent(far, main().child("commands").child("island").child("row0")) is .None && has(far, main().child("commands").child("why"))
+}
+
+test "a long kind is cut, says how long it is, and opens" {
+    let v = view(hub(all_caps()))
+    for i in 0u64..20u64 { v.hub.catalog.items[0].items.push(item(.Skill, "skill$i", .On, false)) }
+    let skills = main().child("skills").child("island")
+    let w = shown(.Tools, v.clone())
+    assert !has(w, skills.child("row8")) && sent(w, skills.child("more").child("all")) is .Some(.ShowAll { kind: .Skill })
+    v.shown_all = [.Skill]
+    let all = shown(.Tools, move v)
+    assert has(all, skills.child("row20")) && !has(all, skills.child("more"))
+}
+
+test "a command runs when the source can hear it" {
+    let press = docked(main().child("island"))
+    assert sent(shown(.Run, view(hub(all_caps()))), press) is .Some(.Run)
+    let v = view(hub(all_caps()))
+    v.hub.sources.entries[0].state = .Stale { since: 1 }
+    assert sent(shown(.Run, move v), press) is .None
+}
+
+test "a new session starts in a folder that the source knows, the latest first" {
+    let w = shown(.New, view(hub(all_caps())))
+    let island = main().child("where").child("island")
+    let list = island.child("list")
+    assert text_at(w, list.child("row0").child("words").child("title")) == "/new"
+    assert sent(w, list.child("row1")) is .Some(.PickFolder { folder }) && folder == "/old"
+    assert sent(w, list.child("any")) is .Some(.PickFolder { folder }) && folder == ""
+    assert sent(w, docked(island)) is .Some(.Start) && !has(w, main().child("from"))
+
+    let two = view(hub(all_caps()))
+    let second = two.hub.sources.entries[0].clone()
+    second.id = "s2"
+    two.hub.sources.entries.push(second)
+    let both = shown(.New, move two)
+    assert sent(both, main().child("from").child("island").child("row1")) is .Some(.PickSource { source }) && source == "s2"
+
+    let none = shown(.New, view(hub(openhub.model.capability.Capabilities {})))
+    assert has(none, main().child("nowhere")) && !has(none, main().child("where"))
+}
+
+test "a source is removed with a second press, also when it cannot be heard" {
+    let island = main().child("away").child("island")
+    let v = view(hub(all_caps()))
+    v.hub.sources.entries[0].state = .NeedsSignIn
+    let first = shown(.Source, v.clone())
+    assert sent(first, island.child("remove")) is .Some(.Ask { what: .Remove })
+    assert sent(first, main().child("about").child("island").child("sign_in")) is .Some(.SignIn)
+    assert !has(first, main().child("about").child("island").child("new"))
+    v.asked = .Remove
+    let kept = shown(.Source, v.clone())
+    assert sent(kept, island.child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Remove })
+    v.hub.sources.entries[0].sample = true
+    let sample = shown(.Source, move v)
+    let words = openhub.text.format.words(.English)
+    assert text_at(kept, island.child("confirm").child("ask")) != words.source_remove_sample
+    assert text_at(sample, island.child("confirm").child("ask")) == words.source_remove_sample
+}
+
+test "a problem says what happened, belongs to its source, and can be closed" {
+    let words = openhub.text.format.words(.English)
+    let v = view(hub(all_caps()))
+    v.hub.catalog.problem = .Some(openhub.state.catalog.Problem { source: "s1", end: .Unavailable })
+    let w = shown(.Details, v.clone())
+    assert text_at(w, main().child("problem").child("line").child("text")) == "Studio no longer has this."
+    assert sent(w, main().child("problem").child("action")) is .Some(.DismissProblem)
+    v.hub.catalog.problem = .Some(openhub.state.catalog.Problem { source: "other", end: .Cancelled })
+    assert openhub.screen.common.problem_text(v.hub, v.hub.catalog.problem ?? openhub.state.catalog.Problem { source: "", end: .Done }, words) == words.problem_cancelled
+    assert !has(shown(.Details, move v), main().child("problem"))
+}
+
+// --- The controls in Hub and Session
+
+priv fn session_view(caps: openhub.model.capability.Capabilities, running: bool, typed: str) -> openhub.screen.session.View {
+    let v = view(hub(caps))
+    openhub.screen.session.View {
+        hub: v.hub.clone(), source: "s1", session: "x", title: "Weekly water report", source_name: "Studio", source_state: .Live
+        transcript: openhub.state.session.Transcript { source: "s1", session: "x", running, loaded: true, queue: [
+            openhub.adapter.contract.Queued { client_id: "c7", text: "Then sort it" }
+        ] }
+        has_transcript: true, open_groups: [], compose_live: openhub.ui.components.field.Live { value: typed.clone() }
+        marks: v.marks, lives: openhub.screen.common.Lives {}, any_sample: false, now: 1
+    }
+}
+
+priv struct Talk { look: openhub.ui.look.Look, view: openhub.screen.session.View }
+
+priv fn draw_talk(c: Talk, mut v: ui.View<openhub.screen.session.Msg>) {
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    let lang: openhub.text.format.Language = if c.look.rtl { .Persian } else { .English }
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.session.Msg>| {
+        openhub.screen.session.draw(c.look, mut sv, c.view, openhub.text.format.words(lang), lang)
+    })
+    v.end(move screen)
+}
+
+priv fn talk(l: openhub.ui.look.Look, move view: openhub.screen.session.View, w: f32, h: f32) -> ui.Scene<openhub.screen.session.Msg> {
+    let scene = ui.Scene.open<openhub.screen.session.Msg>(256, w, h)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(Talk { look: l, view }, mut shell, ui.OutlineText { line: 22.0 }, draw_talk)
+    scene
+}
+
+test "a waiting message can be taken back" {
+    let back = route().child("scroll").child("page").child("deck").child("talk").child("queue").child("prompt").index(0).child("back")
+    let w = talk(dark(), session_view(all_caps(), true, ""), 360.0, 1400.0)
+    assert sent(w, back) is .Some(.TakeBack { client_id }) && client_id == "c7"
+    let away = session_view(all_caps(), true, "")
+    away.source_state = .Stale { since: 1 }
+    let old = talk(dark(), move away, 360.0, 1400.0)
+    assert has(old, back) && sent(old, back) is .None
+    let empty = session_view(all_caps(), true, "")
+    empty.transcript.queue = []
+    assert !has(talk(dark(), move empty, 360.0, 1400.0), back)
+}
+
+test "how a message goes out is asked only while it matters, and Stop stays" {
+    let mode = route().child("mode")
+    let steer = mode.child("choice").child("row").child("part1")
+    let main_tile = route().child("compose").child("main").child("press")
+    let words = openhub.text.format.words(.English)
+    let w = talk(dark(), session_view(all_caps(), true, "Hello"), 360.0, 780.0)
+    assert sent(w, steer) is .Some(.Steer { on }) && on
+    assert sent(w, mode.child("stop").child("press")) is .Some(.Stop) && sent(w, main_tile) is .Some(.Send)
+    // Nothing typed: the main tile stops. Not running: there is nothing to choose.
+    let idle = talk(dark(), session_view(all_caps(), true, ""), 360.0, 780.0)
+    assert !has(idle, mode) && sent(idle, main_tile) is .Some(.Stop)
+    assert !has(talk(dark(), session_view(all_caps(), false, "Hello"), 360.0, 780.0), mode)
+    let one_way = all_caps()
+    one_way.steer = false
+    assert !has(talk(dark(), session_view(one_way, true, "Hello"), 360.0, 780.0), mode)
+    let _ = words
+    for l in [dark(), look(1.0, true, true), look(2.0, false, false), look(2.0, true, false)] {
+        for size in [(360.0f32, 780.0f32), (800.0f32, 360.0f32), (1280.0f32, 800.0f32)] {
+            let (width, height) = size
+            let scene = talk(l, session_view(all_caps(), true, "Hello"), width, height)
+            assert sound(scene, width)
+            let .Some(i) = node(scene, openhub.screen.fields.composer()) else { assert false; return }
+            let r = scene.slab.laid.target[i]
+            assert r.y >= 0.0 && r.y + r.h <= height
+        }
+    }
+}
+
+test "the session leads to its options and commands only when there are any" {
+    let details = route().child("head").child("details").child("press")
+    let commands = route().child("compose").child("line").child("commands").child("press")
+    let w = talk(dark(), session_view(all_caps(), false, ""), 360.0, 780.0)
+    assert sent(w, details) is .Some(.OpenDetails) && sent(w, commands) is .Some(.OpenCommands)
+    let plain = openhub.model.capability.Capabilities { history: true, cancel: true, queue: true, approvals: true }
+    let bare = talk(dark(), session_view(plain, false, ""), 360.0, 780.0)
+    assert !has(bare, details) && !has(bare, commands)
+}
+
+priv fn draw_start(c: Talk, mut v: ui.View<openhub.screen.hub.Msg>) {
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    let view = openhub.screen.hub.View {
+        hub: c.view.hub.clone(), marks: c.view.marks.clone(), lives: openhub.screen.common.Lives {}, can_connect: true
+        recovered: false, save_failed: false
+    }
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.hub.Msg>| {
+        openhub.screen.hub.draw(c.look, mut sv, view, openhub.text.format.words(.English), .English, 1)
+    })
+    v.end(move screen)
+}
+
+test "the Hub starts a session, opens a source, and shows what went wrong" {
+    let deck = route().child("scroll").child("page").child("deck")
+    let rest = deck.child("rest")
+    let new = docked(rest.child("sessions").child("island"))
+    for can in [true, false] {
+        let c = Talk { look: dark(), view: session_view(all_caps(), false, "") }
+        c.view.hub.sources.entries[0].capabilities.create = can
+        c.view.hub.catalog.problem = .Some(openhub.state.catalog.Problem { source: "s1", end: .Unsupported })
+        let w = ui.Scene.open<openhub.screen.hub.Msg>(256, 360.0, 1600.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_start)
+        assert (sent(w, new) is .Some(.OpenNew)) == can && has(w, new) == can
+        assert sent(w, rest.child("sources").child("island").child("list").child("row0")) is .Some(.OpenSource { source }) && source == "s1"
+        assert sent(w, deck.child("needs").child("problem").child("action")) is .Some(.DismissProblem)
+    }
+}
+
+// --- State
+
+priv fn fire(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg) -> Vec<openhub.adapter.contract.Command> {
+    let out: Vec<openhub.adapter.contract.Command> = []
+    for each in openhub.state.hub.on(mut h, move msg, 5, 5) {
+        if each is .Ask { ask } { out.push(ask.command.clone()) }
+    }
+    out
+}
+
+test "a message steers only while a turn runs, and only until it is switched back" {
+    let h = hub(all_caps())
+    h.sessions.transcripts.push(openhub.state.session.Transcript { source: "s1", session: "x", running: true, loaded: true })
+    let _ = fire(mut h, .Steer { source: "s1", session: "x", on: true })
+    for running in [true, false] {
+        h.sessions.transcripts[0].running = running
+        let _ = fire(mut h, .ComposeSet { source: "s1", session: "x", text: "now" })
+        let asks = fire(mut h, .Send { source: "s1", session: "x" })
+        assert asks.len() == 1 && asks[0] is .Prompt { mode, .. }
+            && mode == (if running { openhub.adapter.contract.Mode.Steer } else { openhub.adapter.contract.Mode.Send })
+    }
+    h.sessions.transcripts[0].running = true
+    let _ = fire(mut h, .Steer { source: "s1", session: "x", on: false })
+    let _ = fire(mut h, .ComposeSet { source: "s1", session: "x", text: "later" })
+    let asks = fire(mut h, .Send { source: "s1", session: "x" })
+    assert asks.len() == 1 && asks[0] is .Prompt { mode, .. } && mode == openhub.adapter.contract.Mode.Queue
+}
+
+test "a message that was taken back is in the composer once the source agreed" {
+    for good in [true, false] {
+        let h = hub(all_caps())
+        h.sessions.transcripts.push(openhub.state.session.Transcript { source: "s1", session: "x", running: true, loaded: true, queue: [
+            openhub.adapter.contract.Queued { client_id: "c7", text: "Then sort it" }
+        ] })
+        let asks = fire(mut h, .Act { source: "s1", command: .Unqueue { session: "x", client_id: "c7" } })
+        assert asks.len() == 1 && h.catalog.busy("s1") && h.compose.draft("s1", "x") == ""
+        let _ = fire(mut h, .Acted { source: "s1", end: if good { .Done } else { .Unavailable } })
+        assert !h.catalog.busy("s1") && h.compose.draft("s1", "x") == (if good { "Then sort it" } else { "" })
+        assert (h.catalog.problem is .None) == good
+    }
+}
+
+test "the chosen model changes when the source took it, and reading does not hide a failure" {
+    let h = hub(all_caps())
+    let _ = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    assert h.catalog.choices[0].model == .Some("one/deep#high")
+    let _ = fire(mut h, .Acted { source: "s1", end: .Done })
+    assert h.catalog.choices[0].model == .Some("one/fast")
+
+    let _ = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
+    let _ = fire(mut h, .Acted { source: "s1", end: .Unsupported })
+    assert h.catalog.choices[0].agent == .Some("build") && h.catalog.problem is .Some(_)
+    let _ = fire(mut h, .Act { source: "s1", command: .ReadUsage("x") })
+    assert !h.catalog.busy("s1") && h.catalog.sending("s1")
+    let _ = fire(mut h, .Acted { source: "s1", end: .Done })
+    assert h.catalog.problem is .Some(_) && !h.catalog.sending("s1")
+    let _ = fire(mut h, .DismissProblem)
+    assert h.catalog.problem is .None
+
+    // The ends that a lost connection owed will not come.
+    let _ = fire(mut h, .Act { source: "s1", command: .Compact("x") })
+    let _ = fire(mut h, .Fact { source: "s1", fact: .SourceState(.Stale { since: 1 }) })
+    assert !h.catalog.busy("s1") && !h.catalog.sending("s1")
+}

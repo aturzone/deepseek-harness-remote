@@ -1,0 +1,712 @@
+/// The runner between state, adapters and bridge. This file plays Java: it reads the frames that wait in the
+/// outbox and answers them. All credentials here are made up and named TEST-ONLY.
+namespace openhub.test.runner
+
+priv const HOME: str = "http://10.0.0.2:4096"
+priv const WORD: str = "TEST-ONLY-password"
+priv const INFO: str = "{\"version\":\"2.7.0\",\"hostname\":\"studio\"}"
+priv const REFUSED: str = "{\"_tag\":\"UnauthorizedError\"}"
+
+priv struct Sent {
+    op: u32
+    id: u64
+    payload: Vec<u8>
+}
+
+priv struct Phone {
+    app: openhub.app.headless.App
+    runner: openhub.app.runner.Runner
+    now: openhub.app.runner.Clock
+    sent: Vec<Sent>
+}
+
+priv fn Phone.collect(mut p: Phone) {
+    for bytes in std.mem.take(mut p.runner.outbox) {
+        let .Some(frame) = openhub.port.frame.decode(bytes) else {
+            assert bytes.len() == 0
+            continue
+        }
+        p.sent.push(Sent { op: frame.op, id: frame.id, payload: frame.payload.clone() })
+    }
+}
+
+/// Takes the oldest message with this op.
+priv fn Phone.next(mut p: Phone, op: u32) -> Option<Sent> {
+    p.collect()
+    for i in 0..p.sent.len() {
+        if p.sent[i].op == op { return .Some(p.sent.remove(i) catch { NotFound {} => return .None }) }
+    }
+    .None
+}
+
+priv fn Phone.id_of(mut p: Phone, op: u32) -> u64 {
+    let .Some(found) = p.next(op) else {
+        // Nothing was sent with this op.
+        assert op == 0
+        return 0
+    }
+    found.id
+}
+
+priv fn Phone.reply(mut p: Phone, op: u32, id: u64, payload: Vec<u8>) {
+    let .Some(frames) = openhub.port.frame.encode(op, id, payload) else { return }
+    for frame in frames {
+        let now = p.now
+        openhub.app.runner.Runner.accept(mut p.runner, mut p.app, frame.clone(), now)
+    }
+}
+
+priv fn Phone.done(mut p: Phone, id: u64, payload: Vec<u8>) { p.reply(openhub.port.frame.SYSTEM_DONE, id, payload) }
+
+priv fn Phone.fail(mut p: Phone, id: u64, code: u32) {
+    let payload: Vec<u8> = []
+    payload.push_u16_le(code.to_u16())
+    p.reply(openhub.port.frame.SYSTEM_FAIL, id, payload)
+}
+
+priv fn rows(columns: u64, values: Vec<openhub.port.db.Value>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(columns.to_u16())
+    out.push_u32_le((values.len() / columns).to_u32())
+    for value in values {
+        match value {
+            .Null => out.push(0u8)
+            .Int(number) => {
+                out.push(1u8)
+                out.push_u64_le(number.to_u64())
+            }
+            .Text(text) => {
+                out.push(2u8)
+                out.push_u32_le(text.len().to_u32())
+                out.push_bytes(text)
+            }
+            .Blob(bytes) => {
+                out.push(3u8)
+                out.push_u32_le(bytes.len().to_u32())
+                out.push_bytes(bytes)
+            }
+        }
+    }
+    out
+}
+
+priv fn text(value: str) -> openhub.port.db.Value { openhub.port.db.Value.Text(value.clone()) }
+priv fn int(value: i64) -> openhub.port.db.Value { openhub.port.db.Value.Int(value) }
+
+priv struct Saved {
+    sources: Vec<openhub.port.db.Value> = []
+    addresses: Vec<openhub.port.db.Value> = []
+    credentials: Vec<openhub.port.db.Value> = []
+    projects: Vec<openhub.port.db.Value> = []
+    sessions: Vec<openhub.port.db.Value> = []
+}
+
+/// A start of the app up to the five questions about what was kept.
+priv fn booting() -> Phone {
+    let p = Phone {
+        app: openhub.app.headless.start(), runner: openhub.app.runner.start()
+        now: openhub.app.runner.Clock { wall: 1800000000000, mono: 1000 }, sent: []
+    }
+    openhub.app.runner.begin(mut p.runner, mut p.app, 77)
+    let id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(1, [int(1)]))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(1, [int(openhub.store.schema.VERSION.to_i64())]))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(2, []))
+    p
+}
+
+priv fn Phone.give(mut p: Phone, saved: Saved) {
+    let id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(6, saved.sources))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(2, saved.addresses))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(2, saved.credentials))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(4, saved.projects))
+    assert !p.app.ready()
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(7, saved.sessions))
+    assert p.app.ready()
+}
+
+priv fn fresh() -> Phone {
+    let p = booting()
+    p.give(Saved {})
+    p
+}
+
+/// A start with one source that was used before.
+priv fn known() -> Phone {
+    let p = booting()
+    p.give(Saved {
+        sources: [text("s7"), text("Studio"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(openhub.adapter.opencode.about.capabilities())), int(0), int(1799999000000)]
+        addresses: [text("s7"), text(HOME)]
+        credentials: [text("s7"), openhub.port.db.Value.Blob([1u8, 2u8, 3u8])]
+        projects: [text("s7"), text("p1"), text("work"), int(5)]
+        sessions: [text("s7"), text("ses_a"), text("p1"), text("Cached"), int(0), int(1), int(9)]
+    })
+    p
+}
+
+priv fn Phone.hub(mut p: Phone, msg: openhub.state.hub.Msg) -> bool {
+    let now = p.now
+    openhub.app.runner.Runner.dispatch(mut p.runner, mut p.app, msg, now)
+}
+
+priv fn Phone.connect(mut p: Phone, move msg: openhub.state.connect.Msg) { let _ = p.hub(openhub.state.hub.Msg.Connect { msg }) }
+
+/// Method and address of a request.
+priv fn target(sent: Sent) -> str {
+    let r = std.bytes.Reader.new(sent.payload)
+    let _ = r.u8()
+    let _ = r.u32_le()
+    let out = ""
+    for _ in 0..2 {
+        let .Some(size) = r.u32_le() else { return "" }
+        let .Some(bytes) = r.take(size.to_u64()) else { return "" }
+        out.push(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" })
+        out.push(" ")
+    }
+    out.trim().clone()
+}
+
+priv fn has(bytes: Vec<u8>, what: str) -> bool {
+    if bytes.len() < what.len() { return false }
+    for i in 0..bytes.len() - what.len() + 1 {
+        let same = true
+        for k in 0..what.len() {
+            if bytes[i + k] != what.byte(k) {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn Phone.answer(mut p: Phone, wanted: str, status: u32, body: str) {
+    let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else {
+        assert wanted == ""
+        return
+    }
+    assert target(sent) == wanted
+    let head: Vec<u8> = []
+    head.push_u16_le(status.to_u16())
+    head.push_u16_le(0u16)
+    p.reply(openhub.port.frame.NET_HEAD, sent.id, head)
+    if wanted.ends_with("/api/event") { return }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(body)
+    p.reply(openhub.port.frame.NET_CHUNK, sent.id, bytes)
+    // Every piece is acknowledged with its size, or Java would stop reading.
+    let .Some(taken) = p.next(openhub.port.frame.NET_TAKEN) else {
+        assert wanted == ""
+        return
+    }
+    assert taken.id == sent.id && taken.payload.len() == 4 && std.bytes.load_u32_le(taken.payload, 0) == body.len().to_u32()
+    p.done(sent.id, [])
+}
+
+priv fn Phone.sign_in(mut p: Phone) {
+    p.connect(openhub.state.connect.Msg.Edit { text: "10.0.0.2:4096" })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    p.answer("GET $HOME/api/info", 401, REFUSED)
+    p.connect(openhub.state.connect.Msg.Field { id: "password", value: WORD.clone() })
+    p.connect(openhub.state.connect.Msg.SignIn { source: "connect", answer: openhub.adapter.contract.SignInAnswer.Fields { values: [] } })
+    p.answer("GET $HOME/api/info", 200, INFO)
+}
+
+priv fn Phone.source(p: Phone, id: str) -> Option<openhub.state.source.Entry> { p.app.hub.sources.entry(id) }
+
+priv fn Phone.reach_live(mut p: Phone) {
+    p.answer("GET $HOME/api/info", 200, INFO)
+    p.answer("GET $HOME/api/event", 200, "")
+    p.answer("GET $HOME/api/session?limit=100&order=desc&archived=false", 200, "{\"data\":[{\"id\":\"ses_a\",\"title\":\"Fresh\",\"projectID\":\"p1\",\"time\":{\"created\":1,\"updated\":2}}]}")
+    p.answer("GET $HOME/api/session/active", 200, "{\"data\":{}}")
+    p.answer("GET $HOME/api/project", 200, "[]")
+}
+
+test "signing in seals the credential, saves the source and goes live" {
+    let p = fresh()
+    p.sign_in()
+    let id = "s1800000000000"
+    assert p.source(id) is .Some(entry) && entry.name == "studio" && !entry.sample
+    assert p.app.hub.connect.step is .Some(.Done) && p.app.hub.connect.fields.len() == 0
+    let .Some(seal) = p.next(openhub.port.frame.VAULT_SEAL) else {
+        assert id == ""
+        return
+    }
+    assert has(seal.payload, WORD) && has(seal.payload, "sources.credential.$id")
+    // The index can come before the source is saved. Nothing of it is written then.
+    p.reach_live()
+    assert p.source(id) is .Some(entry) && entry.state is .Live
+    assert p.next(openhub.port.frame.DB_TX) is .None
+    p.done(seal.id, [9u8, 9u8, 9u8])
+    let .Some(save) = p.next(openhub.port.frame.DB_TX) else {
+        assert id == ""
+        return
+    }
+    assert !has(save.payload, WORD) && has(save.payload, "UPDATE sources SET credential") && has(save.payload, HOME)
+    p.done(save.id, [])
+    let .Some(index) = p.next(openhub.port.frame.DB_TX) else {
+        assert id == ""
+        return
+    }
+    assert has(index.payload, "Fresh") && has(index.payload, "DELETE FROM sessions") && !p.runner.save_failed
+}
+
+test "a start shows what was kept before anything answers" {
+    let p = known()
+    assert p.source("s7") is .Some(entry) && entry.state == openhub.model.source.State.Stale(1799999000000) && entry.name == "Studio"
+    let title = ""
+    for each in p.app.hub.sessions.sessions {
+        if each.source == "s7" { title = each.session.title.clone() }
+    }
+    assert title == "Cached"
+    // Nothing goes out before the credential is open.
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+    let .Some(open) = p.next(openhub.port.frame.VAULT_OPEN) else {
+        assert title == ""
+        return
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(WORD)
+    p.done(open.id, bytes)
+    assert p.source("s7") is .Some(entry) && entry.state == openhub.model.source.State.Stale(1799999000000)
+    p.reach_live()
+    assert p.source("s7") is .Some(entry) && entry.state is .Live
+}
+
+test "a credential that cannot be opened ends in a sign-in, and that keeps the source" {
+    let p = known()
+    let id = p.id_of(openhub.port.frame.VAULT_OPEN)
+    p.fail(id, openhub.port.frame.FAIL_CORRUPT)
+    p.answer("GET $HOME/api/info", 401, REFUSED)
+    assert p.source("s7") is .Some(entry) && entry.state is .NeedsSignIn
+    p.sign_in()
+    assert p.source("s1800000000000") is .None
+    p.reach_live()
+    assert p.source("s7") is .Some(entry) && entry.state is .Live && entry.name == "Studio"
+}
+
+test "saved data that cannot be read is not hidden" {
+    let p = booting()
+    for _ in 0..5 {
+        let id = p.id_of(openhub.port.frame.DB_QUERY)
+        p.fail(id, openhub.port.frame.FAIL_UNAVAILABLE)
+    }
+    assert p.app.ready() && p.runner.save_failed
+}
+
+test "leaving the Connect screen stops the request, and a late answer changes nothing" {
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: HOME.clone() })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    let id = p.id_of(openhub.port.frame.NET_HTTP)
+    p.connect(openhub.state.connect.Msg.Reset)
+    assert p.id_of(openhub.port.frame.SYSTEM_CANCEL) == id
+    let before = p.app.revision
+    let head: Vec<u8> = []
+    head.push_u16_le(200u16)
+    head.push_u16_le(0u16)
+    p.reply(openhub.port.frame.NET_HEAD, id, head)
+    p.fail(id, openhub.port.frame.FAIL_CANCELLED)
+    assert p.app.revision == before && p.app.hub.connect.failure is .None
+}
+
+test "a damaged piece of an answer ends the request instead of being skipped" {
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: HOME.clone() })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    let id = p.id_of(openhub.port.frame.NET_HTTP)
+    p.reply(openhub.port.frame.NET_HEAD, id, [1u8])
+    assert p.id_of(openhub.port.frame.SYSTEM_CANCEL) == id
+    assert p.app.hub.connect.failure is .Some(.Protocol { .. }) && !p.app.hub.connect.busy
+}
+
+test "each failure of the network reaches the screen as its own class" {
+    let cases: Vec<(u32, openhub.model.failure.Failure)> = [
+        (openhub.port.frame.FAIL_UNREACHABLE, openhub.model.failure.Failure.Unreachable)
+        (openhub.port.frame.FAIL_INSECURE, openhub.model.failure.Failure.Insecure)
+        (openhub.port.frame.FAIL_PROTOCOL, openhub.model.failure.Failure.NotThisServer)
+    ]
+    for each in cases {
+        let p = fresh()
+        p.connect(openhub.state.connect.Msg.Edit { text: HOME.clone() })
+        p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+        let id = p.id_of(openhub.port.frame.NET_HTTP)
+        p.fail(id, each.0)
+        assert p.app.hub.connect.failure == .Some(each.1.clone())
+    }
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: "not an address" })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    assert p.app.hub.connect.failure is .Some(.NotThisServer) && !p.app.hub.connect.busy
+}
+
+priv fn live() -> Phone {
+    let p = known()
+    let id = p.id_of(openhub.port.frame.VAULT_OPEN)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(WORD)
+    p.done(id, bytes)
+    p.reach_live()
+    p
+}
+
+test "a covered app waits with one timer and then lets go of the connection" {
+    let p = live()
+    p.runner.timers = []
+    p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [1u8])
+    assert p.runner.timers.len() == 1 && p.runner.timers[0].wait == 30000 && p.runner.timers[0].source == "s7"
+    let generation = p.runner.timers[0].generation
+    p.now = openhub.app.runner.Clock { wall: p.now.wall + 30000, mono: p.now.mono + 30000 }
+    let now = p.now
+    // A replaced timer does nothing.
+    openhub.app.runner.Runner.wake(mut p.runner, mut p.app, "s7", generation + 1, now)
+    assert p.next(openhub.port.frame.SYSTEM_CANCEL) is .None
+    openhub.app.runner.Runner.wake(mut p.runner, mut p.app, "s7", generation, now)
+    assert p.next(openhub.port.frame.SYSTEM_CANCEL) is .Some(_)
+    assert p.source("s7") is .Some(entry) && entry.state is .Stale { .. }
+    p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [0u8])
+    p.reach_live()
+    assert p.source("s7") is .Some(entry) && entry.state is .Live
+}
+
+test "removing a source closes, deletes and destroys its key" {
+    let p = live()
+    p.collect()
+    p.sent = []
+    let _ = p.hub(openhub.state.hub.Msg.RemoveSource { source: "s7" })
+    assert p.next(openhub.port.frame.SYSTEM_CANCEL) is .Some(_)
+    assert p.next(openhub.port.frame.DB_TX) is .Some(gone) && has(gone.payload, "DELETE FROM sources")
+    assert p.next(openhub.port.frame.VAULT_FORGET) is .Some(key) && has(key.payload, "s7")
+    assert p.source("s7") is .None && p.next(openhub.port.frame.NET_HTTP) is .None
+}
+
+test "a command that fails is told, and one that works clears it" {
+    let p = live()
+    let rename = openhub.adapter.contract.Command.Rename { session: "ses_a", title: "New" }
+    let _ = p.hub(openhub.state.hub.Msg.Act { source: "s7", command: rename.clone() })
+    p.answer("PATCH $HOME/api/session/ses_a", 404, "{\"_tag\":\"SessionNotFoundError\"}")
+    assert p.app.hub.catalog.problem is .Some(why) && why.end is .Unavailable && why.source == "s7"
+    let _ = p.hub(openhub.state.hub.Msg.Act { source: "s7", command: rename.clone() })
+    p.answer("PATCH $HOME/api/session/ses_a", 200, "{}")
+    assert p.app.hub.catalog.problem is .None
+}
+
+test "a prompt that was refused comes back to the composer" {
+    let p = live()
+    let _ = p.hub(openhub.state.hub.Msg.ComposeSet { source: "s7", session: "ses_a", text: "Keep me" })
+    let _ = p.hub(openhub.state.hub.Msg.Send { source: "s7", session: "ses_a" })
+    assert p.app.hub.compose.draft("s7", "ses_a") == ""
+    p.answer("POST $HOME/api/session/ses_a/prompt", 503, "{}")
+    assert p.app.hub.compose.draft("s7", "ses_a") == "Keep me"
+}
+
+// --- What survives a restart
+
+/// The oldest question or change with this SQL in it. Others stay.
+priv fn Phone.sql(mut p: Phone, op: u32, what: str) -> Option<Sent> {
+    p.collect()
+    for i in 0..p.sent.len() {
+        if p.sent[i].op == op && has(p.sent[i].payload, what) { return .Some(p.sent.remove(i) catch { NotFound {} => return .None }) }
+    }
+    .None
+}
+
+priv fn Phone.sql_id(mut p: Phone, op: u32, what: str) -> u64 {
+    let .Some(found) = p.sql(op, what) else {
+        assert what == ""
+        return 0
+    }
+    found.id
+}
+
+/// Lets the saving timer ring.
+priv fn Phone.ring(mut p: Phone) {
+    let timers = std.mem.take(mut p.runner.timers)
+    let last: u64 = 0
+    let wait: i64 = 0
+    for each in timers {
+        if each.source == "save" {
+            last = each.generation
+            wait = each.wait
+        }
+    }
+    assert last > 0
+    p.now = openhub.app.runner.Clock { wall: p.now.wall + wait, mono: p.now.mono + wait }
+    let now = p.now
+    openhub.app.runner.Runner.wake(mut p.runner, mut p.app, "save", last, now)
+}
+
+priv fn saver(p: Phone) -> bool {
+    for each in p.runner.timers { if each.source == "save" { return true } }
+    false
+}
+
+priv const BLOCKS: str = "{\"blocks\":[{\"id\":\"m1\",\"author\":\"User\",\"at\":5,\"body\":{\"Text\":{\"markdown\":\"Kept words\"}}}],\"queue\":[]}"
+
+test "an open session is sealed, saved and never written in the clear" {
+    let p = live()
+    let _ = p.hub(openhub.state.hub.Msg.OpenSession { source: "s7", session: "ses_a" })
+    let ask = p.sql_id(openhub.port.frame.DB_QUERY, "FROM transcripts")
+    p.done(ask, rows(2, []))
+    p.answer("GET $HOME/api/session/ses_a/message?limit=50&order=desc", 200, "{\"data\":[{\"id\":\"m1\",\"type\":\"user\",\"text\":\"Private words\",\"time\":{\"created\":5}}]}")
+    p.answer("GET $HOME/api/session/ses_a/inbox", 200, "{\"data\":[]}")
+    assert p.app.hub.sessions.transcript("s7", "ses_a") is .Some(t) && t.loaded && t.cached is .None
+    p.collect()
+    p.sent = []
+    p.ring()
+    let .Some(seal) = p.next(openhub.port.frame.VAULT_SEAL) else {
+        assert ask == 0
+        return
+    }
+    assert has(seal.payload, "Private words") && has(seal.payload, "transcripts.body.ses_a")
+    p.done(seal.id, [7u8, 7u8])
+    let .Some(save) = p.sql(openhub.port.frame.DB_TX, "transcripts") else {
+        assert ask == 0
+        return
+    }
+    assert !has(save.payload, "Private words") && has(save.payload, "INSERT OR IGNORE INTO transcripts")
+    // Nothing is left to save, so no timer runs.
+    assert !saver(p) && !p.runner.save_failed
+}
+
+test "after a restart the transcript is there before the source answers, and then it is replaced" {
+    let p = known()
+    let _ = p.hub(openhub.state.hub.Msg.OpenSession { source: "s7", session: "ses_a" })
+    let ask = p.sql_id(openhub.port.frame.DB_QUERY, "FROM transcripts")
+    p.done(ask, rows(2, [int(1799000000000), openhub.port.db.Value.Blob([7u8])]))
+    // The first one is the credential.
+    let credential = p.id_of(openhub.port.frame.VAULT_OPEN)
+    let id = p.id_of(openhub.port.frame.VAULT_OPEN)
+    let body: Vec<u8> = []
+    body.push_bytes(BLOCKS)
+    p.done(id, body)
+    assert p.app.hub.sessions.transcript("s7", "ses_a") is .Some(t) && t.loaded && t.cached == .Some(1799000000000) && t.blocks.len() == 1
+    let word: Vec<u8> = []
+    word.push_bytes(WORD)
+    p.done(credential, word)
+    p.reach_live()
+    p.answer("GET $HOME/api/session/ses_a/message?limit=50&order=desc", 200, "{\"data\":[{\"id\":\"m2\",\"type\":\"user\",\"text\":\"New\",\"time\":{\"created\":6}}]}")
+    p.answer("GET $HOME/api/session/ses_a/inbox", 200, "{\"data\":[]}")
+    assert p.app.hub.sessions.transcript("s7", "ses_a") is .Some(t) && t.cached is .None && t.blocks.len() == 1 && t.blocks[0].id == "m2"
+}
+
+test "a kept transcript never replaces what the source has said, and a damaged one is ignored" {
+    let p = live()
+    let _ = p.hub(openhub.state.hub.Msg.OpenSession { source: "s7", session: "ses_a" })
+    let ask = p.sql_id(openhub.port.frame.DB_QUERY, "FROM transcripts")
+    p.answer("GET $HOME/api/session/ses_a/message?limit=50&order=desc", 200, "{\"data\":[{\"id\":\"m2\",\"type\":\"user\",\"text\":\"New\",\"time\":{\"created\":6}}]}")
+    p.answer("GET $HOME/api/session/ses_a/inbox", 200, "{\"data\":[]}")
+    p.done(ask, rows(2, [int(1), openhub.port.db.Value.Blob([7u8])]))
+    let id = p.id_of(openhub.port.frame.VAULT_OPEN)
+    let body: Vec<u8> = []
+    body.push_bytes(BLOCKS)
+    p.done(id, body)
+    assert p.app.hub.sessions.transcript("s7", "ses_a") is .Some(t) && t.cached is .None && t.blocks[0].id == "m2"
+
+    let other = known()
+    let _ = other.hub(openhub.state.hub.Msg.OpenSession { source: "s7", session: "ses_a" })
+    let again = other.sql_id(openhub.port.frame.DB_QUERY, "FROM transcripts")
+    other.done(again, rows(2, [int(1), openhub.port.db.Value.Blob([7u8])]))
+    let _ = other.id_of(openhub.port.frame.VAULT_OPEN)
+    let bad = other.id_of(openhub.port.frame.VAULT_OPEN)
+    other.done(bad, [123u8, 34u8])
+    assert other.app.hub.sessions.transcript("s7", "ses_a") is .Some(t) && !t.loaded
+}
+
+test "a draft survives, and it is forgotten only when the source has the prompt" {
+    let p = live()
+    let _ = p.hub(openhub.state.hub.Msg.ComposeSet { source: "s7", session: "ses_a", text: "Half a thought" })
+    p.collect()
+    p.sent = []
+    // The phone may end the app as soon as it is covered.
+    p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [1u8])
+    let .Some(seal) = p.next(openhub.port.frame.VAULT_SEAL) else {
+        assert p.sent.len() == 99
+        return
+    }
+    assert has(seal.payload, "Half a thought") && has(seal.payload, "drafts.body.ses_a")
+    p.done(seal.id, [8u8])
+    assert p.sql(openhub.port.frame.DB_TX, "INSERT OR IGNORE INTO drafts") is .Some(tx) && !has(tx.payload, "Half a thought")
+    p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [0u8])
+    let _ = p.hub(openhub.state.hub.Msg.Send { source: "s7", session: "ses_a" })
+    p.ring()
+    assert p.sql(openhub.port.frame.DB_TX, "DELETE FROM drafts") is .None
+    p.answer("POST $HOME/api/session/ses_a/prompt", 200, "{\"data\":{\"id\":\"m\"}}")
+    p.ring()
+    assert p.sql(openhub.port.frame.DB_TX, "DELETE FROM drafts") is .Some(_)
+}
+
+test "drafts and requests of the last time come back, and an old request cannot be answered" {
+    let p = known()
+    let drafts = p.sql_id(openhub.port.frame.DB_QUERY, "FROM drafts")
+    p.done(drafts, rows(3, [text("s7"), text("ses_a"), openhub.port.db.Value.Blob([1u8])]))
+    let requests = p.sql_id(openhub.port.frame.DB_QUERY, "FROM requests")
+    p.done(requests, rows(2, [text("s7"), openhub.port.db.Value.Blob([2u8])]))
+    p.collect()
+    for i in 0..p.sent.len() {
+        if p.sent[i].op != openhub.port.frame.VAULT_OPEN { continue }
+        let payload = p.sent[i].payload.clone()
+        let id = p.sent[i].id
+        let body: Vec<u8> = []
+        if has(payload, "drafts.body.ses_a") { body.push_bytes("Half a thought") }
+        else if has(payload, "requests.body") {
+            body.push_bytes("[{\"id\":\"per_1\",\"session\":\"ses_a\",\"opened\":5,\"kind\":{\"Approval\":{\"action\":\"rm x\",\"folder\":\"/w\",\"scopes\":[\"Once\"],\"complete\":true,\"output\":null}}}]")
+        } else { continue }
+        p.done(id, body)
+    }
+    assert p.app.hub.compose.draft("s7", "ses_a") == "Half a thought"
+    let old: u64 = 0
+    for each in p.app.hub.approvals.entries { if each.source == "s7" { old += 1 } }
+    assert old == 1
+    let _ = p.hub(openhub.state.hub.Msg.Appeared { source: "s7", request: "per_1" })
+    let _ = p.hub(openhub.state.hub.Msg.Shown { source: "s7", request: "per_1", end: true })
+    p.now = openhub.app.runner.Clock { wall: p.now.wall + 5000, mono: p.now.mono + 5000 }
+    let _ = p.hub(openhub.state.hub.Msg.Answer {
+        source: "s7", request: "per_1", decision: openhub.model.request.Decision.Allow(openhub.model.request.Scope.Once)
+    })
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+}
+
+test "a chosen file joins the draft, and a cancelled or too large one does not" {
+    let p = live()
+    let pick = openhub.state.hub.Msg.PickFile { source: "s7", session: "ses_a" }
+    let _ = p.hub(pick.clone())
+    let id = p.id_of(openhub.port.frame.FILE_PICK)
+    let payload: Vec<u8> = []
+    payload.push_u32_le(5u32)
+    payload.push_bytes("a.png")
+    payload.push_u32_le(9u32)
+    payload.push_bytes("image/png")
+    payload.push(1u8)
+    payload.push(2u8)
+    p.done(id, payload)
+    let files = p.app.hub.compose.files_of("s7", "ses_a")
+    assert files.len() == 1 && files[0].name == "a.png" && files[0].origin == openhub.model.file.Origin.Bytes([1u8, 2u8])
+    let _ = p.hub(pick.clone())
+    let none = p.id_of(openhub.port.frame.FILE_PICK)
+    p.done(none, [])
+    assert p.app.hub.compose.files_of("s7", "ses_a").len() == 1 && !p.app.hub.compose.refused
+    let _ = p.hub(pick.clone())
+    let large = p.id_of(openhub.port.frame.FILE_PICK)
+    p.fail(large, openhub.port.frame.FAIL_TOO_LARGE)
+    assert p.app.hub.compose.refused
+    let _ = p.hub(openhub.state.hub.Msg.Detach { source: "s7", session: "ses_a", at: 0 })
+    assert p.app.hub.compose.files_of("s7", "ses_a").len() == 0
+}
+
+test "a network that comes back ends the waiting" {
+    let p = live()
+    // A live source has nothing to repeat.
+    p.collect()
+    p.sent = []
+    p.reply(openhub.port.frame.SYSTEM_NETWORK, 0, [1u8])
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+    let offline = known()
+    let id = offline.id_of(openhub.port.frame.VAULT_OPEN)
+    let word: Vec<u8> = []
+    word.push_bytes(WORD)
+    offline.done(id, word)
+    let first = offline.id_of(openhub.port.frame.NET_HTTP)
+    offline.fail(first, openhub.port.frame.FAIL_UNREACHABLE)
+    assert offline.next(openhub.port.frame.NET_HTTP) is .None
+    offline.reply(openhub.port.frame.SYSTEM_NETWORK, 0, [0u8])
+    assert offline.next(openhub.port.frame.NET_HTTP) is .None
+    offline.reply(openhub.port.frame.SYSTEM_NETWORK, 0, [1u8])
+    offline.reach_live()
+    assert offline.source("s7") is .Some(entry) && entry.state is .Live
+}
+
+// --- Pictures, outputs and files that leave
+
+priv const MEDIA: str = "x|ses_a||out/chart.png"
+
+priv fn Phone.look_at(mut p: Phone, media: Vec<str>) {
+    let _ = p.hub(openhub.state.hub.Msg.Pictures { msg: openhub.state.picture.Msg.Shown { source: "s7", session: "ses_a", media: media.clone() } })
+}
+
+/// The server answers the read of a picture with these bytes.
+priv fn Phone.give_bytes(mut p: Phone, bytes: Vec<u8>) {
+    let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else { assert false; return }
+    assert target(sent).contains("chart.png")
+    let head: Vec<u8> = []
+    head.push_u16_le(200u16)
+    head.push_u16_le(0u16)
+    p.reply(openhub.port.frame.NET_HEAD, sent.id, head)
+    p.reply(openhub.port.frame.NET_CHUNK, sent.id, bytes)
+    p.done(sent.id, [])
+}
+
+test "a picture on the screen is read, decoded by Java and waits for the toolkit" {
+    let p = live()
+    p.look_at([MEDIA.clone()])
+    p.give_bytes([137u8, 80u8, 78u8, 71u8])
+    let .Some(ask) = p.next(openhub.port.frame.FILE_DECODE) else { assert false; return }
+    assert ask.payload == openhub.port.file.decode(4, openhub.state.picture.SIDE, openhub.state.picture.PIXELS)
+    assert p.next(openhub.port.frame.FILE_PART) is .Some(part) && part.id == ask.id && part.payload.len() == 4
+    assert p.runner.made.len() == 0
+    p.done(ask.id, [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8, 8u8, 7u8, 255u8])
+    assert p.runner.made.len() == 1 && p.runner.made[0].media == MEDIA && p.runner.made[0].pixels.rgba == [9u8, 8u8, 7u8, 255u8]
+    // The state never holds bytes: the picture is ready when the toolkit has it.
+    assert p.app.hub.pictures.is_loading("s7", MEDIA)
+}
+
+test "a picture that cannot be read, decoded or trusted fails, and one nobody waits for is dropped" {
+    for turn in 0u64..3u64 {
+        let p = live()
+        p.look_at([MEDIA.clone()])
+        if turn == 0 {
+            let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else { assert false; return }
+            p.fail(sent.id, openhub.port.frame.FAIL_TOO_LARGE)
+        } else {
+            p.give_bytes([1u8, 2u8])
+            let id = p.id_of(openhub.port.frame.FILE_DECODE)
+            if turn == 1 { p.fail(id, openhub.port.frame.FAIL_BAD_REQUEST) } else { p.done(id, [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8]) }
+        }
+        assert p.runner.made.len() == 0
+        assert p.app.hub.pictures.at("s7", MEDIA) is .Some(i) && p.app.hub.pictures.pictures[i].phase == openhub.state.picture.Phase.Failed
+    }
+    let p = live()
+    p.look_at([MEDIA.clone()])
+    let _ = p.hub(openhub.state.hub.Msg.CloseSession { source: "s7", session: "ses_a" })
+    p.give_bytes([1u8, 2u8])
+    assert p.next(openhub.port.frame.FILE_DECODE) is .None && p.app.hub.catalog.problem is .None
+}
+
+test "an exported session goes to the place that the user chose, and the phone says how it ended" {
+    let path = "GET $HOME/api/experimental/session/ses_a/export"
+    for turn in 0u64..3u64 {
+        let p = live()
+        let _ = p.hub(openhub.state.hub.Msg.Act { source: "s7", command: openhub.adapter.contract.Command.ExportSession("ses_a") })
+        p.answer(path, 200, "{\"data\":{\"info\":{\"id\":\"ses_a\"},\"messages\":[]}}")
+        let .Some(ask) = p.next(openhub.port.frame.FILE_SAVE) else { assert false; return }
+        assert has(ask.payload, "ses_a.json") && has(ask.payload, "application/json")
+        assert p.next(openhub.port.frame.FILE_PART) is .Some(part) && part.id == ask.id && has(part.payload, "\"messages\"")
+        if turn == 0 { p.done(ask.id, [1u8]) } else if turn == 1 { p.done(ask.id, []) } else { p.fail(ask.id, openhub.port.frame.FAIL_INTERNAL) }
+        let how = p.app.hub.workspace.saved_of("s7", "ses_a")
+        if turn == 0 { assert how == .Some(openhub.state.workspace.Saving.Done) }
+        // The user changed their mind, which is no failure.
+        if turn == 1 { assert how is .None }
+        if turn == 2 { assert how == .Some(openhub.state.workspace.Saving.Failed) }
+    }
+}
+
+test "the address of a kept source is known for the next sign-in, and never one that could hold a secret" {
+    let p = known()
+    assert p.runner.address_of("s7") == HOME && p.runner.address_of("gone") == ""
+    for bad in ["http://me:word@10.0.0.2", "http://10.0.0.2/?code=1", "http://10.0.0.2/#x"] {
+        let q = booting()
+        q.give(Saved {
+            sources: [text("s7"), text("Studio"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(openhub.adapter.opencode.about.capabilities())), int(0), int(1)]
+            addresses: [text("s7"), text(bad)]
+        })
+        assert q.runner.address_of("s7") == ""
+    }
+}

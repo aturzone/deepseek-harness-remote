@@ -1,0 +1,148 @@
+/// Going back in a session, or going on from an earlier point in a copy of it. A point is a message of the user. Going back
+/// can be undone until it is kept, and both the way back and keeping it ask once more.
+namespace openhub.screen.rewind
+
+/// Messages that are listed before the user asks for all.
+pub const FIRST: u64 = 12
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Rewind)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.rewind_title, view.title(), words)
+    if view.hub.workspace.revert_of(view.source, view.session) is .Some(now) && view.caps().revert {
+        staged(look, mut v, view, now, words, opened)
+    }
+    points(look, mut v, view, words, lang, opened)
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn staged(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    now: openhub.model.change.Revert, words: openhub.text.format.Words, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "staged", words.rewind_staged, opened, 0)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let text = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.ink)
+        v.text_box("text", words.session_set_back, .Fill, .Hug, text)
+        if view.asked == openhub.screen.manage.Asked.Keep {
+            openhub.screen.manage.confirm(look, mut v, view, .Keep, words.rewind_keep_ask, words.rewind_keep, words)
+        } else {
+            openhub.ui.components.action_pair.draw(
+                look, mut v, "answers", words.rewind_keep, view.when(true, .Ask { what: .Keep }), words.rewind_undo,
+                view.when(true, .UndoBack),
+            )
+        }
+    })
+    if now.files.len() > 0 {
+        openhub.screen.parts.changes(look, mut v, "files", "staged", now.files, view.unfolded, words, |move key| .Unfold { key })
+    }
+    v.end(move section)
+}
+
+/// What the user wrote, the latest first.
+pub fn messages(view: openhub.screen.manage.View) -> Vec<openhub.model.block.Block> {
+    let out: Vec<openhub.model.block.Block> = []
+    let .Some(talk) = view.hub.sessions.transcript(view.source, view.session) else { return out }
+    let left = talk.blocks.len()
+    while left > 0 {
+        left -= 1
+        let each = talk.blocks[left].clone()
+        if each.author == openhub.model.block.Author.User && each.body is .Text { .. } { out.push(each) }
+    }
+    out
+}
+
+priv fn points(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let caps = view.caps()
+    if caps.fork {
+        let whole = openhub.ui.system.layout.panel_open(look, mut v, "whole")
+        let said = openhub.ui.components.item_row.Words { title: words.rewind_all.clone(), note: words.rewind_all_note.clone() }
+        let all = view.picked == ALL
+        openhub.ui.components.item_row.draw(
+            look, mut v, "all", said, .Icon { icon: .Fork }, .Choice { chosen: all }, .Some(.Pick { id: ALL.clone() }),
+        )
+        if all {
+            let seat = v.open_col("answers", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+            openhub.ui.components.action.draw(
+                look, mut v, "copy", words.rewind_copy_all, openhub.ui.components.action.Tone.Accent, openhub.ui.tokens.TARGET_DECISION,
+                view.when(true, .Copy),
+            )
+            v.end(move seat)
+        }
+        v.end(move whole)
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "points", words.rewind_points, opened, 1)
+    let list = messages(view)
+    if list.len() == 0 {
+        openhub.screen.manage.say(look, mut v, "none", words.rewind_none)
+        v.end(move section)
+        return
+    }
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let whole = view.pages > 1
+    let i: u64 = 0
+    for each in list {
+        if i == FIRST && !whole { break }
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let text = if each.body is .Text(markdown) { openhub.text.markdown.plain(markdown) } else { "" }
+        let when = match each.at {
+            .Some(at) => openhub.text.format.age(lang, view.now - at)
+            .None => ""
+        }
+        let picked = view.picked == each.id
+        let said = openhub.ui.components.item_row.Words { title: openhub.screen.common.brief(text, words), note: when }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "row$i", said, .Icon { icon: .Undo }, .Choice { chosen: picked }, .Some(.Pick { id: each.id.clone() }),
+        )
+        if picked { answers(look, mut v, view, "answers$i", words) }
+        i += 1
+    }
+    if !whole && list.len() > FIRST {
+        let seat = v.open_col("more", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "all", openhub.text.format.fill(words.tools_show_all, "{n}", openhub.text.format.number(lang, list.len())),
+            openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET, .Some(.MoreText),
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+/// What stands for the whole session among the picked messages. No block has this id.
+pub const ALL: str = "*"
+
+/// What can be done from the picked message.
+priv fn answers(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, key: str,
+    words: openhub.text.format.Words,
+) {
+    let caps = view.caps()
+    let gap = openhub.ui.tokens.SPACE_8
+    let seat = v.open_col(key, ui.Box { pad: ui.Insets.all(gap), gap })
+    if view.asked == openhub.screen.manage.Asked.GoBack {
+        openhub.screen.manage.confirm(look, mut v, view, .GoBack, words.rewind_back_ask, words.rewind_back, words)
+    } else {
+        if caps.revert {
+            let said = openhub.ui.components.item_row.Words { title: words.rewind_files.clone(), note: words.rewind_files_note.clone() }
+            openhub.ui.components.item_row.draw(
+                look, mut v, "files", said, .Icon { icon: .File }, .Switch { on: view.with_files },
+                .Some(.WithFiles { on: !view.with_files }),
+            )
+        }
+        let line = openhub.ui.components.action.Tone.Line
+        let least = openhub.ui.tokens.TARGET_DECISION
+        if caps.fork { openhub.ui.components.action.draw(look, mut v, "copy", words.rewind_copy, line, least, view.when(true, .Copy)) }
+        if caps.revert {
+            openhub.ui.components.action.draw(
+                look, mut v, "back", words.rewind_back, line, least, view.when(true, .Ask { what: .GoBack }),
+            )
+        }
+    }
+    v.end(move seat)
+}

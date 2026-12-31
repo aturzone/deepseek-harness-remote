@@ -42,11 +42,14 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 
 ```text
 core/
-  app/        main.blood (root state, update, view), route.blood, headless.blood
+  app/        main.blood (surface, editors, timers, view), runner.blood (state, adapters, bridge, store),
+              route.blood, headless.blood
   model/      source, project, session, block, request, capability, failure, mark,
-              approval_gate, item and stream (M4)
+              approval_gate, item, wire (what an adapter asks of the network),
+              change, file, terminal
   state/      hub, source, session, approval, outbox, compose, alert, settings, connect,
-              items (M4), terminal (M5), files (M6), screen and voice (M7), channel (M8)
+              catalog (choices, items, usage), workspace (files, changes, terminals and other looked-up data),
+              screen and voice (M7), channel (M8)
   adapter/    contract.blood, registry.blood, demo/, dsh/ (M1), opencode/ (M4), gateway/ (M5)
   store/      schema, migrate, queries
   port/       frame, net, db, vault, notify, widget, audio, camera, file, clock, system
@@ -60,20 +63,21 @@ core/
 android/app/src/main/
   AndroidManifest.xml
   java/ir/aturzone/openhub/
-    HubActivity.java
+    HubActivity.java, Network.java
     bridge/   Bridge.java, Router.java, Requests.java, Joiner.java, Message.java, Frame.java,
               Ops.java, Failures.java
-    net/      Http.java, WebSocket.java, Sse.java, NetPolicy.java
+    net/      Http.java, Wire.java, WebSocket.java, Sse.java, Window.java, NetCodec.java, NetPolicy.java
     store/    Db.java, DbCodec.java
-    vault/    Vault.java
+    vault/    Vault.java, VaultCodec.java
+    files/    Picker.java, PickCodec.java
     service/  HubLinkService.java, RefreshWorker.java, PushReceiver.java
     surface/  Notifier.java, WidgetPainter.java, WidgetHost.java
-    media/    AudioIn.java, AudioOut.java, Camera.java, Files.java
+    media/    AudioIn.java, AudioOut.java, Camera.java
   c/          bridge.c, bridge.h
   res/        launcher icon, widget host layouts, network security config
 gateway/      openhubd (M5)
 fixtures/     bridge/, demo/, dsh/, opencode/, gateway/, golden/
-tools/        build, check, demo_data.py, guard/, toolchain.toml, fake/, measure/
+tools/        build, check, demo_data.py, replay_data.py, guard/, toolchain.toml, fake/, measure/
 vendor/       blood/, tinyasr/
 assets/       fonts/, icons/
 ```
@@ -107,14 +111,15 @@ One versioned frame format in both directions:
 
 | Family | Ops |
 | --- | --- |
-| net | `http.start/chunk/done`, `ws.open/send/recv/close`, `sse.open/event/close`, `net.status` |
+| net | `net.http`, `net.head`, `net.chunk`, `net.events`, `net.taken`, `net.socket`, `net.send`, `net.message` (§5.3) |
 | db | `db.exec`, `db.query`, `db.tx`, `db.migrate`, `db.discard` |
-| vault | `vault.wrap`, `vault.unwrap`, `vault.random`, `vault.agree`, `vault.seal`, `vault.open` |
+| vault | `vault.seal`, `vault.open`, `vault.forget` (§5.4); `vault.random` and `vault.agree` with push |
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
-| media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan`, `file.pick`, `file.read`, `file.save` (M5) |
-| system | `cancel`, `done`, `fail`, `clipboard`, `open.external`, `haptic`, `insets`, `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
+| media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan` |
+| file | `file.pick`, `file.decode`, `file.part`, `file.save` (§5.5) |
+| system | `cancel`, `done`, `fail`, `clipboard`, `open.external`, `haptic`, `insets`, `covered`, `network` (u8: 1 when the phone gets a network, 0 when it loses it; only while the app is in front), `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
 
 Host-screen video (M7) would need a decoding op in Java. I-4 does not list one, so the M7 design gate must record that decision first.
 
@@ -156,14 +161,29 @@ Settled in D-38. The payload version of every op is 1 today.
 | 7 | `FULL` | No space left |
 | 8 | `CONSTRAINT` | A schema constraint was broken |
 | 9 | `INTERNAL` | Anything else |
+| 10 | `UNREACHABLE` | No connection, or it broke or stayed silent |
+| 11 | `INSECURE` | Cleartext to an address that is not private. Nothing was sent |
+| 12 | `CERTIFICATE` | TLS validation failed. Nothing was sent |
+| 13 | `PROTOCOL` | The answer is not HTTP |
 
 | Op | Number | Direction |
 | --- | --- | --- |
-| `system.theme` | 1 | Event to Blood |
-| `system.bars` | 2 | Event to Java |
+| `system.theme` | 1 | Event to Blood: 1 when the system appearance is dark |
+| `system.bars` | 2 | Event to Java: 1 when the status bar needs dark icons |
 | `system.cancel` | 3 | To Java |
 | `system.done`, `system.fail` | 4, 5 | To Blood |
+| `system.locale` | 6 | Event to Blood: the BCP-47 system language tag, UTF-8 |
+| `system.clipboard` | 7 | Event to Java: UTF-8 text for the clipboard |
+| `system.haptic` | 8 | Event to Java: one byte, 0 light or 1 strong |
+| `system.covered` | 9 | Event to Blood: 1 while the Activity is paused, else 0 |
 | `db.exec`, `db.query`, `db.tx`, `db.migrate` | 16, 17, 18, 19 | Request to Java |
+| `db.discard` | 20 | Request to Java: moves a damaged file and its sidecars aside |
+| `net.http`, `net.socket` | 32, 37 | Request to Java: one exchange, or one WebSocket |
+| `net.head`, `net.chunk`, `net.events`, `net.message` | 33, 34, 35, 39 | To Blood, with the id of the request, before its end |
+| `net.taken`, `net.send` | 36, 38 | To Java, with the id of an open request. No answer of their own |
+| `vault.seal`, `vault.open`, `vault.forget` | 48, 49, 50 | Request to Java |
+
+Font scale (`EV_TEXT_SCALE`), insets (`EV_EDGES`) and the platform text editor events (`EV_EDIT`, `EV_SUBMIT`, `EV_EDITOR_HEIGHT`, `EV_ACCESS`, `EV_ACCESS_ACTION`) arrive through `blood_android_event`; `core/port/system.blood` decodes the first two into typed values and `core/app/main.blood` owns the editor and reader projections.
 
 ### 5.2 Payloads of the DB ops
 
@@ -183,6 +203,59 @@ Settled in D-38. The payload version of every op is 1 today.
 
 There is no floating-point value: a query that returns one ends in `fail`. The number of changed rows means something only after insert, update and delete.
 
+### 5.3 Payloads of the NET ops
+
+`core/port/net.blood` and `net/NetCodec.java` (D-44). Text and bytes are laid out as in §5.2.
+
+| Op | Payload |
+| --- | --- |
+| `net.http`, `net.socket` | Flags u8 (1: hand over server-sent events), silence allowed in milliseconds u32, method, URL, number of headers u16, name and value of each, body. A socket has the method `GET` and no body |
+| `net.head` | Status u16, number of headers u16, name in lower case and value of each |
+| `net.chunk` | Bytes of the body |
+| `net.events` | Number of events u16; id, name and data of each |
+| `net.taken` | Bytes of payload that Blood has taken, u32 |
+| `net.send`, `net.message` | Kind u8 (1 text, 2 binary, 8 close), then the bytes |
+
+An exchange is `net.head`, then `net.chunk` or `net.events`, then `system.done` or `system.fail`. Java stops reading from the server while 1 MiB waits for `net.taken`. A redirect arrives as an answer and is not followed. Comments and heartbeats of a stream never reach Blood.
+
+### 5.4 Payloads of the VAULT ops
+
+`core/port/vault.blood` and `vault/VaultCodec.java`. All three have the same layout: key name, place, value.
+
+| Op | Request | Result |
+| --- | --- | --- |
+| `vault.seal` | Key name (the source id), place `table.column.row`, plain bytes | Sealed bytes |
+| `vault.open` | The same with sealed bytes | Plain bytes, or `CORRUPT` |
+| `vault.forget` | Key name; place and value empty | Empty; what the key sealed can never be opened again |
+
+### 5.5 Payloads of the FILE ops
+
+`core/port/file.blood` and `files/PickCodec.java` (D-46). `file.pick` carries the most bytes that Blood takes, u32. The system's document chooser opens. `done` has the name, the type and the bytes of the file, or nothing when the user chose none. A larger file ends in `TOO_LARGE` and is not read to its end. The app is covered meanwhile.
+
+`files/ImageCodec.java`, `files/SaveCodec.java` and `files/Parts.java` (D-48). Numbers are u32.
+
+| Op | Number | Payload | `done` |
+| --- | --- | --- | --- |
+| `file.decode` | 65 | Bytes of the picture, longest side, most pixels | Width, height, then red, green, blue and alpha of every pixel, not premultiplied |
+| `file.part` | 66 | Bytes that belong to the open request with this id. No answer of its own | – |
+| `file.save` | 67 | Bytes of the file, then its name and its type, each with its length | `1` when it was written, nothing when the user chose no place |
+
+The bytes follow the request in `file.part`, because one body holds 4 MiB. More bytes than announced end the request. A damaged part ends it too.
+
+**From a source to the screen.** Blood decides which pictures are needed, Java only decodes.
+
+1. After each frame `core/app/main.blood` compares the pictures that the frame has shown with `state/picture`. Only a difference leads to work, so a screen at rest does nothing.
+2. `state/picture` asks for at most two at a time (`ReadMedia`). The runner takes the bytes from the adapter, passes them to `file.decode` and keeps the pixels until the end of the event. Neither bytes nor pixels enter the state, which is copied for every frame.
+3. The app gives the pixels to the toolkit and holds the number it gets. When the state lets go of a picture, the app gives the number back.
+
+| Limit | Value | Enforced in |
+| --- | --- | --- |
+| Types | PNG and JPEG, by their first bytes and not by their name | Java |
+| Encoded | 8 MiB | Blood and Java |
+| Source size | 40,000,000 pixels; more is refused before decoding | Java |
+| Decoded | 786,432 pixels (3 MiB) and 2,048 on the longer side; a larger picture is scaled down | Asked by Blood, done by Java, checked again by Blood |
+| Held at once | 15 MiB of the 16 MiB of the toolkit. What was seen longest ago goes first, what is on the screen never does | `state/picture` |
+
 ## 6. Threads
 
 | Thread | Work | Must not |
@@ -192,6 +265,7 @@ There is no floating-point value: a query that returns one ends in `fail`. The n
 | `hub-core` | Reducers, adapters, store commands | Draw or wait for I/O |
 | `net-<n>` | Sockets and TLS | Interpret bodies |
 | `db` | All SQLite, one writer | Network |
+| `files` | Reading one chosen file, then it ends | Keep a copy |
 | `asr` | Speech recognition | Run without an active recording |
 
 `hub-core` publishes immutable snapshots with revision counters; `hub-ui` reads the newest one. Whether the pinned Blood version supports this split is **[U]** and is an M0 spike. The fallback is one Blood thread with decoding cut into slices of at most 2 ms.
@@ -203,6 +277,8 @@ input ──► Msg ──► reducer ──► new state ──► frame (only 
                      └─────► commands ──► adapter / store / port ──► Event ──► Msg
 ```
 
+**Runner.** `core/app/runner.blood` is the only place that carries out commands. It hands adapter needs to the network, seals and keeps credentials, stores the index and collects frames for Java in an outbox. It has no surface, so host tests run it whole. Bridge frames reach it outside the frame loop; the view is asked to draw only when a visible revision changed or a timer is new.
+
 **Start.** Open the database → read sources, open requests and session index → draw the cached Hub with its age → connect sources in parallel. No screen waits for the network.
 
 **Source state.** `idle · connecting · live · stale(age) · needs_sign_in · refused(reason)`. `stale` stores the time of the last contact, and the age is computed when it is shown. Sources are independent; one failure never blocks Home. The first reconnect stays quiet for 5 s. Backoff runs from 1 s to 60 s with jitter and restarts at once when the network returns.
@@ -211,7 +287,7 @@ input ──► Msg ──► reducer ──► new state ──► frame (only 
 
 **Order.** Needs you → working → new replies → failed → idle. Row order is held while a list is visible and re-sorted on return.
 
-**Outbox.** `draft → queued → sending → sent | not_sent | unconfirmed`. Each prompt has a client id. `unconfirmed` is checked against the source before any resend; with no way to check, the user decides. Approvals never enter the outbox (I-8), and neither do changes to tools, terminal input or remote control.
+**Outbox.** Not built as a table (D-46): a draft is kept until its source has the prompt, and nothing is sent later by itself. The plan was: `draft → queued → sending → sent | not_sent | unconfirmed`. Each prompt has a client id. `unconfirmed` is checked against the source before any resend; with no way to check, the user decides. Approvals never enter the outbox (I-8), and neither do changes to tools, terminal input or remote control.
 
 ## 8. Storage
 
@@ -223,17 +299,17 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 | `sources` | Name, adapter id, capabilities, alert mode, last contact | Credential column |
 | `addresses` | Candidate URLs per source, last good one, encrypted-transport flag | – |
 | `projects`, `sessions` | Neutral rows: title, state, unread, last activity | – |
-| `requests` | Open approvals and questions | Body |
-| `blocks` | Transcript pages, newest 30 sessions by default | Body |
+| `requests` | Open approvals and questions of a source, as one body | Body |
+| `transcripts` | The end of a transcript and its queue, as one body: newest 30 sessions of a source, 200 blocks, 400 KB | Body |
 | `items` (M4) | Tools and other managed things: kind, name, state, revision | Details |
-| `outbox`, `drafts` | Unsent text | Body |
+| `drafts` | Unsent text, without its files | Body |
 | `activity_days` | Finished and failed turns seen by this phone | – |
 | `push_routes` | Push instance, `ref`, peer key, expiry | Keys |
 
 - Terminal, voice and screen streams are not stored.
 - Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
 - Migrations run in one transaction on a copy; the old file is replaced only on success. `db.migrate` closes the database, which empties its write-ahead log, copies the file, runs the statements on the copy, syncs it and renames it over the old file.
-- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`, without the credential column. The other tables and that column come as later versions.
+- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. The other tables come as later versions.
 - SQL is limited to the SQLite of Android 10 (3.22): no upsert, `RETURNING`, `STRICT` or `DROP COLUMN`.
 - Removing a source deletes its rows, its vault key and its push route.
 

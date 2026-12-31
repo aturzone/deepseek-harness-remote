@@ -1,0 +1,109 @@
+/// What surrounds a session on the phone: files, changes, terminals, tasks and the limits on them.
+namespace openhub.test.workspace
+
+priv fn learn(mut s: openhub.state.workspace.State, source: str, fact: openhub.adapter.contract.Fact) -> bool {
+    openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Fact { source: source.clone(), fact: fact.clone() })
+}
+
+test "a path of the server stays below its folder" {
+    for good in ["a.txt", "src/a b.txt", "", ".git/config", "..a/b", "a..b"] { assert openhub.model.file.is_below(good) }
+    for bad in ["/etc", "..", "../a", "a/..", "a/../b", "~", "~/a", "C:/a", "a\\b", "\\\\host"] { assert !openhub.model.file.is_below(bad) }
+}
+
+test "looked-up data replaces its older self and the same again changes nothing" {
+    let s = openhub.state.workspace.State {}
+    let jobs = openhub.adapter.contract.Fact.Jobs { session: "x", jobs: [openhub.model.item.Job {
+        id: "j", session: "x", title: "sleep", kind: "shell", state: openhub.model.item.JobState.Running, started: .None
+    }] }
+    assert learn(mut s, "a", jobs) && !learn(mut s, "a", jobs) && learn(mut s, "b", jobs)
+    assert s.jobs_of("a", "x").len() == 1 && s.jobs_of("a", "y").len() == 0
+    assert learn(mut s, "a", openhub.adapter.contract.Fact.Jobs { session: "x", jobs: [] }) && s.jobs_of("a", "x").len() == 0
+    let revert = openhub.model.change.Revert { block: "m", files: [] }
+    assert learn(mut s, "a", openhub.adapter.contract.Fact.Reverted { session: "x", revert: .Some(revert.clone()) })
+    assert s.revert_of("a", "x") == .Some(revert)
+    assert learn(mut s, "a", openhub.adapter.contract.Fact.Reverted { session: "x", revert: .None })
+    assert s.revert_of("a", "x") is .None
+    let _ = openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.RemoveSource { source: "b" })
+    assert s.jobs_of("b", "x").len() == 0
+}
+
+test "what was said about a saved session goes when it is saved again" {
+    let s = openhub.state.workspace.State {}
+    let done: Option<openhub.state.workspace.Saving> = .Some(.Done)
+    assert openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Saved { source: "a", session: "x", how: done })
+    assert !openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Saved { source: "a", session: "x", how: done })
+    assert s.saved_of("a", "x") == done && s.saved_of("a", "y") is .None
+    assert openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Saved { source: "a", session: "x", how: .None })
+    assert s.saved_of("a", "x") is .None
+}
+
+test "a terminal is shown only while somebody watches it" {
+    let s = openhub.state.workspace.State {}
+    let shown = openhub.adapter.contract.Fact.TerminalShown { terminal: "t", screen: openhub.model.terminal.Screen {
+        text: "one", columns: 80, rows: 24, cursor_x: 0, cursor_y: 0
+    } }
+    assert !learn(mut s, "a", shown)
+    assert openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Watch { source: "a", terminal: "t" })
+    assert learn(mut s, "a", shown) && !learn(mut s, "a", shown)
+    assert learn(mut s, "a", openhub.adapter.contract.Fact.TerminalEnded("t"))
+    assert s.watched_at("a", "t") is .Some(i) && s.watched[i].ended && s.watched[i].screen is .Some(_)
+    assert openhub.state.workspace.on(mut s, openhub.state.workspace.Msg.Leave { source: "a", terminal: "t" })
+    assert s.watched_at("a", "t") is .None
+}
+
+test "files of a draft have a limit together and go with the prompt" {
+    let s = openhub.state.compose.State {}
+    let asks: Vec<openhub.state.source.Ask> = []
+    let small = openhub.model.file.Upload { name: "a", mime: "text/plain", origin: openhub.model.file.Origin.Bytes([1u8]) }
+    let large = openhub.model.file.Upload { name: "b", mime: "text/plain", origin: openhub.model.file.Origin.Bytes(Vec.filled<u8>(openhub.model.file.MOST, 0u8)) }
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Attach { source: "a", session: "s", file: small.clone() }, mut asks)
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Attach { source: "a", session: "s", file: large }, mut asks)
+    assert s.refused && s.files_of("a", "s").len() == 1
+    let caps = openhub.model.capability.Capabilities { uploads: true }
+    // A file alone is a prompt too.
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Submit { source: "a", session: "s", running: false, capabilities: caps }, mut asks)
+    assert asks.len() == 1 && asks[0].command is .Prompt { files, .. } && files.len() == 1 && files[0] == small
+    assert !s.refused && s.files_of("a", "s").len() == 0
+}
+
+test "every kind of block has a readable summary" {
+    let step: Option<str> = .None
+    let bodies: Vec<openhub.model.block.Body> = [
+        openhub.model.block.Body.Diff { files: [openhub.model.change.FileChange { path: "src/a.txt", kind: openhub.model.change.Kind.Changed, added: 1, removed: 2, patch: "" }], step: step.clone() }
+        openhub.model.block.Body.Image { name: "a.png", mime: "image/png", media: .None, step: step.clone() }
+        openhub.model.block.Body.File { name: "a.pdf", mime: "application/pdf", media: .None, step: step.clone() }
+        openhub.model.block.Body.Tasks { tasks: [openhub.model.block.Task { text: "Read", state: openhub.model.block.TaskState.Done }], step: step.clone() }
+        openhub.model.block.Body.Child { session: "x", title: "Look around", state: openhub.model.block.StepState.Running, step: step.clone() }
+        openhub.model.block.Body.Table { columns: ["a"], rows: [["b"]] }
+    ]
+    for body in bodies {
+        assert openhub.model.block.summary(body) != ""
+        // They survive the sealed copy on the phone.
+        let block = openhub.model.block.Block { id: "b", author: openhub.model.block.Author.Agent, at: .None, body: body.clone() }
+        let back = try { std.json.decode<openhub.model.block.Block>(std.json.encode(block))? } catch { std.json.Bad { .. } => {
+            assert false
+            return
+        } }
+        assert back == block
+    }
+}
+
+test "a command without its capability is refused" {
+    let none = openhub.model.capability.Capabilities {}
+    let all = openhub.adapter.opencode.about.capabilities()
+    let commands: Vec<openhub.adapter.contract.Command> = [
+        openhub.adapter.contract.Command.Fork { client_id: "c", session: "s", before: .None }
+        openhub.adapter.contract.Command.Revert { session: "s", block: "b", files: true }
+        openhub.adapter.contract.Command.Move { session: "s", folder: "/w" }
+        openhub.adapter.contract.Command.RunShell { session: "s", text: "ls" }
+        openhub.adapter.contract.Command.ReadFile { session: "s", path: "a" }
+        openhub.adapter.contract.Command.ReadChanges { session: "s", against: openhub.model.change.Against.Commit }
+        openhub.adapter.contract.Command.Type { terminal: "t", text: "x" }
+        openhub.adapter.contract.Command.ForgetRule { session: "s", rule: "r" }
+        openhub.adapter.contract.Command.ReadLimits("s")
+    ]
+    for command in commands {
+        assert !openhub.adapter.contract.allows(none, command) && openhub.adapter.contract.allows(all, command)
+        assert openhub.state.catalog.manages(command)
+    }
+}

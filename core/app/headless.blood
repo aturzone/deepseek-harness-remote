@@ -1,5 +1,5 @@
-/// The app state machine without a surface. `main.blood` wraps it with a `ui.android.Surface`, fonts and
-/// the bridge; tests and headless entry points drive the same reducers here.
+/// The app state machine without a surface. `runner.blood` joins it to the adapters and the bridge frames;
+/// `main.blood` wraps both with a `ui.android.Surface` and fonts. Tests drive the same reducers here.
 ///
 /// The first frame is drawn only after the look settings have been read from `meta` (or their absence has
 /// been confirmed), so no replaced mode or colour is ever shown first.
@@ -51,8 +51,15 @@ pub struct App {
     pub boot: Boot = Boot.Start
     /// What the phone reports. Only the System appearance follows it.
     pub system_dark: bool = false
+    /// The BCP-47 tag the phone reports. M0 keeps the app language as its own setting.
+    pub system_locale: str = ""
+    /// Battery saver stops the working mark and other movement (DESIGN §7).
+    pub power_save: bool = false
     /// The damaged database was moved aside and a fresh one was made. B6 tells the user.
     pub recovered: bool = false
+    /// The saved sources are being read. The first frame waits for them, so that a phone with sources never
+    /// shows an empty Hub first.
+    pub loading: bool = false
     pub revision: u64 = 0
     priv tried_recovery: bool = false
 }
@@ -61,11 +68,20 @@ pub enum Msg {
     Hub { msg: openhub.state.hub.Msg }
     Route { msg: openhub.app.route.Msg }
     SystemDark { dark: bool }
+    SystemLocale { tag: str }
+    SystemPowerSave { on: bool }
 }
 
 pub fn start() -> App { App {} }
 
-pub fn App.ready(a: App) -> bool { a.boot == Boot.Ready }
+pub fn App.ready(a: App) -> bool { a.boot == Boot.Ready && !a.loading }
+
+pub fn App.failed(a: App) -> bool {
+    match a.boot {
+        .Failed { code: _ } => true
+        _ => false
+    }
+}
 
 /// The first database request: ask whether `meta` exists. Empty after it was sent.
 pub fn begin_boot(mut a: App) -> Vec<DbCall> {
@@ -188,6 +204,7 @@ pub fn boot_reply(mut a: App, job: DbJob, result: DbResult, now: i64) -> Outcome
                         return Outcome { changed, asks: [], db: calls }
                     }
                     let _ = a.hub.restore_settings(loaded)
+                    let _ = a.hub.restore_access(restore_access(rows))
                     a.boot = Boot.Ready
                     changed = true
                 }
@@ -266,6 +283,20 @@ pub fn restore_look(rows: openhub.port.db.Rows) -> Option<openhub.state.settings
     .Some(state)
 }
 
+/// The sources whose terminals the user has allowed, out of the same rows. A damaged one allows nothing.
+pub fn restore_access(rows: openhub.port.db.Rows) -> openhub.state.settings.Access {
+    let access = openhub.state.settings.Access {}
+    if rows.columns != 2 || rows.values.len() % 2 != 0 { return access }
+    let i: u64 = 0
+    while i < rows.values.len() {
+        if rows.values[i] is .Text(key) && key == openhub.store.queries.TERMINAL_ACCESS && rows.values[i + 1u64] is .Text(source) {
+            let _ = access.set(source, true)
+        }
+        i += 2
+    }
+    access
+}
+
 // --- Messages
 
 pub fn App.apply(mut a: App, move msg: Msg, now: i64, steady: i64) -> Outcome {
@@ -281,6 +312,15 @@ pub fn App.apply(mut a: App, move msg: Msg, now: i64, steady: i64) -> Outcome {
                 let visible = a.hub.settings.appearance == openhub.state.settings.Appearance.System
                 a.system_dark = dark
                 if visible { changed = true }
+            }
+        }
+        .SystemLocale { tag } => {
+            a.system_locale = tag
+        }
+        .SystemPowerSave { on } => {
+            if a.power_save != on {
+                a.power_save = on
+                if a.ready() { changed = true }
             }
         }
         .Hub { msg } => {
@@ -322,6 +362,9 @@ priv fn setting_statement(change: openhub.state.settings.Change) -> openhub.port
             openhub.port.db.Value.Text { value: openhub.ui.tokens.hex(rgb) },
         )
         .ClearAccent { scheme } => openhub.store.queries.clear_meta(setting_key(scheme))
+        .Access { source, on } => {
+            if on { openhub.store.queries.allow_terminal(source) } else { openhub.store.queries.refuse_terminal(source) }
+        }
     }
 }
 

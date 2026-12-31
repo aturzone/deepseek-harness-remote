@@ -1,7 +1,8 @@
 /// An island with its main action docked in the trailing bottom corner (DESIGN §2).
 ///
-/// The cut is a shape in the colour of the ground, painted over the corner. So the island must lie directly on
-/// `ground`. Spike S-1 has not yet judged this at the edges; another way to cut changes only this file.
+/// The notch has three curves: one around the tile, and a shoulder at each edge of the island. It is painted in the
+/// colour of the ground over the corner, so the island must lie directly on `ground`. Spike S-1 has not yet judged
+/// this at the edges; another way to cut changes only `openhub.ui.system.surface.notch`.
 namespace openhub.ui.components.notch_island
 
 /// `foot` is drawn beside the notch and should stay short.
@@ -9,27 +10,102 @@ pub fn draw<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, icon: openhub.ui.icon.Icon, move msg: Option<Msg>,
     body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> (),
 ) {
-    let inset = openhub.ui.tokens.SPACE_24
-    let gap = openhub.ui.tokens.SPACE_16
-    let surface = v.style(look.surface(look.colors.island, openhub.ui.tokens.RADIUS_ISLAND, 0.0))
-    let island = v.open_col(key, ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style: surface })
-    v.col("body", ui.Box { gap, pad: ui.Insets.all(inset) }, |mut v| { body(mut v) })
-    let bottom = v.open_row("bottom", ui.Box { align: .End })
-    v.col("foot", ui.Box { pad: ui.Insets { left: inset, right: gap, bottom: gap } }, |mut v| { foot(mut v) })
-    notch(look, mut v, label, icon, move msg)
+    let island = v.open_col(key, shell(look, mut v))
+    v.col("body", inside(true), |mut v| { body(mut v) })
+    let bottom = v.open_row("bottom", ui.Box { align: .Center })
+    v.col("foot", beside(), |mut v| { foot(mut v) })
+    notch(look, mut v, label, icon, openhub.ui.components.action.Tone.Accent, 1.0, move msg)
     v.end(move bottom)
     v.end(move island)
 }
 
+/// The surface. Open a column with it, then one with `inside`, and end with `dock` when there is an action.
+pub fn shell<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>) -> ui.Box {
+    let style = v.style(openhub.ui.system.moving.entering(look, openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, 0.0)))
+    ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style }
+}
+
+/// `docked` leaves no room below, because the foot starts with the height of a shoulder.
+pub fn inside(docked: bool) -> ui.Box {
+    let inset = openhub.ui.tokens.SPACE_24
+    let low = if docked { 0.0 } else { inset }
+    ui.Box { gap: openhub.ui.tokens.SPACE_16, pad: ui.Insets { left: inset, top: inset, right: inset, bottom: low } }
+}
+
+/// The foot with a word and the docked tile. `word` is what the user reads, `label` what TalkBack says for the tile;
+/// when they are equal the word is not read twice. The word is quiet while there is nothing to do. `opened` docks the
+/// tile with the screen; 1 when the screen does not open.
+pub fn dock<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, word: str, label: str, icon: openhub.ui.icon.Icon, opened: f32,
+    move msg: Option<Msg>,
+) {
+    let bottom = v.open_row("bottom", ui.Box { align: .Center })
+    let foot = v.open_col("foot", beside())
+    let ready = openhub.ui.system.moving.ready(look, mut v, "ready", msg is .Some(_))
+    let ink = openhub.ui.tokens.mix(look.colors.quiet, look.colors.ink, ready)
+    let text = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, ink)
+    v.text_box("word", word, .Fill, .Hug, text)
+    if word == label { v.decorative() }
+    v.end(move foot)
+    notch(look, mut v, label, icon, openhub.ui.components.action.Tone.Accent, opened, move msg)
+    v.end(move bottom)
+}
+
+/// Where a request comes from, and the way there: the mark of its source, the name of its session, and a raised tile. Not
+/// in the user's colour, because that belongs to the answer. It is in its place from the first frame.
+pub fn dock_origin<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, word: str, source: str, mark: openhub.model.mark.Mark, label: str,
+    move msg: Msg,
+) {
+    let bottom = v.open_row("bottom", ui.Box { align: .Center })
+    let foot = v.open_col("foot", beside())
+    let line = v.open_row("line", ui.Box { gap: openhub.ui.tokens.SPACE_12, align: .Center })
+    if mark.is_valid() {
+        openhub.ui.components.harness_mark.draw(
+            look, mut v, "mark", source, mark, openhub.ui.shape.MarkState.Docked, openhub.ui.tokens.MARK_SMALL,
+            look.colors.island, false,
+        )
+    }
+    let text = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.quiet)
+    v.text_box("word", word, .Fill, .Hug, text)
+    v.end(move line)
+    v.end(move foot)
+    notch(
+        look, mut v, label, openhub.ui.icon.Icon.Open, openhub.ui.components.action.Tone.Raised, 1.0, .Some(move msg),
+    )
+    v.end(move bottom)
+}
+
+// The words stand in the middle of the tile's height. The room above them belongs to the shoulder.
+priv fn beside() -> ui.Box {
+    let above = SHOULDER + openhub.ui.tokens.CLUSTER_GAP
+    let low = openhub.ui.tokens.SPACE_12
+    ui.Box {
+        min_h: SHOULDER + SIDE
+        justify: .Center
+        pad: ui.Insets { left: openhub.ui.tokens.SPACE_24, top: above + low, right: 0.0, bottom: low }
+    }
+}
+
+priv const SHOULDER: f32 = openhub.ui.tokens.RADIUS_TILE
+/// The tile and the gap around it.
+priv const SIDE: f32 = openhub.ui.tokens.TARGET_DECISION + openhub.ui.tokens.CLUSTER_GAP
+
 priv fn notch<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, label: str, icon: openhub.ui.icon.Icon, move msg: Option<Msg>,
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, label: str, icon: openhub.ui.icon.Icon,
+    tone: openhub.ui.components.action.Tone, opened: f32, move msg: Option<Msg>,
 ) {
     let gap = openhub.ui.tokens.CLUSTER_GAP
-    let side = openhub.ui.tokens.TARGET_DECISION + gap
-    let g = v.open_stack("notch", ui.Box.fixed(side, side))
-    openhub.ui.look.cut(mut v, 0.0, 0.0, side, openhub.ui.tokens.RADIUS_TILE + gap, look.colors.ground)
-    let seat = v.open_col("seat", ui.Box { h: .Fill, pad: ui.Insets { left: gap, top: gap } })
-    openhub.ui.components.dock_tile.draw(look, mut v, "tile", label, icon, move msg)
+    let whole = SHOULDER + SIDE
+    // The foot can be higher than the tile when the text is large. The tile stays in the corner.
+    let corner = v.open_col("corner", ui.Box { w: .Hug, h: .Fill, justify: .End })
+    let g = v.open_stack("notch", ui.Box.fixed(whole, whole))
+    openhub.ui.system.surface.notch(
+        look, mut v, SHOULDER, SHOULDER, SIDE, openhub.ui.tokens.RADIUS_TILE + gap, SHOULDER, look.colors.ground,
+    )
+    let seat = v.open_col("seat", ui.Box { h: .Fill, pad: ui.Insets { left: SHOULDER + gap, top: SHOULDER + gap } })
+    openhub.ui.components.action.docking(look, mut v, "tile", label, icon, tone, opened, move msg)
     v.end(move seat)
     v.end(move g)
+    v.end(move corner)
 }

@@ -46,13 +46,29 @@ pub fn read_meta(key: str) -> openhub.port.db.Statement {
     s
 }
 
-/// One query returns every look setting, before the first frame.
+/// The key under which `read_look` gives a source whose terminals are allowed. It is never a key of `meta`.
+pub const TERMINAL_ACCESS: str = "terminal_access"
+
+/// One query returns everything the user has set, before the first frame.
 pub fn read_look() -> openhub.port.db.Statement {
-    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?) ORDER BY key")
+    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?) UNION ALL SELECT 'terminal_access', source FROM terminal_access ORDER BY 1, 2")
     s.args.push(text(META_ACCENT_DARK))
     s.args.push(text(META_ACCENT_LIGHT))
     s.args.push(text(META_APPEARANCE))
     s.args.push(text(META_LANGUAGE))
+    s
+}
+
+/// Does nothing for a source that is not saved, such as a sample.
+pub fn allow_terminal(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR IGNORE INTO terminal_access (source) SELECT id FROM sources WHERE id = ?")
+    s.args.push(text(source))
+    s
+}
+
+pub fn refuse_terminal(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM terminal_access WHERE source = ?")
+    s.args.push(text(source))
     s
 }
 
@@ -92,6 +108,60 @@ pub fn remove_source(id: str) -> openhub.port.db.Statement {
     s
 }
 
+/// The sealed credential of a source. It has its own statements, so that no list ever carries it along.
+pub fn read_credentials() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT id, credential FROM sources ORDER BY id")
+}
+
+pub fn write_credential(source: str, sealed: Vec<u8>) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("UPDATE sources SET credential = ? WHERE id = ?")
+    s.args.push(openhub.port.db.Value.Blob(sealed.clone()))
+    s.args.push(text(source))
+    s
+}
+
+pub fn write_contact(source: str, at: i64) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("UPDATE sources SET last_contact = ? WHERE id = ?")
+    s.args.push(int(at))
+    s.args.push(text(source))
+    s
+}
+
+// --- addresses
+
+/// Columns: source, url. The one that worked last comes first.
+pub fn list_addresses() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT source, url FROM addresses ORDER BY source, position")
+}
+
+/// Replaces all addresses of a source.
+pub fn put_addresses(source: str, urls: Vec<str>) -> Vec<openhub.port.db.Statement> {
+    let out: Vec<openhub.port.db.Statement> = []
+    let clear = openhub.port.db.statement("DELETE FROM addresses WHERE source = ?")
+    clear.args.push(text(source))
+    out.push(move clear)
+    for i in 0..urls.len() {
+        let s = openhub.port.db.statement("INSERT INTO addresses (source, position, url) VALUES (?, ?, ?)")
+        s.args.push(text(source))
+        s.args.push(int(i.to_i64()))
+        s.args.push(text(urls[i]))
+        out.push(move s)
+    }
+    out
+}
+
+/// Before a new index of a source is written, because what is not in it is gone.
+pub fn clear_index(source: str) -> Vec<openhub.port.db.Statement> {
+    let out: Vec<openhub.port.db.Statement> = []
+    let projects = openhub.port.db.statement("DELETE FROM projects WHERE source = ?")
+    projects.args.push(text(source))
+    out.push(move projects)
+    let sessions = openhub.port.db.statement("DELETE FROM sessions WHERE source = ?")
+    sessions.args.push(text(source))
+    out.push(move sessions)
+    out
+}
+
 // --- projects
 
 /// Columns: source, id, title, last_activity.
@@ -128,6 +198,82 @@ pub fn remove_session(source: str, id: str) -> openhub.port.db.Statement {
     let s = openhub.port.db.statement("DELETE FROM sessions WHERE source = ? AND id = ?")
     s.args.push(text(source))
     s.args.push(text(id))
+    s
+}
+
+// --- transcripts, drafts and requests: sealed bodies
+
+/// Columns: saved, body. At most one row.
+pub fn read_transcript(source: str, session: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("SELECT saved, body FROM transcripts WHERE source = ? AND session = ?")
+    s.args.push(text(source))
+    s.args.push(text(session))
+    s
+}
+
+pub fn put_transcript(source: str, session: str, saved: i64, sealed: Vec<u8>) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE transcripts SET saved = ?, body = ? WHERE source = ? AND session = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO transcripts (saved, body, source, session) VALUES (?, ?, ?, ?)")
+    update.args = [int(saved), openhub.port.db.Value.Blob(sealed.clone()), text(source), text(session)]
+    insert.args = [int(saved), openhub.port.db.Value.Blob(sealed.clone()), text(source), text(session)]
+    pair(move update, move insert)
+}
+
+/// Only the `keep` that were saved last stay.
+pub fn trim_transcripts(source: str, keep: u64) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM transcripts WHERE source = ? AND session NOT IN (SELECT session FROM transcripts WHERE source = ? ORDER BY saved DESC, session LIMIT ?)")
+    s.args = [text(source), text(source), int(keep.to_i64())]
+    s
+}
+
+/// After a new index: a session that is not in it has no transcript either.
+pub fn drop_lost_transcripts(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM transcripts WHERE source = ? AND session NOT IN (SELECT id FROM sessions WHERE source = ?)")
+    s.args = [text(source), text(source)]
+    s
+}
+
+pub fn remove_transcript(source: str, session: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM transcripts WHERE source = ? AND session = ?")
+    s.args = [text(source), text(session)]
+    s
+}
+
+/// Columns: source, session, body.
+pub fn list_drafts() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT source, session, body FROM drafts ORDER BY source, session")
+}
+
+pub fn put_draft(source: str, session: str, sealed: Vec<u8>) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE drafts SET body = ? WHERE source = ? AND session = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO drafts (body, source, session) VALUES (?, ?, ?)")
+    update.args = [openhub.port.db.Value.Blob(sealed.clone()), text(source), text(session)]
+    insert.args = [openhub.port.db.Value.Blob(sealed.clone()), text(source), text(session)]
+    pair(move update, move insert)
+}
+
+pub fn remove_draft(source: str, session: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM drafts WHERE source = ? AND session = ?")
+    s.args = [text(source), text(session)]
+    s
+}
+
+/// Columns: source, body.
+pub fn list_requests() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT source, body FROM requests ORDER BY source")
+}
+
+pub fn put_requests(source: str, sealed: Vec<u8>) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE requests SET body = ? WHERE source = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO requests (body, source) VALUES (?, ?)")
+    update.args = [openhub.port.db.Value.Blob(sealed.clone()), text(source)]
+    insert.args = [openhub.port.db.Value.Blob(sealed.clone()), text(source)]
+    pair(move update, move insert)
+}
+
+pub fn remove_requests(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM requests WHERE source = ?")
+    s.args.push(text(source))
     s
 }
 

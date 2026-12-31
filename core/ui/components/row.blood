@@ -1,55 +1,100 @@
 /// One line of a list: something in front, a title with a note below, and a word at the end.
 namespace openhub.ui.components.row
 
-/// What a row says. An empty text is not drawn. `value` is the state in a word, coloured by `signal`.
+/// What a row says. An empty text is not drawn. `value` is the state in a word, and `signal` how strong it
+/// is said.
 pub struct Words {
     pub title: str
     pub note: str = ""
     pub value: str = ""
     pub signal: openhub.ui.tokens.Signal = openhub.ui.tokens.Signal.Quiet
     pub selected: bool = false
+    /// Puts `value` below the title, for a state that can be a whole sentence.
+    pub below: bool = false
 }
 
 /// `lead` draws a mark or an icon, or nothing. Without a message the row is only read.
 pub fn draw<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, move msg: Option<Msg>, lead: |mut ui.View<Msg>| -> (),
 ) {
+    let g = begin(look, mut v, key, words, move msg)
+    v.col("lead", ui.Box.hug(), |mut v| { lead(mut v) })
+    finish(look, mut v, words)
+    v.end(move g)
+}
+
+/// A row whose lead is a harness mark. No closure, so it can be called inside loops. `tag` names what the mark stands
+/// for: a mark with the same tag on the next screen starts from here. Empty when there is no such screen.
+pub fn draw_mark<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, move msg: Option<Msg>,
+    label: str, mark: openhub.model.mark.Mark, state: openhub.ui.shape.MarkState, tag: str,
+) {
+    let behind = if words.selected { look.colors.well } else { look.colors.island }
+    let g = begin(look, mut v, key, words, move msg)
+    let lead = v.open_col("lead", ui.Box.hug())
+    openhub.ui.components.harness_mark.draw(
+        look, mut v, "mark", label, mark, state, openhub.ui.tokens.MARK_MEDIUM, behind, false,
+    )
+    openhub.ui.system.moving.travels(look, mut v, tag)
+    v.end(move lead)
+    finish(look, mut v, words)
+    v.end(move g)
+}
+
+/// A thin line between two rows, from where their words start to where they end.
+pub fn rule<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str) {
+    let side = openhub.ui.tokens.SPACE_16
+    let left = side + openhub.ui.tokens.MARK_MEDIUM + side
+    let g = v.open_col(key, ui.Box { pad: ui.Insets { left, right: side } })
+    openhub.ui.system.surface.rule(look, mut v, "line")
+    v.end(move g)
+}
+
+/// The words of a row start where those of an island do, because the list is inset by SPACE_8.
+priv fn begin<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, move msg: Option<Msg>) -> ui.Group {
     let fill = if words.selected { openhub.ui.look.paint(look.colors.well) } else { ui.Color.clear() }
     let style = v.style(ui.Style {
         direction: look.direction()
         bg: .Some(fill)
-        radius: openhub.ui.tokens.RADIUS_CONTROL
+        radius: openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_8)
         squircle: true
-        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_8, openhub.ui.tokens.SPACE_8)
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, openhub.ui.tokens.SPACE_12)
         pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
     })
-    let box = ui.Box { min_h: openhub.ui.tokens.TARGET, gap: openhub.ui.tokens.SPACE_12, align: .Center, style }
+    let box = ui.Box { min_h: openhub.ui.tokens.TARGET_DECISION, gap: openhub.ui.tokens.SPACE_16, align: .Center, style }
     let g = v.open_row(key, box)
     if move msg is .Some(m) {
         v.on_click(move m)
         v.describe_label(spoken(words))
         if words.selected { v.describe(ui.SELECTED, "") }
     }
-    v.col("lead", ui.Box.hug(), |mut v| { lead(mut v) })
-    let large = look.sizes.is_large()
-    let middle = v.open_col("words", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
-    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
-    v.text("title", words.title, title)
-    if words.note != "" {
-        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
-        v.text("note", words.note, note)
-    }
-    // Large text needs the whole width.
-    if large { value(look, mut v, words) }
-    v.end(move middle)
-    if !large { value(look, mut v, words) }
-    v.end(move g)
+    g
 }
 
-priv fn value<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: Words) {
+priv fn finish<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: Words) {
+    // Large text needs the whole width.
+    let below = words.below || look.sizes.is_large()
+    let middle = v.open_col("words", ui.Box {})
+    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+    v.text_box("title", words.title, .Fill, .Hug, title)
+    if words.note != "" {
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("note", words.note, .Fill, .Hug, note)
+    }
+    if below { value(look, mut v, words, .Fill) }
+    v.end(move middle)
+    if !below { value(look, mut v, words, .Hug) }
+}
+
+priv fn value<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: Words, wide: ui.Sizing) {
     if words.value == "" { return }
-    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.signal_text(words.signal))
-    v.text("value", words.value, style)
+    // A pill beside the title for what must not be missed. A sentence below it stays a sentence.
+    if wide is .Hug && openhub.ui.system.signal.is_strong(words.signal) {
+        openhub.ui.components.chip.state(look, mut v, "value", words.value, words.signal)
+        return
+    }
+    let style = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, words.signal)
+    v.text_box("value", words.value, wide, .Hug, style)
 }
 
 // A line break is a pause in every language; a comma differs between them.

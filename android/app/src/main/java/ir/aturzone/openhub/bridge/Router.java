@@ -14,6 +14,16 @@ public final class Router {
         boolean start(Message message, Requests.Request request);
     }
 
+    /** The first of {@code workers} that knows an op serves it. */
+    public static Worker first(Worker... workers) {
+        return (message, request) -> {
+            for (Worker each : workers) {
+                if (each.start(message, request)) return true;
+            }
+            return false;
+        };
+    }
+
     private final Joiner joiner = new Joiner();
     private final Requests requests;
     private final Consumer<Message> events;
@@ -42,6 +52,16 @@ public final class Router {
             // A damaged one was counted when its frame was rejected.
             if (message.payload.length != 0) reject();
             else if (!message.damaged) requests.cancel(message.id);
+            return;
+        }
+        if (message.op == Ops.NET_TAKEN || message.op == Ops.NET_SEND) {
+            // More for a request that is already open. A damaged one was counted.
+            if (!message.damaged) requests.input(message);
+            return;
+        }
+        if (message.op == Ops.FILE_PART) {
+            // The bytes are of no use with a hole in them, so the worker hears of a damaged part too.
+            requests.input(message);
             return;
         }
         Requests.Request request = requests.start(message.id);

@@ -1,0 +1,228 @@
+/// The things around the agents of a source: one island for each kind, what needs attention first (DESIGN §9). From the
+/// composer it lists only commands. A command has a screen of its own, where text can be added before it runs.
+namespace openhub.screen.tools
+
+/// Lines of one kind before the user asks for all.
+pub const FIRST: u64 = 8
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    only_commands: bool, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, if only_commands { .Commands } else { .Tools })
+    let title = if only_commands { words.tools_commands.clone() } else { words.tools_title.clone() }
+    let about = if view.session != "" { view.title() } else { view.source_name() }
+    let frame = openhub.screen.manage.open(look, mut v, view, title, about, words)
+    if has_list(view) {
+        let kinds: Vec<openhub.model.item.Kind> = if only_commands { [.Command] } else { [.Mcp, .Automation, .Command, .Agent, .Skill, .Plugin, .Provider] }
+        let order: u64 = 0
+        for kind in kinds {
+            let items = of_kind(view, kind)
+            if items.len() == 0 { continue }
+            section(look, mut v, view, kind, items, words, lang, opened, order, !only_commands)
+            order += 1
+        }
+        if order == 0 {
+            let inset = openhub.ui.tokens.SPACE_24
+            let seat = v.open_col("none", ui.Box { pad: ui.Insets { left: inset, right: inset } })
+            let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+            v.text_box("text", if only_commands { words.tools_no_commands.clone() } else { words.tools_none.clone() }, .Fill, .Hug, style)
+            v.end(move seat)
+        }
+    } else {
+        openhub.screen.manage.missing(look, mut v, view, words)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+/// Whether the source has answered. An empty answer is one too.
+priv fn has_list(view: openhub.screen.manage.View) -> bool {
+    for each in view.hub.catalog.items { if each.source == view.source { return true } }
+    false
+}
+
+/// Failed ones first, then those that want a sign-in, then the others in the order of the source.
+pub fn of_kind(view: openhub.screen.manage.View, kind: openhub.model.item.Kind) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    let all = view.hub.catalog.items_of(view.source)
+    for turn in 0u64..3u64 {
+        for each in all {
+            if each.kind == kind && rank(each.state) == turn { out.push(each.clone()) }
+        }
+    }
+    out
+}
+
+priv fn rank(state: openhub.model.item.State) -> u64 {
+    match state {
+        .Failed => 0
+        .NeedsSignIn => 1
+        .On | .Off | .Starting => 2
+    }
+}
+
+pub fn title(kind: openhub.model.item.Kind, words: openhub.text.format.Words) -> str {
+    match kind {
+        .Mcp => words.tools_mcp.clone()
+        .Plugin => words.tools_plugins.clone()
+        .Skill => words.tools_skills.clone()
+        .Command => words.tools_commands.clone()
+        .Agent => words.tools_agents.clone()
+        .Provider => words.tools_providers.clone()
+        .Automation => words.tools_automations.clone()
+    }
+}
+
+/// An automation runs or waits; everything else is on or off.
+pub fn state_word(item: openhub.model.item.Item, words: openhub.text.format.Words) -> str {
+    if item.kind == openhub.model.item.Kind.Automation {
+        if item.state == openhub.model.item.State.On { return words.item_active.clone() }
+        if item.state == openhub.model.item.State.Off { return words.item_paused.clone() }
+    }
+    openhub.screen.manage.state_word(item.state, words)
+}
+
+priv fn section(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    kind: openhub.model.item.Kind, items: Vec<openhub.model.item.Item>, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, opened: f32, order: u64, named: bool,
+) {
+    let key = match kind {
+        .Mcp => "mcp"
+        .Plugin => "plugins"
+        .Skill => "skills"
+        .Command => "commands"
+        .Agent => "agents"
+        .Provider => "providers"
+        .Automation => "automations"
+    }
+    // A screen of commands alone has their name in its title already.
+    let group = if named { openhub.ui.system.layout.section_open(look, mut v, key, title(kind, words), opened, order) } else {
+        openhub.ui.system.layout.column_open(look, mut v, key)
+    }
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let whole = view.shown_all.contains(kind)
+    let i: u64 = 0
+    for item in items {
+        if i == FIRST && !whole { break }
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        line(look, mut v, view, "row$i", item, words)
+        i += 1
+    }
+    if !whole && items.len() > FIRST {
+        let inset = openhub.ui.tokens.SPACE_8
+        let seat = v.open_col("more", ui.Box { pad: ui.Insets.all(inset) })
+        openhub.ui.components.action.draw(
+            look, mut v, "all", openhub.text.format.fill(words.tools_show_all, "{n}", openhub.text.format.number(lang, items.len())),
+            openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET, .Some(.ShowAll { kind }),
+        )
+        v.end(move seat)
+    }
+    if kind == openhub.model.item.Kind.Plugin && view.caps().details {
+        let seat = v.open_col("check", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "go", words.item_check, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET,
+            view.when(true, .CheckItems),
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+    let why = reason(view, kind, items, words)
+    if why != "" {
+        let inset = openhub.ui.tokens.SPACE_24
+        let seat = v.open_col("why", ui.Box { pad: ui.Insets { left: inset, right: inset } })
+        let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("text", why, .Fill, .Hug, style)
+        v.end(move seat)
+    }
+    v.end(move group)
+}
+
+/// Why the lines of a kind cannot be pressed. Empty when they can.
+priv fn reason(
+    view: openhub.screen.manage.View, kind: openhub.model.item.Kind, items: Vec<openhub.model.item.Item>,
+    words: openhub.text.format.Words,
+) -> str {
+    if kind == openhub.model.item.Kind.Command {
+        if view.caps().commands { return if view.session == "" { words.tools_in_session.clone() } else { "" } }
+        return words.tools_on_computer.clone()
+    }
+    for each in items { if each.switchable { return "" } }
+    if kind == openhub.model.item.Kind.Provider { return words.item_provider.clone() }
+    if kind == openhub.model.item.Kind.Skill && view.caps().skills && view.caps().details { return "" }
+    words.tools_on_computer.clone()
+}
+
+priv fn line(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, key: str,
+    item: openhub.model.item.Item, words: openhub.text.format.Words,
+) {
+    let signal = openhub.screen.manage.state_signal(item.state)
+    let named = item.kind != openhub.model.item.Kind.Command && item.kind != openhub.model.item.Kind.Skill
+        && item.kind != openhub.model.item.Kind.Agent
+    let bad = item.state == openhub.model.item.State.Failed || item.state == openhub.model.item.State.NeedsSignIn
+    let said = openhub.ui.components.item_row.Words {
+        title: item.name.clone()
+        note: openhub.screen.common.brief(item.detail, words)
+        // For a skill or a command "On" says nothing.
+        value: if named || bad { state_word(item, words) } else { "" }
+        signal
+    }
+    // What is off is an empty seat. The quiet tile has a tick, which would say the opposite.
+    let off = item.state == openhub.model.item.State.Off
+    let lead: openhub.ui.components.item_row.Lead = if named && off { .Icon { icon: .Stop } } else if named || bad { .Tile { signal } } else {
+        .Icon { icon: match item.kind {
+            .Command => openhub.ui.icon.Icon.Command
+            .Agent => openhub.ui.icon.Icon.Hub
+            _ => openhub.ui.icon.Icon.Sessions
+        } }
+    }
+    if item.kind == openhub.model.item.Kind.Command {
+        let can = view.caps().commands && view.session != ""
+        let msg: Option<openhub.screen.manage.Msg> = if can { .Some(.OpenRun { name: item.name.clone() }) } else { .None }
+        openhub.ui.components.item_row.draw(look, mut v, key, said, lead, if can { .Open } else { .None }, move msg)
+        return
+    }
+    // Where there is more to read, the line leads there, and the switch stands there too.
+    if view.caps().details {
+        let to = openhub.screen.manage.Goal.Item { kind: item.kind, id: item.id.clone() }
+        openhub.ui.components.item_row.draw(look, mut v, key, said, lead, .Open, .Some(.Go { to }))
+        return
+    }
+    // A server that wants a sign-in gets it on the computer; a switch would not help.
+    if !item.switchable || item.state == openhub.model.item.State.NeedsSignIn {
+        openhub.ui.components.item_row.draw(look, mut v, key, said, lead, .None, .None)
+        return
+    }
+    let on = item.state == openhub.model.item.State.On || item.state == openhub.model.item.State.Starting
+    let msg = openhub.screen.manage.Msg.Switch { kind: item.kind, id: item.id.clone(), on: !on }
+    openhub.ui.components.item_row.draw(look, mut v, key, said, lead, .Switch { on }, view.when(true, move msg))
+}
+
+/// One command: what it does in full, text for it, and Run docked.
+pub fn run(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Run)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.commands_open, view.title(), words)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+    v.text_box("name", view.name, .Fill, .Hug, style)
+    v.describe_heading()
+    for each in view.hub.catalog.items_of(view.source) {
+        if each.kind == openhub.model.item.Kind.Command && each.name == view.name && each.detail.trim().len() > 0 {
+            let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+            v.text_box("detail", each.detail.trim(), .Fill, .Hug, quiet)
+            break
+        }
+    }
+    openhub.screen.manage.input(look, mut v, view, words.run_text)
+    v.end(move body)
+    openhub.ui.components.notch_island.dock(
+        look, mut v, words.action_run, words.action_run, openhub.ui.icon.Icon.Send, opened, view.when(view.caps().commands, .Run),
+    )
+    v.end(move island)
+    openhub.screen.manage.close(mut v, move frame)
+}

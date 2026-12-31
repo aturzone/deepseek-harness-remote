@@ -1,0 +1,162 @@
+/// Pictures in the whole app: only what a frame has shown is read, the toolkit gets the pixels once, and gives them back.
+/// The host of these tests draws nothing, so the pixels go to a stand-in that counts them.
+namespace openhub.test.app
+
+/// Takes every picture and names them all 7. The app must hand back exactly that name.
+layer Taking: openhub.app.PictureHost {
+    fn put(handle: u64, rgba: [u8], width: u64, height: u64) -> u32 { if rgba.len() == width * height * 4 { 7u32 } else { 0u32 } }
+    fn drop(handle: u64, image: u32) { assert image == 7u32 }
+}
+
+priv const SEEING: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities { history: true, media: true, output: true, files: true }
+
+priv fn picture_block(id: str, media: str) -> openhub.model.block.Block {
+    openhub.model.block.Block { id: id.clone(), author: .Agent, at: .Some(1), body: .Image { name: "$id.png", mime: "image/png", media: .Some(media.clone()), step: .None } }
+}
+
+/// A session with three pictures, and so much text between the second and the third that the last one is below the edge.
+priv fn gallery(mut p: Phone) needs { Host } {
+    silent(p)
+    learn(p, .CapabilityChanged(SEEING))
+    open_screen(mut p, .Session { source: "s1", session: "x" })
+    let blocks: Vec<openhub.model.block.Block> = [picture_block("one", "m1"), picture_block("two", "m2")]
+    for i in 0u64..40u64 {
+        blocks.push(openhub.model.block.Block { id: "t$i", author: .Agent, at: .Some(1), body: .Text { markdown: "A line of the answer" } })
+    }
+    blocks.push(picture_block("three", "m3"))
+    learn(p, .SessionSnapshot { session: "x", blocks, earlier: .None, running: false, queue: [] })
+    heard(mut p)
+}
+
+priv fn phase(p: Phone, media: str) -> Option<openhub.state.picture.Phase> {
+    let at: Option<u64> = look(p, |s: openhub.app.ViewState| -> Option<u64> { s.model.app.hub.pictures.at("s1", media) }) ?? .None
+    let .Some(i) = at else { return .None }
+    look(p, |s: openhub.app.ViewState| -> openhub.state.picture.Phase { s.model.app.hub.pictures.pictures[i].phase })
+}
+
+/// What the runner has after Java decoded a picture.
+priv fn decoded(p: Phone, media: str) {
+    change(p, |mut s| {
+        s.model.runner.made.push(openhub.app.runner.Made { source: "s1", media: media.clone(), pixels: openhub.port.file.Pixels {
+            width: 2, height: 1, rgba: [1u8, 2u8, 3u8, 255u8, 1u8, 2u8, 3u8, 255u8]
+        } })
+        provide { Taking } { s.place_pictures(1) }
+        s.surface.inner.window.invalidate()
+    })
+}
+
+priv fn held_count(p: Phone) -> u64 { look(p, |s| s.model.images.len()) ?? 99 }
+
+priv fn talk_col() -> ui.Id { deck().child("talk") }
+
+test "only the pictures on the screen are asked for, and the screen rests while they load" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        gallery(mut p)
+        // The adapter of this source does not exist, so the asks stay open.
+        assert phase(p, "m1") == .Some(openhub.state.picture.Phase.Loading) && phase(p, "m3") is .None
+        assert shown(p, talk_col().child("b_one")) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "pixels go to the toolkit once, are drawn, and are given back when the session is left" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        gallery(mut p)
+        decoded(p, "m1")
+        assert held_count(p) == 1 && phase(p, "m1") == .Some(openhub.state.picture.Phase.Ready)
+        heard(mut p)
+        assert shown(p, talk_col().child("b_one").child("image")) && rests(mut p)
+        // A press shows it alone, with the same pixels.
+        tap(mut p, talk_col().child("b_one"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Picture { media, .. } && media == "m1"
+        assert shown(p, deck().child("main").child("picture").child("image")) && held_count(p) == 1 && rests(mut p)
+        change(p, |mut s| {
+            let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Hub })
+            let _ = openhub.state.hub.on(mut s.model.app.hub, .CloseSession { source: "s1", session: "x" }, 1, 1)
+            provide { Taking } { s.place_pictures(1) }
+            s.surface.inner.window.invalidate()
+        })
+        heard(mut p)
+        assert held_count(p) == 0 && phase(p, "m1") is .None && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a toolkit without room leaves a card and a new try, and the try asks again" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        gallery(mut p)
+        // The real host of the test takes nothing.
+        change(p, |mut s| s.model.runner.made.push(openhub.app.runner.Made { source: "s1", media: "m1", pixels: openhub.port.file.Pixels {
+            width: 1, height: 1, rgba: [1u8, 2u8, 3u8, 255u8]
+        } }))
+        heard(mut p)
+        assert phase(p, "m1") == .Some(openhub.state.picture.Phase.Failed) && held_count(p) == 0
+        assert shown(p, talk_col().child("b_one").child("card")) && rests(mut p)
+        tap(mut p, talk_col().child("b_one").child("retry"))
+        let _ = run(mut p, SETTLED)
+        assert phase(p, "m1") == .Some(openhub.state.picture.Phase.Loading) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "an output is asked for once, and only again by the user" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        learn(p, .CapabilityChanged(SEEING))
+        open_screen(mut p, .Output { source: "s1", session: "x", output: "o1" })
+        let main = deck().child("main")
+        assert look(p, |s| s.model.app.hub.sessions.outputs.len()) == .Some(1) && shown(p, main.child("loading")) && rests(mut p)
+        tell(p, .OutputFailed { source: "s1", output: "o1" })
+        heard(mut p)
+        assert shown(p, main.child("failed")) && look(p, |s| s.model.app.hub.sessions.outputs[0].reading) == .Some(false)
+        tap(mut p, main.child("failed").child("action"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sessions.outputs[0].reading) == .Some(true)
+        learn(p, .OutputText { output: "o1", text: "exactly  this" })
+        heard(mut p)
+        assert shown(p, main.child("text")) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a page runs on below the navigation bar, but not where a request can be nor with the keyboard" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let scroll = ui.key("screen").child("route").child("scroll")
+        let hub = seen(p, scroll).rect
+        assert hub.y + hub.h <= HEIGHT - 16.0
+        open_screen(mut p, .Settings)
+        let settings = seen(p, scroll).rect
+        assert settings.y + settings.h > HEIGHT - 1.0
+        let out: Vec<u8> = []
+        for i in 0u64..16u64 { out.push_u32_le(if i == 1 { 32u32 * 16u32 } else if i == 7 { 16u32 * 16u32 } else if i == 15 { 300u32 * 16u32 } else { 0u32 }) }
+        send(mut p, ui.android.EV_EDGES, 0u32, 1000i32, 0i32, out)
+        let _ = run(mut p, SETTLED)
+        let typing = seen(p, scroll).rect
+        assert typing.y + typing.h <= HEIGHT - 300.0
+        assert openhub.app.close(p.handle)
+    }
+}
+
+// Here and not beside the other payloads, because only native code is quick enough for 4 MiB.
+test "a file larger than one message goes in parts, in order and whole" {
+    let bytes: Vec<u8> = []
+    for i in 0..openhub.port.frame.MAX_BODY + 5 { bytes.push((i % 251).to_u8()) }
+    let joiner = openhub.port.frame.Joiner.new()
+    let back: Vec<u8> = []
+    let messages: u64 = 0
+    for frame in openhub.port.file.parts(7, bytes) {
+        if joiner.accept(frame) is .Some(message) {
+            assert message.op == openhub.port.frame.FILE_PART && message.id == 7 && !message.damaged
+            for b in message.payload { back.push(b) }
+            messages += 1
+        }
+    }
+    assert messages == 2 && back == bytes
+}

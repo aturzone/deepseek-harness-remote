@@ -12,6 +12,7 @@ public final class Requests {
         public final long id;
         private boolean cancelled;
         private Runnable hook;
+        private Consumer<Message> input;
 
         private Request(long id) {
             this.id = id;
@@ -33,6 +34,22 @@ public final class Requests {
                 }
             }
             next.run();
+        }
+
+        /** Receives what Blood sends to this open request, on Blood's thread. It must not block. */
+        public void onInput(Consumer<Message> next) {
+            synchronized (open) {
+                input = next;
+            }
+        }
+
+        /** An answer before the end. False when the request has already ended. */
+        public boolean progress(int op, byte[] payload) {
+            synchronized (open) {
+                if (open.get(id) != this) return false;
+            }
+            replies.accept(new Message(op, id, payload));
+            return true;
         }
 
         /** False when the request has already ended. */
@@ -84,6 +101,17 @@ public final class Requests {
             request.hook = null;
         }
         if (hook != null) hook.run();
+    }
+
+    /** Hands a message to the open request that it belongs to. An unknown id is normal, as in cancel. */
+    public void input(Message message) {
+        Consumer<Message> target;
+        synchronized (open) {
+            Request request = open.get(message.id);
+            if (request == null) return;
+            target = request.input;
+        }
+        if (target != null) target.accept(message);
     }
 
     public void cancelAll() {

@@ -27,18 +27,27 @@ pub struct Transcript {
     pub queue: Vec<openhub.adapter.contract.Queued> = []
     /// A snapshot has arrived since Open.
     pub loaded: bool = false
+    /// Unix milliseconds. These blocks are what this phone kept at that time, not what the source says now.
+    pub cached: Option<i64> = Option.None
     /// A piece of streamed text did not fit, or named an unknown block.
     pub gap: bool = false
     pub opening: bool = false
     pub loading_history: bool = false
 }
 
+/// The full text of something that a step has cut.
 @derive(Eq)
 pub struct Output {
     pub source: str
     pub output: str
-    pub text: str
+    /// None until it was read.
+    pub text: Option<str> = Option.None
+    pub reading: bool = false
+    pub failed: bool = false
 }
+
+/// Full texts that stay in memory. The oldest goes first.
+pub const OUTPUTS: u64 = 4
 
 @derive(Eq)
 pub struct State {
@@ -70,7 +79,12 @@ pub enum Msg {
     BlockReplaced { source: str, session: str, block: openhub.model.block.Block }
     TurnState { source: str, session: str, running: bool }
     QueueState { source: str, session: str, queue: Vec<openhub.adapter.contract.Queued> }
+    ReadOutput { source: str, output: str }
     OutputText { source: str, output: str, text: str }
+    OutputFailed { source: str, output: str }
+    /// Whatever was asked for will not come.
+    OutputsLost { source: str }
+    Cached { source: str, session: str, blocks: Vec<openhub.model.block.Block>, queue: Vec<openhub.adapter.contract.Queued>, saved: i64 }
     Open { source: str, session: str }
     OpenFailed { source: str, session: str }
     Close { source: str, session: str }
@@ -114,9 +128,22 @@ pub fn State.running(s: State, source: str, session: str) -> bool {
 
 pub fn State.output(s: State, source: str, output: str) -> Option<str> {
     for item in s.outputs {
-        if item.source == source && item.output == output { return .Some(item.text.clone()) }
+        if item.source == source && item.output == output { return item.text.clone() }
     }
     .None
+}
+
+priv fn State.output_at(s: State, source: str, output: str) -> Option<u64> {
+    for i in 0..s.outputs.len() {
+        if s.outputs[i].source == source && s.outputs[i].output == output { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the text could not be read. What was read before may still be there.
+pub fn State.output_failed(s: State, source: str, output: str) -> bool {
+    let .Some(i) = s.output_at(source, output) else { return false }
+    s.outputs[i].failed
 }
 
 /// Needs you -> working -> queued -> new replies -> failed -> quiet. Newer activity first.
@@ -192,12 +219,13 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             s.transcripts[t].running = running
             s.transcripts[t].queue = queue
             s.transcripts[t].loaded = true
+            s.transcripts[t].cached = .None
             s.transcripts[t].gap = false
             s.transcripts[t].opening = false
             s.transcripts[t].loading_history = false
             old.blocks != s.transcripts[t].blocks || old.earlier != s.transcripts[t].earlier
                 || old.running != s.transcripts[t].running || old.queue != s.transcripts[t].queue
-                || !old.loaded || old.gap || old.opening || old.loading_history
+                || !old.loaded || old.cached is .Some(_) || old.gap || old.opening || old.loading_history
         }
         .HistoryPage { source, session, blocks, earlier } => {
             let .Some(t) = s.find_transcript(source, session) else { return false }
@@ -258,19 +286,59 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             true
         }
         .OutputText { source, output, text } => {
-            for i in 0..s.outputs.len() {
-                if s.outputs[i].source == source && s.outputs[i].output == output {
-                    if s.outputs[i].text == text { return false }
-                    s.outputs[i].text = text
-                    return true
-                }
+            let next = Option.Some(text)
+            if s.output_at(source, output) is .Some(i) {
+                let same = s.outputs[i].text == next && !s.outputs[i].failed && !s.outputs[i].reading
+                s.outputs[i].text = next
+                s.outputs[i].reading = false
+                s.outputs[i].failed = false
+                return !same
             }
-            s.outputs.push(Output { source, output, text })
+            keep_output(mut s, Output { source, output, text: next })
+            true
+        }
+        .ReadOutput { source, output } => {
+            if s.output_at(source, output) is .Some(i) {
+                if s.outputs[i].reading { return false }
+                s.outputs[i].reading = true
+                s.outputs[i].failed = false
+            } else {
+                keep_output(mut s, Output { source: source.clone(), output: output.clone(), reading: true })
+            }
+            out.push(openhub.state.source.Ask { source, command: openhub.adapter.contract.Command.ReadOutput(output) })
+            true
+        }
+        .OutputFailed { source, output } => {
+            // An approval has asked for it, and says so itself.
+            let .Some(i) = s.output_at(source, output) else { return false }
+            if !s.outputs[i].reading { return false }
+            s.outputs[i].reading = false
+            s.outputs[i].failed = true
+            true
+        }
+        .OutputsLost { source } => {
+            let changed = false
+            for i in 0..s.outputs.len() {
+                if s.outputs[i].source != source || !s.outputs[i].reading { continue }
+                s.outputs[i].reading = false
+                s.outputs[i].failed = true
+                changed = true
+            }
+            changed
+        }
+        .Cached { source, session, blocks, queue, saved } => {
+            // Only for a session that is open and that its source has not answered for.
+            let .Some(t) = s.find_transcript(source, session) else { return false }
+            if s.transcripts[t].loaded || blocks.len() == 0 { return false }
+            s.transcripts[t].blocks = blocks
+            s.transcripts[t].queue = queue
+            s.transcripts[t].loaded = true
+            s.transcripts[t].cached = .Some(saved)
             true
         }
         .Open { source, session } => {
             if s.find_transcript(source.clone(), session.clone()) is .Some(i) {
-                if s.transcripts[i].loaded && !s.transcripts[i].gap { return false }
+                if s.transcripts[i].loaded && s.transcripts[i].cached is .None && !s.transcripts[i].gap { return false }
                 if s.transcripts[i].opening { return false }
                 s.transcripts[i].opening = true
                 out.push(openhub.state.source.Ask {
@@ -403,6 +471,11 @@ priv fn remove_session(mut s: State, source: str, id: str) -> bool {
         changed = true
     }
     changed
+}
+
+priv fn keep_output(mut s: State, move next: Output) {
+    if s.outputs.len() >= OUTPUTS { let _ = s.outputs.remove(0) catch { NotFound {} => return } }
+    s.outputs.push(move next)
 }
 
 priv fn find_or_make(mut s: State, source: str, session: str) -> u64 {

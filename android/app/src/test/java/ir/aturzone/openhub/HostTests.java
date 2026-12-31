@@ -1,7 +1,12 @@
 package ir.aturzone.openhub;
 
 import ir.aturzone.openhub.bridge.BridgeTest;
+import ir.aturzone.openhub.files.ImageCodecTest;
+import ir.aturzone.openhub.files.PickCodecTest;
+import ir.aturzone.openhub.files.SaveCodecTest;
+import ir.aturzone.openhub.net.NetTest;
 import ir.aturzone.openhub.store.DbCodecTest;
+import ir.aturzone.openhub.vault.VaultCodecTest;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -25,6 +30,11 @@ public final class HostTests {
         List<String> vectors = Files.readAllLines(Path.of(args[0]));
         BridgeTest.run(vectors);
         DbCodecTest.run(vectors);
+        NetTest.run(vectors);
+        VaultCodecTest.run(vectors);
+        PickCodecTest.run(vectors);
+        ImageCodecTest.run();
+        SaveCodecTest.run();
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0 || passed == 0) System.exit(1);
     }

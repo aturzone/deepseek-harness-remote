@@ -1,0 +1,868 @@
+/// Reads what the server sends into the neutral model. Everything here is untrusted: a part that cannot be
+/// read fails alone, and a kind that is not known becomes a readable `Unknown`.
+namespace openhub.adapter.opencode.read
+
+/// One session as the server knows it. Times are Unix milliseconds, 0 when missing.
+@derive(Eq)
+pub struct Info {
+    pub id: str
+    pub parent: str = ""
+    pub project: str = ""
+    pub title: str = ""
+    pub folder: str = ""
+    pub updated: i64 = 0
+    pub idle: i64 = 0
+    pub viewed: i64 = 0
+    pub outcome: str = ""
+    pub archived: bool = false
+    pub agent: str = ""
+    pub model: str = ""
+    /// The session it was copied from.
+    pub fork: str = ""
+    pub revert: Option<openhub.model.change.Revert> = Option.None
+}
+
+/// One permission request before the exact input of its tool is known.
+@derive(Eq)
+pub struct Permission {
+    pub id: str
+    pub session: str
+    pub action: str
+    pub resources: Vec<str>
+    /// What "always" would cover. Empty when it is not offered.
+    pub save: Vec<str>
+    /// The object as it was sent, or empty.
+    pub metadata: str
+    pub message: str
+    /// The tool call it belongs to, or empty.
+    pub source_message: str
+    pub source_call: str
+}
+
+@derive(Copy, Eq)
+pub enum Shape { Text, Number, Flag, One, Many, Link }
+
+@derive(Eq)
+pub struct FormField {
+    pub key: str
+    pub shape: Shape
+    /// What the user sees, and what the server wants for it, at the same position.
+    pub shown: Vec<str>
+    pub values: Vec<str>
+    pub required: bool
+    /// All of them must hold, or the server refuses an answer for this field.
+    pub conditions: Vec<Condition>
+}
+
+@derive(Eq)
+pub struct Condition {
+    pub key: str
+    /// False: the other field must have another value.
+    pub equal: bool
+    pub value: str
+}
+
+@derive(Eq)
+pub struct Form {
+    pub id: str
+    pub session: str
+    pub fields: Vec<FormField>
+    pub request: openhub.model.request.Request
+}
+
+pub struct Page {
+    /// Oldest first.
+    pub blocks: Vec<openhub.model.block.Block>
+    /// Messages in the page.
+    pub count: u64
+    pub next: str
+}
+
+pub struct Prompt {
+    pub id: str
+    pub text: str
+    /// It has files, which only the message tells.
+    pub files: bool = false
+}
+
+// --- Pieces
+
+pub fn text(c: std.json.Cursor, key: str) -> str {
+    try { c.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+
+/// Numbers may be written with a fraction.
+pub fn number(c: std.json.Cursor, key: str) -> i64 {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return 0 }
+        if value.kind()? != std.json.Kind.Number { return 0 }
+        let n = value.as_f64()?
+        if n < 0.0 || n > 9000000000000000.0 { return 0 }
+        n.to_i64()
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+pub fn child(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return .None }
+        if value.kind()? == std.json.Kind.Null { return .None }
+        .Some(value)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn flag(c: std.json.Cursor, key: str) -> bool {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+/// The elements of an array. A damaged end is not reported; what could be read counts.
+pub fn elements(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = child(c, key) else { return out }
+    try {
+        while list.next_elem()? is .Some(each) { out.push(raw(each)) }
+        out
+    } catch { std.json.Bad { .. } => out }
+}
+
+/// A value as it was sent.
+pub fn raw(c: std.json.Cursor) -> str {
+    try { std.text.from_utf8_slice(c.raw()?)? } catch { _ => "" }
+}
+
+/// Whether the text is one whole JSON value. The readers above are quiet, so this is asked first.
+pub fn is_json(body: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(body)
+        c.raw()?.len() == body.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn texts(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for each in elements(c, key) {
+        let value = std.json.Cursor.new(each).as_str() catch { std.json.Bad { .. } => "" }
+        out.push(value)
+    }
+    out
+}
+
+/// A string as itself, anything else as it was sent.
+priv fn plain(c: std.json.Cursor) -> str {
+    let kind = c.kind() catch { std.json.Bad { .. } => return "" }
+    if kind == std.json.Kind.Str { return c.as_str() catch { std.json.Bad { .. } => "" } }
+    raw(c)
+}
+
+/// The first line, at most `size` bytes, never cut inside a character.
+pub fn short(text: str, size: u64) -> str {
+    let end = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == 10 || text.byte(i) == 13 {
+            end = i
+            break
+        }
+    }
+    let line = head(text, end)
+    if line.len() <= size { return line }
+    "${head(line, size)}…"
+}
+
+/// At most `size` bytes, never cut inside a character.
+pub fn head(text: str, size: u64) -> str {
+    if text.len() <= size { return text.clone() }
+    let end = size
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    text[0..end].clone()
+}
+
+// --- Index
+
+pub fn info(c: std.json.Cursor) -> Option<Info> {
+    let id = text(c, "id")
+    if id == "" { return .None }
+    let out = Info { id }
+    out.parent = text(c, "parentID")
+    out.project = text(c, "projectID")
+    out.title = text(c, "title")
+    out.outcome = text(c, "outcome")
+    out.agent = text(c, "agent")
+    if child(c, "fork") is .Some(fork) { out.fork = text(fork, "sessionID") }
+    out.revert = openhub.adapter.opencode.extra.revert(c)
+    if child(c, "location") is .Some(place) { out.folder = text(place, "directory") }
+    if child(c, "model") is .Some(model) { out.model = model_id(model) }
+    if child(c, "time") is .Some(time) {
+        out.updated = number(time, "updated")
+        out.idle = number(time, "idle")
+        out.viewed = number(time, "viewed")
+        out.archived = number(time, "archived") > 0
+    }
+    .Some(out)
+}
+
+/// `provider/model`, with `#variant` when there is one. A provider id has no slash.
+pub fn model_id(c: std.json.Cursor) -> str {
+    let id = text(c, "id")
+    if id == "" { return "" }
+    let variant = text(c, "variant")
+    let end = if variant == "" || variant == "default" { "" } else { "#$variant" }
+    "${text(c, "providerID")}/$id$end"
+}
+
+/// The JSON of a model reference made by `model_id`. Empty when the text is not one.
+pub fn model_ref(id: str) -> str {
+    let slash = std.text.find(id, "/") catch { NotFound {} => return "" }
+    let provider = id[0..slash].clone()
+    let rest = id[slash + 1..id.len()].clone()
+    let variant = ""
+    let hash = std.text.rfind(rest, "#") catch { NotFound {} => rest.len() }
+    if hash < rest.len() {
+        variant = rest[hash + 1..rest.len()].clone()
+        rest = rest[0..hash].clone()
+    }
+    if provider == "" || rest == "" { return "" }
+    let q = openhub.adapter.opencode.api.quote(rest)
+    let p = openhub.adapter.opencode.api.quote(provider)
+    if variant == "" { return "{\"id\":$q,\"providerID\":$p}" }
+    "{\"id\":$q,\"providerID\":$p,\"variant\":${openhub.adapter.opencode.api.quote(variant)}}"
+}
+
+pub fn projects(body: str) -> Vec<openhub.model.project.Project> {
+    let out: Vec<openhub.model.project.Project> = []
+    // A plain array, unlike the other lists.
+    for each in elements(std.json.Cursor.new("{\"data\":$body}"), "data") {
+        let c = std.json.Cursor.new(each)
+        let id = text(c, "id")
+        if id == "" { continue }
+        let title = text(c, "name")
+        if title == "" { title = base(text(c, "canonical")) }
+        let last: Option<i64> = .None
+        if child(c, "time") is .Some(time) {
+            let active = number(time, "active")
+            if active > 0 { last = .Some(active) }
+        }
+        out.push(openhub.model.project.Project { id, title, last_activity: last })
+    }
+    out
+}
+
+/// The last part of a path.
+pub fn base(path: str) -> str {
+    let clean = path.clone()
+    while clean.len() > 1 && (clean.ends_with("/") || clean.ends_with("\\")) { clean = clean[0..clean.len() - 1].clone() }
+    let at: u64 = 0
+    for i in 0..clean.len() {
+        if (clean.byte(i) == '/' || clean.byte(i) == 92) && i + 1 < clean.len() { at = i + 1 }
+    }
+    clean[at..clean.len()].clone()
+}
+
+/// The keys of `{"data": {…}}`: sessions that run now.
+pub fn active(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(map) = child(std.json.Cursor.new(body), "data") else { return out }
+    try {
+        while map.next_field()? is .Some(field) {
+            out.push(std.text.from_utf8_slice(field.key_raw)?)
+        }
+        out
+    } catch { _ => out }
+}
+
+// --- Transcript
+
+priv fn at_of(c: std.json.Cursor) -> Option<i64> {
+    let .Some(time) = child(c, "time") else { return .None }
+    let created = number(time, "created")
+    if created > 0 { .Some(created) } else { .None }
+}
+
+/// A page is newest first; the blocks come out oldest first.
+pub fn page(body: str, session: str) -> Page {
+    let c = std.json.Cursor.new(body)
+    let list = elements(c, "data")
+    let blocks: Vec<openhub.model.block.Block> = []
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        message(std.json.Cursor.new(list[i]), session, mut blocks)
+    }
+    let next = ""
+    if child(c, "cursor") is .Some(cursor) { next = text(cursor, "next") }
+    Page { blocks, count: list.len(), next }
+}
+
+pub fn message(c: std.json.Cursor, session: str, mut out: Vec<openhub.model.block.Block>) {
+    let id = text(c, "id")
+    let kind = text(c, "type")
+    let at = at_of(c)
+    if id == "" { return }
+    if kind == "assistant" {
+        assistant(c, session, id, at, mut out)
+        return
+    }
+    let author = if kind == "user" { openhub.model.block.Author.User } else { openhub.model.block.Author.Agent }
+    let body = openhub.model.block.Body.Unknown(kind.clone())
+    if kind == "user" {
+        body = openhub.model.block.Body.Text(text(c, "text"))
+    } else if kind == "shell" {
+        body = shell(c, session, id, at)
+    } else if kind == "compaction" {
+        let failed = text(c, "status") == "failed"
+        let words = if failed { error_text(c) } else { text(c, "summary") }
+        if words == "" { words = kind.clone() }
+        body = openhub.model.block.Body.Notice { text: words, failed }
+    } else if kind == "idle" {
+        // How a turn ended is the state of the session. Only a reason is worth a line.
+        let words = error_text(c)
+        if words == "" { return }
+        body = openhub.model.block.Body.Notice { text: words, failed: true }
+    } else if kind == "synthetic" || kind == "system" {
+        // Written for the model. The description is what the server shows to people.
+        let words = text(c, "description")
+        if words == "" { words = short(text(c, "text"), 200) }
+        body = openhub.model.block.Body.Notice { text: words, failed: false }
+    } else if kind == "skill" {
+        body = openhub.model.block.Body.Step {
+            title: text(c, "name"), kind: openhub.model.block.StepKind.Skill, state: openhub.model.block.StepState.Done
+            origin: .None, parent: .None, started: at, duration: .None, output: .None
+        }
+    } else if kind == "model-switched" {
+        if child(c, "model") is .Some(model) { body = openhub.model.block.Body.Notice { text: model_id(model), failed: false } }
+    } else if kind == "agent-switched" {
+        body = openhub.model.block.Body.Notice { text: text(c, "agent"), failed: false }
+    } else if kind == "location-switched" {
+        if child(c, "location") is .Some(place) {
+            body = openhub.model.block.Body.Notice { text: text(place, "directory"), failed: false }
+        }
+    }
+    out.push(openhub.model.block.Block { id: id.clone(), author, at, body })
+    attachments(c, session, id, author, at, mut out)
+}
+
+/// Files are named here. Their bytes stay in the message until somebody asks for them.
+priv fn attachments(c: std.json.Cursor, session: str, id: str, author: openhub.model.block.Author, at: Option<i64>, mut out: Vec<openhub.model.block.Block>) {
+    let i: u64 = 0
+    for each in elements(c, "files") {
+        let file = std.json.Cursor.new(each)
+        let name = text(file, "name")
+        if name == "" { name = text(file, "filename") }
+        if name == "" { name = base(short(text(file, "uri"), 200)) }
+        out.push(openhub.model.block.Block {
+            id: "$id/f$i", author, at
+            body: openhub.adapter.opencode.extra.attached(
+                name, text(file, "mime"), if child(file, "data") is .Some(_) { "f|$session|$id|$i" } else { "" }, .None,
+            )
+        })
+        i += 1
+    }
+}
+
+priv fn shell(c: std.json.Cursor, session: str, id: str, at: Option<i64>) -> openhub.model.block.Body {
+    let status = text(c, "status")
+    let state = openhub.model.block.StepState.Done
+    if status == "running" {
+        state = openhub.model.block.StepState.Running
+    } else if status != "exited" || number(c, "exit") != 0 {
+        state = openhub.model.block.StepState.Failed
+    }
+    openhub.model.block.Body.Step {
+        title: short(text(c, "command"), 200)
+        kind: openhub.model.block.StepKind.Run
+        state
+        origin: .None
+        parent: .None
+        started: at
+        duration: span(c, "created")
+        output: if status == "running" { .None } else { .Some("s|$session|$id|") }
+    }
+}
+
+priv fn span(c: std.json.Cursor, from: str) -> Option<u64> {
+    let .Some(time) = child(c, "time") else { return .None }
+    let start = number(time, from)
+    let end = number(time, "completed")
+    if start == 0 || end < start { return .None }
+    .Some((end - start).to_u64())
+}
+
+pub fn error_text(c: std.json.Cursor) -> str {
+    let .Some(error) = child(c, "error") else { return "" }
+    let words = text(error, "message")
+    if words == "" { text(error, "type") } else { words }
+}
+
+pub fn text_id(message: str, ordinal: i64) -> str { "$message/t$ordinal" }
+pub fn thought_id(message: str, ordinal: i64) -> str { "$message/r$ordinal" }
+pub fn tool_id(message: str, call: str) -> str { "$message/c/$call" }
+
+priv fn assistant(c: std.json.Cursor, session: str, id: str, at: Option<i64>, mut out: Vec<openhub.model.block.Block>) {
+    let texts: i64 = 0
+    let thoughts: i64 = 0
+    let author = openhub.model.block.Author.Agent
+    for each in elements(c, "content") {
+        let part = std.json.Cursor.new(each)
+        let kind = text(part, "type")
+        // The server counts texts and thoughts apart, and so do its events.
+        if kind == "text" {
+            out.push(openhub.model.block.Block {
+                id: text_id(id, texts), author, at, body: openhub.model.block.Body.Text(text(part, "text"))
+            })
+            texts += 1
+        } else if kind == "reasoning" {
+            let words = text(part, "text")
+            let running = false
+            if child(part, "time") is .Some(time) { running = number(time, "completed") == 0 && number(time, "created") > 0 }
+            if words.trim().len() > 0 {
+                out.push(openhub.model.block.Block {
+                    id: thought_id(id, thoughts), author, at, body: thought(words, session, id, thoughts, running)
+                })
+            }
+            thoughts += 1
+        } else if kind == "tool" {
+            let call = text(part, "id")
+            out.push(openhub.model.block.Block { id: tool_id(id, call), author, at, body: tool(part, session, id) })
+            if child(part, "state") is .Some(state) {
+                for each in openhub.adapter.opencode.extra.results(state, session, id, call, at) { out.push(each.clone()) }
+            }
+        } else {
+            out.push(openhub.model.block.Block { id: "$id/u${out.len()}", author, at, body: openhub.model.block.Body.Unknown(kind) })
+        }
+    }
+    let words = error_text(c)
+    // A stop by the user is a state of the turn, not a failure to read about.
+    if words != "" && aborted(c) == false {
+        out.push(openhub.model.block.Block {
+            id: "$id/e", author, at, body: openhub.model.block.Body.Notice { text: words, failed: true }
+        })
+    }
+}
+
+pub fn aborted(c: std.json.Cursor) -> bool {
+    let .Some(error) = child(c, "error") else { return false }
+    text(error, "type") == "aborted"
+}
+
+/// Thinking is a step: its first line, and the rest on request.
+pub fn thought(words: str, session: str, message: str, ordinal: i64, running: bool) -> openhub.model.block.Body {
+    openhub.model.block.Body.Step {
+        title: short(words.trim().clone(), 200)
+        kind: openhub.model.block.StepKind.Other
+        state: if running { openhub.model.block.StepState.Running } else { openhub.model.block.StepState.Done }
+        origin: .None
+        parent: .None
+        started: .None
+        duration: .None
+        output: if running { .None } else { .Some("r|$session|$message|$ordinal") }
+    }
+}
+
+priv fn tool(c: std.json.Cursor, session: str, message: str) -> openhub.model.block.Body {
+    let name = text(c, "name")
+    let call = text(c, "id")
+    let status = ""
+    let title = name.clone()
+    if child(c, "state") is .Some(state) {
+        status = text(state, "status")
+        if child(state, "input") is .Some(input) { title = tool_title(name, input) }
+    }
+    let started: Option<i64> = .None
+    if child(c, "time") is .Some(time) {
+        let first = number(time, "ran")
+        if first == 0 { first = number(time, "created") }
+        if first > 0 { started = .Some(first) }
+    }
+    let ended = status == "completed" || status == "error"
+    openhub.model.block.Body.Step {
+        title
+        kind: tool_kind(name)
+        state: if status == "completed" {
+            openhub.model.block.StepState.Done
+        } else if status == "error" {
+            openhub.model.block.StepState.Failed
+        } else {
+            openhub.model.block.StepState.Running
+        }
+        origin: .None
+        parent: .None
+        started
+        duration: if ended { span(c, "ran") } else { .None }
+        output: if ended { .Some("c|$session|$message|$call") } else { .None }
+    }
+}
+
+pub fn tool_kind(name: str) -> openhub.model.block.StepKind {
+    if name == "shell" || name == "bash" { return openhub.model.block.StepKind.Run }
+    if name == "read" { return openhub.model.block.StepKind.Read }
+    if name == "edit" || name == "write" || name == "patch" || name == "apply_patch" { return openhub.model.block.StepKind.Edit }
+    if name == "grep" || name == "glob" { return openhub.model.block.StepKind.Search }
+    if name == "webfetch" || name == "websearch" { return openhub.model.block.StepKind.Web }
+    if name == "skill" { return openhub.model.block.StepKind.Skill }
+    if name == "subagent" || name == "task" { return openhub.model.block.StepKind.Agent }
+    if name.starts_with("browser") { return openhub.model.block.StepKind.Browser }
+    openhub.model.block.StepKind.Tool
+}
+
+/// The name of the tool and the one part of its input that says most.
+pub fn tool_title(name: str, input: std.json.Cursor) -> str {
+    let kind = input.kind() catch { std.json.Bad { .. } => return name.clone() }
+    if kind != std.json.Kind.Object { return name.clone() }
+    let keys: Vec<str> = ["command", "filePath", "path", "pattern", "url", "query", "name", "agent", "description"]
+    for key in keys {
+        let value = text(input, key)
+        if value != "" { return "$name: ${short(value, 200)}" }
+    }
+    name.clone()
+}
+
+/// The readable result of one part of a message, for `read_output`. None when the part is not there.
+pub fn output(body: str, kind: str, rest: str) -> Option<str> {
+    let .Some(c) = child(std.json.Cursor.new(body), "data") else { return .None }
+    if kind == "s" {
+        let .Some(out) = child(c, "output") else { return .Some("") }
+        return .Some(text(out, "output"))
+    }
+    let thoughts: i64 = 0
+    for each in elements(c, "content") {
+        let part = std.json.Cursor.new(each)
+        let is = text(part, "type")
+        if kind == "r" && is == "reasoning" {
+            if "$thoughts" == rest { return .Some(text(part, "text")) }
+            thoughts += 1
+        }
+        if kind == "c" && is == "tool" && text(part, "id") == rest {
+            let .Some(state) = child(part, "state") else { return .None }
+            let all = error_text(state)
+            for piece in elements(state, "content") {
+                let c = std.json.Cursor.new(piece)
+                let words = text(c, "text")
+                if text(c, "type") != "text" { words = text(c, "name") }
+                if words == "" { continue }
+                if all.len() > 0 { all.push("\n") }
+                all.push(words)
+            }
+            return .Some(all)
+        }
+    }
+    .None
+}
+
+/// The input of one tool call, as it was sent. Empty when the message does not have it.
+pub fn tool_input(body: str, call: str) -> str {
+    let .Some(c) = child(std.json.Cursor.new(body), "data") else { return "" }
+    for each in elements(c, "content") {
+        let part = std.json.Cursor.new(each)
+        if text(part, "type") != "tool" || text(part, "id") != call { continue }
+        let .Some(state) = child(part, "state") else { return "" }
+        // While it is still being written it is only a piece of text.
+        if text(state, "status") == "streaming" { return "" }
+        let .Some(input) = child(state, "input") else { return "" }
+        return raw(input)
+    }
+    ""
+}
+
+/// Prompts that wait, in the order in which they will run.
+pub fn inbox(body: str) -> Vec<Prompt> {
+    let out: Vec<Prompt> = []
+    for each in elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(each)
+        if text(c, "type") != "user" { continue }
+        let .Some(payload) = child(c, "payload") else { continue }
+        out.push(Prompt { id: text(c, "id"), text: text(payload, "text"), files: elements(payload, "files").len() > 0 })
+    }
+    out
+}
+
+// --- Requests
+
+pub fn permission(c: std.json.Cursor) -> Option<Permission> {
+    let id = text(c, "id")
+    let session = text(c, "sessionID")
+    if id == "" || session == "" { return .None }
+    let out = Permission {
+        id
+        session
+        action: text(c, "action")
+        resources: texts(c, "resources")
+        save: texts(c, "save")
+        metadata: ""
+        message: text(c, "message")
+        source_message: ""
+        source_call: ""
+    }
+    if child(c, "metadata") is .Some(metadata) { out.metadata = raw(metadata) }
+    if child(c, "source") is .Some(source) {
+        if text(source, "type") == "tool" {
+            out.source_message = text(source, "messageID")
+            out.source_call = text(source, "id")
+        }
+    }
+    .Some(out)
+}
+
+/// What the user approves (I-8). For a tool this is its exact input: the `resources` of the server are only
+/// what its rules matched, for a command the parts it was split into, so they alone would hide something.
+pub fn action_text(p: Permission, input: str) -> str {
+    let out = p.action.clone()
+    let told: Vec<str> = []
+    if input != "" { lines(std.json.Cursor.new(input), "command", mut out, mut told) }
+    for each in p.resources {
+        if each == "*" || told.contains(each) { continue }
+        out.push("\n")
+        out.push(each)
+    }
+    if p.metadata != "" && p.metadata != "{}" {
+        let c = std.json.Cursor.new(p.metadata)
+        // The same input again, for a tool of an MCP server.
+        let again = child(c, "input")
+        let same = if again is .Some(inner) { input != "" && raw(inner) == input } else { false }
+        if !same { lines(c, "", mut out, mut told) }
+    }
+    if p.message != "" {
+        out.push("\n")
+        out.push(p.message)
+    }
+    for each in p.save {
+        // What "always" would cover. The name is the one of the protocol.
+        out.push("\nsave: ")
+        out.push(each)
+    }
+    out
+}
+
+/// One line for each field. The value of `bare` stands alone, because it is the action itself.
+priv fn lines(c: std.json.Cursor, bare: str, mut out: str, mut told: Vec<str>) {
+    try {
+        if c.kind()? != std.json.Kind.Object {
+            out.push("\n")
+            out.push(plain(c))
+            return
+        }
+        let rest = c
+        while rest.next_field()? is .Some(field) {
+            let key = std.text.from_utf8_slice(field.key_raw)?
+            let value = plain(field.value)
+            out.push("\n")
+            if key != bare {
+                out.push(key)
+                out.push(": ")
+            }
+            out.push(value)
+            told.push(value)
+        }
+    } catch { _ => () }
+}
+
+pub fn form(c: std.json.Cursor, folder_session: str, opened: Option<i64>) -> Option<Form> {
+    let id = text(c, "id")
+    let session = text(c, "sessionID")
+    if id == "" || session == "" { return .None }
+    let fields: Vec<FormField> = []
+    let shown: Vec<openhub.model.request.Field> = []
+    for each in elements(c, "fields") {
+        let f = std.json.Cursor.new(each)
+        // The server fills these itself.
+        if flag(f, "hidden") { continue }
+        let field = form_field(f)
+        let label = text(f, "description")
+        if label == "" { label = text(f, "title") }
+        if label == "" { label = field.key.clone() }
+        if field.shape == Shape.Link { label = "$label\n${text(f, "url")}" }
+        shown.push(openhub.model.request.Field {
+            id: field.key.clone()
+            label
+            kind: match field.shape {
+                .Text | .Number => openhub.model.request.FieldKind.Text
+                .Many => openhub.model.request.FieldKind.Choices
+                _ => openhub.model.request.FieldKind.Choice
+            }
+            options: field.shown.clone()
+        })
+        fields.push(field)
+    }
+    if fields.len() == 0 { return .None }
+    let request = openhub.model.request.Request {
+        id: id.clone(), session: folder_session.clone(), opened, kind: openhub.model.request.Kind.Question(shown)
+    }
+    .Some(Form { id, session, fields, request })
+}
+
+priv fn form_field(f: std.json.Cursor) -> FormField {
+    let kind = text(f, "type")
+    let shown: Vec<str> = []
+    let values: Vec<str> = []
+    for each in elements(f, "options") {
+        let option = std.json.Cursor.new(each)
+        let value = text(option, "value")
+        let label = text(option, "label")
+        let detail = text(option, "description")
+        if label == "" { label = value.clone() }
+        let whole = if detail == "" { label } else { "$label: $detail" }
+        if shown.contains(whole) { whole = "$whole ($value)" }
+        shown.push(whole)
+        values.push(value)
+    }
+    let shape = Shape.Text
+    if kind == "multiselect" {
+        shape = Shape.Many
+    } else if kind == "number" || kind == "integer" {
+        shape = Shape.Number
+    } else if kind == "boolean" {
+        shape = Shape.Flag
+        shown = ["true", "false"]
+        values = ["true", "false"]
+    } else if kind == "external" {
+        shape = Shape.Link
+        shown = ["OK"]
+        values = ["OK"]
+    } else if values.len() > 0 {
+        shape = Shape.One
+    }
+    let conditions: Vec<Condition> = []
+    for each in elements(f, "when") {
+        let w = std.json.Cursor.new(each)
+        let value = if child(w, "value") is .Some(value) { plain(value) } else { "" }
+        conditions.push(Condition { key: text(w, "key"), equal: text(w, "op") != "neq", value })
+    }
+    FormField { key: text(f, "key"), shape, shown, values, required: flag(f, "required"), conditions }
+}
+
+/// The body of a form reply. None when an answer does not fit its field.
+pub fn form_answer(form: Form, answers: Vec<openhub.model.request.Answer>) -> Option<str> {
+    let out = "{\"answer\":{"
+    let first = true
+    for field in form.fields {
+        if !counts(form, field, answers, 0) { continue }
+        if !field.required && chosen(field, answers).len() == 0 { continue }
+        let .Some(value) = field_value(field, answers) else { return .None }
+        if !first { out.push(",") }
+        first = false
+        out.push(openhub.adapter.opencode.api.quote(field.key))
+        out.push(":")
+        out.push(value)
+    }
+    out.push("}}")
+    .Some(out)
+}
+
+priv fn chosen(field: FormField, answers: Vec<openhub.model.request.Answer>) -> Vec<str> {
+    let out: Vec<str> = []
+    for answer in answers {
+        if answer.field != field.key { continue }
+        for value in answer.values {
+            let real = value.clone()
+            for i in 0..field.shown.len() {
+                if field.shown[i] == value { real = field.values[i].clone() }
+            }
+            out.push(real)
+        }
+    }
+    out
+}
+
+/// As the server decides it: a condition on a field that is unanswered, or does not count itself, is false.
+priv fn counts(form: Form, field: FormField, answers: Vec<openhub.model.request.Answer>, depth: u64) -> bool {
+    if depth > 16 { return false }
+    for condition in field.conditions {
+        let holds = false
+        for other in form.fields {
+            if other.key != condition.key || !counts(form, other, answers, depth + 1) { continue }
+            let values = chosen(other, answers)
+            holds = values.len() > 0 && values.contains(condition.value) == condition.equal
+        }
+        if !holds { return false }
+    }
+    true
+}
+
+priv fn field_value(field: FormField, answers: Vec<openhub.model.request.Answer>) -> Option<str> {
+    let values = chosen(field, answers)
+    if field.shape == Shape.Many {
+        let out = "["
+        for i in 0..values.len() {
+            if i > 0 { out.push(",") }
+            out.push(openhub.adapter.opencode.api.quote(values[i]))
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    if values.len() != 1 { return .None }
+    // A link is answered by saying that it was opened.
+    if field.shape == Shape.Link { return .Some("true") }
+    if field.shape == Shape.Flag { return .Some(values[0].clone()) }
+    if field.shape == Shape.Number {
+        // Only a JSON number may enter the body as it was typed.
+        let typed = values[0].trim().clone()
+        if !is_json(typed) { return .None }
+        let kind = std.json.Cursor.new(typed).kind() catch { std.json.Bad { .. } => return .None }
+        return if kind == std.json.Kind.Number { .Some(typed) } else { .None }
+    }
+    .Some(openhub.adapter.opencode.api.quote(values[0]))
+}
+
+// --- Things around the agents
+
+pub fn choices(body: str) -> Vec<openhub.model.item.Choice> {
+    let out: Vec<openhub.model.item.Choice> = []
+    for each in elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(each)
+        let provider = text(c, "providerID")
+        if provider != "" {
+            let enabled = c.bool_or("enabled", true) catch { std.json.Bad { .. } => true }
+            if !enabled { continue }
+            let id = "$provider/${text(c, "id")}"
+            let name = text(c, "name")
+            out.push(openhub.model.item.Choice { id: id.clone(), name: name.clone(), group: provider.clone() })
+            // How hard it thinks, or the like, in the words of the provider.
+            for one in elements(c, "variants") {
+                let variant = text(std.json.Cursor.new(one), "id")
+                if variant != "" { out.push(openhub.model.item.Choice { id: "$id#$variant", name: "$name ($variant)", group: provider.clone() }) }
+            }
+        } else {
+            // A subagent is started by another agent, never chosen for a session.
+            if flag(c, "hidden") || text(c, "mode") == "subagent" { continue }
+            out.push(openhub.model.item.Choice { id: text(c, "id"), name: text(c, "name"), group: "" })
+        }
+    }
+    out
+}
+
+pub fn items(kind: openhub.model.item.Kind, body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for each in elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(each)
+        let id = text(c, "id")
+        let name = text(c, "name")
+        if kind == openhub.model.item.Kind.Agent && flag(c, "hidden") { continue }
+        if id == "" { id = name.clone() }
+        if name == "" { name = id.clone() }
+        if id == "" { continue }
+        let item = openhub.model.item.Item { kind, id, name, detail: text(c, "description"), state: openhub.model.item.State.On }
+        if kind == openhub.model.item.Kind.Mcp {
+            let title = text(c, "title")
+            if title != "" { item.name = title }
+            item.switchable = true
+            if child(c, "status") is .Some(status) {
+                item.state = state_of(text(status, "status"))
+                item.detail = text(status, "error")
+            }
+        }
+        if kind == openhub.model.item.Kind.Plugin {
+            if child(c, "state") is .Some(state) {
+                item.state = state_of(text(state, "status"))
+                item.detail = error_text(state)
+                if item.detail == "" { item.detail = text(state, "error") }
+            }
+        }
+        out.push(item)
+    }
+    out
+}
+
+priv fn state_of(status: str) -> openhub.model.item.State {
+    if status == "connected" || status == "active" { return openhub.model.item.State.On }
+    if status == "pending" || status == "loading" { return openhub.model.item.State.Starting }
+    if status == "disabled" { return openhub.model.item.State.Off }
+    if status == "needs_auth" { return openhub.model.item.State.NeedsSignIn }
+    openhub.model.item.State.Failed
+}

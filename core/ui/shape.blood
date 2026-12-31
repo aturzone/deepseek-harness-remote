@@ -22,39 +22,105 @@ pub struct Part {
     pub corner: f32 = 0.0
 }
 
-/// `notch` is painted over `body` in the colour behind the mark. It is empty when the body has no cut.
+/// The mark on its grid of 16 units: four seats of 8, three of them fused into the body and one left open for the
+/// tile. The gap is 1, the corner of the tile 2, of the notch 3 and of the body 4, so that all of them are concentric.
+///
+/// The body and the notch are the same in every state. Only the tile changes, and it never leaves its seat.
 @derive(Copy, Eq)
 pub struct MarkShape {
+    /// The whole square, from which `notch` is missing.
     pub body: Part
     pub notch: Part
     pub tile: Part
+    /// The radius where the notch meets the edges of the body.
+    pub shoulder: f32 = 0.0
+    /// How far the tile is turned about its middle, in radians. A turned tile is smaller, so that it stays in its seat.
+    pub turn: f32 = 0.0
+    /// The side of the window in the middle of the tile. It has the proportion to the tile that the tile has to the body.
+    pub window: f32 = 0.0
+    /// The weight of the mark as a line.
+    pub line: f32 = 0.0
+}
+
+/// Whether anything of the body is cut away.
+pub fn MarkShape.is_cut(s: MarkShape) -> bool { s.notch.x < s.body.wide && s.notch.y < s.body.high }
+
+/// The seat at the leading top, which always belongs to the body. The glyph of a harness stands here.
+pub fn MarkShape.core(s: MarkShape) -> Part {
+    Part { wide: s.notch.x, high: s.notch.y, corner: s.body.corner }
 }
 
 pub fn mark(state: MarkState, size: f32) -> MarkShape {
+    let unit = size / 16.0
+    let docked = MarkShape {
+        body: square(0.0, size, unit * 4.0)
+        notch: square(unit * 8.0, unit * 8.0, unit * 3.0)
+        tile: square(unit * 9.0, unit * 7.0, unit * 2.0)
+        shoulder: unit * 2.0
+        line: unit
+    }
     match state {
-        // The tile runs along the bottom edge, below a lower body. Without motion it rests in the middle.
-        .Travelling => MarkShape {
-            body: Part { wide: size, high: size * 0.62, corner: size * 0.24 }
-            notch: Part {}
-            tile: square(size * 0.36, size * 0.72, size * 0.28)
-        }
-        // The whole body draws back, and the tile stays outside it.
-        .Detached => MarkShape {
-            body: square(0.0, 0.0, size * 0.62)
-            notch: Part {}
-            tile: square(size * 0.68, size * 0.68, size * 0.32)
-        }
-        .Docked => cut(size)
-        .Offline => cut(size)
+        .Docked | .Offline => docked
+        // The tile turns in its seat. Without motion it rests on a corner.
+        .Travelling => MarkShape { tile: square(unit * 9.5, unit * 6.0, unit * 2.0), turn: quarter_turn() / 2.0, ..docked }
+        // The tile opens.
+        .Detached => MarkShape { window: unit * 3.0, ..docked }
     }
 }
 
-priv fn cut(size: f32) -> MarkShape {
-    MarkShape {
-        body: square(0.0, 0.0, size)
-        notch: square(size * 0.48, size * 0.48, size * 0.52)
-        tile: square(size * 0.58, size * 0.58, size * 0.42)
-    }
+priv fn square(at: f32, side: f32, corner: f32) -> Part { Part { x: at, y: at, wide: side, high: side, corner } }
+
+/// A closed line around a square with round corners. It starts in the middle of the top and runs clockwise.
+@derive(Copy, Eq)
+pub struct Loop {
+    pub side: f32
+    /// From the edge of the square to the middle of the line.
+    pub inset: f32
+    pub corner: f32
 }
 
-priv fn square(x: f32, y: f32, side: f32) -> Part { Part { x, y, wide: side, high: side, corner: side * 0.32 } }
+/// Four sides, of which the first is split in the middle, and four corners.
+pub const LOOP_PARTS: u64 = 9
+
+/// A straight part runs from `x`, `y` in the direction `dx`, `dy`. A corner has a `reach`, its centre in `x`, `y`, and
+/// starts at the angle `turn`.
+@derive(Copy, Eq)
+pub struct LoopPart {
+    pub start: f32
+    pub length: f32
+    pub x: f32
+    pub y: f32
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub reach: f32 = 0.0
+    pub turn: f32 = 0.0
+}
+
+priv fn Loop.straight(l: Loop) -> f32 { std.num.max<f32>(l.side - l.inset * 2.0 - l.corner * 2.0, 0.0) }
+
+priv fn Loop.bend(l: Loop) -> f32 { quarter_turn() * l.corner }
+
+pub fn Loop.length(l: Loop) -> f32 { (l.straight() + l.bend()) * 4.0 }
+
+pub fn Loop.part(l: Loop, i: u64) -> LoopPart {
+    let run = l.straight()
+    let bend = l.bend()
+    let half = run / 2.0
+    let low = l.inset
+    let high = l.side - l.inset
+    let near = low + l.corner
+    let far = high - l.corner
+    let lap = run + bend
+    let q = quarter_turn()
+    match i {
+        0 => LoopPart { start: 0.0, length: half, x: l.side / 2.0, y: low, dx: 1.0 }
+        1 => LoopPart { start: half, length: bend, x: far, y: near, reach: l.corner, turn: -q }
+        2 => LoopPart { start: half + bend, length: run, x: high, y: near, dy: 1.0 }
+        3 => LoopPart { start: half + lap, length: bend, x: far, y: far, reach: l.corner, turn: 0.0 }
+        4 => LoopPart { start: half + lap + bend, length: run, x: far, y: high, dx: -1.0 }
+        5 => LoopPart { start: half + lap * 2.0, length: bend, x: near, y: far, reach: l.corner, turn: q }
+        6 => LoopPart { start: half + lap * 2.0 + bend, length: run, x: low, y: far, dy: -1.0 }
+        7 => LoopPart { start: half + lap * 3.0, length: bend, x: near, y: near, reach: l.corner, turn: q * 2.0 }
+        _ => LoopPart { start: half + lap * 3.0 + bend, length: half, x: near, y: low, dx: 1.0 }
+    }
+}

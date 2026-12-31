@@ -1,71 +1,192 @@
-/// The mark of the app: a notched squircle and a tile in the user's colour. Where the tile is says the state.
+/// The mark of the app: three seats fused into one body, and a tile in the user's colour docked in the fourth. The body
+/// is the same in every state, so the mark is always the same mark; what the tile does in its seat says the state:
+///
+///     Docked        the tile rests in its seat
+///     Travelling    it turns in its seat
+///     Detached      the whole mark is in ink, and a window opens in the tile
+///     Offline       the same mark, as a line
 namespace openhub.ui.components.hub_mark
 
-/// `behind` is the colour under the mark. `moving` lets the working tile travel; a screen allows it for one large
+/// `behind` is the colour under the mark. `moving` lets the working tile turn; a screen allows it for one large
 /// mark at most (DESIGN §7), and reduced motion never does.
 pub fn draw<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, state: openhub.ui.shape.MarkState, size: f32,
     behind: u32, moving: bool,
 ) {
-    let tile = if state == openhub.ui.shape.MarkState.Detached { look.colors.needs } else { look.colors.accent }
-    let g = v.open_stack(key, ui.Box.fixed(size, size))
+    // The corners and the strokes follow `look`, so the positions must as well, whatever is around the mark.
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_stack(key, ui.Box { style: flow, ..ui.Box.fixed(size, size) })
     v.describe_label(label)
-    // Not `ink`: the default accent has the same value, and the tile would not stand out.
-    parts(look, mut v, state, size, look.colors.quiet, tile, behind, moving)
+    parts(look, mut v, state, size, look.colors.accent, behind, moving)
     v.end(move g)
 }
 
-/// The shapes of any mark. Call it inside a stack of `size`.
+/// The shapes of any mark. Call it inside a stack of `size` in the direction of `look`. `tile` is the colour of the
+/// tile while nobody is needed. The body stands still. The turn, the size and the window of the tile each follow a spring of their own.
 pub fn parts<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, state: openhub.ui.shape.MarkState, size: f32, body: u32, tile: u32,
-    behind: u32, moving: bool,
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, state: openhub.ui.shape.MarkState, size: f32, tile: u32, behind: u32,
+    moving: bool,
 ) {
-    let shape = openhub.ui.shape.mark(state, size)
-    let offline = state == openhub.ui.shape.MarkState.Offline
-    part(look, mut v, "body", shape.body, if offline { look.colors.quiet } else { body }, offline)
-    let notch = shape.notch
-    if notch.wide > 0.0 { openhub.ui.look.cut(mut v, notch.x, notch.y, notch.wide, notch.corner, behind) }
-    if state == openhub.ui.shape.MarkState.Travelling && moving && !look.reduced {
-        travel(look, mut v, size, shape.tile, tile)
+    let goal = openhub.ui.shape.mark(state, size)
+    let dock = openhub.ui.motion.Moment.Dock
+    let asks = if state == openhub.ui.shape.MarkState.Detached { 1.0 } else { 0.0 }
+    let asked = openhub.ui.system.moving.follow(look, mut v, "asked", asks, openhub.ui.motion.Moment.Change)
+    let turn = openhub.ui.system.moving.follow(look, mut v, "turn", goal.turn, dock)
+    let side = openhub.ui.system.moving.follow(look, mut v, "side", goal.tile.wide, dock)
+    let window = openhub.ui.system.moving.follow(look, mut v, "window", goal.window, dock)
+    if state == openhub.ui.shape.MarkState.Offline {
+        rim(look, mut v, goal, size)
+        let line = v.style(ui.Style {
+            border_w: goal.line, ..openhub.ui.system.surface.outline(look.colors.quiet, goal.tile.corner)
+        })
+        seat(mut v, "tile", goal.tile, line)
+        return
+    }
+    // Not ink at rest: the default accent has the same value, and the tile would not stand out.
+    body(look, mut v, goal, size, openhub.ui.tokens.mix(look.colors.quiet, look.colors.ink, asked), behind)
+    let color = openhub.ui.tokens.mix(tile, look.colors.ink, asked)
+    let middle = goal.tile.x + goal.tile.wide / 2.0
+    let now = openhub.ui.shape.Part { x: middle - side / 2.0, y: middle - side / 2.0, wide: side, high: side, corner: goal.tile.corner }
+    if turn != 0.0 {
+        let loops = moving && !look.reduced
+        turned(look, mut v, now, size, turn, loops, loops && state == openhub.ui.shape.MarkState.Travelling, color)
     } else {
-        part(look, mut v, "tile", shape.tile, if offline { look.colors.quiet } else { tile }, offline)
+        seat(mut v, "tile", now, v.style(openhub.ui.system.surface.solid(color, now.corner)))
+    }
+    if window > 0.0 {
+        let at = middle - window / 2.0
+        let hole = openhub.ui.shape.Part { x: at, y: at, wide: window, high: window }
+        seat(mut v, "window", hole, v.style(openhub.ui.system.surface.solid(behind, window / 3.0)))
     }
 }
 
-priv fn part<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, part: openhub.ui.shape.Part, color: u32, outline: bool,
-) {
-    let ink = openhub.ui.look.paint(color)
-    let base = ui.Style {
-        radius: part.corner
-        squircle: true
-        transition: look.transition(openhub.ui.motion.Moment.Dock)
-    }
-    let style = if outline {
-        v.style(ui.Style { border_w: openhub.ui.tokens.STROKE, border: .Some(ink), ..base })
-    } else {
-        v.style(ui.Style { bg: .Some(ink), ..base })
-    }
-    openhub.ui.look.place(mut v, key, part.x, part.y, part.wide, part.high, style)
+priv fn seat<Msg>(mut v: ui.View<Msg>, key: str, part: openhub.ui.shape.Part, style: ui.StyleId) {
+    openhub.ui.system.surface.place(mut v, key, part.x, part.y, part.wide, part.high, style)
     v.decorative()
 }
 
-// A short stroke that slides along the bottom edge. It starts at the leading side.
-priv fn travel<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, size: f32, tile: openhub.ui.shape.Part, color: u32) {
-    let y = tile.y + tile.high / 2.0
-    let near = tile.wide / 2.0
-    let far = size - near
+// Three seats that overlap by half a seat, so that no seam shows. Each has the one outer corner of the mark that it
+// covers. The inner corner is filled, and then rounded in the colour behind the mark; nothing else is painted over.
+priv fn body<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, shape: openhub.ui.shape.MarkShape, size: f32, color: u32, behind: u32,
+) {
+    let core = shape.core()
+    let half = core.wide / 2.0
+    let round = core.corner
+    let small = shape.shoulder
     let rtl = look.rtl
-    let style = ui.canvas.StrokeStyle {
-        width: tile.high
-        ink: openhub.ui.look.paint(color)
-        s1: 0.1
-        caps: ui.CAP_ROUND
-        drift: ui.canvas.Drift.Slide { period_ns: openhub.ui.motion.WORKING_PERIOD_NS }
-    }
-    v.canvas("tile", ui.Size.new(size, size)) { mut c, t =>
-        let _ = t
-        c.line(ui.canvas.Pt.new(if rtl { far } else { near }, y), ui.canvas.Pt.new(if rtl { near } else { far }, y), style)
+    let heart = v.style(corners(color, rtl, ui.CornerRadii { tl: round }))
+    let wing = v.style(corners(color, rtl, ui.CornerRadii { tr: round, br: small }))
+    let foot = v.style(corners(color, rtl, ui.CornerRadii { bl: round, br: small }))
+    seat(mut v, "body", core, heart)
+    seat(mut v, "wing", openhub.ui.shape.Part { x: half, wide: size - half, high: core.high }, wing)
+    seat(mut v, "foot", openhub.ui.shape.Part { y: half, wide: core.wide, high: size - half }, foot)
+    let inner = shape.notch.corner
+    let from = shape.notch.x - half
+    let web = openhub.ui.shape.Part { x: from, y: from, wide: half + inner, high: half + inner }
+    seat(mut v, "web", web, v.style(corners(color, rtl, ui.CornerRadii {})))
+    let disc = openhub.ui.shape.Part { x: shape.notch.x, y: shape.notch.y, wide: inner * 2.0, high: inner * 2.0 }
+    seat(mut v, "notch", disc, v.style(ui.Style { bg: .Some(openhub.ui.look.paint(behind)), radius: inner }))
+}
+
+// Positions are mirrored by the layout, corners are not.
+priv fn corners(color: u32, rtl: bool, ltr: ui.CornerRadii) -> ui.Style {
+    let radii = if rtl { ui.CornerRadii { tl: ltr.tr, tr: ltr.tl, br: ltr.bl, bl: ltr.br } } else { ltr }
+    ui.Style { bg: .Some(openhub.ui.look.paint(color)), radii: .Some(radii) }
+}
+
+// The tile on its way round. A box cannot turn, so round strokes draw it: a disc, the four corners, and two more along
+// each side, which leave it straight to within a hundredth of the tile. While it `loops`, the angle is a function of
+// the time, and `turn` says how much of it applies: that is how the tile starts from its seat and comes back to it.
+// Once `free`, the toolkit turns the strokes and nothing is built again.
+priv fn turned<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, tile: openhub.ui.shape.Part, size: f32, turn: f32, loops: bool,
+    working: bool, color: u32,
+) {
+    let quarter = openhub.ui.shape.quarter_turn()
+    let whole = openhub.ui.shape.mark(openhub.ui.shape.MarkState.Travelling, size).turn
+    let share = turn / whole
+    let free = working && (share - 1.0).abs() < 0.002
+    let period = openhub.ui.motion.WORKING_PERIOD_NS
+    let y = tile.y + tile.high / 2.0
+    let x = if look.rtl { size - y } else { y }
+    // From the middle of the tile to the middle of a corner, along one side; the strokes between stand halfway.
+    let arm = tile.wide / 2.0 - tile.corner
+    let reach = arm * std.f32.sqrt(2.0)
+    let between = arm * std.f32.sqrt(1.25)
+    let lean = std.f32.atan2(0.5, 1.0)
+    let ink = openhub.ui.look.paint(color)
+    let drift = if free {
+        ui.canvas.Drift.Spin { rad_per_s: quarter / (period.to_f64() / 1000000000.0).to_f32() }
+    } else { ui.canvas.Drift.Still }
+    v.canvas("tile", ui.Size.new(size, size)) { mut c, _t =>
+        let middle = ui.canvas.Pt.new(x, y)
+        c.line(middle, middle.translate(0.01, 0.0), ui.canvas.StrokeStyle { width: tile.wide, ink, caps: ui.CAP_ROUND })
+        let angle = if free { 0.0 } else if loops {
+            (c.t_ns % period).to_f32() / period.to_f32() * quarter * share
+        } else { turn }
+        let round = ui.canvas.StrokeStyle { width: tile.corner * 2.0, ink, caps: ui.CAP_ROUND, drift }
+        for i in 0u64..4u64 {
+            let side = angle + quarter * i.to_f32()
+            dot(mut c, middle, reach, side + quarter / 2.0, round)
+            dot(mut c, middle, between, side - lean, round)
+            dot(mut c, middle, between, side + lean, round)
+        }
     }
     v.decorative()
+}
+
+// An arc too short to see, of which the round ends are left.
+priv fn dot(mut c: ui.canvas.Ctx, middle: ui.canvas.Pt, reach: f32, at: f32, style: ui.canvas.StrokeStyle) {
+    c.arc(middle, reach, at, at + 0.01, style)
+}
+
+// The outline of the body, drawn inside its edge.
+priv fn rim<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, shape: openhub.ui.shape.MarkShape, size: f32) {
+    let half = shape.line / 2.0
+    let turn = openhub.ui.shape.quarter_turn()
+    let rtl = look.rtl
+    let style = ui.canvas.StrokeStyle { width: shape.line, ink: openhub.ui.look.paint(look.colors.quiet), caps: ui.CAP_ROUND }
+    let low = half
+    let high = size - half
+    let near = shape.body.corner
+    let far = size - near
+    let outer = near - half
+    let small = shape.shoulder - half
+    let edge = shape.notch.x - half
+    let inner = shape.notch.corner + half
+    let bay = shape.notch.x + shape.notch.corner
+    let tip = size - shape.shoulder
+    let under = shape.notch.x - shape.shoulder
+    v.canvas_static("body", ui.Size.new(size, size)) { mut c =>
+        // Clockwise from the top.
+        straight(mut c, near, low, far, low, size, rtl, style)
+        bend(mut c, far, near, outer, -turn, size, rtl, style)
+        straight(mut c, high, near, high, under, size, rtl, style)
+        bend(mut c, tip, under, small, 0.0, size, rtl, style)
+        straight(mut c, tip, edge, bay, edge, size, rtl, style)
+        bend(mut c, bay, bay, inner, turn * 2.0, size, rtl, style)
+        straight(mut c, edge, bay, edge, tip, size, rtl, style)
+        bend(mut c, under, tip, small, 0.0, size, rtl, style)
+        straight(mut c, under, high, near, high, size, rtl, style)
+        bend(mut c, near, far, outer, turn, size, rtl, style)
+        straight(mut c, low, far, low, near, size, rtl, style)
+        bend(mut c, near, near, outer, turn * 2.0, size, rtl, style)
+    }
+    v.decorative()
+}
+
+priv fn straight(
+    mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, size: f32, rtl: bool, style: ui.canvas.StrokeStyle,
+) {
+    c.line(ui.canvas.Pt.new(if rtl { size - x1 } else { x1 }, y1), ui.canvas.Pt.new(if rtl { size - x2 } else { x2 }, y2), style)
+}
+
+// A quarter circle that starts at the angle `from`.
+priv fn bend(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, reach: f32, from: f32, size: f32, rtl: bool, style: ui.canvas.StrokeStyle,
+) {
+    let turn = openhub.ui.shape.quarter_turn()
+    let start = if rtl { turn * 2.0 - from - turn } else { from }
+    c.arc(ui.canvas.Pt.new(if rtl { size - x } else { x }, y), reach, start, start + turn, style)
 }

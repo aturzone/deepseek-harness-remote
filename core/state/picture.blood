@@ -1,0 +1,193 @@
+/// Which pictures of a transcript are on the screen, which are being read, and which have pixels. Neither their bytes nor
+/// their pixels are here: the app holds those outside of the state, because the state is copied for every frame.
+///
+/// A picture is asked for only while it is on the screen, two at a time. Pixels stay after it has left the screen until
+/// another picture needs the room; its size stays longer, so that nothing jumps when it comes back.
+namespace openhub.state.picture
+
+/// Encoded bytes of one picture.
+pub const BYTES: u64 = 8388608
+/// The longer side and all pixels of one picture after it was read. A larger one is scaled down.
+pub const SIDE: u64 = 2048
+pub const PIXELS: u64 = 786432
+/// Bytes of all pixels, four for each. The toolkit holds 16 MiB.
+pub const ROOM: u64 = 15728640
+/// Pictures that are read at the same time.
+pub const LOADS: u64 = 2
+
+priv const PIXEL: u64 = 4
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Asked for, or being made into pixels.
+    Loading
+    Ready
+    /// It had pixels, and another one took the room.
+    Away
+    /// Only the user asks for it again.
+    Failed
+}
+
+@derive(Eq)
+pub struct Picture {
+    pub source: str
+    pub session: str
+    pub media: str
+    pub phase: Phase
+    /// Zero until it was read once.
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The turn in which it was on the screen last.
+    pub seen: u64 = 0
+}
+
+@derive(Eq)
+pub struct State {
+    pub pictures: Vec<Picture> = []
+    /// What is on the screen now, of one session.
+    pub source: str = ""
+    pub session: str = ""
+    pub shown: Vec<str> = []
+    pub turn: u64 = 0
+}
+
+pub enum Msg {
+    /// All pictures that are on the screen, in order. None of them when another screen is there.
+    Shown { source: str, session: str, media: Vec<str> }
+    /// The pixels are there.
+    Made { source: str, media: str, width: u64, height: u64 }
+    Failed { source: str, media: str }
+    Retry { source: str, media: str }
+    /// Whatever was asked for will not come.
+    Lost { source: str }
+    CloseSession { source: str, session: str }
+    RemoveSource { source: str }
+}
+
+// --- Queries
+
+pub fn State.at(s: State, source: str, media: str) -> Option<u64> {
+    for i in 0..s.pictures.len() {
+        if s.pictures[i].media == media && s.pictures[i].source == source { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.is_ready(s: State, source: str, media: str) -> bool {
+    let .Some(i) = s.at(source, media) else { return false }
+    s.pictures[i].phase == Phase.Ready
+}
+
+pub fn State.is_loading(s: State, source: str, media: str) -> bool {
+    let .Some(i) = s.at(source, media) else { return false }
+    s.pictures[i].phase == Phase.Loading
+}
+
+priv fn State.loads(s: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.pictures.len() { if s.pictures[i].phase == Phase.Loading { n += 1 } }
+    n
+}
+
+priv fn State.is_missing(s: State, source: str, media: str) -> bool {
+    let .Some(i) = s.at(source, media) else { return true }
+    s.pictures[i].phase == Phase.Away
+}
+
+/// Whether `Shown` with these would do anything. `able` says that the source can be asked now. The app calls it after
+/// every frame, so it changes nothing and copies nothing.
+pub fn State.stirs(s: State, source: str, session: str, media: Vec<str>, able: bool) -> bool {
+    if s.shown.len() == 0 && media.len() == 0 { return false }
+    if s.source != source || s.session != session || s.shown != media { return true }
+    if !able || s.loads() >= LOADS { return false }
+    for each in media { if s.is_missing(source, each) { return true } }
+    false
+}
+
+priv fn Picture.size(p: Picture) -> u64 { p.width * p.height * PIXEL }
+
+// --- Reducer
+
+/// `able` as in `stirs`. Returns whether anything visible changed.
+pub fn on(mut s: State, move msg: Msg, able: bool, mut out: Vec<openhub.state.source.Ask>) -> bool {
+    match msg {
+        .Shown { source, session, media } => {
+            s.turn += 1
+            s.source = source.clone()
+            s.session = session.clone()
+            s.shown = media.clone()
+            for each in media {
+                if s.at(source, each) is .Some(i) { s.pictures[i].seen = s.turn }
+            }
+            if !able { return false }
+            for each in media {
+                if s.loads() >= LOADS { break }
+                if !s.is_missing(source, each) { continue }
+                if s.at(source, each) is .Some(i) { s.pictures[i].phase = Phase.Loading } else {
+                    s.pictures.push(Picture {
+                        source: source.clone(), session: session.clone(), media: each.clone(), phase: Phase.Loading, seen: s.turn
+                    })
+                }
+                out.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.ReadMedia(each.clone()) })
+            }
+            // A picture that waits looks the same before and after it was asked for.
+            false
+        }
+        .Made { source, media, width, height } => {
+            let .Some(i) = s.at(source, media) else { return false }
+            if s.pictures[i].phase != Phase.Loading { return false }
+            s.pictures[i].width = width
+            s.pictures[i].height = height
+            let room = make_room(mut s, s.pictures[i].size())
+            s.pictures[i].phase = if room { Phase.Ready } else { Phase.Failed }
+            true
+        }
+        .Failed { source, media } => {
+            let .Some(i) = s.at(source, media) else { return false }
+            if s.pictures[i].phase == Phase.Failed { return false }
+            s.pictures[i].phase = Phase.Failed
+            true
+        }
+        .Retry { source, media } => {
+            let .Some(i) = s.at(source, media) else { return false }
+            if s.pictures[i].phase != Phase.Failed { return false }
+            s.pictures[i].phase = Phase.Away
+            true
+        }
+        .Lost { source } => {
+            for i in 0..s.pictures.len() {
+                if s.pictures[i].source == source && s.pictures[i].phase == Phase.Loading { s.pictures[i].phase = Phase.Away }
+            }
+            false
+        }
+        .CloseSession { source, session } => {
+            s.pictures.retain { p => p.source != source || p.session != session }
+            false
+        }
+        .RemoveSource { source } => {
+            s.pictures.retain { p => p.source != source }
+            false
+        }
+    }
+}
+
+/// Lets go of pixels until `size` bytes fit. The ones that were seen longest ago go first, and what is on the screen never
+/// goes. False when that is not enough.
+priv fn make_room(mut s: State, size: u64) -> bool {
+    if size == 0 || size > ROOM { return false }
+    while true {
+        let sum = size
+        let oldest: Option<u64> = .None
+        for i in 0..s.pictures.len() {
+            if s.pictures[i].phase != Phase.Ready { continue }
+            sum += s.pictures[i].size()
+            if s.source == s.pictures[i].source && s.shown.contains(s.pictures[i].media) { continue }
+            if oldest is .Some(o) && s.pictures[o].seen <= s.pictures[i].seen { continue }
+            oldest = .Some(i)
+        }
+        if sum <= ROOM { return true }
+        let .Some(gone) = oldest else { return false }
+        s.pictures[gone].phase = Phase.Away
+    }
+    false
+}

@@ -94,6 +94,21 @@ priv fn meta_payload(statement: openhub.port.db.Statement) -> Vec<u8> {
     openhub.port.db.many(list)
 }
 
+priv fn fire(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg, now: i64) -> Vec<openhub.state.hub.Command> {
+    openhub.state.hub.on(mut h, move msg, now, now)
+}
+
+priv fn asks_of(cmds: Vec<openhub.state.hub.Command>) -> Vec<openhub.state.source.Ask> {
+    let out: Vec<openhub.state.source.Ask> = []
+    for cmd in cmds {
+        match cmd {
+            .Ask { ask } => out.push(ask.clone())
+            .Setting { .. } => ()
+        }
+    }
+    out
+}
+
 priv fn apply(mut a: openhub.app.headless.App, move msg: openhub.app.headless.Msg, now: i64) -> openhub.app.headless.Outcome {
     openhub.app.headless.App.apply(mut a, msg, now, now)
 }
@@ -479,10 +494,10 @@ test "a prompt carries a new client id and respects queue and cancel" {
     }, mut asks)
     assert asks.len() == before + 1 && has_ask(asks.clone(), "a", "cancel:s")
     assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "other", text: "new" }, mut asks)
-    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old" }, mut asks)
+    assert !openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old", files: [] }, mut asks)
     assert s.draft("a", "other") == "new"
     let _ = openhub.state.compose.on(mut s, openhub.state.compose.Msg.Set { source: "a", session: "other", text: "" }, mut asks)
-    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old" }, mut asks)
+    assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.Restore { source: "a", session: "other", text: "old", files: [] }, mut asks)
     assert s.draft("a", "other") == "old"
     assert openhub.state.compose.on(mut s, openhub.state.compose.Msg.RemoveSource { source: "a" }, mut asks)
     assert s.draft("a", "other") == ""
@@ -670,7 +685,7 @@ priv fn ready_app() -> openhub.app.headless.App {
     let a = openhub.app.headless.start()
     let _ = openhub.app.headless.begin_boot(mut a)
     let _ = openhub.app.headless.boot_reply(mut a, .HasMeta, .Done {
-        payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64()))
+        payload: encode_rows(number_rows(1))
     }, 1)
     let _ = openhub.app.headless.boot_reply(mut a, .Version, .Done {
         payload: encode_rows(number_rows(openhub.store.schema.VERSION.to_i64()))
@@ -768,4 +783,182 @@ test "routing is part of the app and a restart is a valid Hub" {
 
     let b = ready_app()
     assert b.route.valid() && b.route.current() == openhub.app.route.Screen.Hub && b.ready()
+}
+
+// --- B6 additions
+
+test "route snapshots round-trip and reject damage" {
+    let r = openhub.app.route.start()
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open {
+        screen: openhub.app.route.Screen.Settings
+    })
+    let session = openhub.app.route.Screen.Session { source: "studio".clone(), session: "water".clone() }
+    assert openhub.app.route.on(mut r, openhub.app.route.Msg.Open { screen: session.clone() })
+    let bytes = r.encode()
+    let .Some(back) = openhub.app.route.decode(bytes) else { assert false
+        return }
+    assert back.valid() && back.current() == session && back.depth() == 3 && back.encode() == bytes
+    let bad = [1u8, 1u8, 9u8]
+    assert openhub.app.route.decode(bad) is .None
+    assert openhub.app.route.decode([]) is .None
+    assert openhub.app.route.decode([1u8, 1u8, 0u8, 1u8]) is .None
+    let short = [1u8, 1u8, 2u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8]
+    assert openhub.app.route.decode(short) is .None
+}
+
+test "the connect flow uses a temporary source and form values" {
+    let h = openhub.state.hub.State {}
+    let _ = fire(mut h, openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Edit {
+        text: "openhub.adapter.demo".clone()
+    } }, 100)
+    let cmds = fire(mut h, openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Probe {
+        source: "connect".clone()
+    } }, 101)
+    assert h.connect.source == "connect" && h.connect.busy && h.connect.address == "openhub.adapter.demo"
+    let asks = asks_of(cmds.clone())
+    assert asks.len() == 1 && asks[0].command is .Probe { address } && address == "openhub.adapter.demo"
+    let found = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "connect".clone()
+        fact: openhub.adapter.contract.Fact.Found {
+            version: "1".clone(), capabilities: openhub.model.capability.Capabilities {}
+        }
+    }, 102)
+    assert found.len() == 0 && h.connect.version == "1" && !h.connect.busy && h.connect.failure is .None
+    let form = openhub.adapter.contract.SignInStep.Form { fields: [
+        openhub.adapter.contract.SignInField { id: "name".clone(), kind: .User },
+        openhub.adapter.contract.SignInField { id: "word".clone(), kind: .Secret },
+    ] }
+    let _ = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "connect".clone(), fact: openhub.adapter.contract.Fact.SignIn { step: form.clone() }
+    }, 103)
+    assert h.connect.fields.len() == 2 && h.connect.fields[0].value == ""
+    let _ = fire(mut h, openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Field {
+        id: "name".clone(), value: "ada".clone()
+    } }, 104)
+    assert h.connect.fields[0].value == "ada"
+    let cmds = fire(mut h, openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.SignIn {
+        source: "connect".clone(), answer: openhub.adapter.contract.SignInAnswer.Fields { values: [] }
+    } }, 105)
+    let asks = asks_of(cmds)
+    assert asks.len() == 1
+    let ok = match asks[0].command {
+        .SignIn { answer: .Fields { values } } => {
+            assert values.len() == 2 && values[0].id == "name" && values[0].value == "ada" && values[1].value == ""
+            true
+        }
+        _ => false
+    }
+    assert ok
+    // An ended failure becomes the connect failure.
+    let _ = fire(mut h, openhub.state.hub.Msg.ConnectEnded {
+        source: "connect".clone()
+        end: openhub.adapter.contract.End.Failed { failure: openhub.model.failure.Failure.Unreachable }
+    }, 106)
+    assert h.connect.failure == .Some(openhub.model.failure.Failure.Unreachable) && !h.connect.busy
+    let rev = h.revision
+    let none = fire(mut h, openhub.state.hub.Msg.Fact {
+        source: "connect".clone(), fact: openhub.adapter.contract.Fact.SignIn { step: .Waiting }
+    }, 107)
+    assert none.len() == 0 && h.connect.step is .Some(.Waiting) && h.revision == rev + 1
+}
+
+test "settings editing switches the picker without a stored change" {
+    let s = openhub.state.settings.State {}
+    let before = s.editing
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SelectScheme {
+        scheme: openhub.state.settings.Scheme.Light
+    })
+    assert c.len() == 0 && s.editing != before && s.editing == openhub.state.settings.Scheme.Light
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SelectScheme {
+        scheme: openhub.state.settings.Scheme.Light
+    })
+    assert c.len() == 0 && s.editing == openhub.state.settings.Scheme.Light
+    // A stored appearance/language/accent still yields its own change only.
+    let c = openhub.state.settings.on(mut s, openhub.state.settings.Msg.SetAccent {
+        scheme: openhub.state.settings.Scheme.Light, rgb: 0xFFE100u32
+    })
+    assert c.len() == 1 && s.light == .Some(0xFFE100u32) && s.dark is .None
+}
+
+test "system frames decode theme, locale, covered and view inputs" {
+    let theme = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_THEME, id: 0u64, payload: [1u8] }
+    let .Some(e) = openhub.port.system.read(theme) else { assert false
+        return }
+    assert e is .Theme { dark: true }
+    let tag: Vec<u8> = []
+    tag.push_bytes("fa-IR")
+    let locale = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_LOCALE, id: 0u64, payload: tag.clone() }
+    let .Some(e) = openhub.port.system.read(locale) else { assert false
+        return }
+    assert e is .Locale { tag } && tag == "fa-IR"
+    let covered = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_COVERED, id: 0u64, payload: [1u8] }
+    let .Some(e) = openhub.port.system.read(covered) else { assert false
+        return }
+    assert e is .Covered { covered: true }
+    let saver = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_POWER_SAVE, id: 0u64, payload: [1u8] }
+    let .Some(e) = openhub.port.system.read(saver) else { assert false
+        return }
+    assert e is .PowerSave { on: true }
+    let bad = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_LOCALE, id: 0u64, payload: [0xFFu8] }
+    assert openhub.port.system.read(bad) is .None
+    let unknown = openhub.port.frame.Message { op: openhub.port.frame.SYSTEM_LOCALE, id: 3u64, payload: tag.clone() }
+    assert openhub.port.system.read(unknown) is .None
+
+    let bars = openhub.port.system.bars(true)
+    let j1 = openhub.port.frame.Joiner.new()
+    let .Some(m) = j1.accept(bars) else { assert false
+        return }
+    assert m.op == openhub.port.frame.SYSTEM_BARS && m.id == 0u64 && openhub.port.frame.read_flag(m.payload) is .Some(true)
+    let clip = openhub.port.system.clipboard("hello")
+    let j2 = openhub.port.frame.Joiner.new()
+    let .Some(m) = j2.accept(clip) else { assert false
+        return }
+    let hello: Vec<u8> = []
+    hello.push_bytes("hello")
+    assert m.op == openhub.port.frame.SYSTEM_CLIPBOARD && m.payload == hello
+    let tap = openhub.port.system.haptic(true)
+    let j3 = openhub.port.frame.Joiner.new()
+    let .Some(m) = j3.accept(tap) else { assert false
+        return }
+    assert m.op == openhub.port.frame.SYSTEM_HAPTIC && openhub.port.frame.read_flag(m.payload) is .Some(true)
+
+    // Edges: status top 10, navigation bottom 12, cutout top 8, ime bottom 20.
+    let bytes: Vec<u8> = []
+    for value in [0u32, 160u32, 0u32, 0u32,  0u32, 0u32, 0u32, 192u32,
+                  0u32, 128u32, 0u32, 0u32,  0u32, 0u32, 0u32, 320u32] {
+        bytes.push_u32_le(value)
+    }
+    let .Some(edges) = openhub.port.system.edges(bytes) else { assert false
+        return }
+    assert edges.top == 10.0 && edges.bottom == 20.0 && edges.left == 0.0 && edges.right == 0.0
+    assert openhub.port.system.edges([]) is .None
+    assert openhub.port.system.font_scale([]) is .None
+    let curve: Vec<u8> = []
+    for i in 0u64..101u64 {
+        let value: f32 = i.to_f32() * 1.5
+        curve.push_u32_le(std.f32.to_bits(value))
+    }
+    let .Some(scale) = openhub.port.system.font_scale(curve) else { assert false
+        return }
+    assert openhub.port.system.sp_to_dp(Option.Some(scale.clone()), 16.0) == 24.0
+    assert openhub.port.system.sp_to_dp(.None, 16.0) == 16.0
+}
+
+test "app locale messages do not change the chosen language" {
+    let a = ready_app()
+    let before = a.revision
+    let out = apply(mut a, openhub.app.headless.Msg.SystemLocale { tag: "fa-IR".clone() }, 20)
+    assert out.changed == false && a.revision == before && a.system_locale == "fa-IR"
+    assert a.language() == openhub.text.format.Language.English
+}
+
+test "battery saver changes the app only when it is ready and differs" {
+    let a = ready_app()
+    let before = a.revision
+    let out = apply(mut a, openhub.app.headless.Msg.SystemPowerSave { on: true }, 20)
+    assert out.changed && a.revision == before + 1 && a.power_save
+    let out = apply(mut a, openhub.app.headless.Msg.SystemPowerSave { on: true }, 21)
+    assert !out.changed && a.power_save
+    let out = apply(mut a, openhub.app.headless.Msg.SystemPowerSave { on: false }, 22)
+    assert out.changed && !a.power_save
 }

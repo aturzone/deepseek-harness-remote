@@ -1,7 +1,8 @@
 /// What every adapter understands and what it reports (ADAPTERS §2, D-39).
 ///
 /// An adapter is a state machine without I/O. It gets a command or the time and answers with events. The
-/// app gives it a call id with each command; every call gets exactly one `Ended`.
+/// app gives it a call id with each command; every call gets exactly one `Ended`. What it needs from the
+/// network it puts into its reply, and the answers come back through `receive` (D-42).
 ///
 /// Commands and events of a capability arrive here together with that capability.
 namespace openhub.adapter.contract
@@ -13,6 +14,8 @@ pub enum Mode {
     Send
     /// Wait until the running turn ends.
     Queue
+    /// Reach the running turn before its next step.
+    Steer
 }
 
 /// An answer to a sign-in step. It can hold a secret, so it has no text form and is never logged (I-9).
@@ -46,12 +49,102 @@ pub enum Command {
     /// The full text of a cut result or request.
     ReadOutput { output: str }
     /// `client_id` is chosen by the phone. The same id is never carried out twice.
-    Prompt { client_id: str, session: str, text: str, mode: Mode }
+    Prompt { client_id: str, session: str, text: str, mode: Mode, files: Vec<openhub.model.file.Upload> }
     Answer { request: str, decision: openhub.model.request.Decision }
     /// Stop the running turn.
     Cancel { session: str }
     /// Give up on a call that has not ended.
     Abort { call: u64 }
+    /// Nobody looks any more. The adapter lets go of what costs power, after a short while.
+    Pause
+    /// Somebody looks again. A waiting retry happens now.
+    Resume
+
+    // Each of these needs its capability.
+
+    /// A new session in a folder of the source. `Created` names it.
+    Create { client_id: str, folder: str, title: str }
+    Rename { session: str, title: str }
+    Archive { session: str }
+    Delete { session: str }
+    /// Take back a prompt that still waits.
+    Unqueue { session: str, client_id: str }
+    /// What a session can run with. `Choices` answers.
+    ReadChoices { session: str }
+    SetModel { session: str, model: str }
+    SetAgent { session: str, agent: str }
+    /// Everything around the agents. `Items` answers.
+    ReadItems { session: str }
+    SetItem { session: str, kind: openhub.model.item.Kind, id: str, on: bool }
+    /// Starts it once, now. What it does by itself stays as it was. `Items` follows.
+    RunItem { session: str, kind: openhub.model.item.Kind, id: str }
+    /// A command of the source, with what was typed after its name.
+    RunCommand { session: str, name: str, text: str }
+    /// Replace the older part of the context by a summary.
+    Compact { session: str }
+    /// How full the context is. `Usage` answers.
+    ReadUsage { session: str }
+
+    Unarchive { session: str }
+    /// `Sessions` answers.
+    FindSessions { filter: openhub.model.session.Filter }
+    /// A new session with everything before `block`, or with everything. `Created` names it.
+    Fork { client_id: str, session: str, before: Option<str> }
+    /// Takes back `block` and everything after it. With `files` the files go back too. The source stops a
+    /// running turn. `Reverted` follows.
+    Revert { session: str, block: str, files: bool }
+    /// Undoes `Revert`.
+    Unrevert { session: str }
+    /// What was taken back is gone for good.
+    KeepRevert { session: str }
+    Move { session: str, folder: str }
+    /// A question beside the session. `Created` names the session that answers it.
+    AskBeside { client_id: str, session: str, text: str }
+    /// A prompt that waits reaches the running turn now.
+    SendNow { session: str, client_id: str }
+    /// `Jobs` answers.
+    ReadJobs { session: str }
+    StopJob { session: str, job: str }
+    /// What the turn waits for goes on in the background.
+    Detach { session: str }
+    /// A command of the user, in the folder of the session. Its result becomes a block.
+    RunShell { session: str, text: str }
+    RunSkill { session: str, skill: str }
+    /// `Files` answers.
+    FindFiles { session: str, query: openhub.model.file.Query }
+    /// `FileRead` answers.
+    ReadFile { session: str, path: str }
+    /// The bytes of an Image or File block. `MediaRead` answers.
+    ReadMedia { media: str }
+    /// `Changes` answers.
+    ReadChanges { session: str, against: openhub.model.change.Against }
+    /// `Worktrees` answers.
+    ReadWorktrees { session: str }
+    /// `Terminals` answers.
+    ReadTerminals { session: str }
+    /// A new terminal with the shell of the computer. `Terminals` answers.
+    NewTerminal { session: str }
+    /// `TerminalShown` now and after every change, until `LeaveTerminal`.
+    WatchTerminal { session: str, terminal: str }
+    LeaveTerminal { terminal: str }
+    /// Keys for a terminal that is watched. Nothing is added, not even a line break.
+    Type { terminal: str, text: str }
+    /// Ends what runs in it.
+    EndTerminal { session: str, terminal: str }
+    /// `Detail` answers.
+    ReadDetail { session: str, kind: openhub.model.item.Kind, id: str }
+    /// Looks for newer versions of plugins. `Items` answers.
+    CheckItems { session: str }
+    /// `Rules` answers.
+    ReadRules { session: str }
+    /// It will be asked again.
+    ForgetRule { session: str, rule: str }
+    /// `Instructions` answers.
+    ReadInstructions { session: str }
+    /// `Limits` answers.
+    ReadLimits { session: str }
+    /// The whole session as a file. `Exported` answers.
+    ExportSession { session: str }
 }
 
 /// Whether a source with these capabilities may get the command. The caller asks before it sends; an
@@ -61,13 +154,55 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .WatchRequests => has.approvals || has.questions
         .ReadHistory { .. } => has.history
         .ReadOutput { .. } => has.output
-        .Prompt { mode, .. } => mode == Mode.Send || has.queue
+        .Prompt { mode, files, .. } => (files.len() == 0 || has.uploads) && match mode {
+            .Send => true
+            .Queue => has.queue
+            .Steer => has.steer
+        }
         .Answer { decision, .. } => match decision {
             .Allow(scope) => has.approvals && (scope == openhub.model.request.Scope.Once || has.approval_scopes)
             .Deny => has.approvals
             .Answers { .. } => has.questions
         }
         .Cancel { .. } => has.cancel
+        .Create { .. } => has.create
+        .Rename { .. } => has.rename
+        .Archive { .. } | .Unarchive { .. } => has.archive
+        .Delete { .. } => has.delete
+        .Unqueue { .. } => has.queue
+        .ReadChoices { .. } => has.models || has.agents
+        .SetModel { .. } => has.models
+        .SetAgent { .. } => has.agents
+        .ReadItems { .. } => has.items
+        .SetItem { .. } => has.items
+        .RunCommand { .. } => has.commands
+        .Compact { .. } => has.compact
+        .ReadUsage { .. } => has.usage
+        .FindSessions(filter) => match filter {
+            .Title { .. } | .Archived => has.search
+            .Children { .. } => has.children
+            .Beside { .. } => has.beside
+        }
+        .Fork { .. } => has.fork
+        .Revert { .. } | .Unrevert { .. } | .KeepRevert { .. } => has.revert
+        .Move { .. } => has.relocate
+        .AskBeside { .. } => has.beside
+        .SendNow { .. } => has.queue && has.steer
+        .ReadJobs { .. } | .StopJob { .. } | .Detach { .. } => has.jobs
+        .RunShell { .. } => has.shell
+        .RunSkill { .. } => has.skills
+        .FindFiles { .. } | .ReadFile { .. } => has.files
+        .ReadMedia { .. } => has.media
+        .ReadChanges { .. } => has.changes
+        .ReadWorktrees { .. } => has.worktrees
+        .ReadTerminals { .. } | .NewTerminal { .. } | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. }
+        | .EndTerminal { .. } => has.terminals
+        .ReadDetail { .. } | .CheckItems { .. } => has.details
+        .ReadRules { .. } | .ForgetRule { .. } => has.rules
+        .ReadInstructions { .. } => has.instructions
+        .ReadLimits { .. } => has.limits
+        .RunItem { .. } => has.items && has.run_items
+        .ExportSession { .. } => has.export
         _ => true
     }
 }
@@ -150,6 +285,48 @@ pub enum Fact {
     /// All prompts that wait, in order.
     QueueState { session: str, queue: Vec<Queued> }
     OutputText { output: str, text: str }
+    Created { client_id: str, session: str }
+    /// What can be chosen for a session and what it uses now. None: the source decides.
+    Choices {
+        session: str
+        models: Vec<openhub.model.item.Choice>
+        agents: Vec<openhub.model.item.Choice>
+        model: Option<str>
+        agent: Option<str>
+    }
+    /// Everything there is. What is not in it is gone.
+    Items { items: Vec<openhub.model.item.Item> }
+    /// Tokens of the context, and how many fit. `limit` is None when the source does not say it.
+    Usage { session: str, used: u64, limit: Option<u64> }
+    /// What was found for the same `filter`.
+    Sessions { filter: openhub.model.session.Filter, sessions: Vec<openhub.model.session.Session> }
+    /// None: nothing is taken back.
+    Reverted { session: str, revert: Option<openhub.model.change.Revert> }
+    /// All of a session and of the sessions that work for it.
+    Jobs { session: str, jobs: Vec<openhub.model.item.Job> }
+    Files { session: str, query: openhub.model.file.Query, entries: Vec<openhub.model.file.Entry> }
+    FileRead { session: str, file: openhub.model.file.Content }
+    MediaRead { media: str, mime: str, bytes: Vec<u8> }
+    /// `branch` and `base` are None when the folder has none.
+    Changes {
+        session: str
+        against: openhub.model.change.Against
+        branch: Option<str>
+        base: Option<str>
+        files: Vec<openhub.model.change.FileChange>
+    }
+    Worktrees { session: str, worktrees: Vec<openhub.model.change.Worktree> }
+    Terminals { session: str, terminals: Vec<openhub.model.terminal.Terminal> }
+    TerminalShown { terminal: str, screen: openhub.model.terminal.Screen }
+    /// It does not run any more, or cannot be watched.
+    TerminalEnded { terminal: str }
+    Detail { session: str, detail: openhub.model.item.Detail }
+    Rules { session: str, rules: Vec<openhub.model.item.Rule> }
+    Instructions { session: str, entries: Vec<openhub.model.item.Line> }
+    /// Empty when the account has none.
+    Limits { session: str, limits: Vec<openhub.model.item.Limit> }
+    /// `name` has an ending that fits the type.
+    Exported { session: str, name: str, mime: str, bytes: Vec<u8> }
     /// The one end of a call. Results come before it.
     Ended { call: u64, end: End }
     /// Something went wrong outside a call.
@@ -165,9 +342,34 @@ pub struct Event {
 
 // --- Adapter
 
+/// How a source is reached again. `credential` is a secret: it is sealed before it is stored and is never
+/// part of a fact.
+pub struct Setup {
+    pub name: str
+    /// The one that worked comes first.
+    pub addresses: Vec<str>
+    pub credential: str
+    /// Unix milliseconds of the last contact, for a source with cached data.
+    pub last_contact: Option<i64> = Option.None
+}
+
+/// What an adapter asks the app to do for it.
+pub enum Need {
+    /// `id` is chosen by the adapter and never used twice by it.
+    Start { id: u64, request: openhub.model.wire.Request }
+    /// One message for the open socket `id`.
+    Send { id: u64, text: bool, bytes: Vec<u8> }
+    /// The exchange still ends with one Failed.
+    Stop { id: u64 }
+    /// Signing in succeeded. Keep this and open the source with it.
+    Keep { setup: Setup }
+}
+
 pub struct Reply {
     /// In order.
     pub events: Vec<Event>
+    /// In order.
+    pub needs: Vec<Need> = []
     /// Call `wake` after this many milliseconds. None: nothing is waiting, and no timer runs (I-12).
     pub wake_in: Option<i64>
 }
@@ -176,6 +378,11 @@ pub struct Reply {
 pub trait Adapter {
     fn run(mut a: Self, call: u64, move command: Command, now: i64) -> Reply;
     fn wake(mut a: Self, now: i64) -> Reply;
+    /// Something arrived for the exchange `id` of `Need.Start`. An adapter without a network keeps this.
+    fn receive(mut a: Self, id: u64, move event: openhub.model.wire.Event, now: i64) -> Reply {
+        let _ = (id, now)
+        Reply { events: [], wake_in: Option.None }
+    }
 }
 
 /// What the app knows of an adapter before it is used.

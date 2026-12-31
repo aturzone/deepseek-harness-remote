@@ -1,0 +1,215 @@
+/// Draws the geometry of a mark in a square: at rest, in the middle of its gesture, or with a light on its route.
+/// Nothing here knows whose mark it is (I-6).
+namespace openhub.ui.components.mark_glyph
+
+/// The colours of a glyph. All of them are neutral, and `tile` is what lies behind it.
+@derive(Copy)
+pub struct Inks {
+    pub ink: u32
+    pub tile: u32
+}
+
+/// `mark` in a square of `side`, `at` from the leading and the top edge of a stack. `phase` is how far its gesture is:
+/// it looks the same at 0 and at 1. A mark never mirrors, like any other logo.
+pub fn draw<Msg>(mut v: ui.View<Msg>, mark: openhub.model.mark.Mark, at: f32, side: f32, inks: Inks, phase: f32) {
+    let count = mark.shapes.len().to_u32()
+    let cut = mark.cut_from()
+    layer(mut v, "glyph", mark, 0, cut, at, side, inks, phase)
+    // A layer of its own, because a canvas paints all its areas before its lines.
+    if cut < count { layer(mut v, "cuts", mark, cut, count, at, side, inks, phase) }
+}
+
+/// The light that runs along the route of a mark at work. The toolkit moves it; nothing is built again. It is the only
+/// thing here that goes on by itself, so a caller draws it for one mark at most (DESIGN §7).
+pub fn light<Msg>(mut v: ui.View<Msg>, mark: openhub.model.mark.Mark, at: f32, side: f32, color: u32) {
+    let seat = open(mut v, "light", at)
+    v.canvas("lines", ui.Size.new(side, side)) { mut c, _t =>
+        let pen = Pen { unit: side / openhub.model.mark.SIDE.to_f32(), ink: openhub.ui.look.paint(color), runs: true }
+        for i in 0..mark.route.len() { one(mut c, mark, mark.route[i], Pose {}, pen) }
+    }
+    v.decorative()
+    v.end(move seat)
+}
+
+priv fn open<Msg>(mut v: ui.View<Msg>, key: str, at: f32) -> ui.Group {
+    let seat = v.open_col(key, ui.Box { h: .Fill, pad: ui.Insets { left: at, top: at } })
+    v.decorative()
+    seat
+}
+
+priv fn layer<Msg>(
+    mut v: ui.View<Msg>, key: str, mark: openhub.model.mark.Mark, start: u32, end: u32, at: f32, side: f32, inks: Inks,
+    phase: f32,
+) {
+    let seat = open(mut v, key, at)
+    let cut = mark.cut_from()
+    v.canvas_static("lines", ui.Size.new(side, side)) { mut c =>
+        let unit = side / openhub.model.mark.SIDE.to_f32()
+        for i in start..end {
+            let color = if i >= cut { inks.tile } else if i < mark.soft {
+                openhub.ui.tokens.mix(inks.tile, inks.ink, 0.5)
+            } else { inks.ink }
+            one(mut c, mark, mark.shapes[i.to_u64()], pose(mark, i, phase), Pen { unit, ink: openhub.ui.look.paint(color) })
+        }
+    }
+    v.decorative()
+    v.end(move seat)
+}
+
+// --- Gestures
+
+/// Where a shape is: x' = a·x + c·y + e and y' = b·x + d·y + f, on the grid of the mark.
+@derive(Copy)
+priv struct Pose {
+    a: f32 = 1.0
+    b: f32 = 0.0
+    c: f32 = 0.0
+    d: f32 = 1.0
+    e: f32 = 0.0
+    f: f32 = 0.0
+}
+
+priv fn Pose.of(p: Pose, x: f32, y: f32) -> (f32, f32) { (p.a * x + p.c * y + p.e, p.b * x + p.d * y + p.f) }
+
+/// `next` after `p`.
+priv fn Pose.then(p: Pose, next: Pose) -> Pose {
+    let (e, f) = next.of(p.e, p.f)
+    Pose {
+        a: next.a * p.a + next.c * p.b
+        b: next.b * p.a + next.d * p.b
+        c: next.a * p.c + next.c * p.d
+        d: next.b * p.c + next.d * p.d
+        e
+        f
+    }
+}
+
+/// How much a line gets thicker.
+priv fn Pose.scale(p: Pose) -> f32 { std.f32.sqrt((p.a * p.d - p.b * p.c).abs()) }
+
+priv fn pose(mark: openhub.model.mark.Mark, shape: u32, phase: f32) -> Pose {
+    let p = Pose {}
+    if phase <= 0.0 || phase >= 1.0 { return p }
+    let half = openhub.ui.shape.quarter_turn() * 2.0
+    // There and back, and to both sides.
+    let out = std.f32.sin(phase * half)
+    let sway = std.f32.sin(phase * half * 2.0)
+    for i in 0..mark.moves.len() {
+        let part = mark.moves[i]
+        if shape < part.start || shape >= part.end { continue }
+        match part.act {
+            .Shift { dx, dy } => { p = p.then(Pose { e: dx.to_f32() * out, f: dy.to_f32() * out }) }
+            .Swing { x, y, degrees } => { p = p.then(turned(x, y, degrees.to_f32() * sway)) }
+            .Turn { x, y, degrees } => { p = p.then(turned(x, y, degrees.to_f32() * phase)) }
+            .Grow { x, y, percent } => { p = p.then(grown(x, y, percent, out)) }
+            .Fold { y, percent } => {
+                let left = 1.0 - share(percent) * out
+                p = p.then(Pose { d: left, f: y.to_f32() * (1.0 - left) })
+            }
+            .Ripple { x, y, percent } => {
+                // Each shape takes half of the time, and the last one ends with the gesture.
+                let order = (shape - part.start).to_f32() / (part.end - part.start).to_f32()
+                let own = ui.clamp01(phase * 2.0 - order)
+                p = p.then(grown(x, y, percent, std.f32.sin(own * half)))
+            }
+        }
+    }
+    p
+}
+
+priv fn share(percent: i32) -> f32 { percent.to_f32() / 100.0 }
+
+priv fn grown(x: u32, y: u32, percent: i32, out: f32) -> Pose {
+    let now = 1.0 + share(percent) * out
+    Pose { a: now, d: now, e: x.to_f32() * (1.0 - now), f: y.to_f32() * (1.0 - now) }
+}
+
+priv fn turned(x: u32, y: u32, degrees: f32) -> Pose {
+    let angle = degrees / 90.0 * openhub.ui.shape.quarter_turn()
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let mx = x.to_f32()
+    let my = y.to_f32()
+    Pose { a: c, b: s, c: -s, d: c, e: mx - c * mx + s * my, f: my - s * mx - c * my }
+}
+
+// --- Shapes
+
+@derive(Copy)
+priv struct Pen {
+    unit: f32
+    ink: ui.Color
+    /// A short piece that runs along the line, instead of the line.
+    runs: bool = false
+}
+
+/// The part of a line that the light covers.
+priv const LIGHT_PARTS: u64 = 3
+
+priv fn Pen.stroke(pen: Pen, width: u32, scale: f32) -> ui.canvas.StrokeStyle {
+    let whole = ui.canvas.StrokeStyle { width: width.to_f32() * pen.unit * scale, ink: pen.ink, caps: ui.CAP_ROUND }
+    if !pen.runs { return whole }
+    // Without round ends, so that nothing is left at the end of the line between two passes.
+    ui.canvas.StrokeStyle {
+        s1: 1.0 / LIGHT_PARTS.to_f32()
+        caps: 0
+        drift: ui.canvas.Drift.Slide { period_ns: openhub.ui.motion.WORKING_PERIOD_NS }
+        ..whole
+    }
+}
+
+priv fn Pen.at(pen: Pen, p: Pose, x: u32, y: u32) -> ui.canvas.Pt {
+    let (px, py) = p.of(x.to_f32(), y.to_f32())
+    ui.canvas.Pt.new(px * pen.unit, py * pen.unit)
+}
+
+priv fn one(mut c: ui.canvas.Ctx, mark: openhub.model.mark.Mark, shape: openhub.model.mark.Shape, p: Pose, pen: Pen) {
+    let scale = p.scale()
+    let whole = openhub.ui.shape.quarter_turn() * 4.0
+    match shape {
+        .Dot { x, y, radius } => {
+            let middle = pen.at(p, x, y)
+            c.line(middle, middle.translate(0.01, 0.0), pen.stroke(radius * 2, scale))
+        }
+        .Ring { x, y, radius, width } => {
+            c.arc(pen.at(p, x, y), radius.to_f32() * pen.unit * scale, 0.0, whole, pen.stroke(width, scale))
+        }
+        .Line { x1, y1, x2, y2, width } => c.line(pen.at(p, x1, y1), pen.at(p, x2, y2), pen.stroke(width, scale))
+        .Bend { x1, y1, cx, cy, x2, y2, width } => {
+            c.quad_bezier(pen.at(p, x1, y1), pen.at(p, cx, cy), pen.at(p, x2, y2), pen.stroke(width, scale))
+        }
+        .Arc { x, y, radius, from, to, width } => {
+            let tilt = std.f32.atan2(p.b, p.a)
+            let turn = whole / 360.0
+            c.arc(
+                pen.at(p, x, y), radius.to_f32() * pen.unit * scale, from.to_f32() * turn + tilt, to.to_f32() * turn + tilt,
+                pen.stroke(width, scale),
+            )
+        }
+        .Band { start, count, width } => band(mut c, mark, start, count, p, pen, pen.stroke(width, scale))
+    }
+}
+
+// Each three points in a row are a triangle, and each two that are one apart are a piece of the outline. A triangle has
+// hard edges; the outline over them is what makes the edge of the area smooth and its corners round.
+priv fn band(
+    mut c: ui.canvas.Ctx, mark: openhub.model.mark.Mark, start: u32, count: u32, p: Pose, pen: Pen, edge: ui.canvas.StrokeStyle,
+) {
+    let far = pen.spot(mark, p, start)
+    let near = pen.spot(mark, p, start + 1)
+    c.line(far, near, edge)
+    for i in start + 2..start + count {
+        let next = pen.spot(mark, p, i)
+        // A point that is there twice only leads the band on.
+        if far != near && near != next && next != far { c.tri_solid(far, near, next, pen.ink, 0) }
+        if next != far { c.line(far, next, edge) }
+        far = near
+        near = next
+    }
+    c.line(far, near, edge)
+}
+
+priv fn Pen.spot(pen: Pen, mark: openhub.model.mark.Mark, p: Pose, at: u32) -> ui.canvas.Pt {
+    let (x, y) = mark.point(at)
+    pen.at(p, x, y)
+}

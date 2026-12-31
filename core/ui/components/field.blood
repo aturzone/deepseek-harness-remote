@@ -12,32 +12,94 @@ pub fn draw<Msg>(
     let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
     v.text("label", label, name)
     v.decorative()
-    input(look, mut v, "input", label, value, look.colors.well, exact, on_change)
+    input(look, mut v, "input", label, value, .Some(look.colors.well), exact, problem != "", on_change)
     if problem != "" {
-        let wrong = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.failed)
+        let wrong = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, openhub.ui.tokens.Signal.Failed)
         v.text("problem", problem, wrong)
         v.describe_live_polite()
     }
     v.end(move g)
 }
 
-/// The input alone, on `fill`. An empty input shows its label.
-pub fn input<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, value: str, fill: u32, exact: bool,
-    on_change: |move str| -> Msg,
-) {
-    let kind = if exact { openhub.ui.typography.Style.Code } else { openhub.ui.typography.Style.Body }
-    let high = look.sizes.line(kind) + look.pad_to(kind, openhub.ui.tokens.TARGET) * 2.0
-    let style = v.style(ui.Style {
+// A field has a hairline, so that it looks like a place to write in. What is wrong makes the line strong, and the words
+// below say why. A hint is quiet: in ink it would look like something already typed. Without `fill` the field lies on a
+// surface that is its frame, such as the composer, and has no line of its own.
+priv fn face(
+    look: openhub.ui.look.Look, kind: openhub.ui.typography.Style, fill: Option<u32>, exact: bool, wrong: bool, empty: bool,
+) -> ui.Style {
+    let c = look.colors
+    let base = if fill is .Some(color) {
+        openhub.ui.system.surface.contoured(look, openhub.ui.system.surface.solid(color, openhub.ui.tokens.RADIUS_CONTROL))
+    } else {
+        ui.Style { bg: .Some(ui.Color.clear()), radius: openhub.ui.tokens.RADIUS_CONTROL, squircle: true }
+    }
+    ui.Style {
         direction: if exact { .LeftToRight } else { look.direction() }
-        bg: .Some(openhub.ui.look.paint(fill))
-        color: .Some(openhub.ui.look.paint(look.colors.ink))
+        color: .Some(openhub.ui.look.paint(if empty { c.quiet } else { c.ink }))
         caret_ink: .Some(openhub.ui.look.paint(look.colors.accent_text))
         font: look.font(kind)
-        radius: openhub.ui.tokens.RADIUS_CONTROL
-        squircle: true
         pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, 0.0)
-    })
+        border_w: if wrong { openhub.ui.tokens.STROKE } else { base.border_w }
+        border: if wrong { .Some(openhub.ui.look.paint(c.ink)) } else { base.border }
+        pressed_border: .Some(openhub.ui.look.paint(if wrong { c.ink } else { c.quiet }))
+        ..base
+    }
+}
+
+/// The input alone, on `fill`. An empty input shows its label.
+pub fn input<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, value: str, fill: Option<u32>, exact: bool,
+    wrong: bool, on_change: |move str| -> Msg,
+) {
+    let kind = if exact { openhub.ui.typography.Style.Code } else { openhub.ui.typography.Style.Body }
+    let high = look.sizes.line(kind) + openhub.ui.system.surface.pad_to(look, kind, openhub.ui.tokens.TARGET) * 2.0
+    let style = v.style(face(look, kind, fill, exact, wrong, value.len() == 0))
     let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: high }, font: .Some(look.font(kind)), style }
     v.field(key, label, value, spec, |move text| on_change(move text))
+}
+
+
+/// What a platform editor shows in one field (value, selection, revision and hint). The app owns the
+/// revision and updates it whenever it sets a value; the scene never edits this field itself.
+@derive(Eq)
+pub struct Live {
+    pub value: str = ""
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    pub revision: u64 = 0
+    pub hint: str = ""
+}
+
+/// A field whose text and selection are edited by the platform's own input method (ui.android.Editor).
+/// `on_change` is not called: the app applies EV_EDIT and EV_SUBMIT to its model and refreshes Live.
+pub fn input_platform<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, live: Live, fill: Option<u32>, exact: bool,
+    wrong: bool,
+) {
+    let kind = if exact { openhub.ui.typography.Style.Code } else { openhub.ui.typography.Style.Body }
+    let high = look.sizes.line(kind) + openhub.ui.system.surface.pad_to(look, kind, openhub.ui.tokens.TARGET) * 2.0
+    let style = v.style(face(look, kind, fill, exact, wrong, live.value.len() == 0))
+    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: high }, font: .Some(look.font(kind)), style }
+    let hint = if live.hint.len() > 0 { live.hint } else { label }
+    v.platform_field_with_hint(key, label, hint, live.value, ui.doc.Selection { anchor: live.anchor, caret: live.caret },
+        live.revision, false, spec)
+}
+
+
+/// Label, platform-edited field and problem line, like `draw`.
+pub fn draw_platform<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, live: Live, problem: str, exact: bool,
+) {
+    let outer = v.style(ui.Style { direction: look.direction() })
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_6, style: outer })
+    let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text("label", label, name)
+    v.decorative()
+    input_platform(look, mut v, "input", label, live, .Some(look.colors.well), exact, problem != "")
+    if problem != "" {
+        let wrong = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, openhub.ui.tokens.Signal.Failed)
+        v.text("problem", problem, wrong)
+        v.describe_live_polite()
+    }
+    v.end(move g)
 }

@@ -1,55 +1,90 @@
 /// One button, with a word or with an icon. The buttons of all other components are made here.
 ///
-/// Without a message a button is disabled: it is dimmed, TalkBack says so, and there is nothing it could send.
-/// A reducer still refuses an action that is no longer allowed, because a tap can already be on its way (D-36).
+/// Without a message a button is disabled: it is an empty seat with a quiet word, TalkBack says so, and there is nothing
+/// it could send. When it gets its message, the ink of its tone fills it; when it loses it, the ink runs out. A reducer
+/// still refuses an action that is no longer allowed, because a tap can already be on its way (D-36).
 namespace openhub.ui.components.action
 
+/// `Accent` is the main action, `Raised` its counterpart, `Line` a further choice that should not compete with either.
+/// `Quiet` is a control of the title bar, `Plain` one inside another control.
 @derive(Copy, Eq)
-pub enum Tone { Accent, Raised, Plain }
-
-priv fn fill(look: openhub.ui.look.Look, tone: Tone) -> ui.Color {
-    match tone {
-        .Accent => openhub.ui.look.paint(look.colors.accent)
-        .Raised => openhub.ui.look.paint(look.colors.raised)
-        .Plain => ui.Color.clear()
-    }
-}
+pub enum Tone { Accent, Raised, Line, Quiet, Plain }
 
 pub fn ink(look: openhub.ui.look.Look, tone: Tone) -> u32 {
     match tone {
         .Accent => look.colors.on_accent
         .Raised => look.colors.on_raised
-        .Plain => look.colors.ink
+        .Line | .Quiet | .Plain => look.colors.ink
     }
+}
+
+/// The surface at `ready`: 0 is an empty seat, 1 the tone. The ground and the word on it take their colours from this one
+/// number, so the word can be read at every moment in between.
+priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, least: f32) -> ui.Style {
+    let c = look.colors
+    let fill: Option<u32> = match tone {
+        .Accent => .Some(openhub.ui.tokens.mix(c.well, c.accent, ready))
+        .Raised => .Some(openhub.ui.tokens.mix(c.well, c.raised, ready))
+        .Quiet => .Some(c.well)
+        .Line | .Plain => .None
+    }
+    let edge = match tone {
+        .Accent => openhub.ui.tokens.mix(c.line, c.accent, ready)
+        .Raised => openhub.ui.tokens.mix(c.line, c.raised, ready)
+        .Line | .Quiet | .Plain => c.line
+    }
+    let bare = tone == Tone.Plain || tone == Tone.Quiet
+    // A pressed outline fills. A filled one only dims, because it has no stronger form left.
+    let pressed: Option<ui.Color> = if fill is .None { .Some(openhub.ui.look.paint(c.raised)) } else { .None }
+    ui.Style {
+        bg: .Some(if fill is .Some(color) { openhub.ui.look.paint(color) } else { ui.Color.clear() })
+        pressed_bg: pressed
+        border_w: if bare { 0.0 } else { openhub.ui.tokens.HAIRLINE }
+        border: if bare { .None } else { .Some(openhub.ui.look.paint(edge)) }
+        radius: corner(least)
+        squircle: true
+        pad: ui.Insets.zero()
+        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    }
+}
+
+priv fn word_ink(look: openhub.ui.look.Look, tone: Tone, ready: f32) -> u32 {
+    openhub.ui.tokens.mix(look.colors.quiet, ink(look, tone), ready)
 }
 
 /// `least` is TARGET or TARGET_DECISION. The button fills the width it is given and grows with its text.
 pub fn draw<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, tone: Tone, least: f32, move msg: Option<Msg>,
 ) {
+    sized(look, mut v, key, label, tone, least, ui.Sizing.Fill, move msg)
+}
+
+/// As wide as its word, for an action beside or below the main one.
+pub fn short<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Option<Msg>) {
+    sized(look, mut v, key, label, tone, openhub.ui.tokens.TARGET, ui.Sizing.Hug, move msg)
+}
+
+priv fn sized<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, tone: Tone, least: f32, wide: ui.Sizing,
+    move msg: Option<Msg>,
+) {
+    // The toolkit's own button keeps its word on one line, and a long word at 200% would leave it. This one wraps.
     let word = openhub.ui.typography.Style.Label
-    let base = ui.Style {
+    let enabled = msg is .Some(_)
+    let ready = openhub.ui.system.moving.ready(look, mut v, "$key.ready", enabled)
+    let ground = v.style(ui.Style {
         direction: look.direction()
-        bg: .Some(fill(look, tone))
-        color: .Some(openhub.ui.look.paint(ink(look, tone)))
-        font: look.font(word)
-        text_align: .Some(.Center)
-        radius: corner(least)
-        squircle: true
-        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, look.pad_to(word, least))
-        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
-    }
-    if move msg is .Some(m) {
-        let on = v.style(base)
-        v.button_box(key, label, .Fill, .Hug, on, move m)
-        return
-    }
-    let off = v.style(ui.Style { opacity: openhub.ui.tokens.DISABLED_OPACITY, ..base })
-    let g = v.open_col(key, ui.Box { align: .Center, style: off })
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, openhub.ui.system.surface.pad_to(look, word, least))
+        ..surface(look, tone, ready, least)
+    })
+    let g = v.open_col(key, ui.Box { w: wide, align: .Center, style: ground })
+    if move msg is .Some(m) { v.on_click(move m) }
     v.describe_label(label)
-    v.describe(ui.DISABLED, "")
-    let text = openhub.ui.look.text(look, mut v, word, ink(look, tone))
-    v.text("word", label, text)
+    if !enabled { v.describe(ui.DISABLED, "") }
+    let text = v.style(ui.Style {
+        color: .Some(openhub.ui.look.paint(word_ink(look, tone, ready))), font: look.font(word), text_align: .Some(.Center)
+    })
+    v.text_box("word", label, wide, .Hug, text)
     v.decorative()
     v.end(move g)
 }
@@ -59,29 +94,41 @@ pub fn icon<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, icon: openhub.ui.icon.Icon, tone: Tone, least: f32,
     move msg: Option<Msg>,
 ) {
-    let base = ui.Style {
-        bg: .Some(fill(look, tone))
-        radius: corner(least)
-        squircle: true
-        pad: ui.Insets.zero()
-        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
-    }
-    let enabled = msg is .Some(_)
-    let outer = v.style(ui.Style { opacity: if enabled { 1.0 } else { openhub.ui.tokens.DISABLED_OPACITY } })
-    let square = ui.Sizing.Fixed { pt: least }
-    let g = v.open_stack(key, ui.Box { w: square, h: square, style: outer })
-    let surface = v.style(base)
+    square(look, mut v, key, label, icon, tone, least, 1.0, move msg)
+}
+
+/// The main action of an island or of the composer, a square of TARGET_DECISION. It docks when it gets something to do,
+/// and with the screen while that opens (`opened`, 1 when nothing opens).
+pub fn docking<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, icon: openhub.ui.icon.Icon, tone: Tone, opened: f32,
+    move msg: Option<Msg>,
+) {
+    let size = openhub.ui.system.moving.seating(look, mut v, "$key.seat", msg is .Some(_), opened)
+    square(look, mut v, key, label, icon, tone, openhub.ui.tokens.TARGET_DECISION, size, move msg)
+}
+
+priv fn square<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, icon: openhub.ui.icon.Icon, tone: Tone, least: f32,
+    scale: f32, move msg: Option<Msg>,
+) {
+    let ready = openhub.ui.system.moving.ready(look, mut v, "$key.ready", msg is .Some(_))
+    let outer = v.style(ui.Style { scale })
+    let side = ui.Sizing.Fixed { pt: least }
+    let g = v.open_stack(key, ui.Box { w: side, h: side, style: outer })
+    let ground = v.style(surface(look, tone, ready, least))
     if move msg is .Some(m) {
-        v.button_box("press", "", .Fill, .Fill, surface, move m)
+        v.button_box("press", "", .Fill, .Fill, ground, move m)
         v.describe_label(label)
     } else {
-        v.rect("press", ui.Box { h: .Fill, style: surface })
+        v.rect("press", ui.Box { h: .Fill, style: ground })
         v.describe_label(label)
         v.describe(ui.DISABLED, "")
     }
     let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
     v.decorative()
-    openhub.ui.icon.draw(look, mut v, "icon", icon, openhub.ui.tokens.ICON_GRID, ink(look, tone), tone == Tone.Accent)
+    openhub.ui.icon.draw(
+        look, mut v, "icon", icon, openhub.ui.tokens.ICON_GRID, word_ink(look, tone, ready), tone == Tone.Accent,
+    )
     v.end(move middle)
     v.end(move g)
 }

@@ -1,0 +1,225 @@
+/// The screens around a session in the whole app: ways in and back, copies that open, files, and terminals that stay closed
+/// until the user opens them. Driven as in frame_tests, for a source that the test speaks for.
+namespace openhub.test.app
+
+priv const DEEP: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities {
+    history: true, cancel: true, queue: true, steer: true, archive: true, items: true, commands: true, search: true, fork: true, revert: true,
+    relocate: true, beside: true, children: true, jobs: true, shell: true, skills: true, files: true, uploads: true, changes: true,
+    worktrees: true, terminals: true, details: true, rules: true, instructions: true, limits: true,
+}
+
+priv fn learn(p: Phone, move fact: openhub.adapter.contract.Fact) { tell(p, .Fact { source: "s1", fact }) }
+
+priv fn deep(p: Phone) {
+    silent(p)
+    learn(p, .CapabilityChanged(DEEP))
+}
+
+priv fn chosen(p: Phone) -> Vec<openhub.model.file.Upload> { look(p, |s| s.model.app.hub.compose.files_of("s1", "x")) ?? [] }
+
+priv fn is_open(p: Phone) -> bool { look(p, |s| s.model.app.hub.sessions.transcript("s1", "x") is .Some(_)) ?? false }
+
+priv fn may_use(p: Phone) -> bool { look(p, |s| s.model.app.hub.access.allows("s1")) ?? true }
+
+priv fn is_watched(p: Phone) -> bool { look(p, |s| s.model.app.hub.workspace.watched_at("s1", "t1") is .Some(_)) ?? false }
+
+priv fn main_col() -> ui.Id { deck().child("main") }
+
+priv fn all_done(mut p: Phone) needs { Host } {
+    for _ in 0u64..20u64 {
+        if look(p, |s| s.model.app.hub.catalog.sending("s1")) != .Some(true) { break }
+        tell(p, .Acted { source: "s1", end: .Done })
+    }
+    heard(mut p)
+}
+
+priv fn deep_screens() -> Vec<openhub.app.route.Screen> {
+    [
+        .Find { source: "s1", text: "" }, .Archived { source: "s1" }, .Files { source: "s1", session: "x", path: "", text: "" }
+        .File { source: "s1", session: "x", path: "a.txt" }, .Changes { source: "s1", session: "x" }, .Move { source: "s1", session: "x" }
+        .Related { source: "s1", session: "x" }, .Rewind { source: "s1", session: "x" }, .Jobs { source: "s1", session: "x" }
+        .Rules { source: "s1", session: "x" }, .Item { source: "s1", session: "x", kind: .Automation, id: "night" }
+        .Terminals { source: "s1", session: "x" }, .Terminal { source: "s1", session: "x", id: "t1" }, .Shell { source: "s1", session: "x" }
+        .Output { source: "s1", session: "x", output: "o1" }, .Picture { source: "s1", session: "x", media: "m", name: "chart.png" }
+    ]
+}
+
+test "every screen of the depth survives a snapshot, and damage gives none" {
+    let r = openhub.app.route.start()
+    for screen in deep_screens() {
+        let one = openhub.app.route.start()
+        let _ = openhub.app.route.on(mut one, .Open { screen: screen.clone() })
+        let _ = openhub.app.route.on(mut r, .Open { screen: screen.clone() })
+        let bytes = one.encode()
+        assert openhub.app.route.decode(bytes) is .Some(back) && back.current() == screen
+        assert openhub.app.route.decode(bytes[0..bytes.len() - 1]) is .None
+    }
+    // All of them above each other.
+    assert openhub.app.route.decode(r.encode()) is .Some(whole) && whole.screens() == r.screens()
+}
+
+test "a stack that is full lets go of the oldest screen and never of the Hub" {
+    let r = openhub.app.route.start()
+    for i in 0u64..40u64 { let _ = openhub.app.route.on(mut r, .Open { screen: .Files { source: "s1", session: "x", path: "$i", text: "" } }) }
+    assert r.depth() == openhub.app.route.DEEPEST && r.valid()
+    assert r.current() is .Files { path, .. } && path == "39"
+    assert openhub.app.route.decode(r.encode()) is .Some(back) && back.screens() == r.screens()
+}
+
+test "every screen of the depth opens, shows itself, rests, and goes back" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        tell(p, .AllowTerminal { source: "s1", on: true })
+        let back = ui.key("screen").child("route").child("head").child("back")
+        for screen in deep_screens() {
+            open_screen(mut p, screen.clone())
+            assert now_at(p) == screen && shown(p, back) && rests(mut p)
+            tap(mut p, back)
+            let _ = run(mut p, SETTLED)
+            assert now_at(p) == openhub.app.route.Screen.Hub && rests(mut p)
+        }
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a copy of a session opens in place of the screen that made it" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Rewind { source: "s1", session: "x" })
+        let whole = main_col().child("whole")
+        tap(mut p, whole.child("all"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, whole.child("answers").child("copy"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true) && now_at(p) is .Rewind { .. }
+        learn(p, .Created { client_id: "c1", session: "copy" })
+        all_done(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "copy"
+        assert look(p, |s| s.model.app.route.depth()) == .Some(2)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a file that was read goes with the message of the session, by its path" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        open_screen(mut p, .File { source: "s1", session: "x", path: "src/a.txt" })
+        learn(p, .FileRead { session: "x", file: openhub.model.file.Content { path: "src/a.txt", text: .Some("one"), size: .Some(3), cut: false, media: .None } })
+        all_done(mut p)
+        tap(mut p, main_col().child("attach"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Session { .. }
+        let files = look(p, |s| s.model.app.hub.compose.files_of("s1", "x")) ?? []
+        assert files.len() == 1 && files[0].name == "a.txt" && files[0].origin is .Path { path } && path == "src/a.txt"
+        let tile = ui.key("screen").child("route").child("files").child("file0")
+        assert shown(p, tile)
+        tap(mut p, tile.child("action"))
+        let _ = run(mut p, SETTLED)
+        assert (look(p, |s| s.model.app.hub.compose.files_of("s1", "x").len()) ?? 9) == 0 && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+/// The answer of files/Picker.java.
+priv fn picked(name: str, mime: str, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for text in [name.clone(), mime.clone()] {
+        out.push_u32_le(text.len().to_u32())
+        out.push_bytes(text)
+    }
+    out.push_bytes(bytes)
+    out
+}
+
+test "Attach asks the phone for a file, and what the user chose stands above the composer" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        learn(p, .SessionSnapshot { session: "x", blocks: [], earlier: .None, running: false, queue: [] })
+        heard(mut p)
+        // No answer adds a file before one was asked for.
+        for n in 8u64..60u64 { external(mut p, openhub.port.frame.SYSTEM_DONE, BOOT_NS + 1u64 + n, picked("early.txt", "", [1u8])) }
+        assert chosen(p).len() == 0
+        tap(mut p, ui.key("screen").child("route").child("compose").child("line").child("attach"))
+        let _ = run(mut p, SETTLED)
+        for n in 8u64..120u64 { external(mut p, openhub.port.frame.SYSTEM_DONE, BOOT_NS + 1u64 + n, picked("note.txt", "text/plain", [104u8, 105u8])) }
+        let _ = run(mut p, SETTLED)
+        let got = chosen(p)
+        assert got.len() == 1 && got[0].name == "note.txt" && got[0].origin is .Bytes(bytes) && bytes.len() == 2
+        assert shown(p, ui.key("screen").child("route").child("files").child("file0")) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a session below another screen of its own stays open, and closes with the last one" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        let back = ui.key("screen").child("route").child("head").child("back")
+        change(p, |mut s| {
+            let _ = openhub.state.hub.on(mut s.model.app.hub, .OpenSession { source: "s1", session: "x" }, 1, 1)
+        })
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        open_screen(mut p, .Details { source: "s1", session: "x" })
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        assert is_open(p)
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Details { .. } && is_open(p)
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Session { .. } && is_open(p)
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == openhub.app.route.Screen.Hub && !is_open(p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "terminals open with two presses, on the screen of their source, and close with one" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        // Only this, so that all of it is on the screen without scrolling.
+        learn(p, .CapabilityChanged(openhub.model.capability.Capabilities { terminals: true, shell: true }))
+        let island = main_col().child("terminal").child("island")
+        assert !may_use(p)
+        open_screen(mut p, .Source { source: "s1" })
+        tap(mut p, island.child("allow"))
+        let _ = run(mut p, SETTLED)
+        assert !may_use(p)
+        tap(mut p, island.child("ask").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert may_use(p) && rests(mut p)
+        tap(mut p, island.child("allow"))
+        let _ = run(mut p, SETTLED)
+        assert !may_use(p) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a terminal that is not allowed is not asked for, and one that is left is not watched" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        let terminal = openhub.app.route.Screen.Terminal { source: "s1", session: "x", id: "t1" }
+        open_screen(mut p, terminal.clone())
+        assert !is_watched(p) && look(p, |s| s.model.app.hub.catalog.sending("s1")) == .Some(false)
+        assert shown(p, main_col().child("refused"))
+        tell(p, .AllowTerminal { source: "s1", on: true })
+        heard(mut p)
+        assert is_watched(p)
+        learn(p, .TerminalShown { terminal: "t1", screen: openhub.model.terminal.Screen { text: "$ ", columns: 80, rows: 24, cursor_x: 2, cursor_y: 0 } })
+        heard(mut p)
+        assert shown(p, main_col().child("picture"))
+        tap(mut p, ui.key("screen").child("route").child("head").child("back"))
+        let _ = run(mut p, SETTLED)
+        assert !is_watched(p) && now_at(p) == openhub.app.route.Screen.Hub
+        assert openhub.app.close(p.handle)
+    }
+}

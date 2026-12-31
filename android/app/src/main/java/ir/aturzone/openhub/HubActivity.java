@@ -1,14 +1,28 @@
 package ir.aturzone.openhub;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import ir.aturzone.openhub.bridge.Bridge;
 import ir.aturzone.openhub.bridge.Message;
 import ir.aturzone.openhub.bridge.Ops;
+import ir.aturzone.openhub.bridge.Router;
+import ir.aturzone.openhub.files.Images;
+import ir.aturzone.openhub.files.Picker;
+import ir.aturzone.openhub.files.Saver;
+import ir.aturzone.openhub.net.Http;
 import ir.aturzone.openhub.store.Db;
+import ir.aturzone.openhub.vault.Vault;
 import org.bloodlang.ui.BloodView;
 
 /**
@@ -21,6 +35,15 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
     }
 
     private BloodView view;
+    private Picker picker;
+    private Saver saver;
+    private Network network;
+    private boolean powerRegistered;
+    private final BroadcastReceiver powerReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            reportPowerSave();
+        }
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -31,17 +54,63 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
             // The view takes events only from here on.
             @Override public void onViewAttachedToWindow(View attached) {
                 reportTheme();
+                reportPowerSave(); // The first onResume comes before this, and its report is lost.
             }
 
             @Override public void onViewDetachedFromWindow(View detached) {}
         });
-        Bridge.attach(this, view, Db.get(this));
+        picker = new Picker(this);
+        saver = new Saver(this);
+        network = new Network(this);
+        Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images()));
         setContentView(view);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        reportCovered(false);
+        reportPowerSave();
+        if (!powerRegistered) {
+            IntentFilter filter = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(powerReceiver, filter);
+            }
+            powerRegistered = true;
+        }
+        network.watch();
+    }
+
+    @Override protected void onPause() {
+        network.leave();
+        if (powerRegistered) {
+            unregisterReceiver(powerReceiver);
+            powerRegistered = false;
+        }
+        reportCovered(true);
+        super.onPause();
     }
 
     @Override protected void onDestroy() {
         Bridge.detach(this);
         super.onDestroy();
+    }
+
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        picker.result(code, result, data);
+        saver.result(code, result, data);
+    }
+
+    private void reportCovered(boolean covered) {
+        Bridge.send(new Message(Ops.SYSTEM_COVERED, 0, new byte[] {(byte) (covered ? 1 : 0)}));
+    }
+
+    private void reportPowerSave() {
+        PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        boolean on = power != null && power.isPowerSaveMode();
+        Bridge.send(new Message(Ops.SYSTEM_POWER_SAVE, 0, new byte[] {(byte) (on ? 1 : 0)}));
     }
 
     @Override public void onConfigurationChanged(Configuration next) {
@@ -50,15 +119,34 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
     }
 
     @Override public boolean onEvent(Message message) {
-        if (message.op != Ops.SYSTEM_BARS || message.payload.length != 1) return false;
-        view.setDarkStatusBarIcons(message.payload[0] == 1);
-        return true;
+        if (message.op == Ops.SYSTEM_BARS && message.payload.length == 1) {
+            view.setDarkStatusBarIcons(message.payload[0] == 1);
+            return true;
+        }
+        if (message.op == Ops.SYSTEM_CLIPBOARD) {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                String text = new String(message.payload, java.nio.charset.StandardCharsets.UTF_8);
+                clipboard.setPrimaryClip(ClipData.newPlainText("", text));
+            }
+            return true;
+        }
+        if (message.op == Ops.SYSTEM_HAPTIC && message.payload.length == 1) {
+            int feedback = message.payload[0] == 0
+                    ? HapticFeedbackConstants.KEYBOARD_TAP : HapticFeedbackConstants.LONG_PRESS;
+            view.performHapticFeedback(feedback);
+            return true;
+        }
+        return false;
     }
 
     private void reportTheme() {
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         byte dark = (byte) (night == Configuration.UI_MODE_NIGHT_YES ? 1 : 0);
         Bridge.send(new Message(Ops.SYSTEM_THEME, 0, new byte[] {dark}));
+        String tag = getResources().getConfiguration().getLocales().get(0).toLanguageTag();
+        Bridge.send(new Message(Ops.SYSTEM_LOCALE, 0,
+                tag.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 
     private void drawBehindBars() {

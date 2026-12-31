@@ -18,5 +18,14 @@ public final class Failures {
     public static final int CONSTRAINT = 8;
     public static final int INTERNAL = 9;
 
+    /** The other side does not answer, or stopped answering. */
+    public static final int UNREACHABLE = 10;
+    /** Cleartext to an address that is not private. Nothing was sent. */
+    public static final int INSECURE = 11;
+    /** The certificate or the name in it was not accepted. Nothing was sent. */
+    public static final int CERTIFICATE = 12;
+    /** The answer breaks the rules of its protocol. */
+    public static final int PROTOCOL = 13;
+
     private Failures() {}
 }
