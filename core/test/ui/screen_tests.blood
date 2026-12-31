@@ -395,7 +395,9 @@ test "editable field ids match the formulas the app uses" {
     let settings = settings_frame(light(), .English)
     assert has_field(settings, openhub.screen.fields.settings_hex())
     let connect = connect_frame(dark(), .English)
-    assert has_field(connect, openhub.screen.fields.connect_address())
+    // While someone signs in, the address stands still and cannot be typed over.
+    assert !has_field(connect, openhub.screen.fields.connect_address())
+    assert has_field(connect_at(connect_case(dark()), 360.0, 780.0), openhub.screen.fields.connect_address())
     assert has_field(connect, openhub.screen.fields.connect_form(0))
     assert has_field(connect, openhub.screen.fields.connect_form(1))
 }
@@ -569,7 +571,7 @@ priv fn hub_stages(first: openhub.model.approval_gate.Stage, second: openhub.mod
 
 /// Whether the Hub mark says that the user is needed: body and tile in ink, and the tile clear of the body.
 priv fn asks(w: ui.Scene<openhub.screen.hub.Msg>) -> bool {
-    let mark = ui.key("screen").child("route").child("head").child("mark")
+    let mark = ui.key("screen").child("route").child("head").child("seat").child("mark")
     let body = mark.child("body").child("box")
     let tile = mark.child("tile").child("box")
     let ink = openhub.ui.look.paint(openhub.ui.tokens.default_palette().ink)
@@ -589,14 +591,16 @@ test "only open requests count as needing the user, and answered cards stay" {
     let one = hub_at(hub_stages(closed, open), 360.0, 780.0)
     assert text_at(one, title) == "1 request needs you" && asks(one)
     let none = hub_at(hub_stages(closed, closed), 360.0, 780.0)
-    assert text_at(none, title) == openhub.text.format.words(.English).hub_calm
+    let calm = ui.key("screen").child("route").child("head").child("titles").child("note")
+    assert node(none, title) is .None && text_at(none, calm) == openhub.text.format.words(.English).hub_calm
     assert !asks(none)
     assert node(none, hub_card(0)) is .Some(_) && node(none, hub_card(1)) is .Some(_)
 
     // A source that cannot be heard might have a request, so the Hub does not say that nothing waits.
     let unheard = hub_stages(closed, closed)
     unheard.view.hub.sources.entries[0].state = openhub.model.source.State.Stale { since: 1 }
-    assert node(hub_at(unheard, 360.0, 780.0), title) is .None
+    let silent = hub_at(unheard, 360.0, 780.0)
+    assert node(silent, title) is .None && node(silent, calm) is .None
 }
 
 /// The Connect screen before anything is typed or answered.
@@ -609,7 +613,7 @@ priv fn connect_case(l: openhub.ui.look.Look) -> ConnectCase {
     c
 }
 
-test "the heading of Connect says where it stands, and its mark moves only while the phone asks" {
+test "the heading of Connect says where it stands, and nothing on it moves" {
     let heading = deck().child("step").child("body").child("heading")
     let title = heading.child("say").child("title")
     for l in [dark(), light(), fa(), large(), reduced()] {
@@ -620,7 +624,7 @@ test "the heading of Connect says where it stands, and its mark moves only while
         let busy = connect_case(l)
         busy.view.connect.busy = true
         let checking = connect_at(busy, 360.0, 1400.0)
-        assert text_at(checking, title) == words.connect_checking && checking.slab.v.decl.drifting() == !l.reduced
+        assert text_at(checking, title) == words.connect_checking && !checking.slab.v.decl.drifting()
 
         let known = connect_case(l)
         known.view.connect.version = "1.4"
@@ -640,7 +644,7 @@ test "the heading of Connect says where it stands, and its mark moves only while
 }
 
 test "a session that is fetched moves its mark and nothing else" {
-    let outline = ui.key("screen").child("route").child("head").child("source")
+    let outline = ui.key("screen").child("route").child("head").child("seat").child("source")
     for l in [dark(), light(), reduced()] {
         let c = session_case(l, .English)
         c.view.transcript.running = false
@@ -663,7 +667,7 @@ test "the first run keeps its words and its action on a phone on its side" {
         c.view.can_connect = true
         let empty = deck().child("needs").child("empty")
         let say = empty.child("body").child("told").child("say").child("sentence")
-        let hero = empty.child("body").child("told").child("hero")
+        let hero = empty.child("body").child("told").child("mark")
         let up = hub_at(c, 360.0, 780.0)
         assert rect(up, say).y > rect(up, hero).y + rect(up, hero).h
         let side = hub_at(c, 800.0, 360.0)
@@ -765,7 +769,7 @@ test "a screen opens in stages, its mark travels, and then nothing is drawn" {
         let sessions = deck().child("rest").child("sessions")
         let sources = deck().child("rest").child("sources")
         let row_mark = sessions.child("island").child("list").child("row0").child("lead").child("mark")
-        let bar_mark = ui.key("screen").child("route").child("head").child("source")
+        let bar_mark = ui.key("screen").child("route").child("head").child("seat").child("source")
         let _ = trip_tick(mut w, mut hub, 1)
         // A start is not delayed: everything is in place in the first frame.
         assert scale_at(w, sessions) == 1.0 && scale_at(w, sources) == 1.0
@@ -872,5 +876,115 @@ test "a refusal can have a reason, and a question can be dismissed, where the so
             let r = open.slab.laid.target[i]
             assert r.x >= -0.01 && r.x + r.w <= WIDTH + 0.01
         }
+    }
+}
+
+/// How often the mark of the product is on the screen. It is known by its wing, or by its body where that is a drawing.
+priv fn brands<M>(w: ui.Scene<M>) -> u64 {
+    let d = w.slab.v.decl
+    let count: u64 = 0
+    for i in 0..d.len() {
+        if node(w, d.id[i].child("wing")) is .Some(_) { count += 1; continue }
+        let .Some(k) = node(w, d.id[i].child("body")) else { continue }
+        for rec in d.canvases { if rec.node.to_u64() == k { count += 1 } }
+    }
+    count
+}
+
+priv fn first_run(l: openhub.ui.look.Look) -> HubCase {
+    let c = hub_case(l, .English)
+    c.view.hub = openhub.state.hub.State {}
+    c
+}
+
+test "the mark of the product is on a screen once at most, and only where the product itself is meant" {
+    for l in [dark(), light(), fa(), large(), reduced()] {
+        for size in [(360.0f32, 780.0f32), (800.0f32, 360.0f32), (1000.0f32, 1400.0f32)] {
+            let (w, h) = size
+            assert brands(hub_at(hub_case(l, .English), w, h)) == 1
+            assert brands(hub_at(first_run(l), w, h)) == 1
+            assert brands(settings_at(settings_case(l, .English), w, h)) <= 1
+            // These are about a source, which has a mark of its own.
+            assert brands(connect_at(connect_case(l), w, h)) <= 1
+            assert brands(session_at(session_case(l, .English), w, h)) == 0
+        }
+    }
+}
+
+test "Connect has one island for one step, then another way to begin, and no way that is not there" {
+    for l in [dark(), light(), fa(), large(), reduced()] {
+        let w = connect_at(connect_case(l), 360.0, 1400.0)
+        assert node(w, deck().child("step")) is .Some(_)
+        // The place of other ways to connect, such as a code. Nothing stands there before one works (I-10).
+        assert node(w, deck().child("ways")) is .None
+        let step = rect(w, deck().child("step"))
+        for key in ["another", "leave"] {
+            if node(w, deck().child(key)) is .Some(_) { assert rect(w, deck().child(key)).y >= step.y + step.h }
+        }
+    }
+}
+
+priv fn figure_at(row: u64) -> ui.Id {
+    deck().child("rest").child("sessions").child("island").child("list").child("row$row").child("state").child("figure")
+}
+
+/// A Hub on which nobody waits for the user, with one session at work.
+priv fn hub_at_work(l: openhub.ui.look.Look, heard: openhub.model.source.State) -> HubCase {
+    let c = hub_case(l, .English)
+    c.view.hub.approvals.entries = []
+    c.view.hub.sources.entries[0].state = heard.clone()
+    c.view.hub.sessions.sessions[0].session.state = .Working
+    c
+}
+
+test "the figure of a session works only while its source says so" {
+    let writing = figure_at(0).child("writing")
+    let mark = deck().child("rest").child("sessions").child("island").child("list").child("row0").child("lead").child("mark")
+    for l in [dark(), light(), fa(), large(), reduced()] {
+        let works = hub_at(hub_at_work(l, .Live), 360.0, 1400.0)
+        assert node(works, writing) is .Some(_) && works.slab.v.decl.drifting() == !l.reduced
+        // The mark beside it only says whose session it is, and leaves the room to the words.
+        assert rect(works, figure_at(0)).w == openhub.ui.tokens.FIGURE && rect(works, mark).w == openhub.ui.tokens.MARK_MEDIUM
+        assert sound(works, 360.0)
+
+        // Nobody knows whether it still works.
+        let lost = hub_at(hub_at_work(l, .Stale { since: 1 }), 360.0, 1400.0)
+        assert node(lost, figure_at(0)) is .Some(_) && node(lost, writing) is .None && !lost.slab.v.decl.drifting()
+
+        let quiet = hub_at_work(l, .Live)
+        quiet.view.hub.sessions.sessions[0].session.state = .Idle
+        let rests = hub_at(quiet, 360.0, 1400.0)
+        assert node(rests, figure_at(0)) is .Some(_) && !rests.slab.v.decl.drifting() && !rests.wants_frame_now()
+    }
+}
+
+test "while a request waits, nothing else moves" {
+    for l in [dark(), light()] {
+        let c = hub_case(l, .English)
+        c.view.hub.sessions.sessions[0].session.state = .Working
+        let hub = hub_at(c, 360.0, 1400.0)
+        assert node(hub, figure_at(0).child("writing")) is .Some(_) && !hub.slab.v.decl.drifting()
+        // The title bar of the session says so too, although a turn runs.
+        let words = openhub.text.format.words(.English)
+        let s = session_at(session_case(l, .English), 360.0, 780.0)
+        let note = ui.key("screen").child("route").child("head").child("titles").child("line").child("note")
+        assert text_at(s, note) == "Studio · ${words.session_needs_you}" && !s.slab.v.decl.drifting()
+    }
+}
+
+test "of several sessions at work one figure moves, with the mark in the title bar" {
+    let c = hub_at_work(dark(), .Live)
+    for i in 0u64..4u64 {
+        let entry = c.view.hub.sessions.sessions[0].clone()
+        entry.session.id = "more$i"
+        c.view.hub.sessions.sessions.push(entry)
+    }
+    let w = hub_at(c, 360.0, 1800.0)
+    let moving: u64 = 0
+    for rec in w.slab.v.decl.canvases { if rec.drifts { moving += 1 } }
+    assert moving == 2
+    for row in 0u64..5u64 {
+        let .Some(k) = node(w, figure_at(row).child("writing")) else { assert false; return }
+        for rec in w.slab.v.decl.canvases { if rec.node.to_u64() == k { assert rec.drifts == (row == 0) } }
     }
 }

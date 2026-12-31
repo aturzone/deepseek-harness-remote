@@ -23,16 +23,16 @@ pub fn draw(
             look, mut v, "failed", why, openhub.ui.tokens.Signal.Failed, words.action_retry, .Some(.Reload),
         )
     } else if own && editor.form is .Some(form) {
-        body(look, mut v, view, form, words, lang)
+        body(look, mut v, view, form, words, lang, opened)
     } else if view.live() {
-        openhub.screen.manage.say(look, mut v, "loading", words.loading)
+        openhub.ui.components.skeleton.draw(look, mut v, "loading", words.loading, 2)
     }
     openhub.screen.manage.close(mut v, move frame)
 }
 
 priv fn body(
     look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
-    form: openhub.model.form.Form, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+    form: openhub.model.form.Form, words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
 ) {
     let editor = view.hub.editor
     let source = view.source_name()
@@ -59,13 +59,38 @@ priv fn body(
         return
     }
     let sending = editor.stage == openhub.state.editor.Stage.Sending
+    let can = view.hub.can_send()
+    let go = verb(form.subject, words)
+    let ask = openhub.text.format.fill(question(form, editor.draft, words), "{source}", source)
+    // Without a field the form is the question itself.
+    let first = editor.stage == openhub.state.editor.Stage.Open && form.asks && form.fields.len() == 0
+    let asking = editor.stage == openhub.state.editor.Stage.Sure || first
+    // Two different things are allowed for a command: that something runs by itself, and that a phone says what.
+    let held = openhub.model.form.runs_shell(editor.draft) && !view.hub.access.allows(view.source)
+    let nobody = form.nothing && form.fields.len() == 0
+    // Send is docked in the island of the fields, unless something else stands between them and it.
+    let docked = form.fields.len() > 0 && !asking && !held && !form.is_shown_only()
     if form.name != "" || form.about != "" || form.fields.len() > 0 {
-        openhub.ui.components.island.draw(look, mut v, "island", |mut v| { inside(look, mut v, view, form, !sending, words) })
+        let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+        let seat = v.open_col("body", openhub.ui.components.notch_island.inside(docked))
+        inside(look, mut v, view, form, !sending, words)
+        // What will happen is read before the button, not after it.
+        if docked && !form.asks && ask != "" {
+            let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+            v.text_box("what", ask, .Fill, .Hug, quiet)
+        }
+        v.end(move seat)
+        if docked {
+            let word = if sending { words.request_sending.clone() } else { go.clone() }
+            openhub.ui.components.notch_island.dock(
+                look, mut v, word, word, openhub.ui.icon.Icon.Check, opened, if can && !sending { .Some(.SendForm) } else { .None },
+            )
+        }
+        v.end(move island)
     }
     if form.nothing {
         let picture = form.subject.thing == openhub.model.form.Thing.Picture
         // Without a field there is nobody who could do it.
-        let nobody = form.fields.len() == 0
         let none = openhub.text.format.fill(words.form_no_search_provider, "{source}", source)
         openhub.screen.manage.say(look, mut v, "nothing", if picture { words.form_no_picture_model } else if nobody { none } else { words.form_none_found })
         if nobody { return }
@@ -85,24 +110,19 @@ priv fn body(
     }
     until(look, mut v, view, form, words, lang)
     if form.is_shown_only() { return }
-    // Two different things are allowed for a command: that something runs by itself, and that a phone says what.
-    if openhub.model.form.runs_shell(editor.draft) && !view.hub.access.allows(view.source) {
+    if held {
         openhub.screen.manage.say(look, mut v, "shell", words.changes_shell)
         openhub.screen.terminal.allow(look, mut v, view, words, 1.0, 0)
         return
     }
-    let can = view.hub.can_send()
-    let go = verb(form.subject, words)
-    let ask = openhub.text.format.fill(question(form, editor.draft, words), "{source}", source)
-    // Without a field the form is the question itself.
-    let first = editor.stage == openhub.state.editor.Stage.Open && form.asks && form.fields.len() == 0
-    if editor.stage == openhub.state.editor.Stage.Sure || first {
+    if asking {
         let said = openhub.ui.components.confirm.Words { ask, cancel: words.action_cancel.clone(), go }
         let answer: openhub.screen.manage.Msg = if first { .SendForm } else { .ConfirmForm }
         let back: openhub.screen.manage.Msg = if first { .Back } else { .UnsureForm }
         openhub.ui.components.confirm.draw(look, mut v, "confirm", said, move back, if can { .Some(move answer) } else { .None })
         return
     }
+    if docked { return }
     if !form.asks && ask != "" { openhub.screen.manage.say(look, mut v, "what", ask) }
     openhub.ui.components.action.draw(
         look, mut v, "send", if sending { words.request_sending.clone() } else { go }, openhub.ui.components.action.Tone.Accent,
@@ -124,7 +144,7 @@ priv fn inside(
 ) {
     let g = v.open_col("form", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
     if form.name != "" {
-        let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+        let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
         v.text_box("subject", openhub.text.format.reveal(form.name), .Fill, .Hug, name)
     }
     if form.about != "" {
@@ -162,14 +182,25 @@ pub fn allow(
     look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
     words: openhub.text.format.Words, opened: f32, order: u64,
 ) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "phone", words.source_phone, opened, order)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    allow_line(look, mut v, view, words)
+    v.end(move panel)
+    v.end(move section)
+}
+
+/// The switch as a row, with its second question below it.
+pub fn allow_line(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words,
+) {
     let on = view.hub.access.allows_changes(view.source)
     let name = view.source_name()
-    let section = openhub.ui.system.layout.section_open(look, mut v, "changes", words.changes_section, opened, order)
-    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let g = v.open_col("changes", ui.Box {})
     let note = if on { openhub.text.format.fill(words.changes_allow_on, "{source}", name) } else { words.changes_allow_off.clone() }
     let said = openhub.ui.components.item_row.Words { title: words.changes_allow.clone(), note }
     openhub.ui.components.item_row.draw(
-        look, mut v, "allow", said, .Icon { icon: .Settings }, .Switch { on },
+        look, mut v, "allow", said, .Icon { icon: .Shield }, .Switch { on },
         .Some(if on { .RefuseChanges } else { .Ask { what: .AllowChanges } }),
     )
     if !on && view.asked == openhub.screen.manage.Asked.AllowChanges {
@@ -179,8 +210,7 @@ pub fn allow(
         )
         v.end(move seat)
     }
-    v.end(move panel)
-    v.end(move section)
+    v.end(move g)
 }
 
 /// Whether the source of the screen can do anything that needs the switch.

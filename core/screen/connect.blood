@@ -1,4 +1,14 @@
-/// Connect: one step at a time. Each failure names the failed step and offers one action (DESIGN §9).
+/// Connect: one island that asks one thing at a time, and does not move while it does (DESIGN §9).
+///
+/// The page is a column of ways in and ways out, in this order, and each is absent while it does not apply:
+///
+///     ways       other means to bring an address here than typing it. None exists yet, so nothing is drawn (I-10)
+///     step       the island: what is asked now, the address, the step, and the one next action, docked
+///     another    another way to sign in to the same server
+///     leave      ends the sign-in
+///
+/// A way that is added to `ways` ends in `openhub.state.connect.Msg.Edit { text }`, like a typed address, and the user checks it
+/// with the same button. It needs no step of its own.
 namespace openhub.screen.connect
 
 pub enum Msg {
@@ -18,6 +28,11 @@ pub enum Msg {
 pub struct View {
     pub connect: openhub.state.connect.State
     pub lives: openhub.screen.common.Lives
+    /// Whose server answered, once that is known.
+    pub known: Option<openhub.screen.common.SourceMark> = Option.None
+    /// Minutes from UTC, for the time a code ends.
+    pub zone: i64 = 0
+    pub lang: openhub.text.format.Language = openhub.text.format.Language.English
 }
 
 /// The one action of the current step, docked in the island. Without a message it waits, dimmed.
@@ -41,13 +56,13 @@ pub fn draw(
     let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
     let page = openhub.ui.system.layout.page_open(look, mut v)
     let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    // `ways` goes here (docs/DESIGN.md §9.3).
     let next = next_of(view, words)
     let island = v.open_col("step", openhub.ui.components.notch_island.shell(look, mut v))
     let body = v.open_col("body", openhub.ui.components.notch_island.inside(next is .Some(_)))
     heading(look, mut v, view, words)
-    openhub.ui.components.field.draw_platform(
-        look, mut v, "address", words.connect_address, view.lives.find("connect.address"), "", true,
-    )
+    address(look, mut v, view, words)
+    failure(look, mut v, view.connect, words)
     step(look, mut v, view, words)
     v.end(move body)
     if move next is .Some(n) {
@@ -67,7 +82,7 @@ pub fn draw(
     if can_stop(view.connect) {
         let middle = v.open_col("leave", ui.Box { align: .Center })
         openhub.ui.components.action.short(
-            look, mut v, "stop", words.action_stop, openhub.ui.components.action.Tone.Line, .Some(Msg.SignInStop),
+            look, mut v, "stop", words.action_cancel, openhub.ui.components.action.Tone.Line, .Some(Msg.SignInStop),
         )
         v.end(move middle)
     }
@@ -84,24 +99,39 @@ priv fn can_stop(connect: openhub.state.connect.State) -> bool {
     }
 }
 
+/// A form that was refused stays, so that what was typed can be corrected.
+priv fn is_form(connect: openhub.state.connect.State) -> bool { connect.step is .Some(.Form { .. }) }
+
+/// Whether the address is a field now. During a step it belongs to that step and is only read.
+priv fn can_edit(connect: openhub.state.connect.State) -> bool { connect.step is .None || connect.step is .Some(.Address) }
+
 priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
     let connect = view.connect
     let open = openhub.ui.icon.Icon.Open
-    if connect.busy { return .Some(Next { word: words.connect_action.clone(), icon: open, msg: .None }) }
-    if connect.failure is .Some(failure) { return remedy(failure, words) }
+    let form = Next { word: words.action_continue.clone(), icon: open, msg: if is_filled(view) { .Some(Msg.SignInFields) } else { .None } }
+    if connect.busy {
+        // The tile stays in its place and only runs dry, so nothing jumps while the phone asks.
+        if is_form(connect) { return .Some(Next { msg: .None, ..form }) }
+        let word = if connect.step is .None && connect.version == "" { words.connect_action.clone() } else { words.connect_sign_in.clone() }
+        return .Some(Next { word, icon: open, msg: .None })
+    }
+    if connect.failure is .Some(failure) {
+        if is_form(connect) && !(failure.action() is .EditAddress) { return .Some(form) }
+        return remedy(failure, words)
+    }
+    let typed = view.lives.find("connect.address").value.trim().len() > 0
     match connect.step {
         .None => {
             if connect.version != "" {
-                return .Some(Next { word: words.connect_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+                return .Some(Next { word: words.connect_sign_in.clone(), icon: openhub.ui.icon.Icon.Key, msg: .Some(Msg.SignInStart) })
             }
-            let empty = view.lives.find("connect.address").value.trim().len() == 0
-            .Some(Next { word: words.connect_action.clone(), icon: open, msg: if empty { .None } else { .Some(Msg.Probe) } })
+            .Some(Next { word: words.connect_action.clone(), icon: open, msg: if typed { .Some(Msg.Probe) } else { .None } })
         }
         .Some(step) => match step {
-            .Address => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInAddress) })
-            .Form { .. } => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInFields) })
-            .Code { .. } => .Some(Next { word: words.action_continue.clone(), icon: open, msg: .Some(Msg.SignInCheck) })
-            .Waiting => .Some(Next { word: words.action_check_again.clone(), icon: open, msg: .Some(Msg.SignInCheck) })
+            .Address => .Some(Next { word: words.action_continue.clone(), icon: open, msg: if typed { .Some(Msg.SignInAddress) } else { .None } })
+            .Form { .. } => .Some(form)
+            // It is confirmed on the computer, and the phone hears of it by itself. A button would do nothing (I-10).
+            .Code { .. } | .Waiting => .None
             .Done => .Some(Next {
                 word: words.action_done.clone(), icon: openhub.ui.icon.Icon.Check, msg: .Some(Msg.Done)
             })
@@ -109,84 +139,134 @@ priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
     }
 }
 
-/// The one action of a failure. A failure that only waits or explains has none, and nothing is docked.
+/// What is secret has to be there. Other fields can have a value of their own on the server.
+priv fn is_filled(view: View) -> bool {
+    let .Some(.Form { fields }) = view.connect.step else { return false }
+    let i: u64 = 0
+    for field in fields {
+        let needed = field.kind is .Secret || field.kind is .Code
+        if needed && view.lives.find("connect.form.$i").value == "" { return false }
+        i += 1
+    }
+    true
+}
+
+/// The one action of a failure. A failure that only explains has none, and nothing is docked.
 priv fn remedy(failure: openhub.model.failure.Failure, words: openhub.text.format.Words) -> Option<Next> {
     let open = openhub.ui.icon.Icon.Open
     match failure.action() {
-        .TryNow => .Some(Next { word: words.action_try_now.clone(), icon: open, msg: .Some(Msg.Probe) })
+        // Nothing here waits by itself, also not for the network.
+        .TryNow | .Wait => .Some(Next { word: words.action_try_now.clone(), icon: openhub.ui.icon.Icon.Reload, msg: .Some(Msg.Probe) })
         .EditAddress => .Some(Next { word: words.action_edit_address.clone(), icon: open, msg: .Some(Msg.EditAddress) })
-        .SignIn | .ScanCode => .Some(Next { word: words.action_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+        .SignIn | .ScanCode => .Some(Next { word: words.action_sign_in.clone(), icon: openhub.ui.icon.Icon.Key, msg: .Some(Msg.SignInStart) })
         .CopyReport => .Some(Next {
             word: words.action_copy_report.clone(), icon: openhub.ui.icon.Icon.Copy, msg: .Some(Msg.CopyReport)
         })
-        .Explain | .Wait => .None
+        .Explain => .None
     }
+}
+
+/// The address is always at the same place: a field while it can be changed, and a line with the way back to the field
+/// while a step stands on it. What is shown then is the computer alone, because a link can hold a code (I-9).
+priv fn address(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    let connect = view.connect
+    if can_edit(connect) {
+        openhub.ui.components.field.draw_platform(
+            look, mut v, "address", words.connect_address, view.lives.find("connect.address"), "", true,
+        )
+        return
+    }
+    let flow = openhub.ui.look.flow(look, mut v)
+    let large = look.sizes.is_large()
+    let box = ui.Box { gap: openhub.ui.tokens.SPACE_12, style: flow }
+    let g = if large { v.open_col("place", box) } else { v.open_row("place", ui.Box { align: .Center, ..box }) }
+    let told = v.open_col("told", ui.Box {})
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box("label", words.connect_address, .Fill, .Hug, quiet)
+    let code = v.style(ui.Style {
+        direction: .LeftToRight, color: .Some(openhub.ui.look.paint(look.colors.ink))
+        font: look.font(openhub.ui.typography.Style.Code), text_align: .Some(if look.rtl { .Right } else { .Left })
+    })
+    v.text_box("shown", openhub.screen.common.shown_address(connect.address), .Fill, .Hug, code)
+    v.end(move told)
+    if !connect.busy && !(connect.step is .Some(.Done)) {
+        openhub.ui.components.action.short(
+            look, mut v, "change", words.action_change, openhub.ui.components.action.Tone.Line, .Some(Msg.EditAddress),
+        )
+    }
+    v.end(move g)
+}
+
+priv fn failure(look: openhub.ui.look.Look, mut v: ui.View<Msg>, connect: openhub.state.connect.State, words: openhub.text.format.Words) {
+    if connect.busy { return }
+    let .Some(why) = connect.failure else { return }
+    // The id of the entry means nothing to the user; the address is what they typed.
+    let typed = openhub.screen.common.shown_address(connect.address)
+    let name = if typed == "" { words.connect_address.clone() } else { typed }
+    let text = openhub.screen.common.failure_text(why.clone(), name, words)
+    openhub.ui.components.notice.draw(look, mut v, "failure", text, openhub.ui.tokens.Signal.Failed, "", .None, true)
 }
 
 priv fn step(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
     let connect = view.connect
-    // The heading says that it is checking.
-    if connect.busy { return }
-    if connect.failure is .Some(failure) {
-        // The id of the entry means nothing to the user; the address is what they typed.
-        let typed = connect.address.trim().clone()
-        let name = if typed == "" { words.connect_address.clone() } else { typed }
-        let text = openhub.screen.common.failure_text(failure.clone(), name, words)
-        openhub.ui.components.notice.draw(look, mut v, "failure", text, openhub.ui.tokens.Signal.Failed, "", .None)
-        return
-    }
-    match connect.step.clone() {
-        .None => ()
-        .Some(step) => match step {
-            .Form { fields } => {
-                let form = v.open_col("form", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
-                let i: u64 = 0
-                for field in fields {
-                    let fbox = v.open_col_at("field", i, ui.Box { gap: openhub.ui.tokens.SPACE_6 })
-                    let exact = field.kind is .Code
-                    let name = match field.kind {
-                        .Text => words.connect_field.clone()
-                        .User => words.connect_user.clone()
-                        .Secret => words.connect_secret.clone()
-                        .Code => words.connect_code_field.clone()
-                    }
-                    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
-                    v.text_box("label", name.clone(), .Fill, .Hug, title)
-                    v.decorative()
-                    let live = view.lives.find("connect.form.$i")
-                    openhub.ui.components.field.input_platform(look, mut v, "input", name, live, .Some(look.colors.well), exact, false)
-                    v.end(move fbox)
-                    i += 1
+    let .Some(step) = connect.step.clone() else { return }
+    match step {
+        .Form { fields } => {
+            let form = v.open_col("form", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
+            let i: u64 = 0
+            for field in fields {
+                let fbox = v.open_col_at("field", i, ui.Box { gap: openhub.ui.tokens.SPACE_6 })
+                let exact = field.kind is .Code
+                let name = match field.kind {
+                    .Text => words.connect_field.clone()
+                    .User => words.connect_user.clone()
+                    .Secret => words.connect_secret.clone()
+                    .Code => words.connect_code_field.clone()
                 }
-                v.end(move form)
+                let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+                v.text_box("label", name.clone(), .Fill, .Hug, title)
+                v.decorative()
+                let live = view.lives.find("connect.form.$i")
+                openhub.ui.components.field.input_platform(look, mut v, "input", name, live, .Some(look.colors.well), exact, false)
+                v.end(move fbox)
+                i += 1
             }
-            .Code { display, expires, .. } => {
-                let _ = expires
-                let shown = openhub.text.format.fill(words.connect_code_display, "{code}", display)
-                openhub.ui.components.code_well.large(look, mut v, "code", shown)
-            }
-            .Address | .Waiting | .Done => ()
+            v.end(move form)
         }
+        .Code { display, expires, .. } => {
+            // A code that was refused or has run out says nothing any more.
+            if connect.busy || connect.failure is .Some(_) { return }
+            openhub.ui.components.code_well.large(look, mut v, "code", openhub.text.format.fill(words.connect_code_display, "{code}", display))
+            let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+            if expires > 0 {
+                let time = openhub.text.format.time(view.lang, expires, view.zone)
+                v.text_box("until", openhub.text.format.fill(words.connect_code_until, "{time}", time), .Fill, .Hug, quiet)
+            }
+        }
+        .Address | .Waiting | .Done => ()
     }
 }
 
-/// Where the connection stands: the Hub mark, whose tile is the source that is about to dock, and one sentence. An
-/// outline while there is nothing, turning while something is asked, open while the user is asked, docked at the end.
+/// Where the connection stands, in one sentence. As soon as a server is recognised its emblem stands beside it, and at
+/// the end the Hub mark appears once, with this source as the tile that has docked. Before that there is no mark: nothing
+/// is known yet, and an empty one would only repeat the logo of the app.
 priv fn heading(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
-    let (state, text, note) = stands(view.connect, words)
-    let box = ui.Box {
-        gap: openhub.ui.tokens.SPACE_16, align: .Center, pad: ui.Insets { bottom: openhub.ui.tokens.SPACE_8 }
-    }
+    let (text, note) = stands(view, words)
+    let box = ui.Box { gap: openhub.ui.tokens.SPACE_16, align: .Center }
     let large = look.sizes.is_large()
     let g = if large { v.open_col("heading", ui.Box { align: .Start, ..box }) } else { v.open_row("heading", box) }
-    openhub.ui.components.hub_mark.draw(
-        look, mut v, "mark", "", state, openhub.ui.tokens.MARK_LARGE, look.colors.island,
-        // It turns only while the phone itself is asking. Waiting for a person can take long, and is drawn still.
-        view.connect.busy,
-    )
-    v.decorative()
-    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
-    let say = v.open_col("say", ui.Box {})
+    let island = look.colors.island
+    let connect = view.connect
+    if view.known is .Some(known) {
+        let side = openhub.ui.tokens.MARK_LARGE
+        if connect.step is .Some(.Done) {
+            openhub.ui.components.harness_mark.docked(look, mut v, "docked", known.name, known.mark, side, island)
+        } else if known.emblem is .Some(emblem) {
+            openhub.ui.components.mark_art.emblem(look, mut v, "emblem", known.name, emblem, side, island, connect.failure is .None)
+        }
+    }
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+    let say = v.open_col("say", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
     v.text_box("title", text, .Fill, .Hug, style)
     v.describe_heading()
     v.describe_live_polite()
@@ -198,25 +278,28 @@ priv fn heading(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, wor
     v.end(move g)
 }
 
-priv fn stands(connect: openhub.state.connect.State, words: openhub.text.format.Words) -> (openhub.ui.shape.MarkState, str, str) {
-    let asks = openhub.ui.shape.MarkState.Detached
-    let turns = openhub.ui.shape.MarkState.Travelling
-    let empty = openhub.ui.shape.MarkState.Offline
-    if connect.busy { return (turns, words.connect_checking.clone(), "") }
+priv fn stands(view: View, words: openhub.text.format.Words) -> (str, str) {
+    let connect = view.connect
+    let version = if connect.version == "" { "" } else { openhub.text.format.fill(words.connect_version, "{version}", connect.version) }
+    let who = version.clone()
+    if view.known is .Some(known) { who = if version == "" { known.name.clone() } else { "${known.name}\n$version" } }
+    if connect.busy {
+        return (if connect.step is .None && connect.version == "" { words.connect_checking.clone() } else { words.connect_signing_in.clone() }, who)
+    }
     if connect.failure is .Some(_) {
-        return (empty, if connect.step is .Some(_) { words.connect_step_failed.clone() } else { words.connect_unconnected.clone() }, "")
+        return (if connect.step is .Some(_) { words.connect_step_failed.clone() } else { words.connect_unconnected.clone() }, who)
     }
     match connect.step {
         .None => {
-            if connect.version == "" { return (empty, words.connect_step_address.clone(), "") }
-            (asks, words.connect_found.clone(), openhub.text.format.fill(words.connect_version, "{version}", connect.version.clone()))
+            if connect.version == "" { return (words.connect_step_address.clone(), words.connect_address_help.clone()) }
+            (words.connect_found.clone(), who)
         }
         .Some(step) => match step {
-            .Address => (asks, words.connect_step_address.clone(), "")
-            .Form { .. } => (asks, words.connect_step_form.clone(), "")
-            .Code { .. } => (asks, words.connect_step_code.clone(), "")
-            .Waiting => (turns, words.connect_step_waiting.clone(), "")
-            .Done => (openhub.ui.shape.MarkState.Docked, words.connect_step_done.clone(), "")
+            .Address => (words.connect_step_address.clone(), words.connect_address_help.clone())
+            .Form { .. } => (words.connect_step_form.clone(), who)
+            .Code { .. } => (words.connect_step_code.clone(), words.connect_code_help.clone())
+            .Waiting => (words.connect_step_waiting.clone(), who)
+            .Done => (words.connect_step_done.clone(), who)
         }
     }
 }

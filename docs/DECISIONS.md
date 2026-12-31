@@ -1135,6 +1135,67 @@ Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 
 
 Verification (merged with D-49 DSH and 3-drawing marks): guards, Java 111/111, Blood 419/419, component frames 138/138, app frames 36/36, 57 SQL statements, debug, sample and release builds; the release has nothing of the sample adapter. Against an isolated OpenCode 2.7.0 without a network, a provider or a model: see `docs/coverage/opencode.md`. Image goldens were not run. Phone (Xiaomi `sweet`, Android 13, release APK): fresh no-demo start, password sign-in to isolated 2.7.0 through reverse port, real sessions listed, Source screen shows "On the computer" actions and both opt-ins ("Allow changes on this computer" and "Allow terminal and shell on this phone", both off). Still untested on phone: the new forms, key entry, file editing, worktree/automation flows, link opening, and full field typing.
 
+### D-70 The mark of the product once in a view
+
+2026-12-31. The owner saw the logo twice on one screen and no order between the pages. D-53 to D-69 are kept for DSH, and D-80 onwards for scanning a code.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Hub mark | Once on a page at most: in the title bar of the Hub, in the island of the first run, in the colour preview of Settings, and around the source at the end of Connect | Twice it is decoration; once it is a sign. A test counts it |
+| Whose page | The emblem of the source on its own page and on Connect, once the server is recognised; its tile in the title bar of a session; none elsewhere | DESIGN §6.1 |
+| Poster | On no page | The largest filled square would compete with "needs you" |
+| Drawings | Hub mark, launcher icon and every harness mark are unchanged | Only where they stand was wrong |
+
+### D-71 Seven kinds of page, one order
+
+2026-12-31. Every screen is one of decision, conversation, connection, subject, list, form or canvas (DESIGN §9.1). Each kind fixes the order, the place of the one main action, the lines on which words start and what an empty or a waiting page looks like.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Main action | One for a page, filled, docked in the island that it belongs to. Fields that belong to one Send share one island with it | Two filled buttons are no order |
+| Type | Title 20/28 only in the title bar; a new Heading 17/24 for the subject inside an island. Changes D-40 | A title in an island was as loud as the name of the page |
+| Section labels | Quiet notes | They were as loud as the rows below them |
+| State words | Only where they are news. The word "Quiet" became the age of the last activity | Seven times the same word says nothing |
+| Ring of shares | From five sessions on, and only when they differ | Otherwise the rows have said it |
+| Free seat with a plus | Removed, with `tile.vacancy` | It was a second logo on the first run |
+| Not brought back | Tiles with large numbers, tallies and plates for the mode | The owner rejected them |
+
+### D-72 A message is sent only to a source that can be heard
+
+2026-12-31. While the source of a session cannot be heard, Send and Stop are empty seats, what was typed stays, and one line says why. The buttons of an approval are 56 dp high for every scope.
+
+### D-73 A character for the work of a session
+
+2026-12-31. The owner wants sessions to feel like somebody works on them. One figure, drawn from the tile and the line of the product, shows what the source says: working, queued, needs you, new reply, failed, quiet, or nobody can be heard (DESIGN §6.2).
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| One figure for all | No name, portrait or character for each agent | No source reports one, and an invented one breaks I-10. The mark says whose it is |
+| What it takes over | The states that the tile of a source had in session rows and in the title bar of a session | One sign for one thing: the tile is whose, the figure is what |
+| A silent source | Its sessions are never shown at work | I-10 |
+| Where | Session rows of the Hub, title bar of a session, page of a source (five at most, the numbers in words) | On every page it would be decoration |
+| Origin | Drawn for this product. Nothing was taken from OpenBot, which has portraits of its own | Its licence allows ideas only (AGENTS §7) |
+
+### D-74 What may loop
+
+2026-12-31. Replaces "the working mark only, at most one large instance" of DESIGN §7. Only work loops: the Hub mark in its title bar with the figure of the first session at work, and the figure in the title bar of a session. One figure on a page moves at most, until more has been measured on a phone; the research on OpenBot proposes the same (its D-91). Nothing loops while a request waits, with reduced motion or in battery saver.
+
+The figure in a row costs no further frame: it moves only while the mark in the title bar does, and the toolkit draws both in the same pass. The figure in the title bar of a session replaces the turning tile there. On the page of a source the figures stand. How much power it takes was **not measured**.
+
+### D-75 Where a page is, and coming back
+
+2026-12-31. A new screen starts at its top. Back returns to the place that the user left, in the first frame, and does not play the opening again. A conversation opens at its end, because the newest is what the user comes for; when a request waits it opens at the request, and a request that arrives brings the page to it. Text that streams in never moves the page. Replaces "opens at the first unread block": no source says what was read on another device.
+
+### D-76 Connect is a column of ways
+
+2026-12-31. The deck of Connect holds `ways`, `step`, `another` and `leave`. `ways` does not exist while there is none, and nothing announces it (I-10). The step owns the address, and every way ends in the message that typing ends in, so that what a code holds is shown and checked like a typed address. DESIGN §9.3.
+
+### D-77 to D-79
+
+Not used.
+
+Verification of D-70 to D-76: see `reports/ui-ux/REPORT.md` beside this repository. Nothing of it was seen on a phone, and no image was compared.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

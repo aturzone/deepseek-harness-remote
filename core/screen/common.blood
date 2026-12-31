@@ -100,6 +100,8 @@ pub struct SourceMark {
     pub mark: openhub.model.mark.Mark
     /// The colour slot of the descriptor. Nothing draws it: marks have no colour of their own.
     pub slot: u8
+    /// The second drawing, for the one place of a page that says whose page it is. None where no page is about it.
+    pub emblem: Option<openhub.model.mark.Mark> = Option.None
 }
 
 pub struct Marks {
@@ -170,9 +172,10 @@ pub fn source_word(
 pub fn source_signal(state: openhub.model.source.State) -> openhub.ui.tokens.Signal {
     match state {
         .Live => .Live
-        .Stale { .. } => .Needs
+        // Only the user can sign in. A source that was lost is looked for without them.
+        .NeedsSignIn => .Needs
         .Refused { .. } => .Failed
-        .Idle | .Connecting | .NeedsSignIn => .Quiet
+        .Idle | .Connecting | .Stale { .. } => .Quiet
     }
 }
 
@@ -316,13 +319,17 @@ pub fn session_moving(state: openhub.model.session.State) -> bool {
     }
 }
 
-pub fn session_mark(state: openhub.model.session.State) -> openhub.ui.shape.MarkState {
+/// What the one who works on a session does. `live` is whether its source can be heard: of one that cannot, nobody can say
+/// that it still works (I-10).
+pub fn session_pose(state: openhub.model.session.State, live: bool) -> openhub.ui.figure.Pose {
+    if !live && session_moving(state.clone()) { return .Away }
     match state {
-        .NeedsYou => .Detached
-        .Working | .Queued { .. } => .Travelling
-        .NewReply => .Docked
-        .Failed => .Offline
-        .Idle => .Docked
+        .NeedsYou => .Needs
+        .Working => .Working
+        .Queued { .. } => .Queued
+        .NewReply => .Done
+        .Failed => .Failed
+        .Idle => .Idle
     }
 }
 
@@ -346,6 +353,11 @@ pub struct Bar {
     pub note: str = ""
     pub signal: openhub.ui.tokens.Signal = openhub.ui.tokens.Signal.Quiet
     pub sample: str = ""
+    /// The title is a sentence of its own, such as what a session is about, and not the name of a page. It is set smaller, so
+    /// that it takes few lines.
+    pub sentence: bool = false
+    /// Who does what the note says.
+    pub figure: Option<openhub.ui.components.character.Figure> = Option.None
 }
 
 pub fn back<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, label: str, move msg: Msg) {
@@ -355,28 +367,47 @@ pub fn back<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, label: str, mo
     )
 }
 
-/// The title with its state and the sample label. The label stays in view, because the bar does not scroll.
+/// The title with its state and the sample label. The label stays in view, because the bar does not scroll. One line stands
+/// in the middle of the buttons, and two lines are as high as they are, so the title bar has one height.
 pub fn bar_words<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, bar: Bar) {
     let large = look.sizes.is_large()
     // The bar stays on the screen, so a large title may not take half of it.
-    let kind = if large { openhub.ui.typography.Style.Label } else { openhub.ui.typography.Style.Title }
-    let beside = bar.note == "" && !large
-    let words = v.open_col("titles", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let kind = if large { openhub.ui.typography.Style.Label } else if bar.sentence { openhub.ui.typography.Style.Heading } else { openhub.ui.typography.Style.Title }
+    let words = v.open_col("titles", ui.Box { min_h: openhub.ui.tokens.TARGET, justify: .Center })
     let title = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
     v.text_box("title", bar.title, .Fill, .Hug, title)
     v.describe_heading()
-    if bar.note != "" || (bar.sample != "" && !beside) {
-        let gap = openhub.ui.tokens.SPACE_8
-        let under = if large { v.open_col("under", ui.Box { gap }) } else { v.open_row("under", ui.Box { gap, align: .Center }) }
-        if bar.note != "" {
-            let note = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, bar.signal)
-            v.text_box("note", bar.note, .Hug, .Hug, note)
+    if bar.note != "" {
+        let note = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, bar.signal)
+        if bar.figure is .Some(figure) {
+            let line = v.open_row("line", ui.Box { gap: openhub.ui.tokens.SPACE_6, align: .Center })
+            openhub.ui.components.character.draw(look, mut v, "figure", figure, openhub.ui.tokens.MARK_SMALL, look.colors.ground)
+            v.text_box("note", bar.note, .Fill, .Hug, note)
+            v.end(move line)
+        } else {
+            v.text_box("note", bar.note, .Fill, .Hug, note)
         }
-        if bar.sample != "" { sample(look, mut v, bar.sample) }
-        v.end(move under)
     }
+    if bar.sample != "" && large { sample(look, mut v, bar.sample) }
     v.end(move words)
-    if beside && bar.sample != "" { sample(look, mut v, bar.sample) }
+    if bar.sample != "" && !large {
+        let seat = openhub.ui.system.layout.bar_seat(mut v, "side", false)
+        sample(look, mut v, bar.sample)
+        v.end(move seat)
+    }
+}
+
+/// An address without what follows the computer: a link can hold a code that signs in (I-9).
+pub fn shown_address(text: str) -> str {
+    let clean = text.trim().clone()
+    if clean.starts_with("{") { return "" }
+    let from = (std.text.find(clean, "://") catch { NotFound {} => 0u64 })
+    if from > 0 { from += 3 }
+    for i in from..clean.len() {
+        let c = clean.byte(i)
+        if c == '/' || c == '?' || c == '#' { return clean[0..i].clone() }
+    }
+    clean
 }
 
 priv fn sample<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: str) {
@@ -447,15 +478,16 @@ pub fn storage_notices<Msg>(
     }
 }
 
-/// The sources with their state, and "Connect a source" docked in the island. Hub and Settings show the same.
+/// The sources with their state, and the way to one more. It is docked in the island where it is the main action of the
+/// page; otherwise it is the last row.
 pub fn sources_island<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, entries: Vec<openhub.state.source.Entry>, marks: Marks,
     words: openhub.text.format.Words, lang: openhub.text.format.Language, now: i64, opened: f32, move on_connect: Option<Msg>,
-    on_source: |move str| -> Msg,
+    on_source: |move str| -> Msg, docked: bool = true,
 ) {
     let g = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
     if entries.len() == 0 {
-        let inside = v.open_col("body", openhub.ui.components.notch_island.inside(on_connect is .Some(_)))
+        let inside = v.open_col("body", openhub.ui.components.notch_island.inside(docked && on_connect is .Some(_)))
         let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
         v.text_box("none", words.hub_no_sources, .Fill, .Hug, note)
         v.end(move inside)
@@ -473,6 +505,16 @@ pub fn sources_island<Msg>(
             marked_row(look, mut v, "row$i", item, .Some(on_source(entry.id.clone())), marks.find(entry.id.clone()), source_mark(entry.state.clone()), "")
             i += 1
         }
+        if !docked {
+            if move on_connect is .Some(msg) {
+                openhub.ui.components.row.rule(look, mut v, "rule_connect")
+                let said = openhub.ui.components.item_row.Words { title: words.hub_connect.clone() }
+                openhub.ui.components.item_row.draw(look, mut v, "connect", said, .Icon { icon: .New }, .Open, .Some(move msg))
+            }
+            v.end(move list)
+            v.end(move g)
+            return
+        }
         v.end(move list)
     }
     if move on_connect is .Some(msg) {
@@ -483,15 +525,15 @@ pub fn sources_island<Msg>(
     v.end(move g)
 }
 
-/// One row with an optional harness mark. It stands still: only the mark in the title bar may move (DESIGN §7).
+/// One row with an optional harness mark. The mark stands still; what moves is the figure of a session (DESIGN §7).
 pub fn marked_row<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, item: openhub.ui.components.row.Words,
     move msg: Option<Msg>, mark: Option<openhub.screen.common.SourceMark>, mark_state: openhub.ui.shape.MarkState,
-    tag: str,
+    tag: str, figure: Option<openhub.ui.components.character.Figure> = Option.None,
 ) {
     match mark {
         .Some(m) => openhub.ui.components.row.draw_mark(
-            look, mut v, key, item, move msg, m.name.clone(), m.mark.clone(), mark_state, tag,
+            look, mut v, key, item, move msg, m.name.clone(), m.mark.clone(), mark_state, tag, figure,
         ),
         .None => openhub.ui.components.row.draw(look, mut v, key, item, move msg, |mut v| {}),
     }

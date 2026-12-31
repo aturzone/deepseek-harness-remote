@@ -34,37 +34,46 @@ pub fn draw(
     let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
     let page = openhub.ui.system.layout.page_open(look, mut v)
     let asks = view.hub.approvals.entries.len() > 0
-    let nothing = view.hub.sources.entries.len() == 0 && view.hub.sessions.sessions.len() == 0 && !asks
-    // Without a request the lists are all there is, and they stay together in the middle.
-    let wide = asks && openhub.ui.system.layout.is_wide(look, mut v)
-    let deck = openhub.ui.system.layout.deck_open(look, mut v, wide)
+    let nothing = is_first_run(view)
     // Left out when there is nothing to say in it, so that no gap is left at the top.
-    let problem = openhub.screen.common.has_problem(view.hub, "")
-    if asks || nothing || all_live(view) || view.recovered || view.save_failed || problem {
+    let told = view.recovered || view.save_failed || openhub.screen.common.has_problem(view.hub, "")
+    // What waits for the user has a column of its own, with the lists beside it. Without it the sources stand beside the
+    // sessions. A sentence above two columns would belong to neither, so then the lists stay together.
+    let wide = !nothing && openhub.ui.system.layout.is_wide(look, mut v)
+    let apart = wide && !asks && !told && view.hub.sources.entries.len() > 0
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, wide && (asks || apart))
+    if asks || nothing || told {
         let needs = openhub.ui.system.layout.column_open(look, mut v, "needs")
+        if nothing { empty(look, mut v, view, words, opened) }
+        // A notice never pushes a request away.
+        headline(look, mut v, view, words, lang)
+        request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words)
         openhub.screen.common.storage_notices(look, mut v, words, view.recovered, view.save_failed)
         openhub.screen.common.problem_notice(look, mut v, view.hub, "", words, Msg.DismissProblem)
-        if nothing {
-            empty(look, mut v, view, words, opened)
-        } else {
-            headline(look, mut v, view, words, lang)
-            request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words)
-        }
         v.end(move needs)
     }
     if !nothing {
         let rest = openhub.ui.system.layout.column_open(look, mut v, "rest")
         summary(look, mut v, view, words, lang, std.num.min<f32>(opened, counted))
-        sessions(look, mut v, view, words, lang, opened)
-        sources(look, mut v, view, words, lang, now, opened)
+        sessions(look, mut v, view, words, lang, now, opened)
+        if !apart { sources(look, mut v, view, words, lang, now, opened) }
         v.end(move rest)
+        if apart {
+            let more = openhub.ui.system.layout.column_open(look, mut v, "more")
+            sources(look, mut v, view, words, lang, now, opened)
+            v.end(move more)
+        }
     }
     v.end(move deck)
     v.end(move page)
     v.end(move scroll)
 }
 
-/// What the Hub mark says: someone waits for the user, work is going on, nothing is connected, or all is calm.
+/// Nothing is connected and nothing is kept: the only page with the mark as a picture.
+priv fn is_first_run(view: View) -> bool {
+    view.hub.sources.entries.len() == 0 && view.hub.sessions.sessions.len() == 0 && view.hub.approvals.entries.len() == 0
+}
+
 /// Requests that still wait for an answer. An answered one stays on the screen with its result and is not counted.
 priv fn waiting(view: View) -> u64 {
     let n: u64 = 0
@@ -74,6 +83,7 @@ priv fn waiting(view: View) -> u64 {
     n
 }
 
+/// What the Hub mark says: someone waits for the user, work is going on, nothing is connected, or all is calm.
 priv fn hub_mark(view: View, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> (openhub.ui.shape.MarkState, str) {
     let total = waiting(view)
     if total > 0 {
@@ -82,7 +92,7 @@ priv fn hub_mark(view: View, words: openhub.text.format.Words, lang: openhub.tex
     }
     if !any_live(view) { return (openhub.ui.shape.MarkState.Offline, words.source_idle.clone()) }
     for entry in view.hub.sessions.sessions {
-        if openhub.screen.common.session_moving(entry.session.state.clone()) {
+        if view.hub.live(entry.source) && openhub.screen.common.session_moving(entry.session.state.clone()) {
             return (openhub.ui.shape.MarkState.Travelling, words.session_working.clone())
         }
     }
@@ -116,12 +126,23 @@ priv fn header(
     lang: openhub.text.format.Language,
 ) {
     let head = openhub.ui.system.layout.bar_open(look, mut v)
-    let (state, said) = hub_mark(view, words, lang)
-    openhub.ui.components.hub_mark.draw(
-        look, mut v, "mark", said, state, openhub.ui.tokens.MARK_MEDIUM, look.colors.ground, true,
-    )
+    let first = is_first_run(view)
+    if first {
+        // The mark is in the island below, and once in a view is enough. The name starts where the words of the island do.
+        v.spacer("inset", .Fixed { pt: openhub.ui.tokens.SPACE_12 }, .Hug)
+    } else {
+        let (state, said) = hub_mark(view, words, lang)
+        let seat = openhub.ui.system.layout.bar_seat(mut v, "seat", true)
+        openhub.ui.components.hub_mark.draw(
+            look, mut v, "mark", said, state, openhub.ui.tokens.MARK_MEDIUM, look.colors.ground, true,
+        )
+        v.end(move seat)
+    }
+    // "Nothing needs you" is said only when every source can be heard; otherwise it might not be true (I-10).
+    let calm = waiting(view) == 0 && all_live(view)
     openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
         title: words.app_name.clone()
+        note: if calm { words.hub_calm.clone() } else { "" }
         sample: if view.hub.any_sample() { words.sample_data.clone() } else { "" }
     })
     openhub.ui.components.action.icon(
@@ -131,29 +152,28 @@ priv fn header(
     v.end(move head)
 }
 
-/// The first thing read. "Nothing needs you" is said only when every source can be heard; otherwise there is no
-/// headline, because it might not be true (I-10).
+/// The first thing read when someone waits for the user, and announced when it changes.
 priv fn headline(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     lang: openhub.text.format.Language,
 ) {
     let total = waiting(view)
-    if total == 0 && !all_live(view) { return }
-    let text = if total > 0 {
-        openhub.text.format.count(lang, total, words.requests_one, words.requests_many)
-    } else { words.hub_calm.clone() }
-    let kind = if look.sizes.is_large() { openhub.ui.typography.Style.Title } else { openhub.ui.typography.Style.Display }
+    if total == 0 { return }
+    let text = openhub.text.format.count(lang, total, words.requests_one, words.requests_many)
+    // Where there is little height, the request itself needs it.
+    let small = look.sizes.is_large() || openhub.ui.system.layout.is_low(mut v)
+    let kind = if small { openhub.ui.typography.Style.Title } else { openhub.ui.typography.Style.Display }
     // On the same line as every word inside an island.
     let inset = openhub.ui.tokens.SPACE_24
-    let above = openhub.ui.tokens.SPACE_12
-    let seat = v.open_col("headline", ui.Box { pad: ui.Insets { left: inset, top: above, right: inset } })
+    let seat = v.open_col("headline", ui.Box { pad: ui.Insets { left: inset, right: inset } })
     let style = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
     v.text_box("text", text, .Fill, .Hug, style)
     v.describe_heading()
+    v.describe_live_polite()
     v.end(move seat)
 }
 
-/// First run: the mark with its way to a seat that is still free, what is missing, one sentence, and the way in.
+/// First run: the mark with its seat still free, what is missing, one sentence, and the way in.
 priv fn empty(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words, opened: f32,
 ) {
@@ -161,14 +181,11 @@ priv fn empty(
     let body = v.open_col("body", openhub.ui.components.notch_island.inside(view.can_connect))
     let low = openhub.ui.system.layout.is_low(mut v) && !look.sizes.is_large()
     let told = if low { v.open_row("told", ui.Box { gap: openhub.ui.tokens.SPACE_24, align: .Center }) } else { v.open_col("told", ui.Box { gap: openhub.ui.tokens.SPACE_24 }) }
-    let hero = v.open_row("hero", ui.Box { w: .Hug, gap: openhub.ui.tokens.SPACE_12, align: .Center })
     openhub.ui.components.hub_mark.draw(
         look, mut v, "mark", words.source_idle, openhub.ui.shape.MarkState.Offline,
         if low { openhub.ui.tokens.MARK_LARGE } else { openhub.ui.tokens.MARK_HERO },
         look.colors.island, false,
     )
-    openhub.ui.system.tile.vacancy(look, mut v, "vacancy", openhub.ui.tokens.TARGET_DECISION, opened)
-    v.end(move hero)
     let say = v.open_col("say", ui.Box { gap: openhub.ui.tokens.SPACE_8 })
     let kind = if low { openhub.ui.typography.Style.Title } else { openhub.ui.typography.Style.Display }
     let style = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
@@ -223,13 +240,17 @@ priv fn request_cards(
     request_cards(look, mut v, view, entries, at + 1u64, words)
 }
 
-/// What the sessions are doing, as shares of all of them. One session says it in its row.
+/// From here on the sessions no longer fit on the screen at once, and a sum of them says something that the rows do not.
+priv const SUMMED: u64 = 5
+
+/// What the sessions are doing, as shares of all of them. Only where there are many and they differ: otherwise the rows
+/// have said it already.
 priv fn summary(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     lang: openhub.text.format.Language, opened: f32,
 ) {
     let total = view.hub.sessions.sessions.len()
-    if total < 2 { return }
+    if total < SUMMED { return }
     let needs: u64 = 0
     let working: u64 = 0
     let replies: u64 = 0
@@ -244,6 +265,9 @@ priv fn summary(
             .Idle => idle += 1
         }
     }
+    let kinds: u64 = 0
+    for n in [needs, working, replies, failed, idle] { if n > 0 { kinds += 1 } }
+    if kinds < 2 { return }
     let shares: Vec<openhub.ui.components.shares.Share> = [
         share(words.session_needs_you, needs, .Bold, lang)
         share(words.session_working, working, .Thin, lang)
@@ -264,31 +288,65 @@ priv fn share(
 
 priv fn sessions(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
-    lang: openhub.text.format.Language, opened: f32,
+    lang: openhub.text.format.Language, now: i64, opened: f32,
 ) {
     let ordered = view.hub.sessions.ordered()
     let section = openhub.ui.system.layout.section_open(look, mut v, "sessions", words.title_sessions, opened, 1)
+    // Before the first source has answered nobody knows whether there are sessions.
+    if ordered.len() == 0 && is_coming(view) {
+        openhub.ui.components.skeleton.draw(look, mut v, "loading", words.loading, 3)
+        v.end(move section)
+        return
+    }
     let group = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
     let list = v.open_col("list", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
     if ordered.len() == 0 {
         let row = openhub.ui.components.row.Words { title: words.hub_no_sessions.clone() }
         openhub.ui.components.row.draw(look, mut v, "none", row, .None, |mut v| {})
     }
+    // One figure moves, that of the first session at work. While someone waits for the user, the request is the only thing
+    // to look at, and none does.
+    let may_move = waiting(view) == 0
     let i: u64 = 0
     for row in ordered {
         let entry = row.clone()
         let source_name = entry.source.clone()
+        let heard = openhub.model.source.State.Idle
         for source_entry in view.hub.sources.entries.clone() {
-            if source_entry.id == entry.source { source_name = source_entry.name.clone() }
+            if source_entry.id == entry.source {
+                source_name = source_entry.name.clone()
+                heard = source_entry.state.clone()
+            }
         }
         let state = entry.session.state.clone()
         let item = openhub.ui.components.row.Words {
             title: entry.session.title.clone()
-            note: source_name
+            note: source_name.clone()
             value: openhub.screen.common.session_word(state.clone(), lang, words)
             signal: openhub.screen.common.session_signal(state.clone())
             // "2 waiting to start" is a sentence, and beside the title it would squeeze it.
             below: state is .Queued { .. }
+        }
+        // The mark says whose session it is and whether it can be heard, and the figure what is going on in it.
+        let mark = if heard is .Live { openhub.ui.shape.MarkState.Docked } else { openhub.ui.shape.MarkState.Offline }
+        let pose = openhub.screen.common.session_pose(state.clone(), heard is .Live)
+        let works = pose == openhub.ui.figure.Pose.Working
+        let figure = openhub.ui.components.character.Figure { pose, moving: works && may_move }
+        if works { may_move = false }
+        if state is .Idle {
+            figure.label = words.session_idle.clone()
+            // That nothing happens is no news. When something last did helps to find the session.
+            item.value = match entry.session.last_activity {
+                .Some(at) => openhub.text.format.age(lang, now - at)
+                .None => ""
+            }
+        } else if !(heard is .Live) && openhub.screen.common.session_moving(state.clone()) {
+            // Nobody can say that it still works (I-10). How its source stands is said here, and why below, with the source.
+            item.value = if heard is .Refused { .. } { words.source_idle.clone() } else {
+                openhub.screen.common.source_word(heard.clone(), source_name, now, lang, words)
+            }
+            item.signal = openhub.ui.tokens.Signal.Quiet
+            item.below = true
         }
         let source = entry.source.clone()
         let session = entry.session.id.clone()
@@ -297,8 +355,9 @@ priv fn sessions(
             look, mut v, "row$i", item,
             .Some(Msg.OpenSession { source: source.clone(), session }),
             view.marks.find(source.clone()),
-            openhub.screen.common.session_mark(state.clone()),
+            mark,
             openhub.screen.common.mark_tag(source.clone(), entry.session.id.clone()),
+            .Some(figure),
         )
         i += 1
     }
@@ -312,6 +371,16 @@ priv fn sessions(
     v.end(move section)
 }
 
+/// Whether a source is still on its way to its first answer, and none has given one.
+priv fn is_coming(view: View) -> bool {
+    let some = false
+    for entry in view.hub.sources.entries {
+        if entry.state is .Live { return false }
+        if entry.state is .Connecting { some = true }
+    }
+    some
+}
+
 priv fn sources(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     lang: openhub.text.format.Language, now: i64, opened: f32,
@@ -321,7 +390,8 @@ priv fn sources(
     let connect: Option<Msg> = if view.can_connect { .Some(Msg.OpenConnect) } else { .None }
     openhub.screen.common.sources_island(
         look, mut v, view.hub.sources.entries.clone(), view.marks, words, lang, now, opened, move connect,
-        |move source| Msg.OpenSource { source },
+        // A new session is the main action of the Hub, once there can be one. A page has one main action.
+        |move source| Msg.OpenSource { source }, !can_start(view),
     )
     v.end(move section)
 }
