@@ -1,0 +1,202 @@
+/// The two large drawings of a mark, in every look. As in component_tests, this checks what a frame declares, not how it
+/// looks.
+namespace openhub.test.ui.art
+
+priv enum Msg { None }
+
+@derive(Copy)
+priv struct Case {
+    look: openhub.ui.look.Look
+    size: f32 = 96.0
+    /// Awake, or shown.
+    on: bool = true
+    poster: bool = false
+    filled: bool = false
+}
+
+priv fn drawing() -> openhub.model.mark.Mark {
+    let m = openhub.model.mark.blank()
+    m.dot(200, 200, 100)
+    m.band(40, [300, 300, 300, 700, 700, 300, 700, 700])
+    m.line(400, 500, 600, 500, 60)
+    m.soft = 1
+    m.cuts = 1
+    m.move_all(openhub.model.mark.Act.Shift { dx: 0, dy: 60 })
+    m
+}
+
+priv fn picture(filled: bool) -> openhub.model.mark.Poster {
+    let p = openhub.model.mark.Poster { filled }
+    for tone in [40u32, 0, 100] {
+        let m = openhub.model.mark.blank()
+        m.ring(500, 500, 300, 60)
+        m.move_all(openhub.model.mark.Act.Grow { x: 500, y: 500, percent: -20 })
+        p.plate(tone, move m)
+    }
+    p
+}
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill })
+    if c.poster {
+        openhub.ui.components.mark_art.poster(c.look, mut v, "it", "Office", picture(c.filled), c.size, c.on)
+    } else {
+        openhub.ui.components.mark_art.emblem(
+            c.look, mut v, "it", "Office", drawing(), c.size, c.look.colors.ground, c.on,
+        )
+    }
+    v.end(move root)
+}
+
+priv fn look(mode: openhub.ui.tokens.Mode, accent: u32, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, accent)
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp)
+        rtl
+        reduced
+    }
+}
+
+priv fn looks() -> [openhub.ui.look.Look; 4] {
+    let dark = openhub.ui.tokens.Mode.Dark
+    let light = openhub.ui.tokens.Mode.Light
+    [look(dark, openhub.ui.tokens.ACCENT_DARK, false, false), look(light, openhub.ui.tokens.ACCENT_LIGHT, true, false),
+        look(dark, 0x3F6FE0u32, true, true), look(light, 0x3F6FE0u32, false, false)]
+}
+
+priv fn cases() -> Vec<Case> {
+    let out: Vec<Case> = []
+    for l in looks() {
+        for on in [true, false] {
+            out.push(Case { look: l, on })
+            out.push(Case { look: l, on, poster: true })
+            out.push(Case { look: l, on, poster: true, filled: true })
+        }
+    }
+    out
+}
+
+priv fn tick(mut w: ui.Scene<Msg>, c: Case, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns: n * 16000000u64 }, draw, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+}
+
+priv fn frame(c: Case) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, 400.0, 780.0)
+    let _ = tick(mut w, c, 1)
+    w
+}
+
+priv fn it() -> ui.Id { ui.key("root").child("it") }
+
+priv fn at(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Red of the lines, from back to front. Red differs from blue only in a colour.
+priv fn tones(w: ui.Scene<Msg>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in w.slab.v.decl.strokes {
+        let ink = std.simd.f16x4.to_array(s.ink)
+        assert near(ink[0].to_f32(), ink[2].to_f32())
+        out.push(ink[0].to_f32())
+    }
+    out
+}
+
+/// Where the lines are. All of them, one after the other.
+priv fn places(w: ui.Scene<Msg>) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for s in w.slab.v.decl.strokes {
+        out.push(std.simd.f32x4.to_array(s.ctrl))
+        out.push(std.simd.f32x4.to_array(s.end_w))
+    }
+    out
+}
+
+priv fn red(rgb: u32) -> f32 { openhub.ui.look.paint(rgb).r }
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "both take their place, draw all of themselves, and stand still" {
+    for c in cases() {
+        for size in [24.0f32, 48.0, 96.0, 240.0] {
+            let w = frame(Case { size, ..c })
+            let .Some(i) = at(w, it()) else { assert false; return }
+            assert w.slab.laid.target[i].w == size && w.slab.laid.target[i].h == size
+            assert w.slab.v.decl.strokes.len() > 0
+            for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
+            assert !w.wants_frame_now() && !w.slab.v.decl.drifting()
+        }
+    }
+}
+
+test "the faint part of an emblem lies under the rest, and the cut over it" {
+    let w = frame(Case { look: looks()[0] })
+    let .Some(soft) = at(w, it().child("soft").child("lines")) else { assert false; return }
+    let .Some(ink) = at(w, it().child("glyph").child("lines")) else { assert false; return }
+    let .Some(cut) = at(w, it().child("cuts").child("lines")) else { assert false; return }
+    assert soft < ink && ink < cut
+}
+
+test "an emblem has no tile, and is quiet when it is not awake" {
+    for l in looks() {
+        let awake = frame(Case { look: l })
+        let away = frame(Case { look: l, on: false })
+        for s in awake.slab.v.decl.style { assert awake.slab.v.decl.styles[s.to_u64()].bg is .None }
+        // The faint shape first, then the area, and last what is cut out of it.
+        let bright = tones(awake)
+        let quiet = tones(away)
+        assert near(bright[1], red(l.colors.ink)) && near(quiet[1], red(l.colors.quiet))
+        assert !near(bright[0], bright[1]) && !near(bright[0], red(l.colors.ground))
+        assert near(bright[bright.len() - 1], red(l.colors.ground)) && near(quiet[quiet.len() - 1], red(l.colors.ground))
+    }
+}
+
+test "a poster prints its plates in their tones, on a field that is dark or light, and never in the user's colour" {
+    for l in looks() {
+        for filled in [false, true] {
+            let w = frame(Case { look: l, poster: true, filled })
+            let field = if filled { l.colors.ink } else { l.colors.raised }
+            let ink = if filled { l.colors.island } else { l.colors.ink }
+            let .Some(i) = at(w, it().child("field")) else { assert false; return }
+            assert w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].bg == .Some(openhub.ui.look.paint(field))
+            let t = tones(w)
+            assert t.len() == 3
+            assert near(t[0], red(openhub.ui.tokens.mix(field, ink, 0.4))) && near(t[1], red(field)) && near(t[2], red(ink))
+            assert openhub.ui.tokens.contrast(ink, field) >= openhub.ui.tokens.TEXT_CONTRAST
+        }
+    }
+}
+
+test "neither is mirrored" {
+    for poster in [false, true] {
+        let l = looks()[0]
+        let ltr = frame(Case { look: l, poster })
+        let rtl = frame(Case { look: openhub.ui.look.Look { rtl: true, ..l }, poster })
+        assert places(ltr) == places(rtl)
+    }
+}
+
+test "a change makes the gesture once, ends where it began, and then draws nothing" {
+    for c in cases() {
+        let w = ui.Scene.open<Msg>(64, 400.0, 780.0)
+        let from = Case { on: !c.on, ..c }
+        let _ = tick(mut w, from, 1)
+        assert tick(mut w, from, 2) == ui.engine.FrameKind.Idle
+        w.invalidate()
+        let rest = places(frame(c))
+        let last: u64 = 0
+        let moved = false
+        for n in 3u64..123u64 {
+            if tick(mut w, c, n) != ui.engine.FrameKind.Idle { last = n }
+            if places(w) != rest { moved = true }
+        }
+        assert last < 65 && !w.wants_frame_now() && moved == !c.look.reduced
+        assert places(w) == rest
+    }
+}

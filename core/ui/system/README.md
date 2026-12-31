@@ -91,3 +91,7 @@ Rules for new movement:
 | State | `hub_mark`, `harness_mark`, `state_ring`, `step_group`, `notice`, `shares`, `bars`, `meter` |
 | Work of an agent | `diff_well` (one line for each file, its lines when it is open; signs and a lighter ground, no colour), `task_list` (read, never ticked), `file_tile` (a file or an image by its name; it never shows a picture that is not there), `table` (columns side by side up to three, one below the other for more or large text), `terminal_view` |
 | Content | `row`, `item_row` (read, open, switch or choose; plain loops, so cap the list), `bubble`, `code_well`, `approval`, `question` |
+
+## Art marks
+
+`MarkArt` / `core/ui/components/mark_art.blood` draws the emblem and poster variants from the mark catalogue (`registry.emblem_for`, `registry.poster_for`); each gestures once on a state change and rests. Tiles stay in `HarnessMark`.

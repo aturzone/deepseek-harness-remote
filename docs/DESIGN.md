@@ -145,7 +145,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 
 - One original icon set, rounded joins, filled when selected.
 - **Hub mark:** a notched squircle in `quiet` with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *All of it in `ink`, with a window in the tile*: needs you. *Outline*: offline. Position, fill and outline carry the state, not the accent. It is also the launcher icon, there always on the dark ground with the neutral dark default, `#FAFAFA`.
-- **Harness marks:** original glyphs on the same body with the same state movement, never a vendor's logo (I-7). They have no colour of their own; the glyph and the name tell them apart.
+- **Harness marks:** every harness and agent has three monochrome drawings in `core/adapter/<id>/mark.blood`: the **tile** (the small rounded square in the Hub logo family, 16 dp and up, four states and working light), the **emblem** (a standalone two-tone drawing for 24 dp and up, no tile), and the **poster** (a square art composition in plates of one ink for 96 dp and up). Each makes one gesture on a state change and rests; only the tile has the working light. Marks are original hand-drawn monochrome redraws, never vendor files/colours; the glyph and the name tell them apart (D-43).
 - A state always has a shape and a word.
 
 ## 7. Motion
@@ -178,7 +178,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 
 The foundation is `core/ui/system/`: surfaces, states, lines, movement and page layout. Its [README](../core/ui/system/README.md) is the catalogue.
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Shares`, `ItemRow`, `Meter`, `Confirm`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Shares`, `ItemRow`, `Meter`, `Confirm`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
