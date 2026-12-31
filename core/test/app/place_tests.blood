@@ -1,0 +1,69 @@
+/// Where a page is scrolled to when the user goes from one screen to another and back (`ViewState.keep_place`).
+namespace openhub.test.app
+
+priv fn offset(p: Phone) -> f32 {
+    look(p, |s| s.surface.inner.window.eph.scroll_of(ui.key("screen").child("route").child("scroll"))) ?? -1.0
+}
+
+priv fn long_talk() -> Vec<openhub.model.block.Block> {
+    let out: Vec<openhub.model.block.Block> = []
+    for i in 0u64..40u64 {
+        out.push(openhub.model.block.Block { id: "m$i", author: .Agent, at: .None, body: .Text { markdown: "Line $i of a long conversation" } })
+    }
+    out
+}
+
+priv fn asks_now(p: Phone) {
+    learn(p, .RequestOpened(openhub.model.request.Request {
+        id: "r1", session: "x", opened: .None, kind: .Approval { action: "ls", folder: .Some("/work"), scopes: [], complete: true, output: .None }
+    }))
+}
+
+test "a new screen starts at its top, and the way back leads to where it was left" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            deep(p)
+            let back = ui.key("screen").child("route").child("head").child("back")
+            open_screen(mut p, .Details { source: "s1", session: "x" })
+            assert offset(p) == 0.0
+            scrolled(mut p, END)
+            let left = offset(p)
+            assert left > 8.0
+            open_screen(mut p, .Source { source: "s1" })
+            assert offset(p) == 0.0
+            tap(mut p, back)
+            // It is there in the first frame, and nothing opens a second time.
+            let _ = run(mut p, 1)
+            assert now_at(p) is .Details { .. } && offset(p) == left
+            let first = seen(p, main_col().child("work").child("island")).rect
+            let _ = run(mut p, SETTLED)
+            let last = seen(p, main_col().child("work").child("island")).rect
+            assert first.y == last.y && first.w == last.w && rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "a conversation starts at its end, and a request brings its beginning" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        learn(p, .SessionSnapshot { session: "x", blocks: long_talk(), earlier: .None, running: false, queue: [] })
+        heard(mut p)
+        let end = offset(p)
+        assert end > 100.0 && rests(mut p)
+        let last = seen(p, deck().child("talk").child("b_m39")).rect
+        let composer = seen(p, openhub.screen.fields.composer()).rect
+        assert last.h > 0.0 && last.y + last.h <= composer.y
+        // The user reads something older. What comes in does not move the page.
+        scrolled(mut p, -50.0)
+        heard(mut p)
+        assert offset(p) == end - 50.0
+        asks_now(p)
+        heard(mut p)
+        assert offset(p) == 0.0 && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}

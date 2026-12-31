@@ -20,10 +20,10 @@ A layer uses only those below it. One exception runs sideways: `line` and `tile`
 | --- | --- |
 | `surface` | `island` for one subject on the ground, `recess` for what is let into it, `rule` between two things that belong together. Below these: `flat`, `contoured`, `solid` and `outline` for a shape without text, `pad_to` for a control that grows with its text, `notch` and `cut`, `place` for a fixed place in a stack |
 | `signal` | The word of a state: `text` for a word or sentence, `pill` with `pill_text` for one that must not be missed |
-| `tile` | The sign of a state: `draw`; with its own sign for a request: `signed`. The sign of an option: `choice`. The way to a free place: `vacancy` |
+| `tile` | The sign of a state: `draw`; with its own sign for a request: `signed`. The sign of an option: `choice` |
 | `line` | Groups of a chart: `Kind`, `along` a loop, `bed` under it, `sample` for the legend |
 | `moving` | Everything that moves; see below |
-| `layout` | `is_wide` for two columns, `is_low` for a phone on its side. Title bar, scrolling page, deck of one or two columns, column, section, list panel |
+| `layout` | `is_wide` for two columns, `is_low` for a phone on its side. Title bar with `bar_seat` for what stands at its sides, scrolling page, deck of one or two columns, column, section, `group_open` for a part without a label, list panel |
 
 ## States
 
@@ -40,7 +40,7 @@ A layer uses only those below it. One exception runs sideways: `line` and `tile`
 | Name | What it does | Where |
 | --- | --- | --- |
 | `moving.follow` | One number springs to its target; everything that must move together uses the same one | Segments, chips, marks, tiles, ring, step sign |
-| `moving.opening` | How far a screen has opened since the user came from another one | Asked first by every screen |
+| `moving.opening` | How far a screen has opened since the user came from another one. Coming back it is open at once (`look.settled`) | Asked first by every screen |
 | `moving.docking` | A section grows from 94% into its place, one after the other | Sections of Hub and Settings |
 | `moving.entering` | A new island rises 16 dp. It is opaque from its first frame | Islands, columns, steps |
 | `moving.ready` | Ink fills something that can now be used, and runs out again | Every button, the word beside a docked tile |
@@ -51,7 +51,8 @@ A layer uses only those below it. One exception runs sideways: `line` and `tile`
 | `icon.traced` | Every line of an icon grows from its start | Signs of tiles |
 | `shares` with `opened` | Ink sweeps over the bed of the ring and into the legend; every number is already there | Hub |
 | `moving.travels` | The mark of a session travels from its row to the title bar and back | Hub and Session |
-| `hub_mark` with `moving` | The working tile runs along its edge: the only loop | One mark in a title bar |
+| `character` with `moving` | A line is written on the desk while the source says that it works | The first session at work on the Hub, title bar of a session |
+| `hub_mark` with `moving` | The working tile turns in its seat | The title bar of the Hub |
 
 Rules for new movement:
 
@@ -60,7 +61,8 @@ Rules for new movement:
 3. `look.reduced` goes straight to the end. `follow` does this already.
 4. Never put a transition on the ground of a word: the toolkit springs the fill but not the colour of the text, and in between it cannot be read. Mix both from one `follow`.
 5. A request never scales or slides once it is there. New ones may rise into place.
-6. Never fade in anything that says something. If the clock stands still, the screen must still be complete.
+6. Only work loops, only where the title bar shows it too, and never while a request waits (DESIGN §7).
+7. Never fade in anything that says something. If the clock stands still, the screen must still be complete.
 
 ## Which surface
 
@@ -88,9 +90,9 @@ Rules for new movement:
 | Surfaces | `island`, `notch_island`, `cluster`, `sheet`, `skeleton` |
 | Actions | `action`, `action_pair`, `dock_tile`, `dock`, `chip` (filter, segments, state), `toggle` (its `lever` alone inside a line that is itself the switch), `confirm` (in the place of the button that asks) |
 | Input | `field`, `color_picker`, `composer` |
-| State | `hub_mark`, `harness_mark`, `state_ring`, `step_group`, `notice`, `shares`, `bars`, `meter` |
+| State | `hub_mark`, `harness_mark`, `character` (what the one who works on a session does; `figure.blood` has its geometry), `state_ring`, `step_group`, `notice`, `shares`, `bars`, `meter` |
 | Work of an agent | `diff_well` (one line for each file, its lines when it is open; signs and a lighter ground, no colour), `task_list` (read, never ticked), `file_tile` (a file or an image by its name; it never shows a picture that is not there), `table` (columns side by side up to three, one below the other for more or large text), `terminal_view` |
-| Content | `row`, `item_row` (read, open, switch or choose; plain loops, so cap the list), `bubble`, `code_well`, `approval`, `question` |
+| Content | `row` (`draw_mark` with a figure for a session), `item_row` (read, open, switch or choose; plain loops, so cap the list), `bubble`, `code_well`, `approval`, `question` |
 
 ## Art marks
 

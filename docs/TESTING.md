@@ -130,7 +130,7 @@ Run on the reference phone, a Xiaomi 2209116AG (sweet) with Android 13, through 
 | --- | --- |
 | 1. Approve | Read the exact command and source, allow it in two taps from opening the app |
 | 2. First connection | Scan, signed in, real sessions on Hub |
-| 3. Catch up | Open at the first unread block; many steps read as one group |
+| 3. Catch up | Open at the end, or at a request that waits; many steps read as one group |
 | 4. Start | New, last project preselected, speak or type in Persian or English, send |
 | 5. Bad network | Cached content opens with its age; one written message is sent once |
 

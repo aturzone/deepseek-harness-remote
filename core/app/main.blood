@@ -58,6 +58,8 @@ pub struct Model {
     /// Adapters, requests to Java and what they answer.
     runner: openhub.app.runner.Runner = openhub.app.runner.start()
     priv started: bool = false
+    /// Until then the screen counts as one that the user has just come back to.
+    priv settled_until: u64 = 0
     priv hex_slot: EditorSlot
     priv address_slot: EditorSlot
     priv composer_slot: EditorSlot
@@ -883,6 +885,16 @@ priv fn Model.start_session(mut s: Model) {
 
 // --- Look helpers
 
+/// Requests that wait for an answer on the screen of their session.
+priv fn Model.waiting_on(s: Model, screen: openhub.app.route.Screen) -> u64 {
+    let .Session { source, session } = screen else { return 0u64 }
+    let n: u64 = 0
+    for entry in s.app.hub.approvals.entries {
+        if entry.source == source && entry.request.session == session && entry.stage == openhub.model.approval_gate.Stage.Open { n += 1 }
+    }
+    n
+}
+
 priv fn Model.words(s: Model) -> openhub.text.format.Words {
     openhub.text.format.words(s.app.language())
 }
@@ -899,6 +911,7 @@ priv fn Model.look(s: Model) -> openhub.ui.look.Look {
         sizes
         rtl: lang == openhub.text.format.Language.Persian
         reduced: s.reduce_motion || s.app.power_save
+        settled: s.host_ns < s.settled_until
     }
 }
 
@@ -1103,6 +1116,12 @@ priv fn Model.on_connect(mut s: Model, msg: openhub.screen.connect.Msg, mut cmds
         }
         .EditAddress => {
             let text = s.app.hub.connect.address.clone()
+            // While a step stands, the address is only read. The step has to end first.
+            if s.app.hub.connect.step is .Some(_) {
+                s.dispatch_hub(openhub.state.hub.Msg.Connect {
+                    msg: openhub.state.connect.Msg.SignIn { source, answer: openhub.adapter.contract.SignInAnswer.Stop }
+                }, mut cmds)
+            }
             s.dispatch_hub(openhub.state.hub.Msg.Connect {
                 msg: openhub.state.connect.Msg.Edit { text }
             }, mut cmds)
@@ -1112,26 +1131,13 @@ priv fn Model.on_connect(mut s: Model, msg: openhub.screen.connect.Msg, mut cmds
             let something = s.app.hub.connect.failure
             match something {
                 .Some(f) => {
-                    let report = openhub.screen.common.failure_text(f.clone(), shown_address(s.app.hub.connect.address), s.words())
+                    let report = openhub.screen.common.failure_text(f.clone(), openhub.screen.common.shown_address(s.app.hub.connect.address), s.words())
                     s.emit(openhub.port.system.clipboard(report))
                 }
                 .None => ()
             }
         }
     }
-}
-
-/// An address without what follows the computer: a link can hold a code that signs in (I-9).
-priv fn shown_address(text: str) -> str {
-    let clean = text.trim().clone()
-    if clean.starts_with("{") { return "" }
-    let from = (std.text.find(clean, "://") catch { NotFound {} => 0u64 })
-    if from > 0 { from += 3 }
-    for i in from..clean.len() {
-        let c = clean.byte(i)
-        if c == '/' || c == '?' || c == '#' { return clean[0..i].clone() }
-    }
-    clean
 }
 
 priv fn Model.on_session(mut s: Model, msg: openhub.screen.session.Msg, mut cmds: ui.Cmds<Msg>) {
@@ -1558,7 +1564,9 @@ priv fn Model.live_of(s: Model, slot: EditorSlot, hint: str) -> openhub.ui.compo
 
 // --- Drawing the screens
 
-priv fn source_marks(s: Model) -> openhub.screen.common.Marks {
+/// `page` is the source that the screen is about. Only that one has its second drawing, because it is a large value that
+/// nothing else shows.
+priv fn source_marks(s: Model, page: str) -> openhub.screen.common.Marks {
     let items: Vec<openhub.screen.common.SourceMark> = []
     for entry in s.app.hub.sources.entries {
         match openhub.adapter.registry.find(entry.adapter.clone()) {
@@ -1568,12 +1576,29 @@ priv fn source_marks(s: Model) -> openhub.screen.common.Marks {
                     name: entry.name.clone()
                     mark: d.mark.clone()
                     slot: d.mark_color
+                    emblem: if entry.id == page { .Some(emblem_of(entry.adapter)) } else { .None }
                 })
             }
             .None => ()
         }
     }
     openhub.screen.common.Marks { items }
+}
+
+priv fn emblem_of(adapter: str) -> openhub.model.mark.Mark {
+    match openhub.adapter.registry.emblem_for(adapter) {
+        .Some(own) => own
+        .None => openhub.adapter.neutral.emblem()
+    }
+}
+
+/// Whose server answered on the connect screen, while and after the user signs in.
+priv fn known_mark(s: Model) -> Option<openhub.screen.common.SourceMark> {
+    let adapter = s.app.hub.connect.adapter.clone()
+    let .Some(d) = openhub.adapter.registry.find(adapter.clone()) else { return .None }
+    .Some(openhub.screen.common.SourceMark {
+        id: adapter.clone(), name: d.name.clone(), mark: d.mark.clone(), slot: d.mark_color, emblem: .Some(emblem_of(adapter))
+    })
 }
 
 priv fn question_lives(s: Model) -> openhub.screen.common.Lives {
@@ -1664,7 +1689,7 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
         safe.bottom = 0.0
     }
     let root = v.open_col("screen", ui.Box {
-        w: .Fill, h: .Fill, gap: openhub.ui.tokens.SPACE_12, pad: safe, style: ground
+        w: .Fill, h: .Fill, gap: openhub.ui.tokens.SPACE_12, align: .Center, pad: safe, style: ground
     })
     match s.app.route.current() {
         .Hub => {
@@ -2001,7 +2026,7 @@ priv fn Model.is_secret(s: Model) -> bool {
             let secret = false
             if s.app.hub.connect.step is .Some(.Form { fields }) { for f in fields { if f.kind is .Secret { secret = true } } }
             // A link can have a code in it.
-            secret || shown_address(s.app.hub.connect.address) != s.app.hub.connect.address.trim()
+            secret || openhub.screen.common.shown_address(s.app.hub.connect.address) != s.app.hub.connect.address.trim()
         }
         _ => false
     }
@@ -2029,6 +2054,64 @@ struct ViewState {
     model: Model
     surface: ui.android.Surface<Msg>
     fonts_bound: bool = false
+    /// The screen that was drawn last, and how far those below it were scrolled when they were left.
+    at: Option<openhub.app.route.Screen> = Option.None
+    places: Vec<ScrolledAt> = []
+    /// The session has just been opened and its latest message is to be shown, once it is there.
+    landing: bool = false
+    /// Requests of the session on the screen that wait for an answer.
+    asked: u64 = 0
+}
+
+struct ScrolledAt { screen: openhub.app.route.Screen, y: f32 }
+
+/// All screens share one scrolling part. A new screen starts at its top, one that the user comes back to is where they left
+/// it, and a conversation starts at its end. A request for the session on the screen stands at the top of it, so a new one
+/// brings the page there: nobody has to look for a question. Runs before a frame is drawn, and asks for none.
+priv fn ViewState.keep_place(mut s: ViewState) {
+    if !s.model.app.ready() { return }
+    let id = ui.key("screen").child("route").child("scroll")
+    let screen = s.model.app.route.current()
+    let waits = s.model.waiting_on(screen)
+    let is_new = !(s.at is .Some(old) && old == screen)
+    if is_new {
+        let below = s.model.app.route.screens()
+        let kept: Vec<ScrolledAt> = []
+        for each in std.mem.take(mut s.places) { if below.contains(each.screen) { kept.push(ScrolledAt { screen: each.screen.clone(), y: each.y }) } }
+        let to: f32 = 0.0
+        let back = false
+        for each in kept {
+            if each.screen == screen {
+                to = each.y
+                back = true
+            }
+        }
+        if s.at is .Some(old) && below.contains(old) {
+            kept.retain { each => each.screen != old }
+            kept.push(ScrolledAt { screen: old.clone(), y: s.surface.inner.window.eph.scroll_of(id) })
+        }
+        if s.at is .Some(_) { s.scroll_to(id, to) }
+        s.places = kept
+        s.model.settled_until = if back { s.model.host_ns + openhub.ui.motion.SETTLED_NS } else { 0u64 }
+        s.landing = !back && screen is .Session { .. }
+        s.at = .Some(screen.clone())
+    } else if waits > s.asked {
+        s.landing = false
+        s.scroll_to(id, 0.0)
+    }
+    s.asked = waits
+    if !s.landing { return }
+    let .Session { source, session } = screen else { return }
+    if waits > 0 { s.landing = false } else if s.model.app.hub.sessions.transcript(source, session) is .Some(talk) && talk.loaded {
+        s.landing = false
+        s.scroll_to(id, openhub.ui.tokens.PAGE_END)
+    }
+}
+
+priv fn ViewState.scroll_to(mut s: ViewState, id: ui.Id, y: f32) {
+    let now = s.surface.inner.window.now_ns
+    let from = s.surface.inner.window.eph.scroll_of(id)
+    if s.surface.inner.window.eph.scroll_by(id, y - from, y, now) { s.surface.inner.window.invalidate() }
 }
 
 @export("JNI_OnLoad")
@@ -2114,6 +2197,7 @@ pub fn event(
         s.surface.inner.window.invalidate()
     } else if kind == ui.engine.EV_TICK {
         if s.model.app.ready() || openhub.app.headless.App.failed(s.model.app) {
+            s.keep_place()
             let focus_before = s.surface.inner.window.focused()
             s.model.sync_editors(focus_before)
             s.surface.step(s.model, handle)
@@ -2263,7 +2347,7 @@ pub fn reader(handle: u64, mut out: [u8]) -> u64 {
 priv fn draw_hub_route(mut sv: ui.View<openhub.screen.hub.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
     let view = openhub.screen.hub.View {
         hub: s.app.hub.clone()
-        marks: source_marks(s)
+        marks: source_marks(s, "")
         lives: question_lives(s)
         can_connect: openhub.adapter.registry.descriptors().len() > 0
         recovered: s.app.recovered
@@ -2295,7 +2379,7 @@ priv fn draw_settings_route(mut sv: ui.View<openhub.screen.settings.Msg>, s: Mod
         settings: s.app.hub.settings
         sources: s.app.hub.sources.entries.clone()
         any_sample: s.app.hub.any_sample()
-        marks: source_marks(s)
+        marks: source_marks(s, "")
         edit
         hex_problem: problem
         recovered: s.app.recovered
@@ -2336,6 +2420,9 @@ priv fn draw_connect_route(mut sv: ui.View<openhub.screen.connect.Msg>, s: Model
     let view = openhub.screen.connect.View {
         connect: s.app.hub.connect.clone()
         lives: openhub.screen.common.Lives { items: lives }
+        known: known_mark(s)
+        zone: s.app.hub.zone
+        lang: s.app.language()
     }
     openhub.screen.connect.draw(look, mut sv, view, words)
 }
@@ -2374,7 +2461,7 @@ priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model
         has_transcript
         open_groups: s.open_groups.clone()
         compose_live: s.live_of(s.composer_slot.clone(), words.composer_hint.clone())
-        marks: source_marks(s)
+        marks: source_marks(s, "")
         lives: question_lives(s)
         any_sample: source_sample
         now: s.wall_ms
@@ -2388,7 +2475,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
     let (source, session) = s.subject()
     let view = openhub.screen.manage.View {
         hub: s.app.hub.clone()
-        marks: source_marks(s)
+        marks: source_marks(s, if screen is .Source { source: about } { about } else { "" })
         source, session
         name: match screen {
             .Run { name, .. } | .Picture { name, .. } => name.clone()

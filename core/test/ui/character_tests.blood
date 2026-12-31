@@ -1,0 +1,170 @@
+/// The character of a session in every state, size and look, and what it does between two states. As in component_tests,
+/// this checks what a frame declares, not how it looks.
+namespace openhub.test.ui.character
+
+priv enum Msg { None }
+
+@derive(Copy)
+priv struct Case {
+    look: openhub.ui.look.Look
+    pose: openhub.ui.figure.Pose
+    size: f32 = 28.0
+    moving: bool = true
+}
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill })
+    let figure = openhub.ui.components.character.Figure { pose: c.pose, moving: c.moving, label: "It" }
+    openhub.ui.components.character.draw(c.look, mut v, "it", figure, c.size, c.look.colors.island)
+    v.end(move root)
+}
+
+priv fn look(mode: openhub.ui.tokens.Mode, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp)
+        rtl
+        reduced
+    }
+}
+
+priv const DARK: openhub.ui.tokens.Mode = openhub.ui.tokens.Mode.Dark
+priv const LIGHT: openhub.ui.tokens.Mode = openhub.ui.tokens.Mode.Light
+
+priv fn looks() -> [openhub.ui.look.Look; 4] {
+    [look(DARK, false, false), look(LIGHT, false, false), look(DARK, true, false), look(LIGHT, true, true)]
+}
+
+priv const POSES: [openhub.ui.figure.Pose; 7] = [
+    openhub.ui.figure.Pose.Idle, openhub.ui.figure.Pose.Working, openhub.ui.figure.Pose.Queued, openhub.ui.figure.Pose.Needs,
+    openhub.ui.figure.Pose.Done, openhub.ui.figure.Pose.Failed, openhub.ui.figure.Pose.Away,
+]
+priv const WORKS: openhub.ui.figure.Pose = openhub.ui.figure.Pose.Working
+
+priv fn tick(mut w: ui.Scene<Msg>, c: Case, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns: n * 16000000u64 }, draw, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+}
+
+priv fn frame(c: Case) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+    let _ = tick(mut w, c, 1)
+    w
+}
+
+priv fn it() -> ui.Id { ui.key("root").child("it") }
+
+priv fn at(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Every stroke of the figure as `x1, y1, x2, y2`.
+priv fn lines(w: ui.Scene<Msg>) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for s in w.slab.v.decl.strokes {
+        let a = std.simd.f32x4.to_array(s.ctrl)
+        let b = std.simd.f32x4.to_array(s.end_w)
+        out.push([a[0], a[1], b[0], b[1]])
+    }
+    out
+}
+
+/// All that a state draws, without a colour: where the face is, whether it is filled, and every stroke.
+priv fn form(w: ui.Scene<Msg>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(i) = at(w, it().child("face").child("box")) else { return out }
+    let style = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
+    out.push(w.slab.laid.target[i].y)
+    out.push(if style.bg is .Some(_) { 1.0 } else { 0.0 })
+    for l in lines(w) { for n in l { out.push(n) } }
+    out
+}
+
+test "every state has its place, its label and a form of its own" {
+    for l in looks() {
+        for size in [24.0f32, 28.0f32, 40.0f32] {
+            let seen: Vec<Vec<f32>> = []
+            for pose in POSES {
+                let w = frame(Case { look: l, pose, size })
+                let .Some(i) = at(w, it()) else { assert false; return }
+                assert w.slab.laid.target[i].w == size && w.slab.laid.target[i].h == size
+                for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
+                // Nothing leaves the square.
+                for s in lines(w) { for n in s { assert n >= 0.0 && n <= size } }
+                let now = form(w)
+                for other in seen { assert other != now }
+                seen.push(now)
+            }
+        }
+    }
+}
+
+test "only a figure at work goes on by itself, and only where it may" {
+    for l in looks() {
+        for pose in POSES {
+            for moving in [false, true] {
+                let loops = pose == WORKS && moving && !l.reduced
+                let w = frame(Case { look: l, pose, moving })
+                assert w.slab.v.decl.drifting() == loops && w.wants_frame_now() == loops
+                if !loops { assert tick(mut w, Case { look: l, pose, moving }, 2) == ui.engine.FrameKind.Idle }
+            }
+        }
+    }
+}
+
+test "the toolkit writes the line, and nothing is built again" {
+    let c = Case { look: looks()[0], pose: WORKS }
+    let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+    let _ = tick(mut w, c, 1)
+    for n in 2u64..40u64 {
+        let kind = tick(mut w, c, n)
+        assert kind != ui.engine.FrameKind.Idle && !(kind is .Rebuild { cause: _ })
+    }
+}
+
+test "every change of a state ends within a second, and then nothing is drawn" {
+    for l in looks() {
+        for from in POSES {
+            for to in POSES {
+                if from == to { continue }
+                let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+                let _ = tick(mut w, Case { look: l, pose: from, moving: false }, 1)
+                w.invalidate()
+                let c = Case { look: l, pose: to, moving: false }
+                let last: u64 = 0
+                for n in 2u64..90u64 { if tick(mut w, c, n) != ui.engine.FrameKind.Idle { last = n } }
+                assert last < 65 && !w.wants_frame_now() && form(w) == form(frame(c))
+            }
+        }
+    }
+}
+
+test "the hand and the writing follow the direction of the app" {
+    let ltr = looks()[0]
+    let rtl = looks()[2]
+    let hand = lines(frame(Case { look: ltr, pose: .Needs }))
+    let other = lines(frame(Case { look: rtl, pose: .Needs }))
+    let last = hand.len() - 1
+    assert hand[last][0] > 14.0 && other[last][0] < 14.0
+    let written = lines(frame(Case { look: ltr, pose: WORKS }))
+    let mirrored = lines(frame(Case { look: rtl, pose: WORKS }))
+    let last = written.len() - 1
+    // It starts on the leading side.
+    assert written[last][0] < written[last][2] && mirrored[last][0] > mirrored[last][2]
+}
+
+test "a figure can be told from what is behind it" {
+    for l in looks() {
+        let c = l.colors
+        for behind in [c.island, c.ground] {
+            assert openhub.ui.tokens.contrast(c.ink, behind) >= openhub.ui.tokens.TEXT_CONTRAST
+            assert openhub.ui.tokens.contrast(c.quiet, behind) >= openhub.ui.tokens.SHAPE_CONTRAST
+        }
+        // The closed eyes on the quiet tile.
+        assert openhub.ui.tokens.contrast(c.quiet, c.raised) >= openhub.ui.tokens.SHAPE_CONTRAST
+    }
+}

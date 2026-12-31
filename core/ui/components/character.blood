@@ -1,0 +1,103 @@
+/// The one who does the work of a session: a face at a desk, drawn from the parts of the product, a tile and a line. It
+/// is the same figure for every agent, so it says nothing about whose agent it is; the mark beside it does that (I-6).
+/// What it does is what the source says about the session, and never more (I-10):
+///
+///     Working   it looks down, and a line is written on the desk
+///     Queued    it looks up, and three dots wait on the desk
+///     Needs     it has risen and holds up a hand
+///     Done      it smiles over a full line
+///     Failed    the tile is only a line, and what lies on the desk is broken
+///     Idle      a quiet tile that sits low, with closed eyes
+///     Away      nobody can be heard: an outline without a desk
+///
+/// Every state differs by its shape and not by a colour. Between two states the figure rises or sits down once. Only
+/// `Working` goes on, and only where a screen lets it (DESIGN §7).
+namespace openhub.ui.components.character
+
+/// One figure as a part of another component. Without a `label` it is decoration, for a place where a word beside it
+/// says the same.
+@derive(Eq)
+pub struct Figure {
+    pub pose: openhub.ui.figure.Pose
+    pub moving: bool = false
+    pub label: str = ""
+}
+
+/// `behind` is the colour under the figure.
+pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figure: Figure, size: f32, behind: u32) {
+    let pose = figure.pose
+    let c = look.colors
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_stack(key, ui.Box { style: flow, ..ui.Box.fixed(size, size) })
+    if figure.label == "" { v.decorative() } else { v.describe_label(figure.label) }
+    let dock = openhub.ui.motion.Moment.Dock
+    let rise = openhub.ui.system.moving.follow(look, mut v, "rise", openhub.ui.figure.height(pose), dock)
+    let hand = openhub.ui.system.moving.follow(look, mut v, "hand", if pose == openhub.ui.figure.Pose.Needs { 1.0 } else { 0.0 }, dock)
+    let body = openhub.ui.figure.body(size, rise, look.rtl)
+    let hollow = pose == openhub.ui.figure.Pose.Failed || pose == openhub.ui.figure.Pose.Away
+    let calm = pose == openhub.ui.figure.Pose.Idle || pose == openhub.ui.figure.Pose.Away
+    let ink = if calm { c.quiet } else { c.ink }
+    let face = if hollow {
+        openhub.ui.system.surface.outline(ink, body.face.corner)
+    } else {
+        openhub.ui.system.surface.solid(if calm { c.raised } else { ink }, body.face.corner)
+    }
+    let style = v.style(face)
+    openhub.ui.system.surface.place(mut v, "face", body.face.x, body.face.y, body.face.wide, body.face.high, style)
+    v.decorative()
+    let gaze = if hollow || calm { ink } else { behind }
+    v.canvas_static("lines", ui.Size.new(size, size)) { mut p =>
+        for each in openhub.ui.figure.eyes(body, pose) { stroke(mut p, body, each, gaze) }
+        for each in openhub.ui.figure.desk(body, pose) { stroke(mut p, body, each, ink) }
+        // The rest of the line that is being written.
+        if pose == openhub.ui.figure.Pose.Working { along(mut p, body, body.to, c.raised, ui.canvas.Drift.Still) }
+        if hand > 0.0 {
+            let up = openhub.ui.figure.Stroke { x1: body.arm, y1: body.elbow, x2: body.arm, y2: body.elbow - body.reach * hand, width: body.line }
+            stroke(mut p, body, up, ink)
+        }
+    }
+    v.decorative()
+    if pose == openhub.ui.figure.Pose.Working {
+        let writes = figure.moving && !look.reduced
+        // The toolkit writes the line, and nothing is built again. At rest a part of it is written.
+        v.canvas("writing", ui.Size.new(size, size)) { mut p, _t =>
+            if writes {
+                along(mut p, body, body.to, ink, ui.canvas.Drift.Fill { period_ns: openhub.ui.motion.WORKING_PERIOD_NS })
+            } else {
+                along(mut p, body, body.from + (body.to - body.from) * openhub.ui.figure.written(), ink, ui.canvas.Drift.Still)
+            }
+        }
+        v.decorative()
+    }
+    v.end(move g)
+}
+
+/// The most figures that stand side by side. The words beside them say how many there are.
+pub const CREW: u64 = 5
+
+/// Several figures in a row, the first ones of `poses`. They stand still, and they are decoration: whoever draws them
+/// says in words who they are.
+pub fn crew<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, poses: Vec<openhub.ui.figure.Pose>, behind: u32) {
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_row(key, ui.Box { w: .Hug, gap: openhub.ui.tokens.SPACE_4, style: flow })
+    v.decorative()
+    for i in 0u64..std.num.min<u64>(poses.len(), CREW) {
+        draw(look, mut v, "one$i", Figure { pose: poses[i] }, openhub.ui.tokens.FIGURE, behind)
+    }
+    v.end(move g)
+}
+
+priv fn stroke(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, each: openhub.ui.figure.Stroke, color: u32) {
+    let style = ui.canvas.StrokeStyle { width: each.width, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND }
+    let from = body.at(each.x1, each.y1)
+    let to = body.at(each.x2, each.y2)
+    // A line without a length would not be drawn, and its round ends are what a dot is made of.
+    let dot = each.x1 == each.x2 && each.y1 == each.y2
+    p.line(from, if dot { to.translate(0.01, 0.0) } else { to }, style)
+}
+
+// The line on the desk, up to `to`. It is written from the leading side.
+priv fn along(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, to: f32, color: u32, drift: ui.canvas.Drift) {
+    let style = ui.canvas.StrokeStyle { width: body.line, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND, drift }
+    p.line(body.at(body.from, body.desk), body.at(to, body.desk), style)
+}

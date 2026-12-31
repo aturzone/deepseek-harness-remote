@@ -69,6 +69,9 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 | Space | 4, 6, 8, 12, 16, 20, 24, 32 |
 | Layout | 12 screen margin, 6 inside a cluster, 20 between groups |
 | Radius | 28 island, 20 tile, 14 control, 8 small |
+| Mark | 24 small, 40 in a title bar or a row, 64 as the identity of an island, 96 on the first run |
+| Figure of a session | 28 in a row, 24 in the title bar |
+| Width | 480 for one column, a list or a form; 980 for two columns with their bar and composer |
 | Target | 48 minimum; 56 for Allow, Deny and Send |
 | Stroke | 2 for icons on a 24 grid; 1 for a hairline |
 | Ring | 132 wide; its bold piece 18 |
@@ -112,7 +115,6 @@ The tile is the one motif: something is docked, on its way, or asks for a place.
 - A field with a wrong value has a strong line around it, and the words below say why.
 - **Waiting for something.** An action that cannot be used yet is an empty seat: `well`, a hairline and its word in `quiet`. It is never a faded copy of the filled button, because on a dark screen that is a large grey slab, brighter than what the user should do first. When it can be used, ink fills it.
 - **What is asked.** The filled tile of a request carries what it is about: a prompt for a command, a question mark for a question.
-- **A place that is free.** Three steps lead from the Hub mark to an outlined seat with a plus. Only the first run shows it.
 
 ## 4. Type
 
@@ -121,11 +123,12 @@ Vazirmatn for Persian and Latin: Regular, Medium, Bold, ExtraBold. Code uses Com
 | Style | Size / line (sp) | Weight | Use |
 | --- | --- | --- | --- |
 | Figure | 48 / 52 | 800 | One main number per screen |
-| Display | 30 / 38 | 800 | First run, Hub title |
-| Title | 21 / 30 | 700 | Island and screen titles |
+| Display | 30 / 38 | 800 | The one headline of the first run, and of a Hub that needs someone |
+| Title | 20 / 28 | 700 | The name of a page, in the title bar |
+| Heading | 17 / 24 | 700 | The subject inside an island; a title that is a sentence, such as that of a session |
 | Body | 16 / 26 | 400 | Transcript, forms |
 | Label | 15 / 22 | 500 | Buttons, rows |
-| Note | 13 / 20 | 500 | Time, unit, source |
+| Note | 13 / 20 | 500 | Time, unit, source, the label of a section, a footnote |
 | Code | 14 / 22 | 400 | Commands, paths, code |
 
 Figure and Display are set tighter in Latin, by 3% and 2% of their size. The line of Vazirmatn is much higher than its digits, so a number and its name are placed by the height of the letters, not by their lines.
@@ -146,7 +149,44 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 - One original icon set, rounded joins, filled when selected.
 - **Hub mark:** a notched squircle in `quiet` with a docked tile in `accent`. *Docked*: calm. *Travelling along the edge*: working. *All of it in `ink`, with a window in the tile*: needs you. *Outline*: offline. Position, fill and outline carry the state, not the accent. It is also the launcher icon, there always on the dark ground with the neutral dark default, `#FAFAFA`.
 - **Harness marks:** every harness and agent has three monochrome drawings in `core/adapter/<id>/mark.blood`: the **tile** (the small rounded square in the Hub logo family, 16 dp and up, four states and working light), the **emblem** (a standalone two-tone drawing for 24 dp and up, no tile), and the **poster** (a square art composition in plates of one ink for 96 dp and up). Each makes one gesture on a state change and rests; only the tile has the working light. Marks are original hand-drawn monochrome redraws, never vendor files/colours; the glyph and the name tell them apart (D-43).
+- **Character:** the one who works on a session, `core/ui/components/character.blood` (D-73). See §6.2.
 - A state always has a shape and a word.
+
+### 6.1 Which mark stands where
+
+The mark of the product stands on a page once at most, and only where the product itself is meant (D-70).
+
+| Place | Identity | Size |
+| --- | --- | --- |
+| First run | Hub mark in the island; the title bar has the name only | 96, on a low screen 64 |
+| Hub | Hub mark in the title bar, where it reports a state | 40 |
+| Connect | None before a server is recognised. Then the emblem of what answered, and at the end its tile docked in the Hub mark | 64 |
+| Source | Emblem of the source, in the first island | 64 |
+| Session | Tile of the source in the title bar | 40 |
+| Settings | Hub mark in the preview of the colour, because its tile takes that colour | 64 |
+| Every other page | None | |
+
+- A tile in a row says whose the row is and whether it can be heard. It stands still.
+- The **emblem** is for the one place of a page that says whose page it is. The **poster** is on no page: a large filled square would compete with "needs you", the strongest form there is. It stays in the catalogue for a surface outside the app.
+- The small brand glyph of the icon set is not a sign for other things. Agents, models, tools, keys and devices have icons of their own.
+
+### 6.2 The character
+
+A face at a desk, made of a tile and a line. It is the same for every agent, because it stands for the work and not for a harness (I-6); the mark beside it says whose it is. Its geometry is in `core/ui/figure.blood`.
+
+| The source says | It does | Moves |
+| --- | --- | --- |
+| Working | Looks down, and a line is written on the desk | The line, in 1.6 s, for one figure on a page |
+| Queued | Looks up; three dots wait on the desk | No |
+| Needs you | Has risen and holds up a hand | No |
+| New reply | Smiles over a full line | No |
+| Failed | Only an outline, over a broken line | No |
+| Quiet | A quiet tile that sits low, with closed eyes | No |
+| Nobody can be heard | A quiet outline without a desk | No |
+
+- **Only what is known.** A session of a source that cannot be heard is never shown at work (I-10). A character has no name, no mood and no words of its own.
+- **Where.** At the end of a session row on the Hub, above its word; before the note in the title bar of a session; on the page of a source, one for each session in which something goes on, five at most, with the numbers in words. Nowhere else.
+- The hand and the direction of writing mirror in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
 
 ## 7. Motion
 
@@ -171,14 +211,17 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 - A start is not delayed: the first screen of the app is in place in its first frame. A request never scales, so it can be read and answered at once.
 - Movement starts within one frame of input and never delays it. A new input interrupts it.
 - Only transform, opacity and corner geometry animate. Lists do not re-lay out per frame.
-- Looping movement: the working mark only, at most one large instance, stopped off-screen and in battery saver.
+- **Looping movement means that work is going on, and nothing else loops** (D-74). On the Hub the mark in the title bar turns, and with it the figure of the first session at work writes, the others stand in their pose; in a session the figure in the title bar writes. The toolkit moves the strokes and nothing is built again. With reduced motion and in battery saver all of them stand.
+- While a request waits, nothing loops: it is the only thing to look at. The tile of a source turns only while its session is being fetched, and the figure then stands.
+- The figure in a row moves only together with the mark in the title bar, which never leaves the screen. So a row that is scrolled away costs no frame that would not be drawn anyway. On the page of a source, which scrolls and has no such mark, they stand still.
+- **Back does not open a screen again** (D-75). What the user left stands as it was, in the first frame and where it was scrolled to; only the mark still travels home. A new screen starts at its top.
 - Haptics: send, approval result, failure. Nothing else.
 
 ## 8. Components
 
 The foundation is `core/ui/system/`: surfaces, states, lines, movement and page layout. Its [README](../core/ui/system/README.md) is the catalogue.
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Shares`, `ItemRow`, `Meter`, `Confirm`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Shares`, `ItemRow`, `Meter`, `Confirm`, `Character`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
@@ -196,6 +239,8 @@ The command, its source and its folder share one well, because all three are wha
 
 While a session works and its source can take a message in the middle of a turn, one row stands above the composer: *After this turn* or *Right away*, and Stop beside it. The main tile shows which one is chosen by its sign. Without that ability the row is absent.
 
+When the source cannot be heard, what is typed stays, Send and Stop are empty seats, and one line above the composer says why.
+
 **Confirm.** Deleting, archiving, compacting and removing a source ask once, in the place of the button that was pressed: one sentence that says what will happen, then Cancel and the action. It is not a request of an agent and never looks like one.
 
 **Item row.** One line that is read, opened, switched or chosen. The whole line is the target. Something that can only be changed on the computer has no switch, and a line below the island says so.
@@ -203,6 +248,31 @@ While a session works and its source can take a message in the middle of a turn,
 **Meter.** What the source reports, in numbers and as a bar. Without a reported limit there is no bar and no percentage.
 
 ## 9. Screens
+
+### 9.1 One order for every page
+
+Every page may have **one identity** (§6.1), **one main action**, filled and docked in the notch of the island it belongs to, and **one line** on which its words start. Everything else is a row, a quiet note, or it goes (D-71).
+
+| Kind of page | Pages | From the top | Main action |
+| --- | --- | --- | --- |
+| Decision | Hub, first run | Headline, requests, notices, sessions, sources | Docked in the island it belongs to |
+| Conversation | Session | Title bar, requests, conversation, composer | The tile of the composer |
+| Connection | Connect | Ways in, the one step, another way, leaving | Docked in the step |
+| Subject | Source, tool, file, link | Identity, what can be done, content, leaving last | Docked in the identity, when there is one |
+| List | Options, tools, sessions, jobs, rules, choices, files | Search, islands of rows, a footnote | None; a row leads on |
+| Form | Form, new session, run, move, ask beside | Fields in one island, notes | Docked in the last island |
+| Canvas | Terminal, output, changes, picture | The content, its actions after it | None filled, except Enter |
+
+- **Lines, from the edge of the screen.** 12 the edge of islands and of the title bar; 36 the words of islands, section labels, notes and answers; 92 the words of a row.
+- **Title bar.** One height at normal text on every page: a title in one line, or a title and a note. Buttons at its sides are seated, not framed.
+- **Rhythm.** 20 between groups, 8 from a label to its island, 6 inside a cluster.
+- **Say it once.** A state is a word where it is news. A quiet session shows its age instead. The ring of shares appears from five sessions on, and only when they differ. "Nothing needs you" is a quiet line and no headline.
+- **Empty** is one island with one sentence. **Loading** is an outline of what will come. **A failure** says what happened and has one action.
+- **Bottom.** A page runs on below the navigation bar and leaves its height free.
+
+### 9.2 Each screen
+
+The drawing shows the idea. Where it differs from the table, the table is right.
 
 ```text
 Hub                                  Session
@@ -224,10 +294,10 @@ Hub                                  Session
 
 | Screen | Rules |
 | --- | --- |
-| First run | The mark, a free seat, one sentence, and the ways in that exist. Scan and pair arrive with their adapters. No tutorial |
-| Hub | Needs you → running → last session. Empty islands are absent |
+| First run | The mark, what is missing, one sentence, and the way in, docked. No tutorial |
+| Hub | Requests, sessions, sources. A row has the tile of its source, its title, and at its end the figure with its word. New session is docked in the sessions; without a source that can start one, Connect is docked in the sources |
 | Sessions | Source chips, search, one island per project |
-| Session | Opens at the first unread block; steps are grouped; errors and requests never fold |
+| Session | Opens at its end, or at its top when a request waits there; a request that arrives brings the page to the top. Steps are grouped; errors and requests never fold. The title bar says what the agent does, with its figure |
 | New session | Source, if more than one can start a session; a folder known from its sessions, or the source's own choice; an optional name. Reached from Hub and from a source |
 | Session options | Model, agent and tools; work; history; context and limits; name; archive and delete. Only what the source can do |
 | Search, archived sessions | Reached from a source. An archived session opens, or comes back |
@@ -237,8 +307,8 @@ Hub                                  Session
 | Background work, permissions | A running job stops, and an allowed action is forgotten, with a second press |
 | Model, agent, commands | One list each. A long one has a search field. What is in use is marked |
 | Run a command | Its name, what it does, one optional text, Run |
-| Connect | One step at a time under one heading: the Hub mark and a sentence that says where the connection stands. The mark moves only while the phone itself asks. Each failure names the failed step and one action |
-| Source | Connection and age, version when reported; new session, sign in again and tools where they exist; remove |
+| Connect | One island with one step at a time under one heading, which says where the connection stands. Nothing on it moves. Each failure names the failed step and one action. Other ways in, such as a code, stand above the step (§9.3) |
+| Source | Its emblem, connection and age, version when reported, who is at work; new session or sign in docked there. Then work, this phone, the computer, and removing it last |
 | Tools | One island per kind, failed and needs sign-in first. A row shows name, origin and state. Items for the computer say why. Same layout for every harness |
 | Terminal, shell | Reached from a session, and only after the user has allowed them for this source on this phone ([SECURITY](SECURITY.md) §14). The switch stands on the screen of the source, off at first, and says what it means before it turns on. Text only, from left to right, wrapped and never cut |
 | Automations | Listed with the tools; each has a switch that pauses it |
@@ -248,10 +318,18 @@ Hub                                  Session
 
 | Width | Layout |
 | --- | --- |
-| Under 600 dp | One column, dock at the bottom |
-| 600–839 dp | Hub in two columns; session full screen |
-| 840 dp and over | Rail, session list, session |
-| Under 480 dp high | Dock becomes a side rail; approval buttons stay visible |
+| Under 600 dp | One column |
+| From 600 dp | Two columns where a page has two subjects: requests or sessions beside the rest on the Hub, requests beside the conversation, look beside colour in Settings. Lists and forms stay one column of 480 dp |
+| 840 dp and over | Planned: rail, session list, session |
+| Under 480 dp high | Marks and headlines get smaller; approval buttons and the composer stay visible |
+
+### 9.3 Connect: where another way in belongs
+
+The deck of `core/screen/connect.blood` holds `ways`, `step`, `another` and `leave`, in this order. `ways` is not there today, and nothing says that it could be (I-10). The place is marked by a comment in `draw`.
+
+- A way in that works, such as reading a code with the camera, is an island `ways` above `step`, only while no step has begun. It is one `item_row` with the icon and the name of the way. The address stays below it, always, because a code can be damaged and a camera refused.
+- Its own page is a canvas: title bar with Back, the picture in one island, one sentence below it, and "Type the address" as a row. It has no filled button.
+- It ends in the message of the state that typing ends in, `openhub.state.connect.Msg.Edit { text }`, and the user checks the address with the same button. So what a code holds is shown before anything is sent, and there is one path to test. `common.shown_address` leaves out what follows the computer, because a link can hold a code that signs in (I-9).
 
 **Widgets.** Attention 4×2, Hub 2×2, New 2×1. They use the app's mode (§3.2) with the user's accent for that mode, show the time of their data and open the app; they never approve.
 

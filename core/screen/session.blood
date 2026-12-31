@@ -94,7 +94,25 @@ pub fn draw(
     v.spacer("air", .Fill, .Fixed { pt: openhub.ui.tokens.SPACE_8 })
     if !crowded { mode(look, mut v, view, words) }
     if above { attached(look, mut v, view, files, words, lang) }
+    held(look, mut v, view, words)
     composer(look, mut v, view, words)
+}
+
+/// What stands below the conversation is as wide as the conversation.
+priv fn width(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View) -> f32 {
+    if has_requests(view) && openhub.ui.system.layout.is_wide(look, mut v) { openhub.ui.tokens.PAGE_MAX_W } else { openhub.ui.tokens.ISLAND_MAX_W }
+}
+
+/// Something is written and nobody can take it now. Send is disabled then, and this says why.
+priv fn held(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    if view.source_state is .Live || !has_message(view) { return }
+    let inset = openhub.ui.tokens.SPACE_24
+    let most = width(look, mut v, view)
+    let g = v.open_col("held", ui.Box { max_w: most, pad: ui.Insets { left: inset, right: inset, bottom: openhub.ui.tokens.SPACE_8 } })
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box("text", words.session_held, .Fill, .Hug, quiet)
+    v.describe_live_polite()
+    v.end(move g)
 }
 
 priv fn header(
@@ -104,23 +122,31 @@ priv fn header(
     let head = openhub.ui.system.layout.bar_open(look, mut v)
     openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
     let live = view.source_state is .Live
-    let working = live && view.transcript.running
     // While the session is fetched the mark moves, so the empty outline below it does not have to.
     let fetching = live && is_fetching(view)
     if view.marks.find(view.source.clone()) is .Some(m) {
-        let state = if working || fetching { openhub.ui.shape.MarkState.Travelling } else { openhub.screen.common.source_mark(view.source_state.clone()) }
+        let state = if fetching { openhub.ui.shape.MarkState.Travelling } else { openhub.screen.common.source_mark(view.source_state.clone()) }
+        let seat = openhub.ui.system.layout.bar_seat(mut v, "seat", true)
         // Not the key of the Hub mark: a node that stays cannot take over the place of another one.
         openhub.ui.components.harness_mark.draw(
             look, mut v, "source", m.name.clone(), m.mark.clone(), state, openhub.ui.tokens.MARK_MEDIUM,
-            look.colors.ground, working || fetching,
+            look.colors.ground, fetching,
         )
         openhub.ui.system.moving.travels(look, mut v, openhub.screen.common.mark_tag(view.source.clone(), view.session.clone()))
+        v.end(move seat)
     }
-    // Work is the news while the source can be heard; otherwise its connection is.
-    let word = if working {
-        words.session_working.clone()
+    // What the agent does is the news while the source can be heard; otherwise its connection is.
+    let state = current(view)
+    let word = if live && !(state is .Idle) {
+        openhub.screen.common.session_word(state.clone(), lang, words)
     } else {
         openhub.screen.common.source_word(view.source_state.clone(), view.source_name.clone(), view.now, lang, words)
+    }
+    let figure = openhub.ui.components.character.Figure {
+        pose: if live { openhub.screen.common.session_pose(state.clone(), true) } else { openhub.ui.figure.Pose.Away }
+        // One thing moves at a time.
+        moving: !fetching
+        label: if live && state is .Idle { words.session_idle.clone() } else { "" }
     }
     let line = openhub.text.format.fill(words.source_line, "{source}", view.source_name.clone())
     openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
@@ -128,6 +154,8 @@ priv fn header(
         note: openhub.text.format.fill(line, "{state}", word)
         signal: openhub.screen.common.source_signal(view.source_state.clone())
         sample: if view.any_sample { words.sample_data.clone() } else { "" }
+        sentence: true
+        figure: .Some(figure)
     })
     if has_details(view.hub.capabilities(view.source.clone())) {
         openhub.ui.components.action.icon(
@@ -136,6 +164,21 @@ priv fn header(
         )
     }
     v.end(move head)
+}
+
+/// What the session is doing. An open request comes first, then the turn that this screen follows; what else happened is
+/// in the index of the source.
+priv fn current(view: View) -> openhub.model.session.State {
+    for entry in view.hub.approvals.entries {
+        let here = entry.source == view.source && entry.request.session == view.session
+        if here && entry.stage == openhub.model.approval_gate.Stage.Open { return .NeedsYou }
+    }
+    if view.has_transcript && view.transcript.running { return .Working }
+    let .Some(i) = view.hub.sessions.find_session(view.source.clone(), view.session.clone()) else { return .Idle }
+    let state = view.hub.sessions.sessions[i].session.state.clone()
+    // The turn is over, and the index has not heard it yet.
+    if view.has_transcript && view.transcript.loaded && state is .Working { return .Idle }
+    state
 }
 
 /// Whether the source can do anything with a session besides talking.
@@ -156,7 +199,7 @@ priv fn attached(
     let refused = view.hub.compose.refused
     if files.len() == 0 && !refused { return }
     let flow = openhub.ui.look.flow(look, mut v)
-    let g = v.open_col("files", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, style: flow })
+    let g = v.open_col("files", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, max_w: width(look, mut v, view), style: flow })
     let i: u64 = 0
     for file in files {
         let note = match file.origin {
@@ -204,18 +247,18 @@ priv fn waiting(
     let head = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
     v.text_box("title", words.queue_title, .Fill, .Hug, head)
     v.describe_heading()
-    let large = look.sizes.is_large()
     let i: u64 = 0
     for each in queue {
         if i > 0 { openhub.ui.system.surface.rule(look, mut v, "rule$i") }
-        let box = ui.Box { gap: openhub.ui.tokens.SPACE_12, align: if large { .Start } else { .Center } }
-        let row = if large { v.open_col_at("prompt", i, box) } else { v.open_row_at("prompt", i, box) }
+        // The buttons stand below the words, which need the whole width.
+        let row = v.open_col_at("prompt", i, ui.Box { gap: openhub.ui.tokens.SPACE_12 })
         let body = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.ink)
         let said = v.open_col("said", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
         v.text_box("text", queued_text(each, words), .Fill, .Hug, body)
         let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
         v.text_box("how", queued_note(each, words, lang), .Fill, .Hug, quiet)
         v.end(move said)
+        let acts = v.open_row("acts", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center })
         openhub.ui.components.action.short(
             look, mut v, "back", if each.kind == openhub.model.queue.Waits.Prompt { words.queue_take_back.clone() } else { words.action_cancel.clone() },
             openhub.ui.components.action.Tone.Line,
@@ -236,6 +279,7 @@ priv fn waiting(
                 )
             }
         }
+        v.end(move acts)
         v.end(move row)
         i += 1
     }
@@ -269,7 +313,7 @@ priv fn mode(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words:
     if !view.transcript.running || !(view.source_state is .Live) || !caps.queue || !caps.steer { return }
     if !has_message(view) { return }
     let flow = openhub.ui.look.flow(look, mut v)
-    let g = v.open_row("mode", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center, style: flow })
+    let g = v.open_row("mode", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center, max_w: width(look, mut v, view), style: flow })
     let steers = view.hub.compose.mode(view.source.clone(), view.session.clone(), true, caps) is .Some(.Steer)
     openhub.ui.components.chip.segments(
         look, mut v, "choice", [words.mode_queue.clone(), words.mode_steer.clone()], if steers { 1u64 } else { 0u64 },
@@ -370,7 +414,7 @@ priv fn transcript(
     }
     if view.transcript.gap && !view.transcript.opening {
         openhub.ui.components.notice.draw(
-            look, mut v, "gap", words.session_load_failed, openhub.ui.tokens.Signal.Failed, words.action_retry,
+            look, mut v, "gap", words.session_gap, openhub.ui.tokens.Signal.Needs, words.action_retry,
             .Some(Msg.RetryOpen),
         )
     }
@@ -394,8 +438,13 @@ priv fn transcript(
     }
     let blocks = view.transcript.blocks.clone()
     if blocks.len() == 0 {
+        // Someone who waits for an answer has said something already.
+        if has_requests(view) { return }
+        let inset = openhub.ui.tokens.SPACE_24
+        let seat = v.open_col("empty", ui.Box { pad: ui.Insets { left: inset, right: inset } })
         let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
-        v.text("empty", words.session_empty, note)
+        v.text_box("text", words.session_empty, .Fill, .Hug, note)
+        v.end(move seat)
         return
     }
     let list = rows(blocks.clone())
@@ -403,7 +452,7 @@ priv fn transcript(
         if row.kind == RowKind.Steps {
             steps(look, mut v, row, blocks.clone(), view.clone(), words, lang)
         } else {
-            block(look, mut v, blocks[row.start].clone(), view.clone(), words, lang)
+            block(look, mut v, blocks[row.start].clone(), row.start == 0, view.clone(), words, lang)
         }
     }
 }
@@ -464,7 +513,7 @@ priv fn note_for(
 }
 
 priv fn block(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, block: openhub.model.block.Block, view: View,
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, block: openhub.model.block.Block, first: bool, view: View,
     words: openhub.text.format.Words, lang: openhub.text.format.Language,
 ) {
     let key = "b_${block.id}"
@@ -473,10 +522,10 @@ priv fn block(
             if block.author == openhub.model.block.Author.User {
                 let text = openhub.text.markdown.plain(markdown)
                 openhub.ui.components.bubble.own(
-                    look, mut v, key, text.clone(), openhub.screen.common.rtl_text(text), "",
+                    look, mut v, key, text.clone(), openhub.screen.common.rtl_text(text), "", if first { 0.0 } else { openhub.ui.tokens.SPACE_16 },
                 )
             } else {
-                openhub.screen.parts.answer(look, mut v, key, openhub.text.markdown.parse(markdown), words, lang, |move at| Msg.OpenLink { address: at })
+                openhub.screen.parts.answer(look, mut v, key, openhub.text.markdown.parse(markdown), words, lang, |move at| Msg.OpenLink { address: at }, answer_inset(look))
             }
         }
         .Code { text, .. } => openhub.ui.components.code_well.draw(look, mut v, key, text),
@@ -548,6 +597,11 @@ priv fn block(
     }
 }
 
+/// The words of an answer start where those of the islands around it do. Large text needs the width more.
+priv fn answer_inset(look: openhub.ui.look.Look) -> f32 {
+    if look.sizes.is_large() { openhub.ui.tokens.SPACE_12 } else { openhub.ui.tokens.SPACE_24 }
+}
+
 priv fn composer(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
 ) {
@@ -569,7 +623,8 @@ priv fn composer(
         openhub.ui.components.composer.Main.Send
     }
     let is_stop = main == openhub.ui.components.composer.Main.Stop
-    let enabled = if is_stop { caps.cancel } else if running { mode is .Some(_) && some } else { some }
+    // Nothing is sent later by itself (D-46), so without the source there is nothing that a press could do.
+    let enabled = if !(view.source_state is .Live) { false } else if is_stop { caps.cancel } else if running { mode is .Some(_) && some } else { some }
     let on_main: Option<Msg> = if !enabled {
         .None
     } else if is_stop {
@@ -593,6 +648,6 @@ priv fn composer(
     let commands: Option<Msg> = if caps.commands && caps.items && view.source_state is .Live { .Some(Msg.OpenCommands) } else { .None }
     openhub.ui.components.composer.draw_platform(
         look, mut v, "compose", cw, view.compose_live, main, if caps.uploads { .Some(Msg.Attach) } else { .None }, move commands,
-        .None, on_main,
+        .None, on_main, width(look, mut v, view),
     )
 }

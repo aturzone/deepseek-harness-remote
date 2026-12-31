@@ -333,11 +333,10 @@ test "a command runs when the source can hear it" {
 test "a new session starts in a folder that the source knows, the latest first" {
     let w = shown(.New, view(hub(all_caps())))
     let island = main().child("where").child("island")
-    let list = island.child("list")
-    assert text_at(w, list.child("row0").child("words").child("title")) == "/new"
-    assert sent(w, list.child("row1")) is .Some(.PickFolder { folder }) && folder == "/old"
-    assert sent(w, list.child("any")) is .Some(.PickFolder { folder }) && folder == ""
-    assert sent(w, docked(island)) is .Some(.Start) && !has(w, main().child("from"))
+    assert text_at(w, island.child("row0").child("words").child("title")) == "/new"
+    assert sent(w, island.child("row1")) is .Some(.PickFolder { folder }) && folder == "/old"
+    assert sent(w, island.child("any")) is .Some(.PickFolder { folder }) && folder == ""
+    assert sent(w, docked(main().child("name").child("island"))) is .Some(.Start) && !has(w, main().child("from"))
 
     let two = view(hub(all_caps()))
     let second = two.hub.sources.entries[0].clone()
@@ -351,21 +350,21 @@ test "a new session starts in a folder that the source knows, the latest first" 
 }
 
 test "a source is removed with a second press, also when it cannot be heard" {
-    let island = main().child("away").child("island")
+    let away = main().child("away")
+    let island = away.child("island")
     let v = view(hub(all_caps()))
     v.hub.sources.entries[0].state = .NeedsSignIn
     let first = shown(.Source, v.clone())
     assert sent(first, island.child("remove")) is .Some(.Ask { what: .Remove })
-    assert sent(first, main().child("about").child("island").child("sign_in")) is .Some(.SignIn)
-    assert !has(first, main().child("about").child("island").child("new"))
+    assert sent(first, docked(main().child("about").child("island"))) is .Some(.SignIn)
     v.asked = .Remove
     let kept = shown(.Source, v.clone())
-    assert sent(kept, island.child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Remove })
+    assert sent(kept, away.child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Remove })
     v.hub.sources.entries[0].sample = true
     let sample = shown(.Source, move v)
     let words = openhub.text.format.words(.English)
-    assert text_at(kept, island.child("confirm").child("ask")) != words.source_remove_sample
-    assert text_at(sample, island.child("confirm").child("ask")) == words.source_remove_sample
+    assert text_at(kept, away.child("confirm").child("ask")) != words.source_remove_sample
+    assert text_at(sample, away.child("confirm").child("ask")) == words.source_remove_sample
 }
 
 test "a problem says what happened, belongs to its source, and can be closed" {
@@ -413,7 +412,7 @@ priv fn talk(l: openhub.ui.look.Look, move view: openhub.screen.session.View, w:
 }
 
 test "a waiting message can be taken back" {
-    let back = route().child("scroll").child("page").child("deck").child("talk").child("queue").child("prompt").index(0).child("back")
+    let back = route().child("scroll").child("page").child("deck").child("talk").child("queue").child("prompt").index(0).child("acts").child("back")
     let w = talk(dark(), session_view(all_caps(), true, ""), 360.0, 1400.0)
     assert sent(w, back) is .Some(.TakeBack { client_id }) && client_id == "c7"
     let away = session_view(all_caps(), true, "")
@@ -569,7 +568,7 @@ test "a new session can choose its model, its agent and what it may do, or leave
     let setup = main().child("setup")
     let w = shown(.New, v.clone())
     assert sent(w, setup.child("island").child("model")) is .Some(.OpenModels) && sent(w, setup.child("island").child("agent")) is .Some(.OpenAgents)
-    assert sent(w, setup.child("allowed").child("row2")) is .Some(.PickAllowed { allowed }) && allowed == openhub.model.session.Allowed.Reading
+    assert sent(w, main().child("allowed").child("island").child("row2")) is .Some(.PickAllowed { allowed }) && allowed == openhub.model.session.Allowed.Reading
     for l in [look(1.0, true, true), look(2.0, false, false), look(2.0, true, false)] { assert sound(at(.New, l, v.clone(), 360.0, 780.0), 360.0) }
     // The source decides until something is chosen, and can decide again.
     v.model = "one/fast"
@@ -586,4 +585,68 @@ test "a command says how many files go with it" {
     assert !has(shown(.Run, view(h)), body.child("files"))
     h.compose.drafts.push(openhub.state.compose.Draft { source: "s1", session: "x", text: "", files: [openhub.model.file.Upload { name: "a", mime: "", origin: .Path { path: "a" } }] })
     assert has(shown(.Run, view(h)), body.child("files"))
+}
+
+/// The parts of the page that are there stand in this order, from the top.
+priv fn ordered<M>(w: ui.Scene<M>, keys: Vec<str>) -> bool {
+    let edge: f32 = -1.0
+    let count: u64 = 0
+    for key in keys {
+        let .Some(i) = node(w, route().child("scroll").child("page").child("deck").child("main").child(key)) else { continue }
+        let r = w.slab.laid.target[i]
+        if r.y < edge { return false }
+        edge = r.y + r.h
+        count += 1
+    }
+    count > 1
+}
+
+test "a page keeps its order: what it is about, what can be done, and the way out last" {
+    for l in [dark(), look(1.0, true, true), look(2.0, false, false)] {
+        let source = at(.Source, l, view(hub(all_caps())), 360.0, 3000.0)
+        assert ordered(source, ["about", "work", "phone", "computer", "away"])
+        let new = at(.New, l, view(hub(all_caps())), 360.0, 3000.0)
+        assert ordered(new, ["from", "where", "setup", "allowed", "name"])
+    }
+}
+
+test "a source shows who is at work, and nobody when all is quiet or it cannot be heard" {
+    let crew = main().child("about").child("island").child("body").child("crew")
+    let v = view(hub(all_caps()))
+    for state in [openhub.model.session.State.NeedsYou, openhub.model.session.State.Idle] {
+        let entry = v.hub.sessions.sessions[0].clone()
+        entry.session.id = "y"
+        entry.session.state = state.clone()
+        v.hub.sessions.sessions.push(entry)
+    }
+    let w = shown(.Source, v.clone())
+    assert text_at(w, crew.child("text")) == "Needs you: 1 · Working: 1"
+    assert has(w, crew.child("figures").child("one1")) && !has(w, crew.child("figures").child("one2"))
+    // The page is about the connection, so they stand still.
+    assert !w.slab.v.decl.drifting()
+
+    let lost = v.clone()
+    lost.hub.sources.entries[0].state = .Stale { since: 1 }
+    assert !has(shown(.Source, move lost), crew)
+    let calm = view(hub(all_caps()))
+    calm.hub.sessions.sessions[0].session.state = .Idle
+    assert !has(shown(.Source, move calm), crew)
+}
+
+test "the title bar of a session says what its agent does, and Send waits for the source" {
+    let line = route().child("head").child("titles").child("line")
+    let works = talk(dark(), session_view(all_caps(), true, "Hello"), 360.0, 780.0)
+    assert text_at(works, line.child("note")) == "Studio · Working" && has(works, line.child("figure").child("writing"))
+    assert works.slab.v.decl.drifting() && !has(works, route().child("held"))
+
+    // The turn is over, also when the index has not heard it yet.
+    let over = talk(dark(), session_view(all_caps(), false, ""), 360.0, 780.0)
+    assert !has(over, line.child("figure").child("writing")) && !over.slab.v.decl.drifting()
+
+    let away = session_view(all_caps(), true, "Hello")
+    away.source_state = .Stale { since: 1 }
+    away.hub.sources.entries[0].state = .Stale { since: 1 }
+    let lost = talk(dark(), move away, 360.0, 780.0)
+    assert !has(lost, line.child("figure").child("writing")) && !lost.slab.v.decl.drifting()
+    assert has(lost, route().child("held"))
 }
