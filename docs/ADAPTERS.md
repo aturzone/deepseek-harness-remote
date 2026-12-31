@@ -79,6 +79,27 @@ Commands of D-50 to D-52. A form is one screen for every subject; `contract.fill
 | `rules` | `ReadSessionRules` | `SessionRules` |
 | `deny_reasons` | The decision `DenyBecause` | – |
 
+Commands of D-53 to D-62.
+
+| Capability | Commands | Facts |
+| --- | --- | --- |
+| `rights` | Form `Rights`; `sure` of `RunCommand` for a typed command that gives more rights | `Standing` |
+| `goals` | Form `Goal`: set, change, pause, resume, end | `Standing` |
+| `pins` | `Pin` | `IndexDelta` with `pinned` |
+| `keep_open` | `KeepOpen` | `RequestOpened` with `until`, `can_wait` and `late` |
+| `retry` | `Retry` | `TurnState` |
+| `folders`, `installs`, `probes`, `devices`, `addresses` | Forms for folders, plugins, tool servers, devices, and other addresses of the source | `FormShown`, `FormEnded` |
+| `job_output` | `ReadDetail` of `Process` | `Detail` |
+| `settings` | Form `Setting`. No adapter has it (D-60) | – |
+
+- `Standing` tells what holds for a session until somebody changes it: rights, goal and whether it only plans. It comes when the session opens and after every change, also one of another client.
+- `Item.acts` lists what one item can do now. An act that would be refused is not in it; `check_offers` of the contract suite opens every one.
+- `Item.named` is the text that asks for an item when the source reads it out of the message. Without it a mention goes as a field.
+- `Choices.allowed` lists the values of `Allowed` that the source has. Empty means all of them.
+- `Archive` with `stop` stops what runs first. Without it a busy session ends in `Active`.
+- A form that names the revision it was made from ends in `Changed` when there is a newer one.
+- Capabilities follow the server (D-55): what answers 404 is taken away with `CapabilityChanged`.
+
 - A form names its secret fields. Their answers go into one request and into no fact (I-9).
 - A form is `bare` when the way to the source is not encrypted. Nothing hidden is sent then, whatever a screen asks for (D-51).
 - `needs_access` (D-47) and `needs_changes` (D-50) are asked by the shared state, not by an adapter.
@@ -135,7 +156,7 @@ Read in the source of 0.4.1-alpha.1 (`c66d095128`) and in the package of 0.3.0-r
 | Token link | `<base>?token=<43 characters>` answers `303` and sets a cookie for 30 days. A wrong token is `401`. Nothing renews the cookie |
 | Pairing | `POST <base>pairing/request`, `status`, `cancel`. The phone makes the secret, so the adapter asks for random bytes (`Random`). A code lives 5 minutes; asking more often than every 2 seconds is `429`. A signed-in client decides with `remoteConnection/decidePairing` |
 | QR ticket | `<root>/?login=qr#<43 characters>`; the ticket goes as text to `POST ?login=qr`, which answers `204` with the cookie. `403`, `410` and `503` refuse it. One use, so it is never sent twice **[I]**: a server on a loopback address does not make one |
-| The cookie | Belongs to scheme and host. It is kept in the vault, and only a cookie whose name begins with `dsh-` is taken |
+| The cookie | Belongs to scheme, host and port: a server refuses the cookie of its other address. It is kept in the vault, and only a cookie whose name begins with `dsh-` is taken. A source with several addresses keeps one for each, as lines of address, tab and cookie in the one sealed credential (D-61) |
 
 There is no browser fallback, because a browser sign-in cannot be shared with the app. A gateway in front that asks for its own sign-in is refused as another server.
 
@@ -152,14 +173,25 @@ There is no browser fallback, because a browser sign-in cannot be shared with th
 | Requests | `$events` sends approvals and questions and repeats the open ones on a new connection. Answers go to `$events/result`: `allowed-once`, `rejected`, or `{answers: [{id, selected, custom?}]}`. `$events` is opened only while the app can answer |
 | Nested calls | A call made by code has the id `<parent>:ptc:<n>`; its input is in the log |
 | Files | `workspaceFiles/list`, `search`, `read`, `readBytes`. 0.3 names a file by `path`, 0.4 by `location: {path}`. `readBytes` without a range gives the whole file |
-| Search | 0.4 `session/searchStream` searches titles and text. For 0.3 the app searches the titles that it has |
+| Search | 0.4 `session/searchStream` searches titles and text. 0.3 `session/search` answers `gateway/internal` as shipped, because its index is off; it is asked once, and then the app searches the titles that it has |
+| What is not there | A server as shipped answers 404 for groups that need another plugin. The adapter remembers it for the connection and takes the capability away. A stream ends with `gateway/invocation-unavailable` |
+| Results | A call can answer `ok` and still carry a refusal, such as `schedule_not_found`, or a command of kind `error`. Both are failures here (D-54) |
+| Rights | `permissionPresets/catalog` and `set`; what holds is in the projections of the session. `/permission <name>` does the same as a command |
+| Goals | `goals/create`, `edit`, `pause`, `resume`, `clear`, each with the revision it was made from |
+| Questions with a limit | `userQuestions/attachWait` and `watchTimeout` tell the end, `holdTimeout` takes it away, `answer` still works afterwards |
+| Jobs | `job/follow` gives what was written, then goes on. The adapter reads up to the present and closes it |
+| Skills | `skills/list`; `/name` anywhere in a message loads one. There is no field for it |
+| Folders | `workspace/create`, `rename`, `delete`, `insertBefore`, `archiveAllSessions`, `pinSession`; `directoryPicker/list` and `createDirectory` to find or make one |
+| Plugins | `pluginManager/*`. An installation or update is silent for minutes, so its request may wait 300 seconds |
+| Keys | `credentials/describe` says set or not, and where from. `set` and `unset` carry the key once |
+| Devices | `deviceHub/list`, `requestLogout`; `remoteConnection/create`, `pairingRequests`, `decidePairing` |
 | Copy | `session/fork` with `atSeq`, the place before the prompt that the copy must not have |
-| Terminals | `terminal/list`, `create`, `attach`, `close`. The stream carries raw codes, which the adapter draws into a grid |
-| Schedules | `schedule/catalog`, `run`, and `edit` with `action: "update"` and `patch: {active}` |
+| Terminals | `terminal/list`, `create`, `attach`, `close`, `rename`. The size is a message of `attach`. The stream carries raw codes, which the adapter draws into a grid |
+| Schedules | `schedule/catalog`, `create`, `run`, `history`, `deleteInactive`, and `edit` with `action: "update"`, a `patch` and `expectedUpdatedAt` |
 
 DSH sends no push itself. Closed-app alerts use Link mode, or the gateway's watcher from M5.
 
-**[U]**: a QR ticket against a server that is reachable from outside, a server behind the owner's proxy, MCP servers and connectors with content, and everything that coverage/dsh.md calls *Tests*.
+**[U]**: a QR ticket against a server that is reachable from outside, a server behind the owner's proxy, connectors with content, whatever D-53 to D-62 added on 0.4, and everything that coverage/dsh.md calls *Tests*.
 
 ## 5. OpenCode (M4)
 
@@ -331,7 +363,7 @@ Phone-side plugins are data (D-13): a signed-in source may offer a manifest with
 | Harness | `providers`, `accounts`, `harness_settings` |
 | Platform | `push`, `voice_out`, `voice_live` |
 
-Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. D-48 added `run_items` and `export`. D-49 added `detach` (sending a running step to the background) and `updates` (asking whether plugins have a newer version). D-50 to D-52 added `deny_reasons`, `accounts`, `edit_items` (with it `mcp_manage` and `plugins`), `edit_files`, `edit_worktrees`, `edit_instructions`, `edit_automations`, `edit_rules`, `serve`, `start_with`, `mentions`, `statistics` (for `cost`), `edit_results`, `environment`, `edit_project`, `import_sessions`, `web_search`, `edit_settings`, `resize`, `make_pictures`, `save_files` and `pass_on`. A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
+Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. D-48 added `run_items` and `export`. D-49 added `detach` (sending a running step to the background) and `updates` (asking whether plugins have a newer version). D-50 to D-52 added `deny_reasons`, `accounts`, `edit_items` (with it `mcp_manage` and `plugins`), `edit_files`, `edit_worktrees`, `edit_instructions`, `edit_automations`, `edit_rules`, `serve`, `start_with`, `mentions`, `statistics` (for `cost`), `edit_results`, `environment`, `edit_project`, `import_sessions`, `web_search`, `edit_settings`, `resize`, `make_pictures`, `save_files` and `pass_on`. D-53 to D-62 added `send_later`, `rights` (for `permission_mode`), `goals`, `devices`, `pins`, `keep_open`, `retry`, `settings`, `installs`, `folders`, `probes`, `job_output` and `addresses`. A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
 ## 11. Failures
 
 | Class | Meaning | One action |
@@ -348,6 +380,12 @@ Capabilities come from `probe` and can change while connected. The names above a
 | `incompatible` | Version not supported | Show both versions |
 | `rate_limited` | Asked to slow down | Wait with countdown |
 | `protocol` | Reply could not be read | Copy a redacted report |
+| `refused` | This one request was refused; in the words of the source, one short line | Explain |
+| `switched_off` | The feature is not on there | Explain |
+| `broken` | The source had a fault of its own (5xx) | Try now |
+| `changed` | Changed by somebody else since it was read; nothing was written | Explain |
+| `active` | Something still runs there | Explain; the archive offers to stop it |
+| `taken` | The name is in use; nothing was written | Explain |
 
 Failures keep the source, its cache and its drafts.
 

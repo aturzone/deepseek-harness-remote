@@ -225,3 +225,41 @@ test "files leave the draft when the command that took them has worked, and stay
         }
     }
 }
+
+/// Types into a field as the keyboard of the phone does.
+priv fn write(mut p: Phone, field: ui.Id, text: str) needs { Host } {
+    tap(mut p, field)
+    let _ = run(mut p, SETTLED)
+    let data: Vec<u8> = []
+    for bits in [field.bits, look(p, |s| s.model.note_slot.editor.revision) ?? 0u64] {
+        for i in 0u32..8u32 { data.push(((bits >> (i * 8u32)) & 255u64).to_u8()) }
+    }
+    for each in std.bytes.of_str(text) { data.push(each) }
+    let end = text.len().to_i32()
+    send(mut p, ui.android.EV_EDIT, 0, end, end, data)
+    let _ = run(mut p, SETTLED)
+}
+
+test "a typed command that gives an agent other rights runs with the second press" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(EVERY) })
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        open_screen(mut p, .Run { source: "s1", session: "x", name: "allow" })
+        tell(p, .Fact { source: "s1", fact: .Items { items: [openhub.model.item.Item {
+            kind: .Command, id: "allow", name: "allow", detail: "", state: .On, switchable: false, does: openhub.model.form.RIGHTS
+        }] } })
+        for _ in 0..6 { if look(p, |s| s.model.app.hub.catalog.sending("s1")) == .Some(true) { tell(p, .Acted { source: "s1", end: .Done }) } }
+        heard(mut p)
+        write(mut p, openhub.screen.fields.run_text(), "full")
+        let island = deck().child("main").child("island")
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Run { .. } && look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(false)
+        tap(mut p, island.child("body").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Session { .. } && look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}

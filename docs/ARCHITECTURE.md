@@ -23,6 +23,7 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 - Agents run on computers. The phone never runs an agent, a tool call or server-supplied code.
 - No OpenHub account and no OpenHub cloud service exist. The phone talks to the user's own computers and, for push, to an endpoint the user chooses.
 - A **source** is one connected server: DSH, OpenCode or a gateway. One gateway source can carry several harnesses.
+- A source can have several addresses (D-61). The adapter tries the next one when the usual one does not answer, asks what is there before it sends a credential, and tells the runner with `Keep` which one works.
 - A source brings its sessions **and its tools**: MCP servers, plugins, connectors, skills, commands, hooks, agents, automations, terminals, files and settings. They reach the phone as neutral `Item` values and streams (ADAPTERS §13); they keep running on the computer.
 
 ## 2. Ownership
@@ -46,7 +47,7 @@ core/
               route.blood, headless.blood
   model/      source, project, session, block, request, capability, failure, mark,
               approval_gate, item, wire (what an adapter asks of the network),
-              change, file, terminal
+              change, file, terminal, form, standing (rights, goal and plan of a session)
   state/      hub, source, session, approval, outbox, compose, alert, settings, connect,
               catalog (choices, items, usage), workspace (files, changes, terminals and other looked-up data),
               screen and voice (M7), channel (M8)
@@ -281,7 +282,7 @@ input ──► Msg ──► reducer ──► new state ──► frame (only 
                      └─────► commands ──► adapter / store / port ──► Event ──► Msg
 ```
 
-**Runner.** `core/app/runner.blood` is the only place that carries out commands. It hands adapter needs to the network, seals and keeps credentials, stores the index and collects frames for Java in an outbox. It has no surface, so host tests run it whole. Bridge frames reach it outside the frame loop; the view is asked to draw only when a visible revision changed or a timer is new.
+**Runner.** `core/app/runner.blood` is the only place that carries out commands. It hands adapter needs to the network, seals and keeps credentials, stores the index and collects frames for Java in an outbox. It has no surface, so host tests run it whole. A sign-in at an address that a source of the same adapter has already becomes that source; one that is kept and only tells its addresses again stays itself (D-61). Bridge frames reach it outside the frame loop; the view is asked to draw only when a visible revision changed or a timer is new.
 
 **Start.** Open the database → read sources, open requests and session index → draw the cached Hub with its age → connect sources in parallel. No screen waits for the network.
 
@@ -314,7 +315,7 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 - Terminal, voice and screen streams are not stored.
 - Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
 - Migrations run in one transaction on a copy; the old file is replaced only on success. `db.migrate` closes the database, which empties its write-ahead log, copies the file, runs the statements on the copy, syncs it and renames it over the old file.
-- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. Version 4 (D-47) adds `terminal_access` and version 5 (D-50) `change_access`: the sources whose terminals this phone may use, and those where it may change the computer. Version 6 (D-52) adds folder, parent and origin to `sessions`. The other tables come as later versions.
+- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed and belongs to the adapter, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. Version 4 (D-47) adds `terminal_access` and version 5 (D-50) `change_access`: the sources whose terminals this phone may use, and those where it may change the computer. Version 6 (D-52) adds folder, parent and origin to `sessions`. The other tables come as later versions.
 - SQL is limited to the SQLite of Android 10 (3.22): no upsert, `RETURNING`, `STRICT` or `DROP COLUMN`.
 - Removing a source deletes its rows, its vault key and its push route.
 

@@ -123,10 +123,21 @@ pub fn State.restore_access(mut s: State, value: openhub.state.settings.Access) 
 /// Whether the command may leave this phone, as far as its user is concerned.
 pub fn State.may(s: State, source: str, command: openhub.adapter.contract.Command) -> bool {
     if openhub.state.catalog.needs_access(command) && !s.access.allows(source) { return false }
+    // More rights need a second press, also when they are typed (D-53).
+    if command is .RunCommand { name, text, sure, .. } && !sure && s.gives_rights(source, name, text) { return false }
     if command is .RunItem { kind, id, .. } && !s.may_start(source, kind, id) { return false }
     // Stopping it is always allowed.
     if command is .SetItem { kind: other, id: which, on, .. } && on && !s.may_start(source, other, which) { return false }
     !openhub.state.catalog.needs_changes(command) || s.access.allows_changes(source)
+}
+
+/// Whether the command changes what an agent may do without asking. Without a word behind it, it only says what holds.
+pub fn State.gives_rights(s: State, source: str, name: str, text: str) -> bool {
+    if text.trim() == "" { return false }
+    for each in s.catalog.items_of(source) {
+        if each.kind == openhub.model.item.Kind.Command && each.name == name { return each.does == openhub.model.form.RIGHTS }
+    }
+    false
 }
 
 /// Whether an item may be started from this phone. A command that starts by itself needs what a terminal needs (D-50).
@@ -468,9 +479,9 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             }
             if openhub.state.catalog.manages(command) && s.sources.is_live(source.clone()) {
                 let sending = match command {
-                    .Create { client_id, folder, title } => openhub.adapter.contract.Command.Create {
+                    .Create { client_id, folder, title, model, agent, allowed } => openhub.adapter.contract.Command.Create {
                         client_id: if client_id == "" { s.compose.next_client_id() } else { client_id }
-                        folder, title
+                        folder, title, model, agent, allowed
                     }
                     .Fork { client_id, session, before } => openhub.adapter.contract.Command.Fork {
                         client_id: if client_id == "" { s.compose.next_client_id() } else { client_id }
@@ -529,7 +540,7 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             }
         }
         .Mention { source, session, mention } => {
-            if s.capabilities(source.clone()).mentions
+            if (s.capabilities(source.clone()).mentions || mention.named != "")
                 && openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Mention { source, session, mention }, mut asks) {
                 changed = true
             }

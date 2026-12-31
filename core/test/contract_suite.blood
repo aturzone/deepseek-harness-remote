@@ -146,6 +146,14 @@ pub fn check_abort<A: openhub.adapter.contract.Adapter>(mut a: A, command: openh
     check_ends(late, 3, 1)
 }
 
+/// A command that changes what an agent may do is refused until the user has pressed twice, and nothing is sent for it
+/// (D-53). Every harness with such a command has to pass this.
+pub fn check_rights<A: openhub.adapter.contract.Adapter>(mut a: A, command: openhub.adapter.contract.Command, now: i64) {
+    let reply = a.run(7001, command.clone(), now)
+    assert reply.needs.len() == 0
+    check_end(reply.events, 7001, openhub.adapter.contract.End.Unsupported)
+}
+
 /// The adapter reports at least one approval, and says of it that a part is missing.
 pub fn check_cut(events: Vec<openhub.adapter.contract.Event>) {
     let found: u64 = 0
@@ -157,4 +165,56 @@ pub fn check_cut(events: Vec<openhub.adapter.contract.Event>) {
         }
     }
     assert found > 0
+}
+
+/// What the user reads after a refusal are the words of the source: neither "done", nor a lost connection, nor a
+/// change by another device (D-52).
+pub fn check_refusal(events: Vec<openhub.adapter.contract.Event>, call: u64, words: str) {
+    let all = ends(events, call)
+    assert all.len() == 1
+    let .Failed(why) = all[0] else {
+        assert words == "not a failure"
+        return
+    }
+    let .Refused { words: said } = why else {
+        assert words == "not the words of the source"
+        return
+    }
+    assert said == words
+}
+
+/// Another device is named only when the source has said so. `events` are those of a source that has not.
+pub fn check_unproven(events: Vec<openhub.adapter.contract.Event>) {
+    for event in events {
+        if event.fact is .RequestClosed { by, .. } { assert by != openhub.model.request.ClosedBy.AnotherClient }
+    }
+}
+
+/// Every press that a list offers leads somewhere: the source can do it, and there is a form or a command for it.
+/// Returns how many there were.
+pub fn check_offers(has: openhub.model.capability.Capabilities, events: Vec<openhub.adapter.contract.Event>) -> u64 {
+    let out: u64 = 0
+    for event in events {
+        let .Items { items, .. } = event.fact else { continue }
+        for item in items {
+            for act in item.acts {
+                out += 1
+                let .Some(thing) = openhub.model.item.thing(item.kind) else {
+                    assert item.id == "it has no form"
+                    return out
+                }
+                let subject = openhub.model.form.Subject { thing, act, id: item.id.clone() }
+                assert openhub.adapter.contract.allows(has, openhub.adapter.contract.Command.OpenForm { session: "", subject })
+            }
+            if item.switchable {
+                out += 1
+                assert openhub.adapter.contract.allows(has, openhub.adapter.contract.Command.SetItem { session: "", kind: item.kind, id: item.id.clone(), on: true })
+            }
+            if item.runnable {
+                out += 1
+                assert openhub.adapter.contract.allows(has, openhub.adapter.contract.Command.RunItem { session: "", kind: item.kind, id: item.id.clone() })
+            }
+        }
+    }
+    out
 }

@@ -9,13 +9,14 @@ pub fn draw(
     let frame = openhub.screen.manage.open(look, mut v, view, words.details_open, view.title(), words)
     let caps = view.caps()
     if caps.models || caps.agents || caps.items { setup(look, mut v, view, words, opened) }
+    stands(look, mut v, view, words, lang, opened)
     work(look, mut v, view, words, opened)
     history(look, mut v, view, words, opened)
     if caps.usage || caps.compact { context(look, mut v, view, words, lang, opened) }
     if caps.limits { limits(look, mut v, view, words, lang, opened) }
     if caps.rename { name(look, mut v, view, words, opened) }
     if caps.export { copy(look, mut v, view, words, opened) }
-    if caps.archive || caps.delete { away(look, mut v, view, words, opened) }
+    if caps.archive || caps.delete || caps.pins { away(look, mut v, view, words, opened) }
     openhub.screen.manage.close(mut v, move frame)
 }
 
@@ -59,6 +60,62 @@ priv fn line(
 ) {
     let said = openhub.ui.components.item_row.Words { title: title.clone(), note: note.clone() }
     openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon }, .Open, .Some(move msg))
+}
+
+/// What the agent may do, what it works towards, and whether it only plans. It can have been changed elsewhere.
+priv fn stands(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let caps = view.caps()
+    let now = view.hub.workspace.standing_of(view.source, view.session)
+    if !caps.rights && !caps.goals && !now.plans { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "stands", words.details_stands, opened, 1)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let some = false
+    if now.plans {
+        let said = openhub.ui.components.item_row.Words { title: words.standing_plans.clone(), note: words.standing_plans_note.clone() }
+        openhub.ui.components.item_row.draw(look, mut v, "plans", said, .Icon { icon: .Clock }, .None, .None)
+        some = true
+    }
+    if caps.rights {
+        if some { openhub.ui.components.row.rule(look, mut v, "rule_rights") }
+        let note = if now.rights == "" { words.details_unset.clone() } else if now.rights_note == "" { now.rights.clone() } else {
+            "${now.rights}\n${now.rights_note}"
+        }
+        openhub.screen.manage.way(look, mut v, "rights", words.form_rights, note, .Check, form(.Rights, .Change))
+        some = true
+    }
+    if caps.goals {
+        if some { openhub.ui.components.row.rule(look, mut v, "rule_goal") }
+        goal(look, mut v, view, now, words, lang)
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+priv fn goal(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    now: openhub.model.standing.Standing, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let .Some(goal) = now.goal else {
+        openhub.screen.manage.way(look, mut v, "goal", words.form_goal_add, "", .New, form(.Goal, .Add))
+        return
+    }
+    let said = openhub.ui.components.item_row.Words {
+        title: goal.text.clone(), note: openhub.screen.common.goal_note(goal, words, lang)
+        value: openhub.screen.common.goal_word(goal.progress, words), signal: openhub.screen.common.goal_signal(goal.progress)
+    }
+    openhub.ui.components.item_row.draw(look, mut v, "goal", said, .Tile { signal: openhub.screen.common.goal_signal(goal.progress) }, .None, .None)
+    let acts: Vec<openhub.model.form.Act> = match goal.progress {
+        .Active => [.Change, .Pause, .Remove]
+        .Paused | .Blocked => if goal.can_resume() { [.Resume, .Change, .Remove] } else { [.Change, .Remove] }
+        .Reached => [.Change, .Remove]
+    }
+    for i in 0..acts.len() {
+        let subject = openhub.screen.manage.subject(.Goal, acts[i], "")
+        openhub.screen.manage.to_form(look, mut v, view, "goal_act$i", openhub.screen.form.title(subject, words), subject)
+    }
 }
 
 /// What the session works on: files, changes, the background, and its terminals when they are allowed here.
@@ -186,7 +243,7 @@ priv fn context(
             openhub.ui.components.meter.draw(look, mut v, "usage", words.details_context, amount, share, percent)
         }
         if spent is .Some(all) {
-            openhub.screen.manage.figure(look, mut v, "cost", words.spent_cost, openhub.text.format.money(lang, all.cost, words))
+            if all.priced { openhub.screen.manage.figure(look, mut v, "cost", words.spent_cost, openhub.text.format.money(lang, all.cost, words)) }
             let tokens = openhub.text.format.fill(words.spent_tokens, "{input}", openhub.text.format.number(lang, all.input + all.cache_read + all.cache_write))
             openhub.screen.manage.figure(look, mut v, "tokens", words.usage_title, openhub.text.format.fill(tokens, "{output}", openhub.text.format.number(lang, all.output + all.reasoning)))
         }
@@ -256,16 +313,31 @@ priv fn away(
     words: openhub.text.format.Words, opened: f32,
 ) {
     let caps = view.caps()
+    // The source has said why it did not put it away. The answer to that stands where the press was.
+    let runs = caps.archive && view.hub.catalog.problem is .Some(problem) && problem.source == view.source
+        && problem.end is .Failed { failure } && failure is .Active
     let section = openhub.ui.system.layout.section_open(look, mut v, "away", words.details_manage, opened, 3)
     openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
         if view.asked == openhub.screen.manage.Asked.Archive && caps.archive {
             openhub.screen.manage.confirm(look, mut v, view, .Archive, words.details_archive_ask, words.details_archive, words)
+        } else if view.asked == openhub.screen.manage.Asked.StopArchive && caps.archive {
+            openhub.screen.manage.confirm(look, mut v, view, .StopArchive, words.details_stop_archive_ask, words.details_stop_archive, words)
         } else if view.asked == openhub.screen.manage.Asked.Delete && caps.delete {
             openhub.screen.manage.confirm(look, mut v, view, .Delete, words.details_delete_ask, words.details_delete, words)
         } else {
             let line = openhub.ui.components.action.Tone.Line
             let least = openhub.ui.tokens.TARGET_DECISION
-            if caps.archive {
+            if caps.pins && view.hub.session_of(view.source, view.session) is .Some(session) {
+                openhub.ui.components.action.draw(
+                    look, mut v, "pin", if session.pinned { words.details_unpin.clone() } else { words.details_pin.clone() }, line, least,
+                    view.when(true, .Pin { on: !session.pinned }),
+                )
+            }
+            if runs {
+                openhub.ui.components.action.draw(
+                    look, mut v, "stop_archive", words.details_stop_archive, line, least, view.when(true, .Ask { what: .StopArchive }),
+                )
+            } else if caps.archive {
                 openhub.ui.components.action.draw(
                     look, mut v, "archive", words.details_archive, line, least, view.when(true, .Ask { what: .Archive }),
                 )

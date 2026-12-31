@@ -175,6 +175,14 @@ priv fn sent<M: std.Clone>(w: ui.Scene<M>, id: ui.Id) -> Option<M> {
     .None
 }
 
+priv fn text_at<M>(w: ui.Scene<M>, id: ui.Id) -> str {
+    let .Some(i) = node(w, id) else { return "" }
+    let d = w.slab.v.decl
+    let out: Vec<u8> = []
+    for k in d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64() { out.push(d.bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
+
 priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
     let least = openhub.ui.tokens.TARGET - 0.01
     for i in 0..w.slab.laid.target.len() {
@@ -917,6 +925,14 @@ test "numbers of the source and rare things fit in each look" {
     assert sent(stored, main().child("open")) is .Some(.Go { to: seen }) && seen is .Picture { .. }
     let agent = shown(.Item, all[4].clone())
     assert sent(agent, main().child("about").child("island").child("mention").child("go")) is .Some(.MentionThis)
+    // One that the source reads out of the text needs nothing else from it.
+    let written = full()
+    written.sources.entries[0].capabilities.mentions = false
+    learn(mut written, .Items { items: [
+        openhub.model.item.Item { kind: .Skill, id: "greet", name: "greet", detail: "", state: .On, named: "/greet" }, openhub.model.item.Item { kind: .Skill, id: "plain", name: "plain", detail: "", state: .On }
+    ] })
+    let spot = main().child("about").child("island").child("mention").child("go")
+    assert sent(shown(.Item, thing(written.clone(), .Skill, "greet")), spot) is .Some(.MentionThis) && !has(shown(.Item, thing(written, .Skill, "plain")), spot)
     let alone = all[4].clone()
     alone.session = ""
     assert !has(shown(.Item, move alone), main().child("about").child("island").child("mention"))
@@ -1013,4 +1029,77 @@ test "an answer that was cut off and a provider that is asked again are said" {
     let w = talk(dark(), v.clone(), 360.0, 3000.0)
     assert has(w, col.child("b_a")) && has(w, col.child("b_b"))
     for l in [look(2.0, false, false), look(2.0, true, true)] { assert sound(talk(l, v.clone(), 360.0, 780.0), 360.0) }
+}
+
+test "a message that the turn is about to get has a press only where the source can put it back" {
+    let col = deck().child("talk").child("queue").child("prompt").index(0)
+    let v = conversation()
+    v.transcript.running = true
+    v.transcript.queue = [openhub.model.queue.Queued { client_id: "c7", text: "Then sort it", steers: true }]
+    for can in [false, true] {
+        v.hub.sources.entries[0].capabilities.send_later = can
+        let w = talk(dark(), v.clone(), 360.0, 3000.0)
+        assert has(w, col.child("now")) == can && has(w, col.child("back"))
+    }
+}
+
+test "a turn that has failed can run again, and only then" {
+    let again = deck().child("talk").child("again")
+    let v = conversation()
+    v.hub.sources.entries[0].capabilities.retry = true
+    v.transcript.running = false
+    v.transcript.loaded = true
+    assert !has(talk(dark(), v.clone(), 360.0, 3000.0), again)
+    v.transcript.blocks.push(openhub.model.block.Block { id: "broken", author: .Agent, at: .None, body: .Notice { text: "No answer", failed: true } })
+    assert sent(talk(dark(), v.clone(), 360.0, 3000.0), again) is .Some(.Retry)
+    v.hub.sources.entries[0].capabilities.retry = false
+    assert !has(talk(dark(), move v, 360.0, 3000.0), again)
+}
+
+test "the conversation says what holds for it" {
+    let col = deck().child("talk")
+    let v = conversation()
+    assert !has(talk(dark(), v.clone(), 360.0, 3000.0), col.child("rights"))
+    learn(mut v.hub, .Standing { session: "x", standing: openhub.model.standing.Standing { rights: "Full access" } })
+    let w = talk(dark(), v.clone(), 360.0, 3000.0)
+    assert text_at(w, col.child("rights")) == "May do: Full access" && !has(w, col.child("stands"))
+    learn(mut v.hub, .Standing { session: "x", standing: openhub.model.standing.Standing {
+        rights: "Full access", plans: true, goal: .Some(openhub.model.standing.Goal { text: "All green", progress: .Active, rounds: 1, most: 5 })
+    } })
+    let busy = talk(dark(), move v, 360.0, 3000.0)
+    assert sent(busy, col.child("stands").child("row")) is .Some(.OpenDetails) && has(busy, col.child("rights"))
+    assert text_at(busy, col.child("stands").child("row").child("words").child("title")) == "All green"
+}
+
+test "work in the background shows what it wrote, also after its end" {
+    let caps = every()
+    caps.job_output = true
+    let h = full()
+    h.sources.entries[0].capabilities = caps
+    let v = view(.Jobs, h.clone())
+    v.picked = "j2"
+    let done = main().child("island").child("answers1")
+    let s = shown(.Jobs, v.clone())
+    assert sent(s, done.child("output")) is .Some(.Go { to }) && to is .Item { kind, id } && kind == openhub.model.item.Kind.Process && id == "j2"
+    // What is over cannot be stopped.
+    assert !has(s, done.child("stop"))
+    v.picked = "j1"
+    let running = shown(.Jobs, v.clone())
+    assert has(running, main().child("island").child("answers0").child("output")) && has(running, main().child("island").child("answers0").child("stop"))
+    for l in [dark(), look(2.0, true, false)] { assert sound(at(.Jobs, l, v.clone(), 360.0, 780.0), 360.0) }
+    // A source without it keeps the row still.
+    let none = view(.Jobs, full())
+    none.picked = "j2"
+    assert !has(shown(.Jobs, move none), done)
+}
+
+test "a source without a price shows only what was read and written" {
+    let h = full()
+    learn(mut h, .Spending { session: "x", spent: openhub.model.item.Spent { priced: false, input: 5, output: 2 } })
+    let s = shown(.Details, view(.Details, h.clone()))
+    learn(mut h, .Spending { session: "x", spent: openhub.model.item.Spent { cost: 5, input: 5, output: 2 } })
+    let priced = shown(.Details, view(.Details, h))
+    let box = main().child("context").child("island")
+    assert has(s, box.child("tokens")) && !has(s, box.child("cost"))
+    assert has(priced, box.child("tokens")) && has(priced, box.child("cost"))
 }

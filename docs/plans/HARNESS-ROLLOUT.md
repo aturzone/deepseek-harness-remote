@@ -7,8 +7,11 @@ harness and continue in order for all of them.
 
 ## Order
 
-1. **OpenCode** — direct adapter (O1–O4 built); completeness audit in progress before moving on.
-2. **DSH (DeepSeek Harness)** — direct adapter per ADAPTERS §4; in progress.
+1. **OpenCode** — direct adapter (O1–O4 built); completeness gaps closed (D-50 to D-52); owner acceptance
+   on the phone is open.
+2. **DSH (DeepSeek Harness)** — direct adapter (D-49), completeness gaps closed (D-53 to D-62,
+   `docs/coverage/dsh.md`); live on 0.3 only for the new parts, owner acceptance on the phone is open.
+   The next harness starts only after that.
 3. **Claude Code** — gateway/ACP or native stream (M5 base) after DSH.
 4. **Codex** — gateway (App Server native stream) after Claude Code.
 5. **Gemini CLI / Antigravity** — gateway/ACP.
@@ -58,6 +61,18 @@ colours in `assets/`/`android/`; official marks remain their owners' trademarks,
   200%, accessibility/TalkBack, battery/idle, light/dark.
 - `docs/coverage/<harness>.md` complete; decisions recorded; limitations explicit.
 - Only then start the next harness.
+
+## Lessons for the next adapter
+
+From the audit of DSH. The first four are checks of `core/test/contract_suite.blood`; use them from the first day.
+
+- A refusal keeps the words of the server (`check_refusal`), also inside an answer that says "ok".
+- Never claim who answered a request without proof (`check_unproven`).
+- Offer only acts that work now (`check_offers`).
+- More rights take a second press, also when a command is typed (D-53).
+- Ask the server what it has. A path in its types can be 404 as shipped (D-55).
+- Settings that can hold keys are not read to filter them on the phone (D-60).
+- Try a sign-in at a second address: it may be bound to the first (D-61).
 
 ## Shared foundation status
 

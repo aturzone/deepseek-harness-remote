@@ -44,7 +44,8 @@ pub fn call(door: Door, method: str, args: str, id: u64) -> openhub.model.wire.R
         door, "POST", "api/$method", "application/json",
         "{\"type\":\"client-request\",\"rpcId\":\"oh-$id\",\"method\":${quote(method)},\"payload\":{\"args\":$args}}",
     )
-    if method == "commands/execute" { request.silence = COMMAND_SILENCE }
+    // It answers when the command has ended, or the packages have arrived.
+    if method == "commands/execute" || method == "pluginManager/installBundle" || method == "pluginManager/updateBundle" { request.silence = COMMAND_SILENCE }
     request
 }
 
@@ -158,7 +159,9 @@ pub fn refusal(status: u32, headers: Vec<openhub.model.wire.Header>, body: str, 
         return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
     }
     if status == 403 { return .Some(openhub.model.failure.Failure.Forbidden) }
-    if status == 408 || status >= 500 { return .Some(openhub.model.failure.Failure.Unreachable) }
+    // Somebody on the way did not reach it. Any other of these is its own mistake.
+    if status == 408 || (status >= 502 && status <= 504) { return .Some(openhub.model.failure.Failure.Unreachable) }
+    if status >= 500 { return .Some(openhub.model.failure.Failure.Broken(status.to_u64())) }
     if status == 429 {
         let wait = std.text.parse_u64(openhub.model.wire.header(headers, "retry-after")) catch { _ => 0u64 }
         let until: Option<i64> = if wait > 0 && wait < 86400 { .Some(now + wait.to_i64() * 1000) } else { .None }
@@ -171,16 +174,32 @@ pub fn refusal(status: u32, headers: Vec<openhub.model.wire.Header>, body: str, 
     .None
 }
 
-/// The end of a call that the server refused in its own words. The code names the reason and holds no content.
-pub fn refused(code: str) -> openhub.adapter.contract.End {
+/// The most of the words of a refusal that reaches the screen.
+priv const WORDS: u64 = 300
+
+/// The end of a call that the server refused in its own words. The code decides what the app can do about it; the user
+/// reads what the server says (D-52).
+pub fn refused(code: str, words: str) -> openhub.adapter.contract.End {
     let low = std.text.ascii_lower_str(code)
-    for word in ["not-found", "missing", "unknown", "gone", "locked", "busy", "outside", "exited", "closed", "conflict", "not-text"] {
-        if low.contains(word) { return openhub.adapter.contract.End.Unavailable }
+    if low.ends_with("not-found") || low.ends_with("not_found") { return openhub.adapter.contract.End.Unavailable }
+    if low == "gateway/unavailable" { return openhub.adapter.contract.End.Unsupported }
+    let failure = if low == "workspace/session-active" || low == "schedule_execution_pending" {
+        openhub.model.failure.Failure.Active
+    } else if low == "schedule_conflict" {
+        openhub.model.failure.Failure.Changed
+    } else if low == "gateway/internal" {
+        openhub.model.failure.Failure.Broken(500)
+    } else {
+        said(code, words)
     }
-    for word in ["unsupported", "disabled", "not-available", "unavailable"] {
-        if low.contains(word) { return openhub.adapter.contract.End.Unsupported }
-    }
-    openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Protocol(if code == "" { "error" } else { code.clone() }))
+    openhub.adapter.contract.End.Failed(failure)
+}
+
+/// One line of the server, not longer than a phone can show. Without any there is only the code.
+pub fn said(code: str, words: str) -> openhub.model.failure.Failure {
+    let line = openhub.adapter.dsh.read.short(words.trim(), WORDS)
+    if line == "" { return openhub.model.failure.Failure.Protocol(if code == "" { "error" } else { code.clone() }) }
+    openhub.model.failure.Failure.Refused(line)
 }
 
 pub fn broken(why: openhub.model.wire.Why) -> openhub.model.failure.Failure {

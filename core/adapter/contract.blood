@@ -79,7 +79,8 @@ pub enum Command {
     /// What a new session in the folder can run with. `Choices` answers, for the session with the empty name.
     ReadStart { folder: str }
     Rename { session: str, title: str }
-    Archive { session: str }
+    /// With `stop`, what still runs in it is stopped first. Without it the source may answer `Active`.
+    Archive { session: str, stop: bool = false }
     Delete { session: str }
     /// Take back a prompt that still waits.
     Unqueue { session: str, client_id: str }
@@ -92,8 +93,9 @@ pub enum Command {
     SetItem { session: str, kind: openhub.model.item.Kind, id: str, on: bool }
     /// Starts it once, now. What it does by itself stays as it was. `Items` follows.
     RunItem { session: str, kind: openhub.model.item.Kind, id: str }
-    /// A command of the source, with what was typed after its name.
-    RunCommand { session: str, name: str, text: str, mode: Mode = Mode.Queue, files: Vec<openhub.model.file.Upload> = [] }
+    /// A command of the source, with what was typed after its name. `sure`: the user has pressed twice. One that changes what
+    /// an agent may do is refused without it (D-53).
+    RunCommand { session: str, name: str, text: str, mode: Mode = Mode.Queue, files: Vec<openhub.model.file.Upload> = [], sure: bool = false }
     /// Replace the older part of the context by a summary.
     Compact { session: str }
     /// How full the context is. `Usage` answers.
@@ -120,6 +122,12 @@ pub enum Command {
     SendNow { session: str, client_id: str }
     /// It waits for the end of the turn again.
     SendLater { session: str, client_id: str }
+    /// Keeps the session at the top, or lets go of it.
+    Pin { session: str, on: bool }
+    /// A question that has a limit waits without one.
+    KeepOpen { request: str }
+    /// The turn that has failed, once more.
+    Retry { session: str }
     /// `Jobs` answers.
     ReadJobs { session: str }
     StopJob { session: str, job: str }
@@ -221,7 +229,11 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .Revert { .. } | .Unrevert { .. } | .KeepRevert { .. } => has.revert
         .Move { .. } => has.relocate
         .AskBeside { .. } => has.beside
-        .SendNow { .. } | .SendLater { .. } => has.queue && has.steer
+        .SendNow { .. } => has.queue && has.steer
+        .SendLater { .. } => has.send_later
+        .Pin { .. } => has.pins
+        .KeepOpen { .. } => has.keep_open
+        .Retry { .. } => has.retry
         .ReadJobs { .. } | .StopJob { .. } => has.jobs
         .Detach { .. } => has.detach
         .RunShell { .. } => has.shell
@@ -234,6 +246,7 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         | .EndTerminal { .. } => has.terminals
         .ReadDetail { kind, .. } => match kind {
             .Statistics | .Context => has.statistics
+            .Process => has.details || has.job_output
             _ => has.details
         }
         .CheckItems { .. } => has.updates
@@ -251,23 +264,37 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
 /// Whether a source with these capabilities lets the subject be changed.
 pub fn fills(has: openhub.model.capability.Capabilities, subject: openhub.model.form.Subject) -> bool {
     match subject.thing {
-        .Mcp => if subject.act == openhub.model.form.Act.SignIn { has.accounts } else { has.edit_items }
-        .Plugin => has.edit_items
+        .Mcp => match subject.act {
+            .SignIn => has.accounts
+            .Check | .Reload => has.probes
+            _ => has.edit_items
+        }
+        .Plugin => if subject.act == openhub.model.form.Act.Update { has.edit_items || has.installs } else { has.installs }
         .Provider | .Account => has.accounts
         .Automation => has.edit_automations
         .Worktree => has.edit_worktrees
         .File => has.edit_files
         .Instruction => has.edit_instructions
         .Rule | .SessionRule => has.edit_rules
-        .Source => has.serve
+        .Source => match subject.act {
+            .Pair => has.serve || has.devices
+            // Where this phone reaches it. Nothing changes on the computer.
+            .Change => has.addresses
+            _ => has.serve
+        }
         .Process | .Artifact | .Media => has.edit_results
         .Environment => has.environment
-        .Project | .Repository => has.edit_project
+        .Project => if subject.act == openhub.model.form.Act.Change && subject.id == "" { has.edit_project } else { has.folders }
+        .Repository => has.edit_project
         .Import => has.import_sessions
         .Search => has.web_search
         .Shell | .Agent => has.edit_settings
         .Terminal => has.resize
         .Picture => has.make_pictures
+        .Rights => has.rights
+        .Goal => has.goals
+        .Device => has.devices
+        .Setting => has.settings
     }
 }
 
@@ -353,6 +380,8 @@ pub enum Fact {
         agent: Option<str>
         /// The model that is used when none was chosen, by name. Empty when the source does not say it.
         usual: str = ""
+        /// What a new session can be allowed, when the source does not know all of it. Empty: all.
+        @std.Json(omit_empty) allowed: Vec<openhub.model.session.Allowed> = []
     }
     /// Everything there is. What is not in it is gone.
     /// `missing` names the kinds that could not be read this time. Nothing is known about those.
@@ -361,6 +390,8 @@ pub enum Fact {
     Usage { session: str, used: u64, limit: Option<u64> }
     /// What the session has used since it began.
     Spending { session: str, spent: openhub.model.item.Spent }
+    /// Everything that holds for a session. It comes after `OpenSession`, and again when any of it has changed.
+    Standing { session: str, standing: openhub.model.standing.Standing }
     /// What the session runs with was changed, here or by another client. None: this one did not change.
     Chosen { session: str, model: Option<str>, agent: Option<str> }
     /// What was found for the same `filter`. With `more` they follow the ones before; otherwise they are the first.
