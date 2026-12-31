@@ -111,6 +111,8 @@ Reports state what was run and what was not. A passing test suite is not evidenc
 
 ## 7. Process rules
 
+- **Issues are the source of truth.** Every non-trivial change has a GitHub issue with `type/*`, `area/*`, `priority/*` and the current `status/*` label, ready before work starts and closed only when the Definition of Done in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) is met. Epics track multi-issue outcomes; commits reference `Closes #N` or `Refs #N`.
+- **Definition of Ready and Done** follow [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): evidence, scope, invariants, acceptance criteria, verification plan, tests, docs, checks and phone evidence. Research and audit reports are linked from their issues, not kept only in chat.
 - **Milestones gate work.** Only the current milestone in [docs/ROADMAP.md](docs/ROADMAP.md) is implemented. Its acceptance criteria are checked by the owner on their phone.
 - **No release** from `main` before the milestone's acceptance is recorded. Version stays `0.0.1x` (I-15); a jump to `0.1.0` needs the owner's explicit written approval in the conversation and a new decision record first.
 - **Phone automation** uses Agent Phone, never raw `adb`. Unlock secrets never appear in prompts, arguments or logs.
@@ -129,5 +131,6 @@ Reports state what was run and what was not. A passing test suite is not evidenc
 | How fast it must be | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
 | How it stays safe | [docs/SECURITY.md](docs/SECURITY.md) |
 | How it is proven | [docs/TESTING.md](docs/TESTING.md) |
+| How work is tracked and landed | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) |
 | What is built when | [docs/ROADMAP.md](docs/ROADMAP.md) |
 | Why it is this way | [docs/DECISIONS.md](docs/DECISIONS.md) |
