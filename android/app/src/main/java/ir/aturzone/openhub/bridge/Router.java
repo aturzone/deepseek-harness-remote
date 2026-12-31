@@ -54,7 +54,8 @@ public final class Router {
             else if (!message.damaged) requests.cancel(message.id);
             return;
         }
-        if (message.op == Ops.NET_TAKEN || message.op == Ops.NET_SEND) {
+        if (message.op == Ops.NET_TAKEN || message.op == Ops.NET_SEND
+                || message.op == Ops.CAMERA_PLACE || message.op == Ops.CAMERA_TORCH) {
             // More for a request that is already open. A damaged one was counted.
             if (!message.damaged) requests.input(message);
             return;

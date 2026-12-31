@@ -1135,6 +1135,60 @@ Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 
 
 Verification (merged with D-49 DSH and 3-drawing marks): guards, Java 111/111, Blood 419/419, component frames 138/138, app frames 36/36, 57 SQL statements, debug, sample and release builds; the release has nothing of the sample adapter. Against an isolated OpenCode 2.7.0 without a network, a provider or a model: see `docs/coverage/opencode.md`. Image goldens were not run. Phone (Xiaomi `sweet`, Android 13, release APK): fresh no-demo start, password sign-in to isolated 2.7.0 through reverse port, real sessions listed, Source screen shows "On the computer" actions and both opt-ins ("Allow changes on this computer" and "Allow terminal and shell on this phone", both off). Still untested on phone: the new forms, key entry, file editing, worktree/automation flows, link opening, and full field typing.
 
+### D-80 The camera and its permission
+
+2026-12-31. The owner: the page that connects a hub had no way to scan a code. D-53 to D-79 belong to other work.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| When it is asked for | Only after a press on "Scan code" or "Allow camera". Coming back to the app starts the camera again only without asking | SECURITY §10: at first use |
+| Without a camera | `android.hardware.camera` is not required. The scanner says that there is none, and the address can be typed | Everything else works without one |
+| Refused | `DENIED` when the system will explain and ask again, `BLOCKED` when it may not. The screen then offers the settings of the phone and also asking again | Android does not tell for certain whether it will ask: a question that was only dismissed looks the same |
+| Back from the settings | Tried once without a word; without a permission nothing on the screen changes | No press is needed after the user has already decided |
+| Running | One scan at a time, while its screen is in front. Leaving, a found code, a covered or paused app and a closed view end the camera, its thread and its view | I-12, and nobody is filmed without seeing it |
+
+### D-81 What a scanned code may do
+
+2026-12-31.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| What counts | Text that starts with `http://` or `https://`, or the JSON of a pairing code, and that an adapter can read. At most 4,096 bytes | A typed word may be the name of a computer; the text of any other code may not |
+| Never by itself | The screen first shows the kind of source, when the code proves it, and scheme, host and port. Only a press goes on, and not in the first moment | A code can come from anybody, and it appears at any time |
+| The secret in it | Said, never shown. It is in `state/scan` until the press, then in the one command that connects. It is in no field, snapshot, log or table, and it goes when the app is covered | I-9 |
+| Sent once | Connect keeps only the address. "Try now" asks there without the code | Pairing codes and tickets work once |
+| Same way as typing | `connect.Msg.Read` runs the same `Probe` as a typed address, so every rule of the transport and of D-51 holds | One way in, one set of rules |
+| Another code | One sentence, and the camera keeps looking | I-10 |
+| Pictures of the screen | `system.secure` is on while the scanner is open | The picture can hold the code of the computer |
+
+### D-82 A decoder of our own
+
+2026-12-31. `media/QrReader`, `QrMatrix`, `QrRepair` and `QrText`: plain Java without Android classes, written for OpenHub from ISO/IEC 18004. No code was copied, so there is no notice to keep.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Why | No library: I-13. No service of the phone vendor: not on every phone, and it would see the code | |
+| In Java | It turns pixels into text, as the picture decoder does, and knows nothing of what the text means (I-4) | A full picture several times a second is too much to pass over the bridge |
+| Reads | QR model 2, versions 1 to 40, all levels and masks; numbers, letters, bytes, Kanji, ECI for UTF-8 and the usual code pages; turned, tilted, mirrored, light on dark | |
+| Does not read | Micro QR, QR model 1, codes split over several symbols, and every other kind of barcode | No source makes one |
+| When in doubt | Nothing. Versions 1 to 3 repair less than they could, as the standard says, because a wrong text is worse than another picture | |
+| Proof | `fixtures/qr/codes.txt`: codes of three independent encoders for all 40 versions | An own encoder would share our mistakes |
+
+### D-83 The picture of the camera
+
+2026-12-31.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Where | A `TextureView` above the one view of the app, only while a scan is open. Blood gives the rectangle and the corner (`camera.place`), and draws nothing on it | Blood's surface lies below the window, so a view can stand on it without a change of the vendored host. I-3: place, size, frame and words are Blood |
+| Touch and TalkBack | The view takes no touch and is hidden from TalkBack; Blood describes the place | One owner of input |
+| What is searched | Only what is seen, and a little around it, about eight times a second on a thread of its own | Nothing outside the frame is read, and the preview stays smooth |
+| Pictures | In memory until the next one. Never written, sent or logged, and no text either | I-9 |
+
+### D-84 Limits of scanning
+
+2026-12-31. No making of codes, no scanning from a saved picture, no other camera than the one at the back (or a plugged-in one), no zoom. The light is offered only when the camera has one and is off at first. None of this has been run on a phone yet: the camera, the question of the system, the orientation of the preview and the light need the owner's phone.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.

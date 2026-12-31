@@ -72,11 +72,12 @@ android/app/src/main/
     files/    Picker.java, PickCodec.java
     service/  HubLinkService.java, RefreshWorker.java, PushReceiver.java
     surface/  Notifier.java, WidgetPainter.java, WidgetHost.java
-    media/    AudioIn.java, AudioOut.java, Camera.java
+    media/    AudioIn.java, AudioOut.java, Camera.java, ScanCodec.java, PreviewFit.java, Luma.java,
+              QrReader.java, QrMatrix.java, QrRepair.java, QrText.java
   c/          bridge.c, bridge.h
   res/        launcher icon, widget host layouts, network security config
 gateway/      openhubd (M5)
-fixtures/     bridge/, demo/, dsh/, opencode/, gateway/, golden/
+fixtures/     bridge/, demo/, dsh/, opencode/, qr/, gateway/, golden/
 tools/        build, check, demo_data.py, replay_data.py, guard/, toolchain.toml, fake/, measure/
 vendor/       blood/, tinyasr/
 assets/       fonts/, icons/
@@ -117,9 +118,9 @@ One versioned frame format in both directions:
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
-| media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan` |
+| media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan`, `camera.state`, `camera.text`, `camera.place`, `camera.torch` (§5.6) |
 | file | `file.pick`, `file.decode`, `file.part`, `file.save` (§5.5) |
-| system | `cancel`, `done`, `fail`, `clipboard`, `open_link`, `zone`, `secure`, `haptic`, `insets`, `covered`, `network` (u8: 1 when the phone gets a network, 0 when it loses it; only while the app is in front), `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
+| system | `cancel`, `done`, `fail`, `clipboard`, `open_link`, `settings`, `zone`, `secure`, `haptic`, `insets`, `covered`, `network` (u8: 1 when the phone gets a network, 0 when it loses it; only while the app is in front), `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
 
 Host-screen video (M7) would need a decoding op in Java. I-4 does not list one, so the M7 design gate must record that decision first.
 
@@ -165,6 +166,9 @@ Settled in D-38. The payload version of every op is 1 today.
 | 11 | `INSECURE` | Cleartext to an address that is not private. Nothing was sent |
 | 12 | `CERTIFICATE` | TLS validation failed. Nothing was sent |
 | 13 | `PROTOCOL` | The answer is not HTTP |
+| 14 | `DENIED` | The user did not allow it, and may be asked again |
+| 15 | `BLOCKED` | The user did not allow it, and the system may not ask again |
+| 16 | `MISSING` | The phone has no such part |
 
 | Op | Number | Direction |
 | --- | --- | --- |
@@ -179,12 +183,16 @@ Settled in D-38. The payload version of every op is 1 today.
 | `system.open_link` | 12 | Request to Java: an `http` or `https` address, at most 8 KiB, checked in Blood and again in Java. The browser of the user opens. `UNAVAILABLE` when there is none |
 | `system.zone` | 13 | Event to Blood: minutes that the phone is ahead of UTC, plus 1,440, u32 |
 | `system.secure` | 14 | Event to Java: 1 while the screen shows a secret, so that it stays out of screenshots and recents |
+| `system.settings` | 15 | Request to Java: opens the page of this app in the settings of the phone |
 | `db.exec`, `db.query`, `db.tx`, `db.migrate` | 16, 17, 18, 19 | Request to Java |
 | `db.discard` | 20 | Request to Java: moves a damaged file and its sidecars aside |
 | `net.http`, `net.socket` | 32, 37 | Request to Java: one exchange, or one WebSocket |
 | `net.head`, `net.chunk`, `net.events`, `net.message` | 33, 34, 35, 39 | To Blood, with the id of the request, before its end |
 | `net.taken`, `net.send` | 36, 38 | To Java, with the id of an open request. No answer of their own |
 | `vault.seal`, `vault.open`, `vault.forget`, `vault.random` | 48, 49, 50, 51 | Request to Java |
+| `camera.scan` | 80 | Request to Java: runs until it is cancelled |
+| `camera.state`, `camera.text` | 81, 82 | To Blood, with the id of the scan |
+| `camera.place`, `camera.torch` | 83, 84 | To Java, with the id of the scan. No answer of their own |
 
 Font scale (`EV_TEXT_SCALE`), insets (`EV_EDGES`) and the platform text editor events (`EV_EDIT`, `EV_SUBMIT`, `EV_EDITOR_HEIGHT`, `EV_ACCESS`, `EV_ACCESS_ACTION`) arrive through `blood_android_event`; `core/port/system.blood` decodes the first two into typed values and `core/app/main.blood` owns the editor and reader projections.
 
@@ -259,6 +267,20 @@ The bytes follow the request in `file.part`, because one body holds 4 MiB. More 
 | Source size | 40,000,000 pixels; more is refused before decoding | Java |
 | Decoded | 786,432 pixels (3 MiB) and 2,048 on the longer side; a larger picture is scaled down | Asked by Blood, done by Java, checked again by Blood |
 | Held at once | 15 MiB of the 16 MiB of the toolkit. What was seen longest ago goes first, what is on the screen never does | `state/picture` |
+
+### 5.6 Payloads of the CAMERA ops
+
+`core/port/camera.blood` and `media/ScanCodec.java` (D-80 to D-84).
+
+| Op | Payload |
+| --- | --- |
+| `camera.scan` | u8: 1 when the user may be asked for the camera, else 0. It has no good end: it ends in `CANCELLED`, `DENIED`, `BLOCKED`, `MISSING` or `UNAVAILABLE` |
+| `camera.state` | u8: 0 while the system asks the user, 1 when the picture is on the screen, 2 when the camera also has a light |
+| `camera.text` | The text of a code, UTF-8, at most 4,096 bytes. Empty for a code without a text of use. The same text is not sent twice in a row |
+| `camera.place` | Left, top, width, height and corner in sixteenths of a dp, u32. Without width or height the picture is hidden |
+| `camera.torch` | u8: 1 to switch the light on, else 0 |
+
+`state/scan.wants_camera` alone decides whether a scan is open; the runner starts or cancels it after each message. After each frame `core/app/main.blood` tells the place of `fields.scan_picture`, and only when it has changed.
 
 ## 6. Threads
 

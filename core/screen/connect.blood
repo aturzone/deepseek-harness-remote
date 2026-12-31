@@ -13,6 +13,8 @@ pub enum Msg {
     Done
     EditAddress
     CopyReport
+    /// Opens the scanner.
+    Scan
 }
 
 pub struct View {
@@ -56,6 +58,18 @@ pub fn draw(
         )
     }
     v.end(move island)
+    // Beside the address, because it is another way to give one.
+    if can_scan(view.connect) {
+        openhub.ui.components.action.draw(
+            look, mut v, "scan", words.scan_title, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION, .Some(Msg.Scan),
+        )
+    }
+    // The step offers a new code. Whoever has none can still sign in as without one.
+    if wants_code(view.connect) {
+        openhub.ui.components.action.draw(
+            look, mut v, "sign_in", words.action_sign_in, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION, .Some(Msg.SignInStart),
+        )
+    }
     // Outside the island: neither another way in nor leaving is a step of it.
     if view.connect.has_other_way() {
         let middle = v.open_col("another", ui.Box { align: .Center })
@@ -76,6 +90,16 @@ pub fn draw(
     v.end(move scroll)
 }
 
+/// Not while something runs or is done, and not twice when the step itself offers it.
+priv fn can_scan(connect: openhub.state.connect.State) -> bool {
+    if connect.busy || connect.step is .Some(.Done) { return false }
+    !wants_code(connect)
+}
+
+priv fn wants_code(connect: openhub.state.connect.State) -> bool {
+    !connect.busy && connect.step is .None && connect.failure is .Some(failure) && failure.action() == openhub.model.failure.Action.ScanCode
+}
+
 priv fn can_stop(connect: openhub.state.connect.State) -> bool {
     if connect.busy { return false }
     match connect.step {
@@ -88,7 +112,7 @@ priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
     let connect = view.connect
     let open = openhub.ui.icon.Icon.Open
     if connect.busy { return .Some(Next { word: words.connect_action.clone(), icon: open, msg: .None }) }
-    if connect.failure is .Some(failure) { return remedy(failure, words) }
+    if connect.failure is .Some(failure) { return remedy(failure, connect.step is .Some(_), words) }
     match connect.step {
         .None => {
             if connect.version != "" {
@@ -110,12 +134,18 @@ priv fn next_of(view: View, words: openhub.text.format.Words) -> Option<Next> {
 }
 
 /// The one action of a failure. A failure that only waits or explains has none, and nothing is docked.
-priv fn remedy(failure: openhub.model.failure.Failure, words: openhub.text.format.Words) -> Option<Next> {
+/// `signing`: a sign-in was on its way, and only a new one gives a new code.
+priv fn remedy(failure: openhub.model.failure.Failure, signing: bool, words: openhub.text.format.Words) -> Option<Next> {
     let open = openhub.ui.icon.Icon.Open
     match failure.action() {
         .TryNow => .Some(Next { word: words.action_try_now.clone(), icon: open, msg: .Some(Msg.Probe) })
         .EditAddress => .Some(Next { word: words.action_edit_address.clone(), icon: open, msg: .Some(Msg.EditAddress) })
-        .SignIn | .ScanCode => .Some(Next { word: words.action_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+        .ScanCode => if signing {
+            .Some(Next { word: words.action_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
+        } else {
+            .Some(Next { word: words.action_scan_code.clone(), icon: open, msg: .Some(Msg.Scan) })
+        }
+        .SignIn => .Some(Next { word: words.action_sign_in.clone(), icon: open, msg: .Some(Msg.SignInStart) })
         .CopyReport => .Some(Next {
             word: words.action_copy_report.clone(), icon: openhub.ui.icon.Icon.Copy, msg: .Some(Msg.CopyReport)
         })

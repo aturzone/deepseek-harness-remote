@@ -30,6 +30,8 @@ public final class Ops {
     public static final int SYSTEM_ZONE = 13;
     /** From Blood: 1 while a secret is on the screen, so that it is in no picture of the screen, else 0. */
     public static final int SYSTEM_SECURE = 14;
+    /** Opens the page of this app in the settings of the phone. No payload. Done: empty, once it is there. */
+    public static final int SYSTEM_SETTINGS = 15;
 
     /** One statement without rows. Done: changed rows, u64. */
     public static final int DB_EXEC = 16;
@@ -76,6 +78,17 @@ public final class Ops {
     public static final int FILE_PART = 66;
     /** The user chooses where to save one file. Payload: size, name, type. Done: 1 when saved, else nothing. */
     public static final int FILE_SAVE = 67;
+
+    /** Looks for codes with the camera until it is cancelled. Payload: 1 when the user may be asked for it, else 0. */
+    public static final int CAMERA_SCAN = 80;
+    /** Java to Blood, with the id of the scan. 0 while the user is asked, 1 with a picture, 2 with a light too. */
+    public static final int CAMERA_STATE = 81;
+    /** Java to Blood, with the id of the scan. The text of a code, UTF-8, or nothing when it has none of use. */
+    public static final int CAMERA_TEXT = 82;
+    /** Blood to Java, with the id of the scan. Left, top, width, height and corner, u32 sixteenths of a dp. */
+    public static final int CAMERA_PLACE = 83;
+    /** Blood to Java, with the id of the scan. 1 to switch the light on, else 0. */
+    public static final int CAMERA_TORCH = 84;
 
     private Ops() {}
 }

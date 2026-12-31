@@ -288,3 +288,86 @@ priv fn centre(p: Phone, id: ui.Id) -> f32 {
     let r = seen(p, id).rect
     r.x + r.w / 2.0
 }
+
+priv fn scanning(p: Phone) -> u64 {
+    look(p, |s| {
+        let found: u64 = 0
+        for id in s.model.runner.scans() { found = id }
+        found
+    }) ?? 0u64
+}
+
+test "the scanner shows itself, leaves room for the camera, and rests while nothing is read" {
+    let head = ui.key("screen").child("route").child("head")
+    let scan = deck().child("scan")
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            change(p, |mut s| {
+                let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Connect })
+                s.surface.inner.window.invalidate()
+            })
+            send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+            let _ = run(mut p, SETTLED)
+            assert scanning(p) == 0
+            tap(mut p, scan)
+            let _ = run(mut p, SETTLED)
+            assert look(p, |s| s.model.app.route.current() == openhub.app.route.Screen.Scan) == .Some(true)
+            assert shown(p, openhub.screen.fields.scan_picture()) && look(p, |s| s.model.is_secret()) == .Some(true)
+            let id = scanning(p)
+            assert id > 0
+            // The camera draws by itself. The app does not.
+            external(mut p, openhub.port.frame.CAMERA_STATE, id, [1u8])
+            let _ = run(mut p, SETTLED)
+            assert rests(mut p)
+            let r = seen(p, openhub.screen.fields.scan_picture()).rect
+            assert look(p, |s| s.model.runner.camera_place()) == .Some(openhub.port.camera.Place { x: r.x, y: r.y, w: r.w, h: r.h, corner: openhub.ui.tokens.RADIUS_TILE })
+            // The same useless code in every picture draws once.
+            external(mut p, openhub.port.frame.CAMERA_TEXT, id, "TEST-ONLY nothing")
+            let _ = run(mut p, SETTLED)
+            external(mut p, openhub.port.frame.CAMERA_TEXT, id, "TEST-ONLY nothing else")
+            assert rests(mut p)
+            // Going back ends the camera.
+            tap(mut p, head.child("back"))
+            let _ = run(mut p, SETTLED)
+            assert scanning(p) == 0 && look(p, |s| s.model.app.hub.scan.stage == openhub.state.scan.Stage.Off) == .Some(true)
+            assert shown(p, openhub.screen.fields.connect_address()) && rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "a code that was read leads back to Connect only with a press, and a restored scanner stays off" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        change(p, |mut s| {
+            let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Connect })
+            s.surface.inner.window.invalidate()
+        })
+        send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+        let _ = run(mut p, SETTLED)
+        tap(mut p, deck().child("scan"))
+        let _ = run(mut p, SETTLED)
+        let id = scanning(p)
+        external(mut p, openhub.port.frame.CAMERA_STATE, id, [2u8])
+        external(mut p, openhub.port.frame.CAMERA_TEXT, id, "http://10.0.0.2:4096/auth/connect/TEST-ONLY-pair-3b1e7a")
+        let _ = run(mut p, SETTLED)
+        assert scanning(p) == 0 && shown(p, deck().child("use")) && rests(mut p)
+        assert look(p, |s| s.model.app.route.current() == openhub.app.route.Screen.Scan && !s.model.app.hub.connect.busy) == .Some(true)
+        tap(mut p, deck().child("use"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.route.current() == openhub.app.route.Screen.Connect && s.model.app.hub.connect.busy) == .Some(true)
+        assert look(p, |s| s.model.app.hub.connect.address.clone()) == .Some("http://10.0.0.2:4096") && look(p, |s| s.model.app.hub.scan.code.len()) == .Some(0u64)
+        assert openhub.app.close(p.handle)
+
+        let r = openhub.app.route.start()
+        let _ = openhub.app.route.on(mut r, .Open { screen: .Connect })
+        let _ = openhub.app.route.on(mut r, .Open { screen: .Scan })
+        let q = phone(openhub.app.open(r.encode()), false)
+        let _ = run(mut q, SETTLED)
+        assert look(q, |s| s.model.app.route.current() == openhub.app.route.Screen.Connect) == .Some(true) && scanning(q) == 0
+        assert openhub.app.close(q.handle)
+    }
+}

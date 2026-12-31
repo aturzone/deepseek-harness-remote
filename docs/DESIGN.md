@@ -225,6 +225,7 @@ Hub                                  Session
 | Screen | Rules |
 | --- | --- |
 | First run | The mark, a free seat, one sentence, and the ways in that exist. Scan and pair arrive with their adapters. No tutorial |
+| Scan | Half picture, half words; beside each other on a phone on its side. The frame stands around the picture and nothing lies on it or moves. A code that was read is shown as an address and waits for a press (D-81) |
 | Hub | Needs you → running → last session. Empty islands are absent |
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at the first unread block; steps are grouped; errors and requests never fold |

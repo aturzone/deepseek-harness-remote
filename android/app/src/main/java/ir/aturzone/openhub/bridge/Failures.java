@@ -27,5 +27,12 @@ public final class Failures {
     /** The answer breaks the rules of its protocol. */
     public static final int PROTOCOL = 13;
 
+    /** The user did not allow it, and may be asked again. */
+    public static final int DENIED = 14;
+    /** The user did not allow it, and the system may not ask again. */
+    public static final int BLOCKED = 15;
+    /** The phone has no such part. */
+    public static final int MISSING = 16;
+
     private Failures() {}
 }

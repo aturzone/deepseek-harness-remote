@@ -803,3 +803,166 @@ test "a page opens only from its own screen, and answers a question only once th
     let drafted = p.app.hub.approvals.entry("s7", "q1")
     assert drafted is .Some(entry) && entry.draft[0].values == [openhub.model.request.YES]
 }
+
+// --- Scanning
+
+priv const PAIR: str = "TEST-ONLY-pair-3b1e7a"
+
+priv fn Phone.scan(mut p: Phone, move msg: openhub.state.scan.Msg) { let _ = p.hub(openhub.state.hub.Msg.Scan { msg }) }
+
+priv fn Phone.covered(mut p: Phone, on: bool) { p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [if on { 1u8 } else { 0u8 }]) }
+
+priv fn Phone.says(mut p: Phone, id: u64, code: str) {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(code)
+    p.reply(openhub.port.frame.CAMERA_TEXT, id, bytes)
+}
+
+/// Opens the scanner up to the first picture and returns the id of the scan.
+priv fn Phone.look(mut p: Phone) -> u64 {
+    p.scan(.Open)
+    let .Some(sent) = p.next(openhub.port.frame.CAMERA_SCAN) else {
+        assert p.now.mono == 0
+        return 0
+    }
+    assert sent.payload == [1u8]
+    p.reply(openhub.port.frame.CAMERA_STATE, sent.id, [2u8])
+    assert p.app.hub.scan.stage == openhub.state.scan.Stage.Live
+    sent.id
+}
+
+test "a scanned code goes the way of a typed address, after a press, and the code is sent once" {
+    let p = fresh()
+    let id = p.look()
+    let link = "$HOME/auth/connect/$PAIR"
+    p.says(id, link)
+    assert p.app.hub.scan.stage == openhub.state.scan.Stage.Found
+    // The camera is let go of at once, and nothing has gone out.
+    assert p.id_of(openhub.port.frame.SYSTEM_CANCEL) == id
+    p.says(id, link)
+    p.fail(id, openhub.port.frame.FAIL_CANCELLED)
+    assert p.app.hub.scan.stage == openhub.state.scan.Stage.Found && p.next(openhub.port.frame.NET_HTTP) is .None && p.app.hub.connect.address == ""
+    // A press that comes too early is not one.
+    assert !p.hub(openhub.state.hub.Msg.UseScan { source: "connect" })
+    p.now.mono += 2000
+    assert p.hub(openhub.state.hub.Msg.UseScan { source: "connect" })
+    assert !p.hub(openhub.state.hub.Msg.UseScan { source: "connect" })
+    assert p.app.hub.scan == openhub.state.scan.State {} && p.app.hub.connect.address == HOME && p.app.hub.connect.busy
+    p.answer("GET $HOME/api/info", 401, REFUSED)
+    assert p.app.hub.connect.address == HOME
+    p.answer("GET $HOME/auth/connect/$PAIR", 401, REFUSED)
+    assert p.app.hub.connect.failure is .Some(.ExpiredCode)
+    // Trying again asks at the address alone.
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    p.answer("GET $HOME/api/info", 401, REFUSED)
+    assert p.app.hub.connect.step is .Some(.Form { .. }) && p.next(openhub.port.frame.NET_HTTP) is .None
+    p.collect()
+    for each in p.sent { assert !has(each.payload, PAIR) }
+}
+
+test "a scanned code signs in and keeps the source" {
+    let p = fresh()
+    let id = p.look()
+    p.says(id, "{\"code\":\"$PAIR\",\"urls\":[\"$HOME\"]}")
+    p.now.mono += 2000
+    assert p.hub(openhub.state.hub.Msg.UseScan { source: "connect" })
+    p.answer("GET $HOME/api/info", 401, REFUSED)
+    p.answer("GET $HOME/auth/connect/$PAIR", 200, "{\"token\":\"$WORD\"}")
+    p.answer("GET $HOME/api/info", 200, INFO)
+    assert p.app.hub.connect.step is .Some(.Done) && p.source("s1800000000000") is .Some(entry) && entry.name == "studio"
+}
+
+test "a code that leads nowhere keeps the camera on, and nothing is sent" {
+    let p = fresh()
+    let id = p.look()
+    p.says(id, "WIFI:S:home;P:TEST-ONLY;;")
+    p.says(id, "")
+    assert p.app.hub.scan.unknown && p.app.hub.scan.stage == openhub.state.scan.Stage.Live && p.app.hub.scan.code == ""
+    assert p.next(openhub.port.frame.SYSTEM_CANCEL) is .None && p.next(openhub.port.frame.NET_HTTP) is .None && p.next(openhub.port.frame.CAMERA_SCAN) is .None
+    let revision = p.app.revision
+    let rejected = p.runner.rejected
+    p.reply(openhub.port.frame.CAMERA_STATE, id, [9u8])
+    assert p.runner.rejected == rejected + 1 && p.app.revision == revision
+}
+
+test "leaving the scanner and covering the app end the camera, and only a screen in front starts it again" {
+    let p = fresh()
+    let id = p.look()
+    p.scan(.Close)
+    assert p.id_of(openhub.port.frame.SYSTEM_CANCEL) == id
+    p.says(id, "$HOME")
+    p.reply(openhub.port.frame.CAMERA_STATE, id, [1u8])
+    p.fail(id, openhub.port.frame.FAIL_CANCELLED)
+    assert p.app.hub.scan == openhub.state.scan.State {} && p.next(openhub.port.frame.CAMERA_SCAN) is .None
+    // Closed, so coming back starts nothing.
+    p.covered(true)
+    p.covered(false)
+    assert p.next(openhub.port.frame.CAMERA_SCAN) is .None
+
+    let second = p.look()
+    assert second != id
+    p.covered(true)
+    assert p.id_of(openhub.port.frame.SYSTEM_CANCEL) == second && p.next(openhub.port.frame.CAMERA_SCAN) is .None
+    p.fail(second, openhub.port.frame.FAIL_CANCELLED)
+    p.covered(false)
+    // Without asking: the user did not press anything.
+    assert p.next(openhub.port.frame.CAMERA_SCAN) is .Some(sent) && sent.payload == [0u8] && sent.id != second
+}
+
+test "each end of a scan says why, and one scan is open at a time" {
+    let ends: Vec<(u32, openhub.state.scan.Stage)> = [
+        (openhub.port.frame.FAIL_DENIED, .Denied), (openhub.port.frame.FAIL_BLOCKED, .Blocked), (openhub.port.frame.FAIL_MISSING, .Missing)
+        (openhub.port.frame.FAIL_UNAVAILABLE, .Failed), (openhub.port.frame.FAIL_CANCELLED, .Paused)
+    ]
+    for each in ends {
+        let (code, stage) = each
+        let p = fresh()
+        p.scan(.Open)
+        p.scan(.Open)
+        let id = p.id_of(openhub.port.frame.CAMERA_SCAN)
+        assert p.next(openhub.port.frame.CAMERA_SCAN) is .None
+        p.reply(openhub.port.frame.CAMERA_STATE, id, [0u8])
+        assert p.app.hub.scan.stage == openhub.state.scan.Stage.Asking
+        p.fail(id, code)
+        // It does not start by itself again.
+        assert p.app.hub.scan.stage == stage && p.next(openhub.port.frame.CAMERA_SCAN) is .None && p.next(openhub.port.frame.SYSTEM_CANCEL) is .None
+    }
+}
+
+test "back from the settings the camera is tried without a word" {
+    let p = fresh()
+    p.scan(.Open)
+    let first = p.id_of(openhub.port.frame.CAMERA_SCAN)
+    p.fail(first, openhub.port.frame.FAIL_BLOCKED)
+    p.runner.open_settings()
+    p.runner.open_settings()
+    let settings = p.id_of(openhub.port.frame.SYSTEM_SETTINGS)
+    assert p.next(openhub.port.frame.SYSTEM_SETTINGS) is .None
+    p.done(settings, [])
+    p.covered(true)
+    p.covered(false)
+    assert p.app.hub.scan.stage == openhub.state.scan.Stage.Blocked
+    let .Some(again) = p.next(openhub.port.frame.CAMERA_SCAN) else {
+        assert first == 0
+        return
+    }
+    assert again.payload == [0u8]
+    p.reply(openhub.port.frame.CAMERA_STATE, again.id, [1u8])
+    assert p.app.hub.scan.stage == openhub.state.scan.Stage.Live
+}
+
+test "the place and the light go to the open scan, each only when it changes" {
+    let p = fresh()
+    let place = openhub.port.camera.Place { x: 12.0, y: 100.0, w: 300.0, h: 300.0, corner: 20.0 }
+    p.runner.place_camera(place)
+    assert p.next(openhub.port.frame.CAMERA_PLACE) is .None
+    let id = p.look()
+    p.runner.place_camera(place)
+    p.runner.place_camera(place)
+    assert p.next(openhub.port.frame.CAMERA_PLACE) is .Some(sent) && sent.id == id && sent.payload == openhub.port.camera.place(place)
+    assert p.next(openhub.port.frame.CAMERA_PLACE) is .None
+    p.scan(.Light { on: true })
+    p.scan(.Light { on: true })
+    assert p.next(openhub.port.frame.CAMERA_TORCH) is .Some(sent) && sent.id == id && sent.payload == [1u8]
+    assert p.next(openhub.port.frame.CAMERA_TORCH) is .None
+}

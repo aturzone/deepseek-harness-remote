@@ -1,0 +1,144 @@
+/// Scan: the picture of the camera, and what a code in it leads to. The picture itself is drawn by the phone over the node
+/// `fields.scan_picture`, so nothing of this screen lies on it. A code never connects by itself: first the screen says where it
+/// leads, and only a press goes there.
+namespace openhub.screen.scan
+
+pub enum Msg {
+    Back
+    /// Ask for the camera, or try it again.
+    Start
+    Settings
+    Light { on: bool }
+    /// Go on with the code that was read.
+    Use
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, scan: openhub.state.scan.State, words: openhub.text.format.Words,
+) {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let _ = openhub.screen.common.opening(look, mut v, .Scan)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar { title: words.scan_title.clone() })
+    v.end(move head)
+    if has_picture(scan.stage) {
+        // Half for the picture and half for the words, which scroll when they are large. Side by side on a phone on its side.
+        let low = openhub.ui.system.layout.is_low(mut v)
+        let flow = openhub.ui.look.flow(look, mut v)
+        // Beside each other both end at the bottom of the screen, so both stay above the bar of the phone.
+        let both = ui.Box {
+            h: .Fill, gap: openhub.ui.tokens.GROUP_GAP, pad: ui.Insets { left: 0.0, bottom: if low { look.foot } else { 0.0 } }, style: flow
+        }
+        let halves = if low { v.open_row("halves", both) } else { v.open_col("halves", both) }
+        finder(look, mut v, words)
+        let rest = look
+        if low { rest.foot = 0.0 }
+        page(rest, mut v, scan, words)
+        v.end(move halves)
+    } else {
+        page(look, mut v, scan, words)
+    }
+}
+
+/// Whether the screen leaves room for the picture.
+pub fn has_picture(stage: openhub.state.scan.Stage) -> bool {
+    stage == openhub.state.scan.Stage.Starting || stage == openhub.state.scan.Stage.Asking || stage == openhub.state.scan.Stage.Live
+}
+
+/// The frame stands around the picture, never on it.
+priv fn finder(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: openhub.text.format.Words) {
+    let edge = v.style(ui.Style {
+        pad: ui.Insets.all(openhub.ui.tokens.RADIUS_ISLAND - openhub.ui.tokens.RADIUS_TILE)
+        ..openhub.ui.system.surface.outline(look.colors.ink, openhub.ui.tokens.RADIUS_ISLAND)
+    })
+    let g = v.open_col("finder", ui.Box { h: .Fill, style: edge })
+    let well = v.style(openhub.ui.system.surface.solid(look.colors.well, openhub.ui.tokens.RADIUS_TILE))
+    v.rect("picture", ui.Box { h: .Fill, style: well })
+    v.describe_label(words.scan_picture)
+    v.end(move g)
+}
+
+priv fn page(look: openhub.ui.look.Look, mut v: ui.View<Msg>, scan: openhub.state.scan.State, words: openhub.text.format.Words) {
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    match scan.stage {
+        .Off => ()
+        .Starting => title(look, mut v, words.scan_starting, words.scan_how)
+        .Asking => title(look, mut v, words.scan_asking, words.scan_why)
+        .Live => live(look, mut v, scan, words)
+        .Found => found(look, mut v, scan, words)
+        .Paused => stopped(look, mut v, words.scan_paused, .Quiet, words.scan_again, Msg.Start)
+        .Denied => stopped(look, mut v, words.scan_denied, .Needs, words.scan_allow, Msg.Start)
+        .Blocked => {
+            stopped(look, mut v, words.scan_blocked, .Needs, words.scan_settings, Msg.Settings)
+            // The phone does not say for certain that it will not ask again.
+            line(look, mut v, "again", words.scan_allow, Msg.Start)
+        }
+        .Missing => stopped(look, mut v, words.scan_missing, .Failed, words.scan_type, Msg.Back)
+        .Failed => stopped(look, mut v, words.scan_failed, .Failed, words.action_try_now, Msg.Start)
+    }
+    // Whoever cannot scan can always type.
+    if scan.stage != openhub.state.scan.Stage.Missing && !has_picture(scan.stage) && scan.stage != openhub.state.scan.Stage.Found {
+        line(look, mut v, "type", words.scan_type, Msg.Back)
+    }
+    v.end(move deck)
+    v.end(move page)
+    v.end(move scroll)
+}
+
+priv fn title(look: openhub.ui.look.Look, mut v: ui.View<Msg>, text: str, note: str) {
+    let g = v.open_col("say", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let large = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+    v.text_box("title", text, .Fill, .Hug, large)
+    v.describe_heading()
+    v.describe_live_polite()
+    if note != "" {
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("note", note, .Fill, .Hug, quiet)
+    }
+    v.end(move g)
+}
+
+priv fn line(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, word: str, move msg: Msg) {
+    openhub.ui.components.action.draw(
+        look, mut v, key, word, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET, .Some(move msg),
+    )
+}
+
+priv fn stopped(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, text: str, signal: openhub.ui.tokens.Signal, word: str, move msg: Msg,
+) {
+    openhub.ui.components.notice.draw(look, mut v, "stopped", text, signal, word, .Some(move msg))
+}
+
+priv fn live(look: openhub.ui.look.Look, mut v: ui.View<Msg>, scan: openhub.state.scan.State, words: openhub.text.format.Words) {
+    title(look, mut v, words.scan_live, words.scan_how)
+    if scan.unknown {
+        openhub.ui.components.notice.draw(look, mut v, "unknown", words.scan_unknown, openhub.ui.tokens.Signal.Needs, "", .None)
+    }
+    if scan.has_light {
+        line(look, mut v, "light", if scan.light { words.scan_light_off } else { words.scan_light_on }, Msg.Light { on: !scan.light })
+    }
+}
+
+/// Only what may be seen by anybody: the kind of server and its computer. That there is more in the code is said, not shown.
+priv fn found(look: openhub.ui.look.Look, mut v: ui.View<Msg>, scan: openhub.state.scan.State, words: openhub.text.format.Words) {
+    let .Some(reading) = scan.reading else { return }
+    let name = if reading.name != "" { openhub.text.format.fill(words.scan_found, "{source}", reading.name) } else { words.scan_found_address.clone() }
+    title(look, mut v, name, if reading.secret { words.scan_secret } else { words.scan_no_secret })
+    let places = ""
+    for place in reading.places() {
+        if places != "" { places.push("\n") }
+        places.push(openhub.text.format.reveal(place))
+    }
+    openhub.ui.components.code_well.draw(look, mut v, "places", places)
+    if reading.is_bare() {
+        openhub.ui.components.notice.draw(look, mut v, "bare", words.scan_bare, openhub.ui.tokens.Signal.Needs, "", .None)
+    }
+    openhub.ui.components.action.draw(
+        look, mut v, "use", words.action_continue, openhub.ui.components.action.Tone.Accent, openhub.ui.tokens.TARGET_DECISION, .Some(Msg.Use),
+    )
+    line(look, mut v, "again", words.scan_again, Msg.Start)
+}

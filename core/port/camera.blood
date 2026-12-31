@@ -1,0 +1,59 @@
+/// Camera port: one scan for codes, from its request to its end. Java answers with what the camera sees; what that means
+/// is decided elsewhere. Equal to media/ScanCodec.java.
+namespace openhub.port.camera
+
+/// A longer text is of no use, and Java does not send it.
+pub const MOST_TEXT: u64 = 4096
+
+/// Where the picture is drawn, in dp.
+@derive(Copy, Eq)
+pub struct Place {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub corner: f32 = 0.0
+}
+
+pub enum Event {
+    /// The system asks the user for the camera.
+    Asking
+    /// The picture is on the screen.
+    Live { light: bool }
+    /// A code. None when it holds no text of use.
+    Text { text: Option<str> }
+}
+
+pub fn is_event(op: u32) -> bool { op == openhub.port.frame.CAMERA_STATE || op == openhub.port.frame.CAMERA_TEXT }
+
+/// None for a message that breaks the rules; the caller counts it.
+pub fn read(message: openhub.port.frame.Message) -> Option<Event> {
+    if message.damaged { return .None }
+    if message.op == openhub.port.frame.CAMERA_STATE {
+        if message.payload.len() != 1 { return .None }
+        return match message.payload[0] {
+            0u8 => .Some(Event.Asking)
+            1u8 => .Some(Event.Live { light: false })
+            2u8 => .Some(Event.Live { light: true })
+            _ => .None
+        }
+    }
+    if message.op != openhub.port.frame.CAMERA_TEXT || message.payload.len() > MOST_TEXT { return .None }
+    if message.payload.len() == 0 { return .Some(Event.Text { text: .None }) }
+    let text = try { std.text.from_utf8_slice(message.payload)? } catch { std.Malformed { .. } => return .None }
+    .Some(Event.Text { text: .Some(text) })
+}
+
+/// The payload that starts a scan. `ask`: the user may be asked for the camera now.
+pub fn scan(ask: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(if ask { 1u8 } else { 0u8 })
+    out
+}
+
+/// Without width or height the picture is hidden.
+pub fn place(p: Place) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for side in [p.x, p.y, p.w, p.h, p.corner] { out.push_u32_le(if side > 0.0 { (side * 16.0 + 0.5).to_u32() } else { 0u32 }) }
+    out
+}

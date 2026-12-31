@@ -1,0 +1,128 @@
+/// Scanning: what a code may say, and the states of the scanner. All codes are made up and named TEST-ONLY.
+namespace openhub.test.scan
+
+priv const TOKEN: str = "TEST-ONLY-token-0123456789abcdefghijklmnopq"
+
+priv fn reading() -> openhub.model.scan.Reading {
+    openhub.model.scan.Reading { name: "Studio", addresses: ["http://10.0.0.2:4096"], secret: true }
+}
+
+priv fn seen(code: str) -> openhub.state.scan.Msg {
+    openhub.state.scan.Msg.Seen { code: code.clone(), reading: openhub.adapter.registry.read_code(code) }
+}
+
+priv fn live() -> openhub.state.scan.State {
+    let s = openhub.state.scan.State {}
+    assert openhub.state.scan.on(mut s, .Open, 0) && openhub.state.scan.on(mut s, .Live { light: true }, 0)
+    s
+}
+
+test "a sign-in code says where it leads and nothing of what it holds" {
+    let codes: Vec<str> = [
+        "http://192.168.1.20:4096/auth/connect/TEST-ONLY-pair-3b1e7a"
+        "{\"code\":\"TEST-ONLY-pair-3b1e7a\",\"urls\":[\"http://192.168.1.20:4096\",\"https://studio.example/base\"]}"
+        "http://10.0.0.5:8787/?token=$TOKEN"
+    ]
+    for each in codes {
+        let .Some(found) = openhub.adapter.registry.read_code(each) else {
+            assert each == ""
+            return
+        }
+        assert found.secret && found.name != "" && found.is_bare() && found.addresses.len() > 0
+        for address in found.addresses { assert !address.contains("TEST-ONLY") }
+        for place in found.places() { assert !place.contains("TEST-ONLY") && !place.contains("base") }
+    }
+    assert openhub.adapter.registry.read_code(codes[0]) is .Some(a) && openhub.adapter.registry.read_code(codes[2]) is .Some(b) && a.name != b.name
+    assert openhub.adapter.registry.read_code(codes[1]) is .Some(both) && both.places() == ["http://192.168.1.20:4096", "https://studio.example"]
+}
+
+test "a plain address does not say what answers there" {
+    assert openhub.adapter.registry.read_code(" https://hub.example/base/ ") is .Some(found) && found.name == "" && !found.secret && !found.is_bare()
+        && found.addresses == ["https://hub.example/base"] && found.places() == ["https://hub.example"]
+}
+
+test "any other text of a code leads nowhere" {
+    let others: Vec<str> = [
+        "", "ABC123", "studio", "10.0.0.2:4096", "WIFI:S:home;T:WPA;P:TEST-ONLY;;", "otpauth://totp/x?secret=TESTONLY", "mailto:a@example.com", "tel:1"
+        "ftp://10.0.0.2/", "javascript:alert(1)", "intent://x#Intent;end", "http://", "https://user:TEST-ONLY@hub.example/", "{}", "{\"code\":\"TEST-ONLY-1\"}", "{\"urls\":[\"http://10.0.0.2\"]}"
+        "https://hub.example/ and more"
+    ]
+    for each in others { assert openhub.adapter.registry.read_code(each) is .None }
+    let long = "https://hub.example/"
+    while long.len() <= 4096 { long.push("aaaaaaaaaaaaaaaa") }
+    assert openhub.adapter.registry.read_code(long) is .None
+}
+
+test "the scanner asks for the camera only after a press, and goes live" {
+    let s = openhub.state.scan.State {}
+    assert !s.wants_camera()
+    assert openhub.state.scan.on(mut s, .Open, 0) && s.wants_camera() && s.ask
+    assert !openhub.state.scan.on(mut s, .Open, 0)
+    assert openhub.state.scan.on(mut s, .Asking, 0) && s.wants_camera()
+    // The question of the system covers the app, and nothing ends by that.
+    assert !openhub.state.scan.on(mut s, .Covered { covered: true }, 0) && !openhub.state.scan.on(mut s, .Covered { covered: false }, 0)
+    assert s.stage == openhub.state.scan.Stage.Asking
+    assert openhub.state.scan.on(mut s, .Live { light: false }, 0) && s.stage == openhub.state.scan.Stage.Live
+    assert !openhub.state.scan.on(mut s, .Light { on: true }, 0)
+}
+
+test "a code that leads nowhere is said once, and the camera keeps looking" {
+    let s = live()
+    assert openhub.state.scan.on(mut s, seen("TEST-ONLY other"), 0) && s.unknown && s.wants_camera() && s.code == ""
+    assert !openhub.state.scan.on(mut s, seen("TEST-ONLY another"), 0)
+    assert openhub.state.scan.on(mut s, seen("http://10.0.0.2:4096"), 0) && !s.unknown && !s.wants_camera()
+}
+
+test "a code that was read waits for a press, and later pictures change nothing" {
+    let s = live()
+    assert openhub.state.scan.on(mut s, .Light { on: true }, 0) && s.light
+    assert openhub.state.scan.on(mut s, .Seen { code: "TEST-ONLY one", reading: .Some(reading()) }, 1000)
+    assert s.stage == openhub.state.scan.Stage.Found && !s.wants_camera() && !s.light
+    assert !openhub.state.scan.on(mut s, .Seen { code: "TEST-ONLY two", reading: .Some(reading()) }, 1010) && s.code == "TEST-ONLY one"
+    // The finger may have been on its way to something else.
+    assert !s.can_use(1000) && s.can_use(1000 + openhub.state.approval.TAP_WAIT_MS)
+}
+
+test "a covered app has neither camera nor code, and starts again without asking" {
+    let s = live()
+    assert openhub.state.scan.on(mut s, .Seen { code: "TEST-ONLY one", reading: .Some(reading()) }, 0)
+    assert openhub.state.scan.on(mut s, .Covered { covered: true }, 0)
+    assert s.code == "" && s.reading is .None && !s.wants_camera()
+    assert openhub.state.scan.on(mut s, .Covered { covered: false }, 0) && s.wants_camera() && !s.ask
+    // The phone was faster than the news.
+    let t = live()
+    assert openhub.state.scan.on(mut t, .Ended { why: .Paused }, 0) && !openhub.state.scan.on(mut t, .Covered { covered: true }, 0)
+    assert openhub.state.scan.on(mut t, .Covered { covered: false }, 0) && t.stage == openhub.state.scan.Stage.Starting
+}
+
+test "a refusal stays, is tried again without a word after the settings, and asks only after a press" {
+    for why in [openhub.state.scan.Why.Denied, openhub.state.scan.Why.Blocked] {
+        let s = openhub.state.scan.State {}
+        let _ = openhub.state.scan.on(mut s, .Open, 0)
+        assert openhub.state.scan.on(mut s, .Ended { why }, 0) && !s.wants_camera()
+        let refused = s.stage
+        // Back from the settings: nothing to see until there is a picture.
+        let _ = openhub.state.scan.on(mut s, .Covered { covered: true }, 0)
+        assert !openhub.state.scan.on(mut s, .Covered { covered: false }, 0) && s.wants_camera() && !s.ask && s.stage == refused
+        assert !openhub.state.scan.on(mut s, .Ended { why: .Denied }, 0) && !s.wants_camera() && s.stage == refused
+        let _ = openhub.state.scan.on(mut s, .Covered { covered: false }, 0)
+        assert openhub.state.scan.on(mut s, .Live { light: false }, 0) && s.stage == openhub.state.scan.Stage.Live && !s.check
+        assert openhub.state.scan.on(mut s, .Close, 0) && s == openhub.state.scan.State {}
+    }
+}
+
+test "nothing happens to a scanner that is closed" {
+    let s = openhub.state.scan.State {}
+    assert !openhub.state.scan.on(mut s, .Close, 0) && !openhub.state.scan.on(mut s, .Live { light: true }, 0) && !openhub.state.scan.on(mut s, seen("http://10.0.0.2"), 0)
+    assert !openhub.state.scan.on(mut s, .Covered { covered: true }, 0) && !openhub.state.scan.on(mut s, .Covered { covered: false }, 0)
+    assert !openhub.state.scan.on(mut s, .Ended { why: .Failed }, 0) && s == openhub.state.scan.State {}
+}
+
+test "the scanner in a snapshot has nothing of a code" {
+    let r = openhub.app.route.start()
+    assert openhub.app.route.on(mut r, .Open { screen: .Connect }) && openhub.app.route.on(mut r, .Open { screen: .Scan })
+    let bytes = r.encode()
+    assert bytes.len() == 5
+    assert openhub.app.route.decode(bytes) is .Some(back) && back.current() == openhub.app.route.Screen.Scan && back.depth() == 3
+    assert openhub.app.route.Screen.Scan.about() == ("", "")
+}

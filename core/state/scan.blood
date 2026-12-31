@@ -1,0 +1,137 @@
+/// Scanning a code with the camera. The reducer does nothing by itself: the app holds the camera exactly as long as
+/// `wants_camera` says so. The text of a code is here only until it is used, thrown away, or the app is covered (I-9).
+namespace openhub.state.scan
+
+@derive(Copy, Eq)
+pub enum Stage {
+    /// No scanner is open.
+    Off
+    Starting
+    /// The system asks the user for the camera.
+    Asking
+    Live
+    /// The app was covered, or the phone took the camera back.
+    Paused
+    /// A code was read, and the user decides.
+    Found
+    Denied
+    /// As `Denied`, and the system may not ask again.
+    Blocked
+    /// The phone has no camera for this.
+    Missing
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum Why { Paused, Denied, Blocked, Missing, Failed }
+
+@derive(Eq)
+pub struct State {
+    pub stage: Stage = Stage.Off
+    /// Whether the user may be asked for the camera. Only a press leads to that.
+    pub ask: bool = false
+    /// The user may have allowed the camera meanwhile. It is tried without a word.
+    pub check: bool = false
+    pub has_light: bool = false
+    pub light: bool = false
+    /// A code was seen that leads nowhere.
+    pub unknown: bool = false
+    /// The whole code. Never shown.
+    pub code: str = ""
+    pub reading: Option<openhub.model.scan.Reading> = Option.None
+    /// Steady monotonic milliseconds.
+    pub since: i64 = 0
+}
+
+pub enum Msg {
+    /// A press that opens the scanner or tries again.
+    Open
+    Close
+    Asking
+    Live { light: bool }
+    /// `reading` is None for a code that leads nowhere.
+    Seen { code: str, reading: Option<openhub.model.scan.Reading> }
+    Light { on: bool }
+    Ended { why: Why }
+    Covered { covered: bool }
+}
+
+pub fn State.wants_camera(s: State) -> bool {
+    s.check || s.stage == Stage.Starting || s.stage == Stage.Asking || s.stage == Stage.Live
+}
+
+/// A code can appear right where the user is about to press something else.
+pub fn State.can_use(s: State, steady: i64) -> bool {
+    s.stage == Stage.Found && s.reading is .Some(_) && steady - s.since >= openhub.state.approval.TAP_WAIT_MS
+}
+
+pub fn on(mut s: State, move msg: Msg, steady: i64) -> bool {
+    match msg {
+        .Open => {
+            if s.wants_camera() && !s.check { return false }
+            s = State { stage: Stage.Starting, ask: true }
+            true
+        }
+        .Close => {
+            if s.stage == Stage.Off { return false }
+            s = State {}
+            true
+        }
+        .Asking => {
+            if s.stage != Stage.Starting { return false }
+            s.stage = Stage.Asking
+            true
+        }
+        .Live { light } => {
+            if !s.wants_camera() || s.stage == Stage.Live { return false }
+            s = State { stage: Stage.Live, has_light: light }
+            true
+        }
+        .Seen { code, reading } => {
+            if s.stage != Stage.Live { return false }
+            if reading is .None {
+                if s.unknown { return false }
+                s.unknown = true
+                return true
+            }
+            s = State { stage: Stage.Found, code, reading, since: steady }
+            true
+        }
+        .Light { on } => {
+            if s.stage != Stage.Live || !s.has_light || s.light == on { return false }
+            s.light = on
+            true
+        }
+        .Ended { why } => {
+            if !s.wants_camera() { return false }
+            if s.check {
+                s.check = false
+                return false
+            }
+            s = State { stage: match why {
+                .Paused => Stage.Paused
+                .Denied => Stage.Denied
+                .Blocked => Stage.Blocked
+                .Missing => Stage.Missing
+                .Failed => Stage.Failed
+            } }
+            true
+        }
+        .Covered { covered } => {
+            if covered {
+                s.check = false
+                // The question of the system covers the app too.
+                if s.stage != Stage.Starting && s.stage != Stage.Live && s.stage != Stage.Found { return false }
+                s = State { stage: Stage.Paused }
+                return true
+            }
+            if s.stage == Stage.Paused {
+                s = State { stage: Stage.Starting }
+                return true
+            }
+            // Perhaps from the settings of the phone.
+            if s.stage == Stage.Denied || s.stage == Stage.Blocked { s.check = true }
+            false
+        }
+    }
+}

@@ -104,9 +104,10 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 
 - App lock uses the system biometric or device credential. It covers the app, share target and notification actions.
 - Lock-screen notifications hide commands and titles by default.
-- `FLAG_SECURE` is set by `system.secure` while a form has a hidden field or shows a pairing link (D-51). Long hidden fields, such as variables and headers, are readable while they are typed. The rest of this rule is open: it is to be set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
+- `FLAG_SECURE` is set by `system.secure` while a form has a hidden field or shows a pairing link (D-51), and while the scanner is open (D-81). Long hidden fields, such as variables and headers, are readable while they are typed. The rest of this rule is open: it is to be set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
 - Only the launcher activity, share target, widget providers and push receiver are exported, each with validated input. Pending intents are immutable and explicit.
 - The manifest has `INTERNET` and `ACCESS_NETWORK_STATE` (D-46), which Android grants without asking. A file is chosen in the system's document chooser, so the app sees that one file and needs no storage permission.
+- The camera runs only while the scanner is on the screen (D-80). Its pictures stay in memory until the next one. Neither a picture nor the text of a code is stored, logged or sent anywhere, and a covered app forgets a code that was read (D-81, D-83).
 - Permissions are asked at first use: camera, microphone, notifications. No contacts, location or storage-wide permission.
 
 ## 11. Gateway, connectors, plugins and MCP
