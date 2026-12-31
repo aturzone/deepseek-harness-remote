@@ -956,7 +956,7 @@ The reducer must also refuse a disabled action, because the flag only describes 
 | Topic | Choice | Why |
 | --- | --- | --- |
 | Surface palette | Strictly monochrome in the OpenCode spirit: page/island/well/raised/ink/quiet are black, white and neutral greys only; states differ by shape, icon, fill inversion, weight, outline and words, never by fixed hue; the only optional hue is the user's accent (I-16/D-30/D-31) | Owner asked repeatedly for a black/white/grey OpenCode-like look, with no rainbow marks or amber/red/mint state colours |
-| Hub mark | The approved Brand mark: a 16-unit square body with a rounded cut-away corner seat and a 7-unit tile docked in it; 16-unit grid (gap 1, tile corner 2, notch corner 3, body corner 4, tile side 7, seat 8). States live in the tile/body: Docked = calm/live, Travelling = working (tile turns; rests at 45° when motion is off), Detached = needs you (ink + window in tile), Offline = outline. The launcher icon uses the same geometry | Owner picked the earlier square-with-small-square-in-cut-corner idea and called the new mark/launcher better; the mark stays one logo in every state |
+| Hub mark | The approved Brand mark: a 16-unit square body with a rounded cut-away corner seat and a 7-unit tile docked in it; 16-unit grid (gap 1, body corner 4, tile side 7, seat 8; tile and notch corners amended to 3 and 4 by D-126). States live in the tile/body: Docked = calm/live, Travelling = working (tile turns; rests at 45° when motion is off), Detached = needs you (ink + window in tile), Offline = outline. The launcher icon uses the same geometry | Owner picked the earlier square-with-small-square-in-cut-corner idea and called the new mark/launcher better; the mark stays one logo in every state |
 | Connected-source marks | Every harness/agent is represented as the small rounded-square tile (the Hub mark's tile) carrying its own mark; `harness_mark.draw` keeps its signature, new `harness_mark.docked` is available for 64 dp+ contexts. Original monochrome redraws of the official harness/agent marks (e.g. DeepSeek whale, Claude starburst, OpenAI knot, Gemini spark, OpenCode frame and 13 others plus neutral/demo) live only as Blood vector geometry in `core/adapter/<id>/mark.blood`, never copied files or colours | Owner asked for every harness/agent official logo to be artistically redesigned with motion inside that small tile; I-6 keeps shared UI free of harness names |
 | I-7 revision | I-7 keeps "No DSH product identity outside its adapter" and adds: a harness mark may redraw the vendor's mark by hand as one-ink geometry in `core/adapter/<id>/mark.blood` only; no vendor file, colour or logo enters `assets/` or `android/`, and no affiliation is claimed. Hermes uses a winged staff interpretation and OpenBot is original because of its licence | Owner's explicit direction supersedes the old "original glyph only" reading; marks remain trademarks of their owners, legal review is out of scope |
 | Design system | `core/ui/system/` is the owned foundation (surface, signal, tile, line, moving, layout + catalogue `README.md`); components/screens use its primitives; motion uses springs only, settles, draws zero frames at rest, respects reduced motion/battery saver, never animates multiple large marks, and request cards never scale | Owner asked for a complete design system folder with assets/animations and precise motion rules |
@@ -1678,6 +1678,17 @@ Not taken over: the lines that the block says when it is poked, and its glances 
 | Release | None. `0.0.15` goes only to the owner's phone | D-18, ROADMAP §1 |
 | Old records | Acceptance records, reports and earlier decisions keep `0.0.14` | They say what was tested then |
 | Plan | [CORE-TIMELINE](plans/CORE-TIMELINE.md) holds the dates; ROADMAP keeps the conditions | One place for each |
+
+### D-126 The Hub mark's tile keeps the body's curve
+
+2026-12-31, owner: the small square's curve did not look right against the curved body around it; handle it in the design system. The owner picked the rounder tile variant (corner 3 of 7) shown in the comparison sheet.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Rule | The tile sits one gap inside the body's outer curve: `tile.corner = inner_radius(body.corner, gap) = 4 − 1 = 3` (was 2). The notch corner is one gap larger = 4 (was 3), equal to the body corner; tile, notch and body outer curve share the centre of the cut corner | Owner chose the rounder tile; the three curves are now one concentric family through `shape.inner_radius` instead of arbitrary radii |
+| Turned tile | The travelling tile is 6 units wide at corner `tile.corner × 6/7` (`shape.scaled_corner`, 18/7 ≈ 2.57) so it keeps the same curvature share and still fits inside the 7-unit seat when turned | Rotation remains visible and the seat constraint of D-43 holds |
+| Everywhere | `core/ui/shape.blood`, `hub_mark.blood`/`harness_mark.blood` through the shape, `assets/icons/mark.svg`, `assets/icons/hub.svg`, `Icon.Hub`, and the adaptive launcher foreground carry the same geometry | App mark, SVG, icon and launcher are one drawing |
+| Tests | `core/test/design_tests.blood` checks `inner_radius`, notch = tile + gap, notch = body corner, and the scaled turning corner | A later edit cannot break the family relation |
 
 ## 3. Open items for the owner
 
