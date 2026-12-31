@@ -1,0 +1,398 @@
+/// The order of text that mixes scripts running from the right and from the left (D-34).
+///
+/// The toolkit breaks a paragraph into lines and gives each line to Android alone. Android then takes the direction of that
+/// line from its own first strong letter, so a line of a Persian paragraph that starts with a path stood the wrong way
+/// round. Nothing tells the app where a line will break, but it can only start at a known place: behind a space, a "/" or a
+/// "?". So every word that can start a line says the direction of the paragraph first, with a mark that is not seen, and
+/// a run of the other direction is embedded again at each of its words. Within a line the extra marks change nothing.
+///
+/// tools/bidi_data.py holds the same in Python and compares it with ICU, which orders the text of Android itself.
+/// Not covered: a word wider than a whole line, which breaks at any letter, and text that brings embeddings or nested
+/// isolates of its own. These are drawn as before.
+namespace openhub.ui.bidi
+
+/// `Auto` takes the direction of each paragraph from its first strong letter (DESIGN §5). Code is always `Left`.
+@derive(Copy, Eq)
+pub enum Base { Auto, Left, Right }
+
+priv const LRM: str = "\u{200E}"
+priv const RLM: str = "\u{200F}"
+priv const ALM: str = "\u{061C}"
+priv const LRE: str = "\u{202A}"
+priv const RLE: str = "\u{202B}"
+priv const PDF: str = "\u{202C}"
+
+/// Unicode allows 125 levels; no line holds more words than that.
+priv const MOST: u64 = 125
+
+/// One character: what it is, its level once the whole paragraph is resolved, and whether an isolate starts here (1) or
+/// ended before it (2).
+@derive(Copy)
+priv struct Sign {
+    c: u32
+    kind: u8
+    level: u8 = 0
+    edge: u8 = 0
+}
+
+/// A text to be drawn, with the style `style`. Copying, searching and TalkBack keep the text itself.
+pub fn text<Msg>(mut v: ui.View<Msg>, key: str, words: str, w: ui.Sizing, h: ui.Sizing, style: ui.StyleId, base: Base = Base.Auto) {
+    match shown(words, base) {
+        .None => v.text_box(key, words, w, h, style)
+        .Some(marked) => {
+            v.text_box(key, marked, w, h, style)
+            v.describe_label(words)
+        }
+    }
+}
+
+/// The text with marks, or None when it is right without them. That costs one look at each byte and no memory for a text
+/// without a script from the right.
+pub fn shown(words: str, base: Base) -> Option<str> {
+    if base != Base.Right && !has_right(words) { return .None }
+    let out = ""
+    let changed = false
+    let first = true
+    let signs: Vec<Sign> = []
+    for line in words.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        if has_right(line) || base == Base.Right {
+            let before = out.len()
+            if paragraph(line, base, mut signs, mut out) {
+                if out.len() - before != line.len() { changed = true }
+                continue
+            }
+        }
+        out.push(line)
+    }
+    if changed { .Some(move out) } else { .None }
+}
+
+/// Whether a byte belongs to a script that runs from the right, or to an isolate that says so.
+priv fn has_right(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0xD6u8 { continue }
+        // U+0590 to U+07FF.
+        if b <= 0xDFu8 { return true }
+        let next = if i + 1 < n { s.byte(i + 1) } else { 0u8 }
+        // U+0800 to U+08FF, the presentation forms, and the plane above.
+        if b == 0xE0u8 && next >= 0xA0u8 && next < 0xA4u8 { return true }
+        if b == 0xEFu8 && next >= 0xACu8 && next <= 0xBBu8 { return true }
+        if b == 0xF0u8 && (next == 0x90u8 || next == 0x9Eu8) { return true }
+    }
+    false
+}
+
+priv fn is_strong(kind: u8) -> bool { kind == ui.tokens.BIDI_L || is_right(kind) }
+
+priv fn is_right(kind: u8) -> bool { kind == ui.tokens.BIDI_R || kind == ui.tokens.BIDI_AL }
+
+priv fn is_number(kind: u8) -> bool { kind == ui.tokens.BIDI_EN || kind == ui.tokens.BIDI_AN }
+
+priv fn is_isolate(c: u32) -> bool { c >= 0x2066u32 && c <= 0x2068u32 }
+
+/// Adds the marked line to `out`. False when it is right as it is, or cannot be told; then nothing is added.
+priv fn paragraph(line: str, base: Base, mut signs: Vec<Sign>, mut out: str) -> bool {
+    signs.clear()
+    for c in line.chars() {
+        if c >= 0x202Au32 && c <= 0x202Eu32 { return false }
+        signs.push(Sign { c, kind: ui.tokens.bidi_class(c) })
+    }
+    let rtl = match base { .Left => false, .Right => true, .Auto => first_right(signs, 0, signs.len()) }
+    if rtl && is_plain(signs) { return false }
+    if !resolved(mut signs, rtl) { return false }
+    write(signs, rtl, mut out)
+    true
+}
+
+/// The first strong letter outside of isolates.
+priv fn first_right(signs: Vec<Sign>, from: u64, to: u64) -> bool {
+    let depth: u64 = 0
+    for i in from..to {
+        let s = signs[i]
+        if is_isolate(s.c) { depth += 1; continue }
+        if s.c == 0x2069u32 { if depth > 0 { depth -= 1 }; continue }
+        if depth == 0 && is_strong(s.kind) { return is_right(s.kind) }
+    }
+    false
+}
+
+/// Only words of the paragraph's own script, and each has a letter: most Persian text.
+priv fn is_plain(signs: Vec<Sign>) -> bool {
+    let i: u64 = 0
+    let n = signs.len()
+    while i < n {
+        if signs[i].c == 32u32 { i += 1; continue }
+        let strong = false
+        while i < n && signs[i].c != 32u32 {
+            let s = signs[i]
+            // A "/" or "?" can be followed by a new line inside the word.
+            if s.kind == ui.tokens.BIDI_L || is_number(s.kind) || s.c == 47u32 || s.c == 63u32 { return false }
+            if s.c >= 0x2066u32 && s.c <= 0x2069u32 { return false }
+            if is_right(s.kind) { strong = true }
+            i += 1
+        }
+        if !strong { return false }
+    }
+    true
+}
+
+/// Gives each sign its level and takes isolates out. False for nested or open isolates and for those that mix.
+priv fn resolved(mut signs: Vec<Sign>, rtl: bool) -> bool {
+    let own: u8 = if rtl { 1u8 } else { 0u8 }
+    let any = false
+    for s in signs { if s.c >= 0x2066u32 && s.c <= 0x2069u32 { any = true; break } }
+    if !any { levels(mut signs, rtl); return true }
+    // Outside, an isolate counts as one neutral sign.
+    let outer: Vec<Sign> = []
+    let inner: Vec<Sign> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    while i < signs.len() {
+        let c = signs[i].c
+        if c == 0x2069u32 { return false }
+        if !is_isolate(c) { outer.push(signs[i]); i += 1; continue }
+        let end = i + 1
+        while end < signs.len() && signs[end].c != 0x2069u32 {
+            if is_isolate(signs[end].c) { return false }
+            end += 1
+        }
+        if end >= signs.len() { return false }
+        let right = if c == 0x2068u32 { first_right(signs, i + 1, end) } else { c == 0x2067u32 }
+        let part: Vec<Sign> = []
+        for k in i + 1..end { part.push(signs[k]) }
+        levels(mut part, right)
+        for k in 0..part.len() {
+            let s = part[k]
+            if right != rtl {
+                if right && s.kind == ui.tokens.BIDI_L { return false }
+                if !right && s.level == 1u8 { return false }
+                if !right { s.level = 2u8 }
+            }
+            s.edge = if k == 0 { 1u8 } else { 0u8 }
+            inner.push(s)
+        }
+        ends.push(inner.len())
+        outer.push(Sign { c: 0xFFFCu32, kind: ui.tokens.BIDI_ON, edge: 3u8 })
+        i = end + 1
+    }
+    levels(mut outer, rtl)
+    signs.clear()
+    let at: u64 = 0
+    let part: u64 = 0
+    let behind = false
+    for s in outer {
+        if s.edge == 3u8 {
+            if s.level != own { return false }
+            while at < ends[part] { signs.push(inner[at]); at += 1 }
+            part += 1
+            behind = true
+            continue
+        }
+        signs.push(Sign { edge: if behind { 2u8 } else { 0u8 }, ..s })
+        behind = false
+    }
+    true
+}
+
+/// The rules W1 to W7, N0 to N2 and I1 to I2 of Unicode's UAX #9 for one paragraph without embeddings.
+priv fn levels(mut s: Vec<Sign>, rtl: bool) {
+    let base: u8 = if rtl { ui.tokens.BIDI_R } else { ui.tokens.BIDI_L }
+    let own: u8 = if rtl { 1u8 } else { 0u8 }
+    let kinds: Vec<u8> = []
+    // Without the signs that have no width of their own; `at` says where each one was.
+    let at: Vec<u64> = []
+    for i in 0..s.len() {
+        if s[i].kind != ui.tokens.BIDI_BN { kinds.push(s[i].kind); at.push(i) }
+    }
+    let n = kinds.len()
+    let before = base
+    let strong = base
+    for i in 0..n {
+        let k = kinds[i]
+        if k == ui.tokens.BIDI_NSM { k = before }
+        before = k
+        if is_strong(k) { strong = k }
+        if k == ui.tokens.BIDI_EN && strong == ui.tokens.BIDI_AL { k = ui.tokens.BIDI_AN }
+        kinds[i] = k
+    }
+    for i in 0..n { if kinds[i] == ui.tokens.BIDI_AL { kinds[i] = ui.tokens.BIDI_R } }
+    for i in 1..n {
+        if i + 1 >= n { break }
+        let (k, l, r) = (kinds[i], kinds[i - 1], kinds[i + 1])
+        if l != r { continue }
+        if (k == ui.tokens.BIDI_ES || k == ui.tokens.BIDI_CS) && l == ui.tokens.BIDI_EN { kinds[i] = l }
+        if k == ui.tokens.BIDI_CS && l == ui.tokens.BIDI_AN { kinds[i] = l }
+    }
+    let i: u64 = 0
+    while i < n {
+        if kinds[i] != ui.tokens.BIDI_ET { i += 1; continue }
+        let end = i
+        while end < n && kinds[end] == ui.tokens.BIDI_ET { end += 1 }
+        let number = (i > 0 && kinds[i - 1] == ui.tokens.BIDI_EN) || (end < n && kinds[end] == ui.tokens.BIDI_EN)
+        for k in i..end { kinds[k] = if number { ui.tokens.BIDI_EN } else { ui.tokens.BIDI_ON } }
+        i = end
+    }
+    strong = base
+    for i in 0..n {
+        let k = kinds[i]
+        if k == ui.tokens.BIDI_L || k == ui.tokens.BIDI_R { strong = k }
+        else if k == ui.tokens.BIDI_EN { if strong == ui.tokens.BIDI_L { kinds[i] = ui.tokens.BIDI_L } }
+        else if k != ui.tokens.BIDI_AN { kinds[i] = ui.tokens.BIDI_ON }
+    }
+    brackets(s, at, mut kinds, base)
+    i = 0
+    while i < n {
+        if kinds[i] != ui.tokens.BIDI_ON { i += 1; continue }
+        let end = i
+        while end < n && kinds[end] == ui.tokens.BIDI_ON { end += 1 }
+        let left = if i > 0 { side(kinds[i - 1]) } else { base }
+        let right = if end < n { side(kinds[end]) } else { base }
+        for k in i..end { kinds[k] = if left == right { left } else { base } }
+        i = end
+    }
+    let level = own
+    let next: u64 = 0
+    for i in 0..s.len() {
+        if next < n && at[next] == i {
+            let k = kinds[next]
+            level = if k == ui.tokens.BIDI_L { if rtl { 2u8 } else { 0u8 } } else if k == ui.tokens.BIDI_R { 1u8 } else { 2u8 }
+            next += 1
+        }
+        s[i].level = level
+    }
+}
+
+/// How a number counts for the neutral signs beside it.
+priv fn side(kind: u8) -> u8 { if kind == ui.tokens.BIDI_L { kind } else { ui.tokens.BIDI_R } }
+
+/// N0: a pair of brackets goes with what is inside of it.
+priv fn brackets(s: Vec<Sign>, at: Vec<u64>, mut kinds: Vec<u8>, base: u8) {
+    let open: Vec<u64> = []
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..kinds.len() {
+        if kinds[i] != ui.tokens.BIDI_ON { continue }
+        let c = s[at[i]].c
+        if closing(c) != 0u32 {
+            if open.len() >= 63 { break }
+            open.push(i)
+            continue
+        }
+        let k = open.len()
+        while k > 0 {
+            k -= 1
+            if closing(s[at[open[k]]].c) == c {
+                pairs.push((open[k], i))
+                open.truncate(k)
+                break
+            }
+        }
+    }
+    // In the order of their opening.
+    for i in 1..pairs.len() {
+        let k = i
+        while k > 0 && pairs[k - 1].0 > pairs[k].0 {
+            let low = pairs[k]
+            pairs[k] = pairs[k - 1]
+            pairs[k - 1] = low
+            k -= 1
+        }
+    }
+    for pair in pairs {
+        let same = false
+        let other = false
+        for k in pair.0 + 1..pair.1 {
+            if kinds[k] == ui.tokens.BIDI_ON { continue }
+            if side(kinds[k]) == base { same = true; break }
+            other = true
+        }
+        if !same && !other { continue }
+        let kind = base
+        if !same {
+            let before = base
+            let k = pair.0
+            while k > 0 {
+                k -= 1
+                if kinds[k] != ui.tokens.BIDI_ON { before = side(kinds[k]); break }
+            }
+            if before != base { kind = before }
+        }
+        for end in [pair.0, pair.1] {
+            kinds[end] = kind
+            // Marks over a bracket go with it.
+            let k = end + 1
+            while k < kinds.len() && s[at[k]].kind == ui.tokens.BIDI_NSM { kinds[k] = kind; k += 1 }
+        }
+    }
+}
+
+/// What closes the bracket `c`, or 0.
+priv fn closing(c: u32) -> u32 {
+    if c == 40u32 { return 41u32 }
+    if c == 91u32 || c == 123u32 { return c + 2u32 }
+    let paired = (c >= 0x27E6u32 && c <= 0x27EFu32) || (c >= 0x2308u32 && c <= 0x230Bu32)
+        || (c >= 0x3008u32 && c <= 0x3011u32) || (c >= 0x3014u32 && c <= 0x301Bu32)
+    if paired && c % 2u32 == 0u32 { c + 1u32 } else { 0u32 }
+}
+
+/// Whether the toolkit may start a line at `i` inside of a word (vendor/blood/pkg/ui/text/soft_breaks.blood). Not inside of
+/// a number such as 3/4, whose halves a mark would turn round.
+priv fn parts(s: Vec<Sign>, i: u64) -> bool {
+    let left = s[i - 1].c
+    let c = s[i].c
+    if i >= 2 && is_number(s[i].kind) && is_number(s[i - 2].kind) && (left == 47u32 || left == 63u32) { return false }
+    if left == 63u32 { return true }
+    if left != 47u32 { return false }
+    !(c == 47u32 || c == 46u32 || c == 44u32 || c == 63u32 || c == 33u32 || c == 41u32 || c == 93u32)
+}
+
+priv fn write(s: Vec<Sign>, rtl: bool, mut out: str) {
+    let own: u8 = if rtl { 1u8 } else { 0u8 }
+    let mark = if rtl { RLM } else { LRM }
+    let embed = if rtl { LRE } else { RLE }
+    let opened: u64 = 0
+    let arabic = false
+    let kept = false
+    for i in 0..s.len() {
+        let sign = s[i]
+        let other = sign.level != own
+        let start = sign.c != 32u32 && (i == 0 || s[i - 1].c == 32u32 || parts(s, i))
+        if opened > 0 && (!other || sign.edge != 0u8) {
+            close(opened, mut out)
+            out.push(mark)
+            opened = 0
+        }
+        if sign.edge == 1u8 { kept = arabic; arabic = false } else if sign.edge == 2u8 { arabic = kept }
+        if other && sign.c != 32u32 && (start || opened == 0) {
+            // A number reads differently after an Arabic letter, so the mark in front of it is one, too.
+            out.push(if rtl && arabic { ALM } else { mark })
+            out.push(embed)
+            if !rtl { out.push(if arabic { ALM } else { RLM }) }
+            opened += 1
+        } else if !other && start && rtl && is_weak(s, i) {
+            out.push(mark)
+        }
+        if other && rtl && sign.c == 47u32 && i > 0 && s[i - 1].c == 58u32 && i + 1 < s.len() && s[i + 1].c == 47u32 {
+            // The toolkit breaks a link in front of a "/", where no mark can stand. Without "://" it breaks behind it.
+            out.push(LRM)
+        }
+        out.push_scalar(sign.c)
+        if is_strong(sign.kind) { arabic = sign.kind == ui.tokens.BIDI_AL }
+    }
+    if opened > 0 { close(opened, mut out) }
+}
+
+priv fn close(opened: u64, mut out: str) { for _ in 0..std.num.min<u64>(opened, MOST) { out.push(PDF) } }
+
+/// The word at `i` has nothing that gives a line its direction, such as "…".
+priv fn is_weak(s: Vec<Sign>, i: u64) -> bool {
+    let k = i
+    while k < s.len() && s[k].c != 32u32 && (k == i || !parts(s, k)) {
+        if is_right(s[k].kind) || s[k].level != 1u8 { return false }
+        k += 1
+    }
+    true
+}

@@ -169,3 +169,67 @@ test "a chosen mode slides without drawing the app again, and its colours are th
         assert openhub.app.close(p.handle)
     }
 }
+
+/// What a frame allocates in which the toolkit only moves something: how many such frames there were, and the most of one.
+/// With `by` the finger scrolls that many dp down before each of the first frames.
+priv fn moved_allocs(mut p: Phone, most: u64, by: f32) -> (u64, u64) needs { Host } {
+    let moved: u64 = 0
+    let worst: u64 = 0
+    for i in 0u64..most {
+        if by != 0.0 && i < 20 {
+            p.now += 3_000_000u64
+            send(mut p, ui.engine.EV_SCROLL, 0u32, 0i32, -(by * DP).to_i32(), [])
+        }
+        p.now += FRAME_NS
+        if !p.wants { continue }
+        let before = look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64
+        let start = std.perf.heap_allocs()
+        let flags = openhub.app.event(p.handle, ui.engine.EV_TICK, 0u32, 0i32, 0i32, p.now, p.reduced, [])
+        let used = std.perf.heap_allocs() - start
+        p.wants = (flags & ui.android.REQ_WANTS_FRAME) != 0u32
+        if (look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64) != before { continue }
+        moved += 1
+        worst = std.num.max<u64>(worst, used)
+    }
+    (moved, worst)
+}
+
+test "a frame that only moves something allocates nothing, also while requests wait" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        // Three requests wait, one of them with a field to write in.
+        assert (look(p, |s| s.model.app.hub.approvals.entries.len()) ?? 0u64) >= 3
+        finger(mut p, ui.engine.EV_MOVE, WIDTH / 2.0, HEIGHT / 2.0)
+        let _ = run(mut p, SETTLED)
+        let (hub, hub_most) = moved_allocs(mut p, 30, 10.0)
+        assert hub >= 15 && hub_most == 0
+
+        scrolled(mut p, -END)
+        tap(mut p, ui.key("screen").child("route").child("head").child("settings"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, deck().child("main").child("look").child("island").child("mode").child("choice").child("row").child("part1"))
+        let (moved, most) = moved_allocs(mut p, SETTLED, 0.0)
+        assert moved >= 20 && most == 0
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the key of a field is told from every other one without making it" {
+    let all = [("a", "b", "c"), ("ab", "", "c"), ("a", "bc", ""), ("", "", ""), ("سرور", "q|1", "x")]
+    for x in all {
+        let key = openhub.screen.common.question_key(x.0, x.1, x.2)
+        for y in all { assert openhub.screen.common.is_question_key(key, y.0, y.1, y.2) == (key == openhub.screen.common.question_key(y.0, y.1, y.2)) }
+    }
+    assert !openhub.screen.common.is_question_key("", "", "", "") && !openhub.screen.common.is_question_key("r|a|b", "a", "b", "")
+}
+
+test "the key of a question is found by its parts, also in Persian" {
+    for parts in [["a", "b", "c"], ["a", "", ""], ["سلام", "ب", "پ"], ["a|b", "c", "d"]] {
+        assert openhub.screen.common.is_question_key(openhub.screen.common.question_key(parts[0], parts[1], parts[2]), parts[0], parts[1], parts[2])
+    }
+    // As many bytes, with a letter of two bytes where another key has its line.
+    assert !openhub.screen.common.is_question_key(openhub.screen.common.question_key("سلام", "r", "f"), "abc", "abcdef", "f")
+    assert !openhub.screen.common.is_question_key(openhub.screen.common.question_key("a", "b", "cd"), "a", "b", "c")
+    assert !openhub.screen.common.is_question_key(openhub.screen.common.reason_key("a", "b|"), "a", "b", "")
+}

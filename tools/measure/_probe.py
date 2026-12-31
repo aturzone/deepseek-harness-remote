@@ -1,0 +1,248 @@
+"""Puts a frame probe into a copy of the tree. Never run on the repository itself.
+
+    python3 -B tools/measure/_probe.py TREE CASE
+
+TREE is a copy made by tools/measure/build. The product has no counter: nothing here reaches `debug`, `sample` or
+`release`. In the copy it
+
+- shows the sample case CASE of fixtures/demo/ instead of the usual one;
+- adds a counter to Blood's Android host, at the only two places where BloodView enters it. The vendored tree of the
+  repository stays as it is (I-14), and the pin of the copy is written again for the changed files.
+
+The probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one line to the log, also
+when nothing was drawn: a line whose count did not move is the proof of an idle second, and no line is no proof.
+A line holds numbers only. The format is read by _measure.py.
+"""
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+HOST = "vendor/blood/pkg/ui/android/host/"
+TAG = "OpenHubMeasure"
+
+PROBE = r'''
+// --- Frame probe of tools/measure. Only in a measurement build. ---
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include <android/log.h>
+
+typedef struct { char kind; uint64_t at, a, b, c; uint32_t flags; } ProbeRecord;
+enum { PROBE_CAP = 1024, PROBE_LINE = 3000 };
+static struct {
+    pthread_mutex_t lock;
+    ProbeRecord records[PROBE_CAP], out[PROBE_CAP];
+    uint32_t count, lost, seq, rate_mhz, since;
+    uint64_t base, presents, ticks, done, wait, first_ms;
+    bool started;
+} g_probe = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static uint64_t probe_us(clockid_t id) {
+    struct timespec t = { 0 };
+    clock_gettime(id, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+// Milliseconds since Android forked this process. The kernel counts in steps of 10 ms.
+static uint64_t probe_age_ms(void) {
+    char text[1024];
+    FILE *file = fopen("/proc/self/stat", "r");
+    if (!file) return 0;
+    size_t len = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[len] = 0;
+    const char *at = strrchr(text, ')');
+    if (!at) return 0;
+    at++;
+    for (int field = 3; field < 22 && at; field++) at = strchr(at + 1, ' ');
+    if (!at) return 0;
+    uint64_t begun = strtoull(at, NULL, 10) * 1000u / (uint64_t)sysconf(_SC_CLK_TCK);
+    uint64_t now = probe_us(CLOCK_BOOTTIME) / 1000u;
+    return now > begun ? now - begun : 0;
+}
+
+static uint32_t probe_number(char *out, uint64_t v) {
+    char digits[16];
+    uint32_t n = 0, len = 0;
+    do { digits[n++] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % 36u]; v /= 36u; } while (v && n < sizeof(digits));
+    while (n) out[len++] = digits[--n];
+    return len;
+}
+
+static void *probe_run(void *unused) {
+    (void)unused;
+    static char line[PROBE_LINE + 128];
+    for (;;) {
+        sleep(1);
+        pthread_mutex_lock(&g_probe.lock);
+        uint32_t count = g_probe.count, lost = g_probe.lost, rate = g_probe.rate_mhz;
+        uint64_t presents = g_probe.presents, ticks = g_probe.ticks, first = g_probe.first_ms;
+        uint64_t now = probe_us(CLOCK_MONOTONIC) - g_probe.base;
+        memcpy(g_probe.out, g_probe.records, count * sizeof(ProbeRecord));
+        g_probe.count = 0;
+        pthread_mutex_unlock(&g_probe.lock);
+        uint32_t at = 0;
+        do {
+            // Only the last line of a second carries its totals, so that they never run ahead of the records.
+            uint32_t len = 0;
+            while (at < count && len < PROBE_LINE - 100) {
+                const ProbeRecord *r = &g_probe.out[at++];
+                const uint64_t values[5] = { r->at, r->a, r->b, r->c, r->flags };
+                line[len++] = ' ';
+                line[len++] = r->kind;
+                for (uint32_t i = 0; i < (r->kind == 'F' ? 5u : 2u); i++) {
+                    if (i) line[len++] = '.';
+                    len += probe_number(line + len, values[i]);
+                }
+            }
+            line[len] = 0;
+            __android_log_print(ANDROID_LOG_INFO, "OpenHubMeasure",
+                "v1 pid=%d seq=%u last=%d at=%llu presents=%llu ticks=%llu rate=%u lost=%u first=%llu |%s",
+                (int)getpid(), g_probe.seq++, at >= count, (unsigned long long)now, (unsigned long long)presents,
+                (unsigned long long)ticks, rate, lost, (unsigned long long)first, line);
+        } while (at < count);
+    }
+    return NULL;
+}
+
+static void probe_start(void) {
+    if (g_probe.started) return;
+    g_probe.started = true;
+    g_probe.base = probe_us(CLOCK_MONOTONIC) - 10000000u; // Before every event that can still arrive.
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, probe_run, NULL) == 0) pthread_detach(thread);
+}
+
+static void probe_add(ProbeRecord r) {
+    if (g_probe.count == PROBE_CAP) g_probe.lost++;
+    else g_probe.records[g_probe.count++] = r;
+}
+
+static uint64_t probe_rel(uint64_t us) { return us > g_probe.base ? us - g_probe.base : 0; }
+
+// Called by the host when vkQueuePresentKHR took a frame.
+static void probe_presented(void) { g_probe.done = probe_us(CLOCK_MONOTONIC); }
+
+enum { PROBE_SCROLLED = 1, PROBE_TOUCHED = 2, PROBE_WANTS_MORE = 4 };
+
+static void probe_event(uint32_t kind, uint32_t mods, int32_t a, uint64_t ns, uint64_t begun, bool presented,
+                        uint64_t wait_ns, uint32_t reply) {
+    uint64_t at = probe_rel(ns / 1000u);
+    pthread_mutex_lock(&g_probe.lock);
+    if (kind == 272u && a > 0) g_probe.rate_mhz = (uint32_t)a;
+    if (kind == BLOOD_ANDROID_EV_SCROLL) g_probe.since |= PROBE_SCROLLED;
+    if (kind == BLOOD_ANDROID_EV_DOWN) {
+        g_probe.since |= PROBE_TOUCHED;
+        probe_add((ProbeRecord){ .kind = 'D', .at = at, .a = probe_rel(begun) });
+    }
+    if (kind == BLOOD_ANDROID_EV_UP) probe_add((ProbeRecord){ .kind = 'U', .at = at, .a = probe_rel(begun) });
+    if (kind == BLOOD_ANDROID_EV_KEY || (kind == 267u && mods == 5u))
+        probe_add((ProbeRecord){ .kind = 'K', .at = at, .a = probe_rel(begun) });
+    if (kind == BLOOD_ANDROID_EV_TICK) {
+        g_probe.ticks++;
+        if (presented) {
+            g_probe.presents++;
+            uint64_t done = probe_rel(g_probe.done);
+            uint32_t flags = g_probe.since | (reply & BLOOD_ANDROID_REQ_WANTS_FRAME ? PROBE_WANTS_MORE : 0u);
+            probe_add((ProbeRecord){ .kind = 'F', .at = at, .a = probe_rel(begun) > at ? probe_rel(begun) - at : 0,
+                .b = done > at ? done - at : 0, .c = wait_ns / 1000u, .flags = flags });
+            g_probe.since = 0;
+        }
+    }
+    if (presented && !g_probe.first_ms) {
+        pthread_mutex_unlock(&g_probe.lock);
+        uint64_t age = probe_age_ms();
+        pthread_mutex_lock(&g_probe.lock);
+        g_probe.first_ms = age;
+    }
+    pthread_mutex_unlock(&g_probe.lock);
+}
+// --- End of the probe. ---
+'''
+
+
+def replace(path, old, new):
+    text = path.read_text(encoding="utf-8")
+    if text.count(old) != 1:
+        raise SystemExit(f"{path}: expected one place with {old.splitlines()[0]!r}, found {text.count(old)}. "
+                         "The pinned Blood changed; the probe has to be fitted again.")
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def patch(tree, case):
+    host = tree / HOST
+    native, view = host / "native_activity.c", host / "view_jni.inc"
+    replace(native, "    if (us > 0uLL && !offscreen) s->view_presented = true;",
+            "    if (us > 0uLL && !offscreen) { s->view_presented = true; probe_presented(); }")
+    # Behind the last include, so that the types of the host are known and every user comes later.
+    text = native.read_text(encoding="utf-8")
+    first = re.search(r"^struct BloodAndroidHost \{|^typedef struct BloodAndroidHost \{", text, re.M)
+    if not first:
+        raise SystemExit(f"{native}: the host structure was not found")
+    native.write_text(text[:first.start()] + PROBE.lstrip("\n") + "\n" + text[first.start():], encoding="utf-8")
+    replace(view, "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
+                  "                                    (const uint8_t *)bytes, len);",
+            "        uint64_t probe_begun = probe_us(CLOCK_MONOTONIC);\n"
+            "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
+            "                                    (const uint8_t *)bytes, len);\n"
+            "        {\n"
+            "            bool shown = kind == BLOOD_ANDROID_EV_TICK && s->view_presented;\n"
+            "            g_probe.wait = shown ? blood_android_vulkan_take_wait_ns(s->renderer) : 0;\n"
+            "            probe_event(kind, mods, a, (uint64_t)time_ns, probe_begun, shown, g_probe.wait, flags);\n"
+            "        }")
+    # The wait can be taken once; the view still gets it for its performance hint.
+    replace(view, "    uint64_t wait_ns = blood_android_vulkan_take_wait_ns(s->renderer);\n",
+            "    uint64_t wait_ns = g_probe.wait;\n")
+    replace(view, "    s->ui_thread = pthread_self();\n", "    s->ui_thread = pthread_self();\n    probe_start();\n")
+    replace(tree / "core/adapter/registry.blood", '    name = "needs_you" // demo only',
+            f'    name = "{case}" // demo only')
+
+
+def pin(tree):
+    """The sum of tools/build over the copy, written into the pins of the copy."""
+    folder = tree / "vendor/blood"
+    names = sorted(str(path.relative_to(folder)).encode() for path in folder.rglob("*") if path.is_file())
+    total = hashlib.sha256()
+    for name in names:
+        digest = hashlib.sha256((folder / name.decode()).read_bytes()).hexdigest()
+        total.update(digest.encode() + b"  ./" + name + b"\n")
+    pins = tree / "tools/toolchain.toml"
+    text, count = re.subn(r'^tree_sha256 = "[0-9a-f]{64}"$', f'tree_sha256 = "{total.hexdigest()}"',
+                          pins.read_text(encoding="utf-8"), flags=re.M)
+    if count != 1:
+        raise SystemExit(f"{pins}: tree_sha256 was not found")
+    pins.write_text(text, encoding="utf-8")
+
+
+def self_test():
+    """The probe still fits the pinned host. A new Blood that moved these places is found here and not at the phone."""
+    import tempfile
+    root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory() as folder:
+        tree = Path(folder)
+        for name in (HOST + "native_activity.c", HOST + "view_jni.inc", "core/adapter/registry.blood", "tools/toolchain.toml"):
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_bytes((root / name).read_bytes())
+        patch(tree, "calm")
+        pin(tree)
+        if (tree / "tools/toolchain.toml").read_bytes() == (root / "tools/toolchain.toml").read_bytes():
+            raise SystemExit("self-test failed: the pin of the copy was not written again")
+    for name in (HOST + "native_activity.c", HOST + "view_jni.inc"):
+        if TAG in (root / name).read_text(encoding="utf-8"):
+            raise SystemExit(f"self-test failed: the probe is in the repository: {name}")
+    print("tools/measure: the probe fits the pinned host")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        sys.exit(0)
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: _probe.py TREE CASE")
+    target = Path(sys.argv[1]).resolve()
+    if (target / ".git").exists():
+        raise SystemExit("this is a repository, not a copy")
+    patch(target, sys.argv[2])
+    pin(target)

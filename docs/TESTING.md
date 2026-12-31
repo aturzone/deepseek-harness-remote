@@ -33,7 +33,7 @@ The contract suite includes: repeated events are harmless; a gap ends in the sam
 - Blood: `tools/check` copies `core/model`, `core/adapter`, `core/text`, `core/port`, `core/store`, `core/state`, `core/app/{route,headless}.blood` and `core/test` into a package of their own, adds one test per shared vector and one per case of `fixtures/demo/`, and runs `blood test --engine vm`. A batch that brings another tested layer adds it to the copy. The parts of `core/ui` that are plain numbers are in it too: tokens, type, motion and shape. `core/app/main.blood` is not in this package; the app frames below run it.
 - State and app tests: `core/test/state_tests.blood`, `approval_tests.blood` and `hub_tests.blood` cover settings, sources, sessions, compose, connect, routes, boot/restore, approval rules, revisions and the sample fixture loaded through the root reducer.
 - Component frames: a second package with `core/ui`, `core/model`, `core/test/ui` and the vendored UI. It lays out each component off-screen and checks sizes, places, messages and warnings, and that two runs agree. It paints nothing and measures text with fixed widths, so it does not replace §4.
-- App frames: a third package with the whole of `core/` and `core/test/app`. It sends events to `blood_android_event` the way `BloodView` does and runs a frame only when the app asked for one, so a screen that needs a touch to finish, or that keeps drawing at rest, fails. Pictures are given to a stand-in for the toolkit (`PictureHost` in `core/app/main.blood`), so what is held and given back is tested, and not what is drawn. The host symbols are empty C stand-ins that `tools/check` writes into its copy; the Java loop, the GPU, real text widths and TalkBack are not covered.
+- App frames: a third package with the whole of `core/` and `core/test/app`. It sends events to `blood_android_event` the way `BloodView` does and runs a frame only when the app asked for one, so a screen that needs a touch to finish, or that keeps drawing at rest, fails. Pictures are given to a stand-in for the toolkit (`PictureHost` in `core/app/main.blood`), so what is held and given back is tested, and not what is drawn. The host symbols are empty C stand-ins that `tools/check` writes into its copy; the Java loop, the GPU, real text widths and TalkBack are not covered. They also count the allocations of a frame that only moves something.
 - Contract: `core/test/contract_suite.blood` knows only the contract. The test file of each adapter opens the adapter on its own fixtures and calls the `check_` functions. The suite cannot see whether a caller asks for capabilities; it tests `allows`, which the reducers of B5 must use.
 - SQL: `tools/guard/_sql.py` runs the schema of `core/store/` and prepares every other statement on the SQLite of the host's Python, which is newer than Android's.
 - Not covered on the host: `Bridge.java`, `bridge.c` and `Db.java`, which means write-ahead logging, the replacement of the file in a migration, cancelling a running query and the mapping of SQLite errors. They need a phone.
@@ -54,6 +54,8 @@ fixtures/<id>/<case>/
 - Push fixtures use fixed test keys: valid box, wrong `ref`, wrong tag, replay, silent box and empty body.
 - Test keys and certificates are generated at run time or clearly marked as test data; `.gitignore` already excludes key files.
 - Useful legacy Java cases on branch `old` are ported to `fixtures/dsh/` as data, not code.
+
+**Order of mixed text.** `fixtures/bidi/cases.jsonl` holds texts, the marks they get, and for the strings of D-34 the visual order of every line (`wanted`) and the order without marks (`before`). `tools/bidi_data.py generate` writes it and compares 100,000 random texts, broken at random places, with ICU; it needs `libicuuc`. `tools/bidi_data.py tests` turns the cases into component tests and needs only Python. ICU stands in for Android here; the glyphs on a phone are not covered.
 
 **Demo cases.** `fixtures/demo/` is written by hand and is the only source of the sample data. `tools/demo_data.py` turns it into Blood for the staged copies of `tools/build` and `tools/check`; the result is never committed.
 
@@ -145,10 +147,15 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | Command | Runs |
 | --- | --- |
 | `tools/check` | Everything that needs no phone |
-| `tools/check fast` | Pins, version lock, guards with their self-tests, debug build, Java and Blood host tests, SQL check |
-| `tools/check guards` | Version lock and guards with their self-tests; needs only Python and Git |
+| `tools/check fast` | Pins, version lock, guards and measurement tools with their self-tests, debug build, Java and Blood host tests, SQL check |
+| `tools/check guards` | Version lock, guards and measurement tools with their self-tests; needs only Python and Git |
 | `tools/check golden` | Component and app frames, and the state of the image goldens |
-| `tools/measure/<case>` | One measurement from PERFORMANCE §7 |
+| `tools/measure/size` | P-9 of the built `release` and `sample` APK, by part; needs no phone |
+| `tools/measure/build [CASE]` | The sample app with a frame probe, for the next two. A measurement build, never a product build |
+| `tools/measure/frames scroll\|idle\|tap` | P-5, P-7 or P-3 on the phone, through Agent Phone |
+| `tools/measure/start` | P-1 on the phone; for information until M1 |
+
+The measuring commands print a number only when its data is complete. Otherwise they print "not measured" with the reason and exit with 2; over target is 1.
 
 The full `tools/check` adds the inspection of the built APK and the state of the image goldens to `fast`, which includes the component and app frames. Image goldens print "NOT RUN" with the reason. As soon as an image is in `fixtures/golden/`, the same step fails until `tools/check` compares it.
 

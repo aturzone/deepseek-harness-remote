@@ -140,6 +140,7 @@ Sizes follow Android's font scale to 200%. At large scales rows wrap and pairs o
 - The whole layout mirrors: notch, dock order, back direction, progress.
 - Code, paths, commands, URLs and numbers inside them stay left-to-right in an isolated run.
 - Direction of a transcript paragraph follows its first strong character, not the app language.
+- Text that can mix the two directions is drawn with `openhub.ui.bidi.text`, never with `v.text_box` alone, because the toolkit orders each wrapped line by itself (D-34). Code, commands and paths pass `.Left`. The unseen marks exist only in what is drawn; copying, sending, searching and TalkBack use the text itself.
 - Digits follow the app language in interface text and stay as received in code and commands.
 - No letter spacing in Persian. Truncation is at the end of the reading direction.
 - Icons that show direction mirror; clocks, checks and media icons do not.

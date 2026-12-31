@@ -3,7 +3,8 @@
 ///
 /// The controls lie under the card and come out of its upper end corner. They do not fade in: a control that comes out of
 /// a thing visibly belongs to it. They ride along the outline of the card, one after the other, and go back in the other
-/// order. While they are inside there is nothing of them on the screen, so nothing can press, focus or read them.
+/// order. While they are inside there is nothing of them on the screen, so nothing can press, focus or read them. TalkBack
+/// reads the card first and then its controls.
 namespace openhub.ui.components.action_node
 
 @derive(Copy, Eq)
@@ -68,24 +69,33 @@ pub struct Words {
 pub fn air() -> f32 { openhub.ui.tokens.NODE_AIR }
 
 /// An open card. The caller draws what stands inside below its head, and gives it back to `close`.
-pub struct Node { card: ui.Group, seat: ui.Group, whole: ui.Group }
+pub struct Node<Msg> {
+    card: ui.Group, seat: ui.Group, whole: ui.Group, look: openhub.ui.look.Look
+    /// The controls that rest outside of the card. They come after it, because TalkBack reads in the order of drawing.
+    rest: Vec<Control<Msg>>, top: f32
+}
 
 /// `out`: the controls are out. `unfolded`: something stands below the head. A
 /// card with fewer than two controls has none in its corner; what the press does is then the one thing it can do.
 pub fn open<Msg: std.Clone>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, mark: openhub.ui.icon.Icon,
     chain: Vec<openhub.ui.icon.Icon>, controls: Vec<Control<Msg>>, out: bool, unfolded: bool, move on_press: Msg,
-) -> Node {
+) -> Node<Msg> {
     let corner = openhub.ui.tokens.RADIUS_TILE
     let count = if controls.len() < 2 { 0u64 } else { std.num.min<u64>(controls.len(), MOST) }
     let flow = openhub.ui.look.flow(look, mut v)
     let g = v.open_stack(key, ui.Box { style: flow })
     let ways: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     let top: f32 = 0.0
+    let rest: Vec<Control<Msg>> = []
     if count > 0 {
         top = air()
         ways = opened(look, mut v, count, out)
-        fan(look, mut v, controls, count, ways, out, top, corner)
+        // On their way they lie under the card. At rest nothing of what is seen of them touches it, so then they can follow
+        // it. Their nodes are the same in both places.
+        let there = out
+        for i in 0..count { if ways[i] != 1.0 { there = false } }
+        if there { rest = controls.clone() } else { fan(look, mut v, controls, count, ways, out, top, corner) }
     }
     // It answers together with the first control: the two are one thing that does one thing.
     let lift = std.num.min<f32>(ways[0], 1.0) * openhub.ui.tokens.NODE_LIFT
@@ -93,13 +103,17 @@ pub fn open<Msg: std.Clone>(
     let ground = v.style(cut(look, corner))
     let card = v.open_col("card", ui.Box { style: ground })
     head(look, mut v, words, mark, chain, corner, unfolded, if count > 0 { out } else { unfolded }, move on_press)
-    Node { card: move card, seat: move seat, whole: move g }
+    Node { card: move card, seat: move seat, whole: move g, look, rest: move rest, top }
 }
 
-pub fn close<Msg>(mut v: ui.View<Msg>, move node: Node) {
-    let Node { card, seat, whole } = move node
+pub fn close<Msg: std.Clone>(mut v: ui.View<Msg>, move node: Node<Msg>) {
+    let Node { card, seat, whole, look, rest, top } = move node
     v.end(move card)
     v.end(move seat)
+    if rest.len() > 0 {
+        let count = std.num.min<u64>(rest.len(), MOST)
+        fan(look, mut v, rest, count, [1.0, 1.0, 1.0, 1.0], true, top, openhub.ui.tokens.RADIUS_TILE)
+    }
     v.end(move whole)
 }
 
@@ -195,14 +209,14 @@ priv fn head<Msg>(
     let name = v.style(ui.Style {
         color: .Some(openhub.ui.look.paint(c.ink)), font: font(look, openhub.ui.typography.Style.Body, openhub.ui.typography.Weight.Medium)
     })
-    v.text_box("name", words.name, .Fill, .Hug, name)
+    openhub.ui.bidi.text(mut v, "name", words.name, .Fill, .Hug, name)
     v.end(move line)
 
     let small = openhub.ui.typography.Style.Note
     if words.note != "" {
         let quiet = v.style(ui.Style { color: .Some(openhub.ui.look.paint(c.quiet)), font: font(look, small, openhub.ui.typography.Weight.Regular) })
         let said = v.open_col("said", ui.Box { pad: ui.Insets { top: openhub.ui.tokens.NODE_SAY } })
-        v.text_box("note", words.note, .Fill, .Hug, quiet)
+        openhub.ui.bidi.text(mut v, "note", words.note, .Fill, .Hug, quiet)
         v.end(move said)
     }
     if !unfolded && chain.len() > 0 { links(look, mut v, chain, words.more) }

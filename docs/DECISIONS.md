@@ -598,11 +598,13 @@ No text was cut in the captured part. The rest was not fully inspected.
 
 **Upstream issue.** None opened yet. A draft is in the ignored `reports/S-4/upstream-issue.md`. Its link is added here once it is posted.
 
+**Since 2026-12-31.** The cause is known and our code works around it (D-130). The phone has not been checked, so this record stays a fail.
+
 ### D-35 Quality first while S-6 and S-4 are solved
 
 **Decision.** 2026-12-30, from the owner directly, after S-6 and S-4 failed. Quality is not lowered to move forward: M0 is not accepted while S-6 or S-4 is open, their thresholds stay as written, and the failures are solved rather than hidden. The owner asked to keep moving, to wait for solvable blockers, and to use Blood's resources and examples where they help.
 
-**How work continues.** Independent work that does not depend on the blocked results may continue while the blockers are solved through upstream reports and further diagnosis (for example S-5 accessibility, S-2 headless, tooling, and host-side or test work). The blocked parts stay blocked: no scrolling performance claim, no text-order workaround, and no milestone acceptance until the gates pass or the owner changes a gate in a new decision record. Both upstream drafts (reports/S-6/, reports/S-4/) are ready to post once GitHub access is re-authenticated.
+**How work continues.** Independent work that does not depend on the blocked results may continue while the blockers are solved through upstream reports and further diagnosis (for example S-5 accessibility, S-2 headless, tooling, and host-side or test work). The blocked parts stay blocked: no scrolling performance claim, no text-order workaround (changed by D-130), and no milestone acceptance until the gates pass or the owner changes a gate in a new decision record. Both upstream drafts (reports/S-6/, reports/S-4/) are ready to post once GitHub access is re-authenticated.
 
 **Why.** The owner wants a high-quality app; a failing spike is a problem to solve, not a reason to lower the bar. Independent progress keeps the project moving without pretending the blocked gates passed.
 
@@ -1690,6 +1692,93 @@ Not taken over: the lines that the block says when it is poked, and its glances 
 | Everywhere | `core/ui/shape.blood`, `hub_mark.blood`/`harness_mark.blood` through the shape, `assets/icons/mark.svg`, `assets/icons/hub.svg`, `Icon.Hub`, and the adaptive launcher foreground carry the same geometry | App mark, SVG, icon and launcher are one drawing |
 | Tests | `core/test/design_tests.blood` checks `inner_radius`, notch = tile + gap, notch = body corner, and the scaled turning corner | A later edit cannot break the family relation |
 
+### D-127 The ground is a triangle and not a box
+
+2026-12-31. A first answer to D-33 in our own code. **D-33 stays open and M0 stays blocked until the phone has been measured.**
+
+**Found.** The Vulkan renderer of Blood draws every box, triangle, image and line with one long fragment shader **[V]**. A box runs its whole main path; a triangle leaves after the clip. On 2026-12-30 the ground and the cards covered the screen about twice. The CSV files of those runs show 35.5 ms from submit to the end of the frame on the GPU, equal to the time between two frames, and at most 16.3 ms with the ground alone. So the GPU set the pace, and the cost followed the filled area, not the shape of a corner. That the long shader is the whole reason on this phone is **[I]**: GPU clock and memory were not measured.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Ground | `system.surface.ground`: one triangle that reaches past the far corner | It is the largest box. Drawn off screen with the shaders of Blood, every pixel is the same, dark and light, on three Vulkan drivers |
+| Gain | Off screen on an Intel GPU, fastest of 200 frames: 3.4 → 2.7 ms for ground and cards. None on an NVIDIA card. **Unknown on the phone** | Said as measured. If the phone gains nothing, it is taken out again |
+| Islands | Still boxes. The design does not change | A triangle needs the size of an island before it is laid out, and its edges differ by up to 3 of 255. Worth it only if the phone says so: variant 2 of the spike |
+| Limit | `core/test/app/fill_tests.blood`: on every screen, boxes cover the display at most 1.25 times. The Hub had 2.1 and has 1.1 | A later full-screen box fails a test and not a phone |
+| Upstream | A patch with a short shader for plain fills (3.4 → 1.9 ms off screen, equal pixels) and an issue are drafted, not sent. `vendor/` is unchanged | I-14 |
+| Next | Spike S-6b: one APK, six variants, GPU timestamps. **Built, not run** | It tells which of these is right |
+
+### D-128 Small debts of wave 3
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| TalkBack at a step card | The card is read first, then its controls. While they travel the controls are drawn before the card, as until now; once all of them rest they are drawn after it. Same nodes, same places | The toolkit reads in the order of drawing. A traversal index sorts everything on the page and cannot say "right after this card". At rest no disc touches the card, so the picture is the same |
+| Press at the corner of the card | At rest the 48 dp square of a control lies over the card instead of under it. With three controls the middle one takes about 9 × 9 dp of the corner square, of which the round corner shows only the inner tip | Follows from the order above |
+| Frames that only move | They allocate nothing on the Hub, in Settings and in a conversation. Requests, the words of a colour and the keys of question fields are read where they are | PERFORMANCE §5. Ids of any script are compared without cutting inside a letter |
+| Clock of the reading figure on the Hub | It runs only while the row of the figure is in view. One step that was already set may still come after it left | I-12 |
+| Switch and controls of a step | Still draw the screen while they travel. The exceptions of D-121 and D-122 stay | Blood 0.0.25 has no delay for a transition, no scale along one axis, and nothing that follows a speed. Without them the movement would change |
+
+Allocations in one frame, build host, development test build, sample data with three waiting requests, `std.perf.heap_allocs` around the whole event:
+
+| Frame | Before | After |
+| --- | --- | --- |
+| Settings, the pill slides (34 frames each) | 26 | 0 |
+| Hub, scrolling | 14 | 0 |
+| Conversation, scrolling | 15 | 0 |
+| Settings, the one frame that draws the change of mode | 134 | 108 |
+| Switch on its way back (mean of 48 drawn frames) | 120 | 106 |
+
+All 26 came from our code in `core/app/main.blood`; the toolkit allocated none. Time per frame was not measured, on the host or on a phone.
+
+Limit: while a question field has the keyboard, or holds a typed answer or a reason, a frame still copies that text.
+
+### D-129 How M0 is measured
+
+`tools/measure/` measures P-1, P-3, P-5, P-7 and P-9. Frames are counted by a probe that exists only in a separate build. The product has no counter.
+
+| Point | Choice | Reason |
+| --- | --- | --- |
+| Where frames are counted | In Blood's Android host, where a frame was accepted by `vkQueuePresentKHR` | Android's own counters are out of reach: Agent Phone opens neither `gfxinfo` nor SurfaceFlinger, and `gfxinfo` describes HWUI views, not a surface Blood presents itself |
+| How it gets there | `tools/measure/build` copies the tree, patches the copy and writes the pin of the copy again | `vendor/blood` stays as it is (I-14); `debug`, `sample` and `release` never hold it; no Java and no bridge op was needed |
+| Way out of the phone | One log line a second with numbers only, also when nothing was drawn | A line that does not move proves an idle second. A missing line is a hole and gives "not measured" |
+| P-5 | (late + missed) / (frames + missed), as in S-6 | Results can be compared with D-33. It errs towards failing |
+| P-3 | Android's input time to the return of the present call | The panel adds up to two refresh periods, which the report must say |
+| P-9 | 6 MB is 6,000,000 bytes, for `release` and `sample` each | The stricter reading |
+| No data | "not measured" with the reason, exit code 2 | I-10 |
+
+**Limits.** The measured app is `sample` plus the probe, about 4 kB larger, not the release APK. The probe takes a lock and writes a record per event; its cost on the phone was not measured. If a new Blood moves the patched places, `tools/check guards` fails and the probe has to be fitted again.
+
+**Not proven.** Nothing here has run on a phone. The parser was tested on made-up input, the probe's C code on the host, and the commands against a stand-in for Agent Phone.
+
+### D-130 Mixed text carries its direction to every line
+
+**Decision.** Text that can mix scripts from the right and from the left is drawn with `openhub.ui.bidi.text`. It adds unseen direction marks to what is drawn, so that a wrapped line keeps the order of its paragraph. `vendor/blood` stays as it is (I-14). This replaces "no text-order workaround" in D-35 for this one method, on the owner's order of 2026-12-31 to clear the blockers. **S-4 stays failed until rows 2, 3 and 7 have been seen on the phone.**
+
+**Cause [V].** Blood breaks a paragraph itself (`pkg/ui/host/text.blood`, `emit_wrapped_line`) and sends each line as a run of its own. `pkg/ui/android/host/text_android.c` draws each run with `Canvas.drawText`, which takes the direction from the first strong letter of that string. `ui.Style.direction` never reaches the painter. The same steps in ICU give exactly the faults of D-34.
+
+**Method.** The app cannot know where a line breaks, but it knows where one can start: behind a space, "/" or "?". Each such word begins with a mark of the paragraph's direction, and a run of the other direction is embedded again at each of its words. Within one line the extra marks change nothing.
+
+| Point | Choice | Reason |
+| --- | --- | --- |
+| Isolates | Not enough | An isolate that is cut by a break loses its effect (D-34, row 3) |
+| Breaking lines in our code | Not done | It would measure text twice and drift from the toolkit |
+| Direction | First strong letter of each paragraph; code, commands and paths are fixed to the left | DESIGN §5, SECURITY §7 |
+| Copy, send, search, TalkBack | The text without marks | I-8 |
+| Hidden characters in a command | `reveal` runs first, so they are already visible. Text with embeddings of its own gets no marks | I-8 |
+| Text of one script | Drawn as it is | No cost beyond a look at its characters |
+
+**Cost.** On the development computer, per call: 0.1 µs for 104 bytes of Latin, 0.9 µs for 159 bytes of Persian, 3.2 µs for row 2, 25 µs for ten times row 2. Mixed text allocates each time its part of the screen is built; at rest nothing is built. Not measured on a phone.
+
+**Stays as before.**
+
+- A word wider than a whole line, which breaks at any letter: long hashes or file names at 200%.
+- Links or words with "@", which break at more places, and numbers broken behind "/".
+- Text with embeddings of its own, or with nested, open or mixed isolates.
+- Text fields: caret and selection work on the text itself.
+
+In a Persian paragraph a link now breaks only behind "/" or "?", which differs a little from Android.
+
+**Not proven.** Nothing ran on a phone. That the marks have no width and draw nothing in Vazirmatn and the system monospace is inferred from their Unicode class. TalkBack was tested only as the label that is handed over.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
@@ -1716,6 +1805,6 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Blood threads, clearing secrets from memory | **[U]**; threads are the M0 spike S-3, secrets clearing is in SECURITY §4. Blood accessibility nodes are verified at spike level by S-5/D-36 through the native `BloodView` path; human TalkBack speech, double-tap and focus-after-change checks remain open. |
 | Blood on Android: headless run | Verified at spike level by S-2 (D-37). Text measured with the real font, thread safety beside a view and a start by broadcast remain **[U]**. |
 | Blood on Android: notch rendering | Unproven; the M0 spike S-1 decides (ROADMAP §3). |
-| Blood on Android: frame pacing | Measured 2026-12-30 and failed; the root cause is **[U]** (D-33). |
+| Blood on Android: frame pacing | Measured 2026-12-30 and failed (D-33). The GPU sets the pace; that the cause is the long shader for boxes is **[I]** (D-127). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |
 | DSH protocol facts | **[V]** for both versions against isolated servers since D-49. The owner's own server and a QR ticket stay **[U]** (ADAPTERS §4). |

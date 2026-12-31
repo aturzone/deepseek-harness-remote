@@ -69,6 +69,8 @@ pub struct Model {
     /// Until then the screen counts as one that the user has just come back to.
     priv settled_until: u64 = 0
     priv hex_slot: EditorSlot
+    /// The colour whose words are in it.
+    priv hex_of: Option<u32> = Option.None
     priv address_slot: EditorSlot
     priv composer_slot: EditorSlot
     priv note_slot: EditorSlot
@@ -129,6 +131,9 @@ pub struct Model {
     priv seek_landed: bool = false
     /// What this screen has already read.
     priv read: Vec<str> = []
+    /// The row of the Hub whose figure reads, and whether the last frame showed it. Its clock runs only while it does.
+    priv reader: Option<ui.Id> = Option.None
+    priv reader_seen: bool = true
     /// Something was changed, so what was read may be old.
     priv was_busy: bool = false
     /// The session that was there before Start was pressed. None while nothing is started.
@@ -203,13 +208,20 @@ priv fn Model.arm_timers(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
-/// One step a second, only while the screen shows something at work.
+/// One step a second, only while something at work can be seen.
 priv fn Model.arm_clock(mut s: Model, mut cmds: ui.Cmds<Msg>) {
-    if !s.app.ready() || s.clock_armed { return }
+    if !s.app.ready() { return }
     let still = s.reduce_motion || s.app.power_save
+    let reader: Option<ui.Id> = if still || !(s.app.route.current() is .Hub) { .None } else {
+        match openhub.screen.hub.reader(s.app.hub) { .Some(at) => .Some(openhub.screen.fields.hub_row(at)), .None => .None }
+    }
+    // The next frame says whether a new one can be seen.
+    if reader != s.reader { s.reader_seen = true }
+    s.reader = reader
+    if s.clock_armed { return }
     let runs = match s.app.route.current() {
         .Session { source, session } => s.app.hub.sessions.running(source, session)
-        .Hub => !still && openhub.screen.hub.has_reader(s.app.hub)
+        .Hub => reader is .Some(_) && s.reader_seen
         .Persona { .. } => !still && s.paint.shown == openhub.ui.figure.Pose.Working
         _ => false
     }
@@ -1481,6 +1493,12 @@ priv fn slot_index(mut list: Vec<EditorSlot>, key: str) -> u64 {
     list.len() - 1
 }
 
+/// The slot of a field of a question. The words of its key are made only for a new one.
+priv fn question_slot(mut list: Vec<EditorSlot>, source: str, request: str, field: str) -> u64 {
+    for i in 0..list.len() { if openhub.screen.common.is_question_key(list[i].key, source, request, field) { return i } }
+    slot_index(mut list, openhub.screen.common.question_key(source, request, field))
+}
+
 priv fn sync_slot(mut slot: EditorSlot, wanted: str, focused: bool) {
     let _ = focused
     if slot.ready && slot.known == wanted { return }
@@ -1494,6 +1512,13 @@ priv fn sync_slot(mut slot: EditorSlot, wanted: str, focused: bool) {
     slot.ready = true
 }
 
+/// The words of a colour are made only for another colour.
+priv fn Model.sync_hex(mut s: Model, rgb: u32) {
+    if s.hex_slot.ready && s.hex_of == .Some(rgb) { return }
+    sync_slot(mut s.hex_slot, openhub.ui.tokens.hex(rgb), false)
+    s.hex_of = .Some(rgb)
+}
+
 priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
     if !s.app.ready() { return }
     match s.app.route.current() {
@@ -1504,8 +1529,7 @@ priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
                 let hsv = if scheme == openhub.state.settings.Scheme.Light { s.hsv_light } else { s.hsv_dark }
                 if hsv.to_rgb() != rgb { s.set_hsv(scheme, openhub.ui.tokens.Hsv.from_rgb(rgb)) }
             }
-            let wanted = openhub.ui.tokens.hex(rgb)
-            sync_slot(mut s.hex_slot, wanted, focused == openhub.screen.fields.settings_hex())
+            s.sync_hex(rgb)
         }
         .Connect => {
             let wanted = s.app.hub.connect.address.clone()
@@ -1537,33 +1561,42 @@ priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
             let rgb = s.persona_color()
             // Another colour than that of the sliders was typed or came back.
             if s.paint.hsv is .None || s.paint.hsv is .Some(hsv) && hsv.to_rgb() != rgb { s.paint.hsv = .Some(openhub.ui.tokens.Hsv.from_rgb(rgb)) }
-            sync_slot(mut s.hex_slot, openhub.ui.tokens.hex(rgb), focused == openhub.screen.fields.persona_hex())
+            s.sync_hex(rgb)
             sync_slot(mut s.note_slot, s.note.clone(), focused == openhub.screen.fields.persona_name())
         }
         _ => sync_slot(mut s.note_slot, s.note.clone(), !focused.is_none())
     }
-    // What is written on the cards of the Hub and of a session.
-    for entry in s.app.hub.approvals.entries.clone() {
-        if entry.reason is .Some(reason) {
-            let idx = slot_index(mut s.question_slots, openhub.screen.common.reason_key(entry.source, entry.request.id))
+    // What is written on the cards of the Hub and of a session. This runs twice in every frame, so everything is read where it
+    // is and nothing is copied.
+    for k in 0..s.app.hub.approvals.entries.len() {
+        if s.app.hub.approvals.entries[k].reason is .Some(reason) {
+            let idx = slot_index(mut s.question_slots, openhub.screen.common.reason_key(
+                s.app.hub.approvals.entries[k].source, s.app.hub.approvals.entries[k].request.id))
             sync_slot(mut s.question_slots[idx], reason, false)
         }
-        if entry.request.kind is .Question { fields, .. } {
+        if s.app.hub.approvals.entries[k].request.kind is .Question { fields, .. } {
             for field in fields {
                 if !field.is_written() { continue }
-                let key = openhub.screen.common.question_key(entry.source.clone(), entry.request.id.clone(), field.id.clone())
-                let idx = slot_index(mut s.question_slots, key)
-                let values = openhub.screen.common.draft_values(entry.draft.clone(), field.id.clone())
+                let idx = question_slot(
+                    mut s.question_slots, s.app.hub.approvals.entries[k].source, s.app.hub.approvals.entries[k].request.id, field.id)
+                let values = openhub.screen.common.draft_values(s.app.hub.approvals.entries[k].draft, field.id)
                 let wanted = if field.kind == openhub.model.request.FieldKind.Text {
                     if values.len() > 0 { values[0].clone() } else { "" }
                 } else { openhub.model.request.own_words(field, values) }
                 // On the way to longer words the user can type exactly one of the options. That chooses it, and the words stay.
-                let typed = s.question_slots[idx].editor.value.clone()
-                if wanted == "" && field.options.contains(typed) && values.contains(typed) { continue }
+                if wanted == "" && field.options.contains(s.question_slots[idx].editor.value)
+                    && values.contains(s.question_slots[idx].editor.value) { continue }
                 sync_slot(mut s.question_slots[idx], wanted, false)
             }
         }
     }
+}
+
+/// Whether the card of a request has a text field now.
+priv fn is_written_on(entry: openhub.state.approval.Entry) -> bool {
+    if entry.reason is .Some(_) { return true }
+    if entry.request.kind is .Question { fields, .. } { for field in fields { if field.is_written() { return true } } }
+    false
 }
 
 /// Editors of an earlier form go, with what was typed into them.
@@ -1646,13 +1679,14 @@ priv fn Model.target_for(mut s: Model, id: ui.Id) -> Option<FieldTarget> {
         _ => ()
     }
     for k in 0..s.app.hub.approvals.entries.len() {
-        let entry = s.app.hub.approvals.entries[k].clone()
         let shown = match route {
             .Hub => true
-            .Session { source, session } => entry.source == source && entry.request.session == session
+            .Session { source, session } => s.app.hub.approvals.entries[k].source == source
+                && s.app.hub.approvals.entries[k].request.session == session
             _ => false
         }
-        if !shown { continue }
+        if !shown || !is_written_on(s.app.hub.approvals.entries[k]) { continue }
+        let entry = s.app.hub.approvals.entries[k].clone()
         if entry.reason is .Some(_) && id == openhub.screen.fields.deny_reason(k) {
             let slot = slot_index(mut s.question_slots, openhub.screen.common.reason_key(entry.source, entry.request.id))
             return .Some(FieldTarget.Reason { source: entry.source.clone(), request: entry.request.id.clone(), slot })
@@ -1904,10 +1938,8 @@ priv fn images_of(s: Model) -> openhub.screen.common.Images {
 }
 
 priv fn draw_failed(look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: openhub.text.format.Words) {
-    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.ground)) })
-    let root = v.open_col("screen", ui.Box {
-        w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN), style: ground
-    })
+    let root = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    openhub.ui.system.surface.ground(look, mut v)
     openhub.ui.components.notice.draw(
         look, mut v, "failed", words.boot_failed, openhub.ui.tokens.Signal.Failed, "", .None,
     )
@@ -1923,7 +1955,6 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
         if openhub.app.headless.App.failed(s.app) { draw_failed(look, mut v, words) }
         return
     }
-    let ground = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.ground)) })
     let margin = openhub.ui.tokens.SCREEN_MARGIN
     let safe = ui.Insets {
         left: s.insets.left + margin
@@ -1939,8 +1970,9 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
         safe.bottom = 0.0
     }
     let root = v.open_col("screen", ui.Box {
-        w: .Fill, h: .Fill, gap: openhub.ui.tokens.SPACE_12, align: .Center, pad: safe, style: ground
+        w: .Fill, h: .Fill, gap: openhub.ui.tokens.SPACE_12, align: .Center, pad: safe
     })
+    openhub.ui.system.surface.ground(look, mut v)
     match s.app.route.current() {
         .Hub => {
             v.scope("route", |move m| Msg.ScreenHub { msg: m }, |mut sv| {
@@ -2276,6 +2308,15 @@ priv fn ViewState.see_pictures(mut s: ViewState) {
     let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Pictures { msg: openhub.state.picture.Msg.Shown { source, session, media } })
 }
 
+/// The figure at work on the Hub was scrolled away or came back. Away its clock ends by itself, and back it starts again.
+priv fn ViewState.see_reader(mut s: ViewState) -> bool {
+    let .Some(id) = s.model.reader else { return false }
+    let seen = s.is_in_view(id)
+    if seen == s.model.reader_seen { return false }
+    s.model.reader_seen = seen
+    seen
+}
+
 priv fn ViewState.is_in_view(s: ViewState, id: ui.Id) -> bool {
     let .Some((r, area)) = s.node_area(id) else { return false }
     r.y < area.y + area.h && r.y + r.h > area.y
@@ -2515,7 +2556,8 @@ pub fn event(
                 s.see_pictures()
                 s.place_camera()
                 // Only a message of the view can start a timer.
-                if s.model.runner.timers.len() > 0 || s.model.seek_arrives { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
+                let back = s.see_reader()
+                if back || s.model.runner.timers.len() > 0 || s.model.seek_arrives { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
             }
             s.flush_outbox()
         }

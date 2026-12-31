@@ -54,7 +54,7 @@ Scrolling, streaming and animation may not allocate beyond this:
 
 | Work | Allowed |
 | --- | --- |
-| Scrolling | Rows entering the window; layout reused by key and revision |
+| Scrolling | Rows entering the window; layout reused by key and revision. A frame that only moves something allocates nothing in the app (D-128); `core/test/app/switch_tests.blood` checks it |
 | Streaming | Appending to one block buffer that grows geometrically; re-layout of its last paragraph only |
 | Animation | Nothing. Exception: the triangles of the donut (D-119) and of a character (D-120) while they move, and the controls of a step, which start one after the other (D-121), and a switch, whose length depends on its speed (D-122). Each ends within a second |
 | Bridge | Frames from a fixed pool |
@@ -71,6 +71,7 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 | Memory a frame, mean | 37.7 KB | 8.0 KB |
 | Largest step | 21.7 dp | 9.6 dp |
 
+- Filled boxes are what the GPU of the reference phone is slow at (D-33, D-127). The ground is a triangle, and boxes together cover the display at most 1.25 times on any screen; a test counts them. Only the shade behind an open sheet comes on top of that.
 - Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`.
 - Markdown is parsed once per finished block and incrementally for the open one, off `hub-ui`.
 - Code colouring, if added, runs after the first paint and only for visible wells.
@@ -87,7 +88,9 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 
 ## 7. Measurement
 
-`tools/measure/` runs on the reference device through Agent Phone and writes to `reports/`.
+`tools/measure/` runs on the reference device through Agent Phone and writes to `reports/measure/`. It has tools for P-1, P-3, P-5, P-7 and P-9; the others come with the milestone that needs them.
+
+Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree. It records each frame that Blood's host hands to the display and writes numbers to the log once a second. `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
 
 | Measure | Method |
 | --- | --- |

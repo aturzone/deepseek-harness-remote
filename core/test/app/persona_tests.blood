@@ -195,3 +195,50 @@ test "someone at work reads on once a second, and the clock stops with the work"
         }
     }
 }
+
+priv fn ticks(p: Phone) -> u64 { look(p, |s| s.model.tick) ?? 0u64 }
+
+test "the clock of the Hub stops while the figure at work is scrolled away, and starts when it comes back" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        // More rows than fit, and the one at work is the last of them.
+        let made: Vec<openhub.model.session.Session> = []
+        for i in 0u64..24u64 {
+            made.push(openhub.model.session.Session {
+                id: "x$i", project: .None, title: "Rain $i", state: if i == 0 { .Working } else { .Idle }, last_activity: .Some(1000i64 - i.to_i64())
+            })
+        }
+        tell(p, .AddSource { info: openhub.model.source.Source { id: "s1", name: "Studio", adapter: "a" }, capabilities: EVERY })
+        tell(p, .Fact { source: "s1", fact: .SourceState(.Live) })
+        tell(p, .Fact { source: "s1", fact: .IndexSnapshot { projects: [], sessions: made } })
+        // What the app does by itself after every message that changed something.
+        change(p, |mut s| {
+            s.model.app.hub.approvals.entries = []
+            ui.dispatch(mut s.surface.inner.window, mut s.model, openhub.app.Msg.Arrived)
+        })
+        open_screen(mut p, .Hub)
+        let row = openhub.screen.fields.hub_row((look(p, |s| openhub.screen.hub.reader(s.model.app.hub)) ?? .None) ?? 99u64)
+        assert seen(p, row).rect.w > 0.0
+        // The sessions stand below the donut, so the row has to come up first.
+        assert seen(p, row).rect.y > HEIGHT
+        scrolled(mut p, 400.0)
+        assert seen(p, row).rect.y > 0.0 && seen(p, row).rect.y < HEIGHT - 200.0
+        let start = ticks(p)
+        let _ = run(mut p, 240)
+        assert ticks(p) - start >= 3 && ticks(p) - start <= 5
+
+        scrolled(mut p, END)
+        assert !(look(p, |s| s.model.reader_seen) ?? true)
+        let gone = ticks(p)
+        let _ = run(mut p, 240)
+        // At most the step that was already on its way.
+        assert ticks(p) - gone <= 1 && !(look(p, |s| s.model.clock_armed) ?? true)
+
+        scrolled(mut p, -END)
+        scrolled(mut p, 400.0)
+        let back = ticks(p)
+        let _ = run(mut p, 240)
+        assert ticks(p) - back >= 3
+        assert openhub.app.close(p.handle)
+    }
+}

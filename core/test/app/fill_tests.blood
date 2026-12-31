@@ -1,0 +1,78 @@
+/// How much of the screen goes through the toolkit's general shader (D-127). Drawing a filled box with it costs about
+/// as much as a whole frame has on the reference phone when it covers the screen twice (D-33), so the ground, which is
+/// the largest one, must not go that way. A number of 1.0 is one whole screen. Text is not counted.
+namespace openhub.test.app
+
+/// Islands leave gaps, so one layer is nearly used up by them. What lies on them, such as wells and buttons, is small.
+priv const MOST: f32 = 1.25
+
+priv fn over(a: f32, a_long: f32, b: f32, b_long: f32) -> f32 {
+    let from = std.num.max<f32>(a, b)
+    let to = std.num.min<f32>(a + a_long, b + b_long)
+    if to > from { to - from } else { 0.0 }
+}
+
+/// The filled boxes of the last frame, cut to the screen, as a share of it.
+priv fn boxes(p: Phone) -> f32 {
+    look(p, |s| {
+        let sum: f32 = 0.0
+        for q in s.surface.inner.shell.core.fb.quads {
+            let r = std.simd.f32x4.to_array(q.rect)
+            sum += over(r[0], r[2], 0.0, WIDTH) * over(r[1], r[3], 0.0, HEIGHT)
+        }
+        sum / (WIDTH * HEIGHT)
+    }) ?? 100.0
+}
+
+/// Whether one triangle that is not cut covers every corner of the screen, before anything else of the frame.
+priv fn grounded(p: Phone) -> bool {
+    look(p, |s| {
+        let fb = s.surface.inner.shell.core.fb
+        if fb.tris.len() == 0 { return false }
+        let t = fb.tris[0]
+        let a = std.simd.f32x2.to_array(t.a)
+        let b = std.simd.f32x2.to_array(t.b)
+        let c = std.simd.f32x2.to_array(t.c)
+        let meta = std.simd.u32x4.to_array(t.meta)
+        let whole = a[0] == 0.0 && a[1] == 0.0 && b[1] == 0.0 && c[0] == 0.0 && b[0] > 0.0 && c[1] > 0.0
+            && WIDTH / b[0] + HEIGHT / c[1] < 1.0
+        // Band 0 is drawn first. A box in it would be drawn below the ground and never be seen.
+        let lowest = (meta[1] & ui.engine.TRI_BAND_MASK) == 0
+        for q in fb.quads { if (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) == 0 { lowest = false } }
+        whole && lowest && meta[0] == ui.engine.NO_CLIP
+    }) ?? false
+}
+
+test "the ground is one triangle, and the boxes together cover the screen at most once" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        let _ = run(mut p, SETTLED)
+        assert grounded(p) && boxes(p) < MOST
+        for screen in deep_screens() {
+            open_screen(mut p, screen.clone())
+            assert now_at(p) == screen && grounded(p) && boxes(p) < MOST
+        }
+        for screen in [openhub.app.route.Screen.Settings, .Connect] {
+            open_screen(mut p, screen.clone())
+            assert now_at(p) == screen && grounded(p) && boxes(p) < MOST
+        }
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the ground follows the size of the screen" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        send(mut p, ui.engine.EV_RESIZE, 0u32, (HEIGHT * 16.0).to_i32(), (WIDTH * 16.0).to_i32(), [])
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| {
+            let t = s.surface.inner.shell.core.fb.tris[0]
+            let b = std.simd.f32x2.to_array(t.b)
+            let c = std.simd.f32x2.to_array(t.c)
+            HEIGHT / b[0] + WIDTH / c[1] < 1.0
+        }) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}

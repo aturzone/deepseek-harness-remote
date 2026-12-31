@@ -44,15 +44,15 @@ engine faults ─► M0 ─► M1 ─► M2 ─► alerts (M3) ─► M4 ─► 
 | **Built, not accepted** | OpenCode and DSH adapters, 27 screen files, sign-in, QR scanner, sessions, approvals, files, terminals, automations, tools, search, handover to another agent, characters, donut |
 | **Built for a later milestone already** | Much of M1, M2 and M4 exists, by the owner's order to finish each harness in depth. This is why M1, M2 and M4 are short here |
 | **Harnesses** | OpenCode and DSH work. The others have only their marks: no protocol, no inventory |
-| **Not there at all** | `gateway/`, `core/surface/`, widgets, notifications, services, dictation, read aloud, `tools/measure/`, tablet design |
+| **Not there at all** | `gateway/`, `core/surface/`, widgets, notifications, services, dictation, read aloud, tablet design |
 | **Milestones accepted** | **None.** M0 is open |
 
 **Unproven**
 
 | Open point | What it means |
 | --- | --- |
-| Scrolling (S-6, D-33) | 26 to 29 frames in a second on the test phone, when cards have a filled ground. The cause is not known |
-| Mixed Persian and Latin text (S-4, D-34) | The last line of a wrapped paragraph has another order than Android's |
+| Scrolling (S-6, D-33) | 26 to 29 frames in a second on the test phone, when cards have a filled ground. The GPU sets the pace. The ground is now drawn in a cheaper way (D-127); whether that helps the phone is not known |
+| Mixed Persian and Latin text (S-4, D-34) | The last line of a wrapped paragraph had another order than Android's. Right on the host since D-130; not seen on the phone |
 | S-1 notch, S-3 threads | Never run |
 | Pictures of screens in tests | The build computer has no renderer. Layout is tested, the look is not |
 | Phone | Light mode, 200%, TalkBack, reduced motion, landscape and most DSH functions were not checked on it |
@@ -155,8 +155,8 @@ Gate (2 weeks): voice protocol, licence of the model that hears the end of a tur
 
 | Blocker | Holds up | Way out | Who |
 | --- | --- | --- | --- |
-| **Slow filled cards** (D-33) | M0, so everything | 1. Find the cause with GPU timestamps. 2. Issue upstream. 3. A newer Blood version, or another way to draw a card in our own code. 4. Else the owner decides on another design of cards | Lead, then upstream or owner |
-| **Order of mixed text** (D-34) | M0 | Issue upstream. Meanwhile test whether breaking the line in our own code is exact | Lead, upstream |
+| **Slow filled cards** (D-33) | M0, so everything | 1. Run spike S-6b, which reads GPU timestamps (built, D-127). 2. Issue upstream (drafted, with a patch). 3. A newer Blood version, or another way to draw a card in our own code. 4. Else the owner decides on another design of cards | Lead, then upstream or owner |
+| **Order of mixed text** (D-34) | M0 | Check D-130 on the phone. Issue upstream (drafted) | Lead, owner |
 | **Acceptance on the phone** | Every milestone | One short list per milestone, prepared so that an hour is enough | Owner |
 | **Battery in Link mode** | M3 | Measure early. A longer pause, or push first | Lead |
 | **Sealed channel, not read by a second person** | Tunnel and links; not the home network | Find the reader before April | Owner |

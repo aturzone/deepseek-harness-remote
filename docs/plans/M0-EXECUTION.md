@@ -94,7 +94,7 @@ Common rules:
 - **Record.** Presented frames in (a) and (d), frame-time distribution, share over budget, tap to presented frame.
 - **Pass.** 0 frames in (a) and while in background in (d); at most 1% over budget in (b); median at most 50 ms in (c).
 - **Fail.** Upstream issue with the minimal case; M0 stops. A lower frame rate is not a pass.
-- **Result, 2026-12-30: fail.** (a), (c) and (d) met their gates; (b) was 63.56% over budget at 60 Hz and 89.29% at 120 Hz. Numbers, caveats and what is blocked: [D-33](../DECISIONS.md).
+- **Result, 2026-12-30: fail.** (a), (c) and (d) met their gates; (b) was 63.56% over budget at 60 Hz and 89.29% at 120 Hz. Numbers, caveats and what is blocked: [D-33](../DECISIONS.md). A workaround (D-127) and spike S-6b wait for the phone.
 
 ### S-4 Text
 
@@ -102,7 +102,7 @@ Common rules:
 - **Record.** Screenshots beside the same strings in an Android `TextView` from a throwaway test app; result per row: joining, order, line breaks, caret position, selection handles, copy result, IME composing in Persian and English, field above the keyboard.
 - **Pass.** Joining and order match the reference in every row; nothing important is cut at 200%; typing, deleting, moving the caret, selecting, copying and pasting work in both languages.
 - **Fail.** Rendering fault: upstream issue and owner decision on scope. Input fault only: M0 can continue if the owner accepts a composer that is display-only, since M0 sends to `demo`; it blocks M1.
-- **Result, 2026-12-30: fail.** Order differs from the reference in Rows 2, 3 and 7. The input checks were not run and 200% was only partly compared. Details: [D-34](../DECISIONS.md).
+- **Result, 2026-12-30: fail.** Order differs from the reference in Rows 2, 3 and 7. The input checks were not run and 200% was only partly compared. Details: [D-34](../DECISIONS.md). A workaround (D-130) waits for the phone.
 
 ### S-3 Threads
 

@@ -1,0 +1,154 @@
+/// The marks that keep mixed Persian and Latin text in order (D-34). tools/check adds one test for each case of
+/// fixtures/bidi/cases.jsonl, whose results were compared with ICU, line by line.
+namespace openhub.test.ui.bidi
+
+priv fn same(text: str, rtl: bool, wanted: str) {
+    let base = if rtl { openhub.ui.bidi.Base.Right } else { openhub.ui.bidi.Base.Left }
+    let got = openhub.ui.bidi.shown(text, base) ?? text.clone()
+    assert got == wanted
+}
+
+priv fn stays(text: str) -> bool { openhub.ui.bidi.shown(text, openhub.ui.bidi.Base.Auto) is .None }
+
+test "text of one script is not touched" {
+    assert stays("")
+    assert stays("Run tools/check fast in ~/Workspace/openhub (now).")
+    assert stays("در ادامه، پوشه را باز می\u{200C}کنیم. «بله»")
+    assert stays("é — … ☃")
+}
+
+test "each paragraph has the direction of its first strong letter" {
+    let auto = openhub.ui.bidi.Base.Auto
+    let one = openhub.ui.bidi.shown("فایل main.blood تغییر کرد.", auto) ?? ""
+    let two = openhub.ui.bidi.shown("Say سلام to them", auto) ?? ""
+    assert one != "" && two != ""
+    let both = openhub.ui.bidi.shown("فایل main.blood تغییر کرد.\nplain\nSay سلام to them", auto) ?? ""
+    assert both == "$one\nplain\n$two"
+}
+
+test "text with embeddings of its own stays as it is" {
+    assert stays("فایل \u{202A}main.blood\u{202C} تغییر کرد")
+    assert stays("فایل \u{2066}main \u{2067}را\u{2069}\u{2069} تغییر")
+    assert stays("فایل \u{2066}main.blood")
+}
+
+test "hidden characters of a command stay visible beside the marks" {
+    // I-8: a card shows what `reveal` returns. The marks add nothing that is seen and take nothing away.
+    let action = openhub.text.format.reveal("echo \u{633}\u{644}\u{627}\u{645} \u{202E}cod.exe\u{202C} a\u{200B}b")
+    let marked = openhub.ui.bidi.shown(action, .Left) ?? ""
+    assert marked != "" && bare(marked) == action
+    assert marked.contains("U+202E") && marked.contains("U+202C") && marked.contains("U+200B")
+}
+
+// --- With the line breaker of the toolkit itself
+
+/// Ten points a letter, as in a face of equal widths. Marks have no width on Android either.
+priv layer Even: ui.engine.HostTextProbe {
+    fn measure(_handle: u64, text: [u8], _size: f32, _face: u32) -> f32 {
+        let wide: f32 = 0.0
+        for c in (str.from_utf8(text.to_vec()) ?? "").chars() { if !is_mark(c) { wide += 10.0 } }
+        wide
+    }
+    fn metrics(_handle: u64, _size: f32, _face: u8) -> Option<ui.FontMetrics> { .None }
+}
+
+priv fn is_mark(c: u32) -> bool { c == 0x061Cu32 || c == 0x200Eu32 || c == 0x200Fu32 || c == 0x202Au32 || c == 0x202Bu32 || c == 0x202Cu32 }
+
+/// The lines that the toolkit gives to Android at this width.
+priv fn lines(text: str, width: f32) -> Vec<str> {
+    let run = ui.engine.text_run(ui.Rect.new(0.0, 0.0, width, 2000.0), ui.Rect.zero(), 0, text.len().to_u32(), 14.0, 0, 0, 0, 0, 0, 255)
+    let raw = ui.engine.shell_bytes(text)
+    let host = ui.engine.HostText { handle: 1, path_breaks: true, ..ui.engine.HostText.headless() }
+    let cut: Vec<ui.engine.TextRun> = []
+    let _ = provide { Even } { ui.engine.expand_single_line_runs_with(host, [run], raw.view_of(), [], 4096.0, 100, mut cut) }
+    let out: Vec<str> = []
+    for c in cut { out.push(text[c.byte_off.to_u64()..(c.byte_off + c.byte_len).to_u64()].clone()) }
+    out
+}
+
+priv fn bare(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if !is_mark(c) { out.push_scalar(c) } }
+    out
+}
+
+/// What Android takes the direction of a line from.
+priv fn from_right(line: str) -> bool {
+    for c in line.chars() {
+        let kind = ui.tokens.bidi_class(c)
+        if kind == ui.tokens.BIDI_L { return false }
+        if kind == ui.tokens.BIDI_R || kind == ui.tokens.BIDI_AL { return true }
+    }
+    false
+}
+
+priv const COMMENT: str = "# \u{62A}\u{648}\u{636}\u{6CC}\u{62D}: run tools/check --fast"
+priv const PATHS: str = "\u{641}\u{627}\u{6CC}\u{644} core/app/main.blood \u{62A}\u{63A}\u{6CC}\u{6CC}\u{631} \u{6A9}\u{631}\u{62F}. \u{67E}\u{6CC}\u{634} \u{627}\u{632} \u{627}\u{62F}\u{627}\u{645}\u{647}\u{60C} \u{62F}\u{633}\u{62A}\u{648}\u{631} tools/check fast \u{631}\u{627} \u{62F}\u{631} \u{67E}\u{648}\u{634}\u{647}\u{654} ~/Workspace/openhub \u{627}\u{62C}\u{631}\u{627} \u{6A9}\u{646}\u{6CC}\u{62F} \u{648} \u{646}\u{62A}\u{6CC}\u{62C}\u{647} \u{631}\u{627} \u{628}\u{641}\u{631}\u{633}\u{62A}\u{6CC}\u{62F}."
+
+test "every line of a Persian paragraph runs from the right, at every width, and breaks where it did" {
+    let marked = openhub.ui.bidi.shown(PATHS, .Auto) ?? ""
+    assert bare(marked) == PATHS
+    let wrong: u64 = 0
+    // From the longest word up: "Workspace/" and "بفرستید." have ten letters or less.
+    for letters in 11u64..90u64 {
+        let width = letters.to_f32() * 10.0 + 1.0
+        let before = lines(PATHS, width)
+        let after = lines(marked, width)
+        assert before.len() > 1 && before.len() == after.len()
+        for i in 0..after.len() {
+            assert bare(after[i]) == before[i] && from_right(after[i])
+            if !from_right(before[i]) { wrong += 1 }
+        }
+    }
+    // What D-34 saw on the phone.
+    assert wrong > 0
+}
+
+test "a comment in Persian does not turn a line of code round" {
+    let code = COMMENT
+    let marked = openhub.ui.bidi.shown(code, .Left) ?? ""
+    assert from_right(code)
+    for letters in 11u64..40u64 {
+        for line in lines(marked, letters.to_f32() * 10.0 + 1.0) { assert !from_right(line) }
+    }
+}
+
+// --- What TalkBack says
+
+@derive(Copy, Eq)
+priv enum Msg { None }
+
+priv struct Said { text: str, code: bool }
+
+priv fn draw_said(s: Said, mut v: ui.View<Msg>) {
+    let look = openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK)
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp)
+    }
+    if s.code { openhub.ui.components.code_well.draw(look, mut v, "it", s.text) } else {
+        openhub.ui.components.bubble.answer(look, mut v, "it", s.text, true)
+    }
+}
+
+test "the marks are drawn, and TalkBack gets the text without them" {
+    for code in [false, true] {
+        let s = Said { text: if code { COMMENT } else { PATHS }, code }
+        let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s, mut shell, ui.OutlineText { line: 22.0 }, draw_said)
+        let d = w.slab.v.decl
+        let drawn = false
+        for i in 0..d.len() {
+            if d.text_len[i] > 0u32 && piece(d.bytes, d.text_at[i], d.text_len[i]) == (openhub.ui.bidi.shown(s.text, if code { .Left } else { .Auto }) ?? "") { drawn = true }
+        }
+        let said = false
+        for m in d.marks { if m.extra == ui.engine.MARK_LABEL && piece(d.bytes, m.value_at, m.value_len) == s.text { said = true } }
+        assert drawn && said
+    }
+}
+
+priv fn piece(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let out: Vec<u8> = []
+    for k in at.to_u64()..(at + len).to_u64() { out.push(bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
