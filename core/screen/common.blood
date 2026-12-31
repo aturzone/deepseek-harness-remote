@@ -5,7 +5,7 @@ namespace openhub.screen.common
 @derive(Copy, Eq)
 pub enum Place {
     Hub, Settings, Connect, Session, New, Source, Details, Models, Agents, Tools, Commands, Run, Find, Archived, Files, File, Changes, Move, Related,
-    Rewind, Jobs, Rules, Item, Terminals, Terminal, Shell, Output, Picture
+    Rewind, Jobs, Rules, Item, Terminals, Terminal, Shell, Output, Picture, Link, Form
 }
 
 /// How far the screen has opened, from 0 to 1. The first thing every screen asks (`system/moving`).
@@ -39,8 +39,10 @@ pub fn opening<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, place: Plac
         .Shell => 25
         .Output => 26
         .Picture => 27
+        .Link => 28
+        .Form => 29
     }
-    openhub.ui.system.moving.opening(look, mut v, at, 28)
+    openhub.ui.system.moving.opening(look, mut v, at, 30)
 }
 
 /// The mark of a session travels between its row in the Hub and the title bar of its screen, which both use this name.
@@ -84,6 +86,12 @@ pub fn Images.find(images: Images, source: str, media: str) -> Option<ui.ImageId
 pub fn question_key(source: str, request: str, field: str) -> str {
     "q|${source}|${request}|${field}"
 }
+
+/// The same for the reason of a refusal.
+pub fn reason_key(source: str, request: str) -> str { "r|${source}|${request}" }
+
+/// A field of the form on the screen. A later form of the same subject starts with empty editors.
+pub fn form_key(form: str, field: str) -> str { "f|${form}|${field}" }
 
 /// A source's mark and name, fetched by the app from the registry so screens never know adapters.
 pub struct SourceMark {
@@ -132,7 +140,13 @@ pub fn failure_text(f: openhub.model.failure.Failure, source: str, w: openhub.te
             openhub.text.format.fill(s, "{wanted}", wanted)
         }
         .RateLimited { .. } => w.failure_rate_limited.clone()
+        .Changed => w.failure_changed.clone()
+        .Taken => w.failure_taken.clone()
         .Protocol { .. } => openhub.text.format.fill(w.failure_protocol, "{source}", source)
+        // The words of the source go in last, so that nothing in them is taken for a placeholder.
+        .Refused { words } => openhub.text.format.fill(openhub.text.format.fill(w.failure_refused, "{source}", source), "{words}", words)
+        .SwitchedOff { words } => openhub.text.format.fill(openhub.text.format.fill(w.failure_switched_off, "{source}", source), "{words}", words)
+        .Broken { status } => openhub.text.format.fill(openhub.text.format.fill(w.failure_broken, "{source}", source), "{status}", "$status")
     }
 }
 
@@ -202,12 +216,18 @@ pub fn mode_word(lang: openhub.text.format.Language, w: openhub.text.format.Word
 /// The new draft values after tapping one option of a choice field.
 pub fn choice_values(field: openhub.model.request.Field, old: Vec<str>, option_index: u64) -> Vec<str> {
     let out: Vec<str> = []
+    if field.kind == openhub.model.request.FieldKind.Flag {
+        let wanted = if option_index == 0 { openhub.model.request.YES } else { openhub.model.request.NO }
+        if !(field.optional && old.contains(wanted)) { out.push(wanted.clone()) }
+        return out
+    }
     if option_index >= field.options.len() { return old.clone() }
     let choice = field.options[option_index].clone()
     match field.kind {
-        .Text => return old.clone(),
+        .Text | .Flag | .Link => return old.clone(),
         .Choice => {
-            out.push(choice)
+            // What may stay empty can be emptied again.
+            if !(field.optional && old.contains(choice)) { out.push(choice) }
             out
         }
         .Choices => {
@@ -232,6 +252,58 @@ pub fn draft_values(draft: Vec<openhub.model.request.Answer>, field: str) -> Vec
 /// Whether every field of a question has a usable answer.
 pub fn answer_complete(request: openhub.model.request.Request, draft: Vec<openhub.model.request.Answer>) -> bool {
     request.accepts(openhub.model.request.Decision.Answers { answers: draft.clone() })
+}
+
+/// What is wrong with an answer, for the line below its field.
+pub fn answer_problem(why: openhub.model.request.Problem, w: openhub.text.format.Words) -> str {
+    match why {
+        .Missing => ""
+        .NotOpened => w.question_not_opened.clone()
+        .NotOffered | .OnlyOne => w.question_not_offered.clone()
+        .TooShort { least } => openhub.text.format.fill(w.question_least, "{n}", "$least")
+        .TooLong { most } => openhub.text.format.fill(w.question_most, "{n}", "$most")
+        .TooFew { least } => openhub.text.format.fill(w.question_few, "{n}", "$least")
+        .TooMany { most } => openhub.text.format.fill(w.question_many, "{n}", "$most")
+        .TooSmall { low } => openhub.text.format.fill(w.question_low, "{n}", low)
+        .TooLarge { high } => openhub.text.format.fill(w.question_high, "{n}", high)
+        .NotNumber => w.question_number.clone()
+        .NotWhole => w.question_whole.clone()
+        .NotEmail => w.question_email.clone()
+        .NotAddress => w.question_address.clone()
+        .NotDate => w.question_date.clone()
+        .NotMoment => w.question_moment.clone()
+        .NotCommand => w.question_command.clone()
+        .NotPairs => w.question_pairs.clone()
+    }
+}
+
+/// What the source says an answer must be like, before anything is typed. A line each.
+pub fn answer_rules(field: openhub.model.request.Field, w: openhub.text.format.Words) -> str {
+    let lines: Vec<str> = []
+    if field.optional && field.kind != openhub.model.request.FieldKind.Link { lines.push(w.question_optional.clone()) }
+    match field.format ?? openhub.model.request.Format.Any {
+        .Any => ()
+        .Email => lines.push(w.question_email.clone())
+        .Address => lines.push(w.question_address.clone())
+        .Date => lines.push(w.question_date.clone())
+        .Moment => lines.push(w.question_moment.clone())
+        .Number => lines.push(w.question_number.clone())
+        .Whole => lines.push(w.question_whole.clone())
+        // The labels of these say it.
+        .Command | .Pairs => ()
+    }
+    let many = field.kind == openhub.model.request.FieldKind.Choices
+    if field.least is .Some(n) && n > 0 { lines.push(openhub.text.format.fill(if many { w.question_few } else { w.question_least }, "{n}", "$n")) }
+    if field.most is .Some(n) { lines.push(openhub.text.format.fill(if many { w.question_many } else { w.question_most }, "{n}", "$n")) }
+    if field.low != "" { lines.push(openhub.text.format.fill(w.question_low, "{n}", field.low)) }
+    if field.high != "" { lines.push(openhub.text.format.fill(w.question_high, "{n}", field.high)) }
+    if field.pattern != "" { lines.push(openhub.text.format.fill(w.question_pattern, "{pattern}", field.pattern)) }
+    let out = ""
+    for line in lines {
+        if out != "" { out.push("\n") }
+        out.push(line)
+    }
+    out
 }
 
 /// Receives the root screen container opened as "screen". Draws nothing itself.

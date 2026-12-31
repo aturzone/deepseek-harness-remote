@@ -84,7 +84,7 @@ test "a refused read says so once and is not repeated" {
         let main = deck().child("main")
         assert look(p, |s| s.model.app.hub.catalog.problem is .Some(_)) == .Some(true)
         assert shown(p, main.child("problem")) && shown(p, main.child("missing")) && rests(mut p)
-        tell(p, .Fact { source, fact: .Items([]) })
+        tell(p, .Fact { source, fact: .Items { items: [] } })
         tell(p, .DismissProblem)
         send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
         let _ = run(mut p, SETTLED)
@@ -166,5 +166,62 @@ test "a session that was deleted leaves the screen when the source says it is go
         heard(mut p)
         assert now_at(p) == openhub.app.route.Screen.Hub
         assert openhub.app.close(p.handle)
+    }
+}
+
+test "what a new session starts with is kept while a model is chosen, and goes with it" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.start_with = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        open_screen(mut p, .New { source: "s1" })
+        tell(p, .Fact { source: "s1", fact: .Choices {
+            session: "", models: [openhub.model.item.Choice { id: "one/fast", name: "Fast", group: "One" }], agents: [], model: .None, agent: .None, usual: "Deep"
+        } })
+        heard(mut p)
+        let main = deck().child("main")
+        tap(mut p, main.child("setup").child("allowed").child("row2"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, main.child("setup").child("island").child("model"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == (openhub.app.route.Screen.Models { source: "s1", session: "" })
+        assert shown(p, main.child("usual").child("row"))
+        tap(mut p, main.child("island").child("row0"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == (openhub.app.route.Screen.New { source: "s1" })
+        assert look(p, |s| s.model.start_model.clone()) == .Some("one/fast")
+        assert look(p, |s| s.model.start_allowed) == .Some(openhub.model.session.Allowed.Reading) && rests(mut p)
+        // Leaving for good forgets it.
+        open_screen(mut p, .Hub)
+        open_screen(mut p, .New { source: "s1" })
+        assert look(p, |s| s.model.start_model.clone()) == .Some("")
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "files leave the draft when the command that took them has worked, and stay when it has not" {
+    provide { Host } {
+        for good in [false, true] {
+            let p = phone(openhub.app.open([]), false)
+            silent(p)
+            let caps = EVERY
+            caps.uploads = true
+            tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+            tell(p, .Attach { source: "s1", session: "x", file: openhub.model.file.Upload { name: "a", mime: "", origin: .Path { path: "a" } } })
+            open_screen(mut p, .Session { source: "s1", session: "x" })
+            open_screen(mut p, .Run { source: "s1", session: "x", name: "review" })
+            tap(mut p, docked(deck().child("main").child("island")))
+            let _ = run(mut p, SETTLED)
+            assert now_at(p) is .Session { .. }
+            assert look(p, |s| s.model.app.hub.compose.files_of("s1", "x").len()) == .Some(1)
+            tell(p, .Acted { source: "s1", end: if good { .Done } else { .Unavailable } })
+            // The list of tools was asked for too.
+            for _ in 0..6 { if look(p, |s| s.model.app.hub.catalog.sending("s1")) == .Some(true) { tell(p, .Acted { source: "s1", end: .Done }) } }
+            heard(mut p)
+            assert look(p, |s| s.model.app.hub.compose.files_of("s1", "x").len()) == .Some(if good { 0u64 } else { 1u64 })
+            assert openhub.app.close(p.handle)
+        }
     }
 }

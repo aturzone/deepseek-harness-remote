@@ -1,0 +1,152 @@
+/// Something that the user changes on the computer of a source: a server that is added, a sign-in, a file, an automation.
+/// The adapter says which fields there are, and one screen draws all of them. A field here has a neutral name that
+/// core/text/ has words for, unless the source gives words of its own.
+namespace openhub.model.form
+
+/// What is changed.
+@derive(Copy, Eq, std.Json)
+pub enum Thing {
+    Mcp
+    Plugin
+    /// Who offers models. Signing in there makes an account.
+    Provider
+    Account
+    Automation
+    Worktree
+    File
+    Instruction
+    /// Something that was allowed for good, everywhere in a project.
+    Rule
+    /// What one session may do without asking, or never.
+    SessionRule
+    Source
+    /// A command that runs.
+    Process
+    Artifact
+    Media
+    /// The variables that the shell of one session gets.
+    Environment
+    Project
+    /// Keeping versions of a folder that has none.
+    Repository
+    /// A session out of a file.
+    Import
+    Search
+    /// The shell that the source uses.
+    Shell
+    /// The model that an agent works with.
+    Agent
+    /// The size of a terminal.
+    Terminal
+    Picture
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Act {
+    Add
+    Change
+    Remove
+    SignIn
+    Update
+    Use
+    /// Read the settings of the computer again.
+    Reload
+    /// Let another device in.
+    Pair
+}
+
+@derive(Eq, std.Json)
+pub struct Subject {
+    pub thing: Thing
+    pub act: Act
+    /// In the names of the adapter. Empty for something new.
+    pub id: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Form {
+    /// Chosen by the adapter. A later form of the same subject has another one.
+    pub id: str
+    pub subject: Subject
+    /// What it is about, in the words of the source.
+    @std.Json(omit_empty) pub name: str = ""
+    /// More in the words of the source, such as what to do on the page of a sign-in.
+    @std.Json(omit_empty) pub about: str = ""
+    pub fields: Vec<openhub.model.request.Field> = []
+    /// Fields that are typed hidden and kept nowhere (I-9).
+    @std.Json(omit_empty) pub secrets: Vec<str> = []
+    /// The way to the source is not encrypted. Nothing hidden may be sent on it (SECURITY §14).
+    pub bare: bool = false
+    /// Fields that a computer reads: monospace, and nothing is corrected.
+    @std.Json(omit_empty) pub exact: Vec<str> = []
+    /// Fields with many lines.
+    @std.Json(omit_empty) pub long: Vec<str> = []
+    /// It asks once more before it is sent, because it takes something away or lets something run.
+    pub asks: bool = false
+    /// The source waits for something that happens elsewhere, such as in the browser.
+    pub waits: bool = false
+    /// Something to read out to another device. It is a secret as long as it is good.
+    @std.Json(omit_empty) pub code: str = ""
+    /// Unix milliseconds.
+    @std.Json(omit_empty) pub expires: Option<i64> = Option.None
+    /// Why the last step did not work, in the words of the source.
+    @std.Json(omit_empty) pub trouble: str = ""
+    /// The time for the last step is over.
+    pub lapsed: bool = false
+    /// It was looked for and there is nothing.
+    pub nothing: bool = false
+}
+
+/// Nothing is sent to the source: it only shows something, or waits.
+pub fn Form.is_shown_only(f: Form) -> bool {
+    if f.code != "" { return true }
+    if !f.waits { return false }
+    for field in f.fields { if field.kind != openhub.model.request.FieldKind.Link { return false } }
+    true
+}
+
+pub fn Form.is_secret(f: Form) -> bool { f.code != "" || f.secrets.len() > 0 }
+
+/// Whether something hidden would travel where others on the way could read it.
+pub fn Form.exposes(f: Form, answers: Vec<openhub.model.request.Answer>) -> bool {
+    if !f.bare { return false }
+    for each in f.secrets {
+        for value in openhub.model.request.values_of(answers, each) { if value != "" { return true } }
+    }
+    false
+}
+
+/// Whether everything that is there has a usable answer.
+pub fn Form.complete(f: Form, answers: Vec<openhub.model.request.Answer>) -> bool {
+    for i in 0..f.fields.len() {
+        if !openhub.model.request.is_there(f.fields, i, answers) { continue }
+        // A page that can be opened somewhere else too is not waited for.
+        if f.fields[i].kind == openhub.model.request.FieldKind.Link && f.fields[i].optional { continue }
+        if openhub.model.request.problem(f.fields[i], openhub.model.request.values_of(answers, f.fields[i].id)) is .Some(_) { return false }
+    }
+    true
+}
+
+// --- Neutral names that rules depend on
+
+/// What an automation does.
+pub const DOES: str = "does"
+/// A command on the computer. It needs what a terminal needs.
+pub const SHELL: str = "shell"
+
+pub fn runs_shell(answers: Vec<openhub.model.request.Answer>) -> bool {
+    openhub.model.request.values_of(answers, DOES).contains(SHELL)
+}
+
+/// Whether the subject changes the computer itself, so that the user has to allow it on this phone first.
+pub fn changes_computer(subject: Subject) -> bool {
+    match subject.thing {
+        .Mcp => subject.act != Act.SignIn
+        .Plugin | .Automation | .Worktree | .File | .Environment | .Project | .Repository | .Shell | .Agent => true
+        .Provider | .Account | .Instruction | .Rule | .SessionRule | .Source | .Process | .Artifact | .Media | .Import | .Search
+        | .Terminal | .Picture => false
+    }
+}
+
+/// Bytes of a file that can be changed on a phone.
+pub const MOST_EDITED: u64 = 65536

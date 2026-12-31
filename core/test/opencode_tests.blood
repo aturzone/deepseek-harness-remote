@@ -70,8 +70,11 @@ pub fn Rig.take(mut r: Rig, reply: openhub.adapter.contract.Reply) {
                 assert !request.url.contains("TEST-ONLY") && !request.url.contains("auth_token")
                 for each in r.open { assert each.id != id }
                 r.started += 1
+                let path = path_of(request.url)
+                // The events by name, which only one test looks at.
+                if path.starts_with("/api/event?types=") { path = "/api/event" }
                 r.open.push(Asked {
-                    id, what: "${request.method} ${path_of(request.url)}", url: request.url.clone()
+                    id, what: "${request.method} $path", url: request.url.clone()
                     auth: header(request.headers, "Authorization"), accept: header(request.headers, "Accept")
                     body: std.text.from_utf8_slice(request.body) catch { std.Malformed { .. } => "?" }
                     events: request.events
@@ -187,6 +190,10 @@ priv fn Rig.play(mut r: Rig, c: std.json.Cursor) -> bool fails { std.json.Bad } 
         return true
     }
     let asked = c.str_or("answer", "")?
+    // Since then only the sessions that work for no other one are asked for.
+    if asked == "GET /api/session?limit=100&order=desc&archived=false" { asked = LIST.clone() }
+    // Older recordings do not have this exchange. Nothing was open in a folder of its own then.
+    if asked != FOLDERS && r.asks(FOLDERS) { r.answer(FOLDERS, 200, "[]") }
     if asked == "GET /api/event" {
         r.join()
         return true
@@ -250,7 +257,11 @@ priv fn Rig.perform(mut r: Rig, text: str) {
     else if verb == "children" { let _ = r.send(openhub.adapter.contract.Command.FindSessions(openhub.model.session.Filter.Children(p[1].clone()))) }
     else if verb == "items" { let _ = r.send(openhub.adapter.contract.Command.ReadItems(p[1].clone())) }
     else if verb == "jobs" { let _ = r.send(openhub.adapter.contract.Command.ReadJobs(p[1].clone())) }
-    else if verb == "worktrees" { let _ = r.send(openhub.adapter.contract.Command.ReadWorktrees(p[1].clone())) }
+    else if verb == "worktrees" {
+        let _ = r.send(openhub.adapter.contract.Command.ReadWorktrees(p[1].clone()))
+        // Recorded before the adapter asked the server to look first.
+        r.answer("POST /api/worktree/refresh", 204, "")
+    }
     else if verb == "terminals" { let _ = r.send(openhub.adapter.contract.Command.ReadTerminals(p[1].clone())) }
     else if verb == "rules" { let _ = r.send(openhub.adapter.contract.Command.ReadRules(p[1].clone())) }
     else if verb == "limits" { let _ = r.send(openhub.adapter.contract.Command.ReadLimits(p[1].clone())) }
@@ -272,19 +283,23 @@ priv fn answers(text: str) -> openhub.model.request.Decision {
     openhub.model.request.Decision.Answers(list)
 }
 
-/// The recordings are older than these four abilities of the adapter, and a recording is not edited. Everything else of
+/// The recordings are older than some abilities of the adapter, and a recording is not edited. Everything else of
 /// an expected line is compared as it was written.
-priv fn since(line: str) -> str { line.replace("\"limits\":true}", "\"limits\":true,\"run_items\":true,\"export\":true,\"detach\":true,\"updates\":true}") }
+priv fn since(line: str) -> str { line.replace("\"limits\":true}", "\"limits\":true,\"run_items\":true,\"export\":true,\"deny_reasons\":true,\"accounts\":true,\"edit_items\":true,\"edit_files\":true,\"edit_worktrees\":true,\"edit_instructions\":true,\"edit_automations\":true,\"edit_rules\":true,\"serve\":true,\"start_with\":true,\"mentions\":true,\"statistics\":true,\"edit_results\":true,\"environment\":true,\"edit_project\":true,\"import_sessions\":true,\"web_search\":true,\"edit_settings\":true,\"resize\":${line.contains("\"terminals\":true")},\"make_pictures\":true,\"save_files\":true,\"pass_on\":true,\"detach\":true,\"updates\":true}") }
 
+/// The recordings are older than `Spending`, which has a test of its own.
 pub fn Rig.check(r: Rig, want: Vec<str>) {
+    let got: Vec<str> = []
+    for event in r.events { if !(event.fact is .Spending { .. }) { got.push(std.json.encode(event)) } }
     for i in 0..want.len() {
-        if i >= r.events.len() {
+        if i >= got.len() {
             assert "nothing" == want[i]
             return
         }
-        assert std.json.encode(r.events[i]) == since(want[i])
+        let wanted = since(want[i])
+        assert got[i] == wanted
     }
-    assert r.events.len() == want.len()
+    assert got.len() == want.len()
     openhub.test.contract.check_repeats(r.events)
     openhub.test.contract.check_ends(r.events, 1, r.call)
 }
@@ -323,9 +338,11 @@ priv fn Rig.trouble(r: Rig) -> Option<openhub.model.failure.Failure> {
 // --- A small server
 
 priv const INFO: str = "{\"version\":\"2.7.0\",\"hostname\":\"studio\"}"
-priv const LIST: str = "GET /api/session?limit=100&order=desc&archived=false"
+priv const LIST: str = "GET /api/session?limit=100&order=desc&archived=false&parentID=null"
 priv const NEWEST: str = "GET /api/session/ses_a/message?limit=50&order=desc"
 priv const EMPTY: str = "{\"data\":[]}"
+/// The folders that the server has loaded. Only those can have an open request.
+priv const FOLDERS: str = "GET /api/debug/location"
 
 pub fn row(id: str, more: str) -> str {
     "{\"id\":\"$id\",\"projectID\":\"p1\",\"title\":\"Title $id\",\"time\":{\"created\":1,\"updated\":1799999990000},\"location\":{\"directory\":\"/home/user/work\"}$more}"
@@ -338,10 +355,16 @@ pub fn Rig.read_all(mut r: Rig, rows: str, running: str) {
     r.answer(LIST, 200, "{\"data\":[$rows]}")
     r.answer("GET /api/project", 200, "[{\"id\":\"p1\",\"canonical\":\"/home/user/work\",\"time\":{\"created\":1,\"active\":5}}]")
     r.answer("GET /api/session/active", 200, "{\"data\":{$running}}")
+    r.answer(FOLDERS, 200, "[]")
 }
 
-pub fn live() -> Rig {
-    let r = recorded()
+pub fn live() -> Rig { live_at(HOME) }
+
+/// `live` where nobody on the way can read what is sent.
+pub fn sealed() -> Rig { live_at(SPARE) }
+
+pub fn live_at(address: str) -> Rig {
+    let r = rig([address.clone()], WORD)
     let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
     let _ = r.send(openhub.adapter.contract.Command.WatchRequests)
     r.read_all("${row("ses_a", "")},${row("ses_b", "")}", "")
@@ -536,6 +559,7 @@ test "events during the first reading are not lost" {
     r.answer(LIST, 200, "{\"data\":[${row("ses_a", "")}]}")
     r.answer("GET /api/session/active", 200, "{\"data\":{}}")
     r.answer("GET /api/project", 200, "[]")
+    r.answer(FOLDERS, 200, "[]")
     assert r.board().sessions[0].title == "New name"
 }
 
@@ -813,8 +837,145 @@ test "an approval answered on the computer closes here, also when this phone was
     let call = r.send(openhub.adapter.contract.Command.Answer { request: "per_1", decision: openhub.model.request.Decision.Deny })
     assert r.at("POST /api/session/ses_a/permission/per_1/reply").body == "{\"decision\":\"reject\"}"
     r.answer("POST /api/session/ses_a/permission/per_1/reply", 404, "{\"_tag\":\"NotFound\"}")
+    // Not found is not yet answered: the server is asked before anything is said.
+    assert r.closed_by("per_1") is .None
+    r.answer("GET /api/session/ses_a/permission/per_1", 404, "")
     r.ended(call, openhub.adapter.contract.End.Unavailable)
-    assert r.closed_by("per_1") == .Some(openhub.model.request.ClosedBy.AnotherClient)
+    // Nobody can know who it was, so nobody is named.
+    assert r.closed_by("per_1") == .Some(openhub.model.request.ClosedBy.Unknown)
+}
+
+// --- Everything that can wait, wherever it waits (P0-1) ---
+
+priv const PLACE: str = "location%5Bdirectory%5D=%2Fsrv%2Fapp"
+priv const ELICIT: str = "{\"id\":\"frm_g\",\"sessionID\":\"global\",\"title\":\"Sign in\",\"metadata\":{\"kind\":\"mcp-elicitation\",\"server\":\"tracker\",\"message\":\"It needs your account.\"},\"fields\":[{\"key\":\"page\",\"type\":\"external\",\"title\":\"Account\",\"url\":\"https://tracker.example/login\"}]}"
+
+/// Connected, with one folder that the server works in.
+priv fn working_in(forms: str, permissions: str) -> Rig {
+    let r = recorded()
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    let _ = r.send(openhub.adapter.contract.Command.WatchRequests)
+    r.answer("GET /api/info", 200, INFO)
+    r.join()
+    r.answer(LIST, 200, "{\"data\":[${row("ses_a", "")}]}")
+    r.answer("GET /api/project", 200, "[]")
+    r.answer("GET /api/session/active", 200, "{\"data\":{}}")
+    r.answer(FOLDERS, 200, "[{\"directory\":\"/srv/app\"}]")
+    r.answer("GET /api/permission/request?$PLACE", 200, "{\"data\":[$permissions]}")
+    r.answer("GET /api/form?$PLACE", 200, "{\"data\":[$forms]}")
+    r
+}
+
+priv fn yes(field: str) -> openhub.model.request.Decision {
+    openhub.model.request.Decision.Answers([openhub.model.request.Answer { field: field.clone(), values: [openhub.model.request.YES.clone()] }])
+}
+
+test "a form of a server that belongs to no session is there, and is answered in its folder" {
+    let r = working_in(ELICIT, "")
+    assert r.state() == openhub.model.source.State.Live && r.board().requests.len() == 1
+    let .Question { fields, title, asker, reason, dismissable, folder } = r.board().requests[0].kind else {
+        assert r.board().requests.len() == 0
+        return
+    }
+    assert title == "Sign in" && asker == "tracker" && reason == "It needs your account." && dismissable && folder == "/srv/app"
+    assert fields[0].kind == openhub.model.request.FieldKind.Link && fields[0].address == "https://tracker.example/login"
+    let call = r.send(openhub.adapter.contract.Command.Answer { request: "frm_g", decision: yes("page") })
+    assert r.at("POST /api/session/global/form/frm_g/reply?$PLACE").body == "{\"answer\":{\"page\":true}}"
+    r.answer("POST /api/session/global/form/frm_g/reply?$PLACE", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    assert r.board().requests.len() == 0
+}
+
+test "the same form from an event keeps the folder of its envelope" {
+    let r = live()
+    r.event("{\"id\":\"e\",\"created\":${r.now},\"type\":\"form.created\",\"location\":{\"directory\":\"/srv/app\"},\"data\":{\"form\":$ELICIT}}")
+    let call = r.send(openhub.adapter.contract.Command.Answer { request: "frm_g", decision: openhub.model.request.Decision.Dismiss })
+    r.answer("DELETE /api/session/global/form/frm_g?$PLACE", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    assert r.closed_by("frm_g") == .Some(openhub.model.request.ClosedBy.ThisPhone)
+}
+
+test "what waits in a quiet session is found after connecting, and outlives a turn" {
+    let r = working_in(ELICIT.replace("\"global\"", "\"ses_a\""), "")
+    assert r.board().requests.len() == 1 && r.board().requests[0].session == "ses_a"
+    r.say("session.execution.started", "{\"sessionID\":\"ses_a\"}")
+    r.say("session.execution.succeeded", "{\"sessionID\":\"ses_a\"}")
+    // The end of a turn is no answer. The server says what is left.
+    assert r.closed_by("frm_g") is .None
+    r.answer("GET /api/session/ses_a/form", 200, "{\"data\":[${ELICIT.replace("\"global\"", "\"ses_a\"")}]}")
+    assert r.closed_by("frm_g") is .None
+    r.say("session.execution.started", "{\"sessionID\":\"ses_a\"}")
+    r.say("session.execution.interrupted", "{\"sessionID\":\"ses_a\"}")
+    r.answer("GET /api/session/ses_a/form", 200, EMPTY)
+    assert r.closed_by("frm_g") == .Some(openhub.model.request.ClosedBy.Harness)
+}
+
+test "an answer that did not arrive never blames another device" {
+    // Still open: the card opens again. Answered: only then somebody else has done it. Closed: nobody is named.
+    let open = openhub.model.request.ClosedBy.ThisPhone
+    for each in [("pending", open), ("answered", openhub.model.request.ClosedBy.AnotherClient), ("cancelled", openhub.model.request.ClosedBy.Unknown)] {
+        let (state, by) = each
+        let r = working_in(ELICIT, "")
+        let call = r.send(openhub.adapter.contract.Command.Answer { request: "frm_g", decision: yes("page") })
+        r.answer("POST /api/session/global/form/frm_g/reply?$PLACE", 404, "{\"_tag\":\"FormNotFoundError\",\"message\":\"Form not found\"}")
+        r.answer("GET /api/session/global/form/frm_g?$PLACE", 200, "{\"data\":{\"id\":\"frm_g\",\"state\":{\"status\":\"$state\"}}}")
+        if state == "pending" {
+            assert r.closed_by("frm_g") is .None && r.board().requests.len() == 1
+            let again = r.send(openhub.adapter.contract.Command.Answer { request: "frm_g", decision: yes("page") })
+            assert again != call && r.asks("POST /api/session/global/form/frm_g/reply?$PLACE")
+        } else {
+            r.ended(call, openhub.adapter.contract.End.Unavailable)
+            assert r.closed_by("frm_g") == .Some(by)
+        }
+    }
+}
+
+test "an answer that the server refuses comes back with its words, and the reason of a refusal travels" {
+    let r = working_in(ELICIT, SHELL)
+    let call = r.send(openhub.adapter.contract.Command.Answer { request: "frm_g", decision: yes("page") })
+    r.answer("POST /api/session/global/form/frm_g/reply?$PLACE", 400, "{\"_tag\":\"FormInvalidAnswerError\",\"message\":\"page is not reachable\"}")
+    r.ended(call, failure(openhub.model.failure.Failure.Refused("page is not reachable")))
+    assert r.board().requests.len() >= 1
+    r.answer(INPUT, 200, tool_message("{\"command\":\"rm\"}"))
+    let _ = r.send(openhub.adapter.contract.Command.Answer { request: "per_1", decision: openhub.model.request.Decision.DenyBecause("Use \"trash\"") })
+    assert r.at("POST /api/session/ses_a/permission/per_1/reply").body == "{\"decision\":\"reject\",\"message\":\"Use \\\"trash\\\"\"}"
+}
+
+test "a server that does not say where it works is asked in its own folder" {
+    let r = recorded()
+    let _ = r.send(openhub.adapter.contract.Command.WatchRequests)
+    r.answer("GET /api/info", 200, INFO)
+    r.join()
+    r.answer(LIST, 200, EMPTY)
+    r.answer("GET /api/project", 200, "[]")
+    r.answer("GET /api/session/active", 200, "{\"data\":{}}")
+    r.answer(FOLDERS, 404, "")
+    r.answer("GET /api/permission/request", 200, EMPTY)
+    // One folder with a fault does not cut off the rest.
+    r.answer("GET /api/form", 500, "")
+    assert r.state() == openhub.model.source.State.Live
+}
+
+priv const FORM: str = "{\"id\":\"frm_1\",\"sessionID\":\"ses_a\",\"title\":\"Deploy\",\"fields\":[{\"key\":\"env\",\"type\":\"string\",\"title\":\"Where\",\"description\":\"Which place?\",\"required\":true,\"options\":[{\"value\":\"p\",\"label\":\"Production\"},{\"value\":\"s\",\"label\":\"Staging\"}]},{\"key\":\"sure\",\"type\":\"boolean\",\"title\":\"Sure?\",\"required\":true,\"when\":[{\"key\":\"env\",\"op\":\"eq\",\"value\":\"p\"}]},{\"key\":\"count\",\"type\":\"integer\",\"minimum\":1,\"maximum\":9,\"default\":3},{\"key\":\"mail\",\"type\":\"string\",\"format\":\"email\",\"placeholder\":\"you@example.com\"},{\"key\":\"tags\",\"type\":\"multiselect\",\"custom\":true,\"minItems\":1,\"maxItems\":2,\"options\":[{\"value\":\"a\",\"label\":\"A\"}]},{\"key\":\"trace\",\"type\":\"string\",\"hidden\":true,\"default\":\"t-1\"}]}"
+
+test "every part of a form reaches the card, and only what is there is sent" {
+    let r = working_in(FORM, "")
+    let request = r.board().requests[0]
+    let .Question { fields, .. } = request.kind else { return }
+    assert fields.len() == 5 && fields[0].title == "Where" && fields[0].label == "Which place?" && !fields[0].optional
+    assert fields[1].kind == openhub.model.request.FieldKind.Flag && fields[1].conditions[0].value == "Production"
+    assert fields[2].format == .Some(openhub.model.request.Format.Whole) && fields[2].low == "1" && fields[2].high == "9" && fields[2].first == ["3"]
+    assert fields[3].optional && fields[3].hint == "you@example.com" && fields[3].format == .Some(openhub.model.request.Format.Email)
+    assert fields[4].own && fields[4].least == .Some(1) && fields[4].most == .Some(2)
+    let answers: Vec<openhub.model.request.Answer> = [
+        openhub.model.request.Answer { field: "env", values: ["Staging"] }
+        // Answered before the condition ended.
+        openhub.model.request.Answer { field: "sure", values: [openhub.model.request.YES.clone()] }
+        openhub.model.request.Answer { field: "count", values: ["4"] }
+        openhub.model.request.Answer { field: "tags", values: ["A", "mine"] }
+    ]
+    let _ = r.send(openhub.adapter.contract.Command.Answer { request: "frm_1", decision: openhub.model.request.Decision.Answers(answers) })
+    assert r.at("POST /api/session/ses_a/form/frm_1/reply").body == "{\"answer\":{\"env\":\"s\",\"count\":4,\"tags\":[\"a\",\"mine\"],\"trace\":\"t-1\"}}"
 }
 
 test "a lost answer is not sent again; the next reading tells what became of it" {
@@ -903,28 +1064,164 @@ test "a command, a model and an MCP server are named to the server exactly" {
     let _ = on
 }
 
-test "a list with a missing part fails as a whole, and an empty choice is still a choice" {
-    let r = live()
-    let call = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+priv fn read_lists(mut r: Rig, plugin: u32, others: u32) {
     let place = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
-    r.answer("GET /api/mcp$place", 200, "{\"data\":[]}")
-    r.answer("GET /api/plugin$place", 500, "")
-    r.answer("GET /api/skill$place", 200, "{\"data\":[]}")
-    r.answer("GET /api/command$place", 200, "{\"data\":[]}")
-    r.answer("GET /api/agent$place", 200, "{\"data\":[]}")
-    r.answer("GET /api/integration$place", 200, "{\"data\":[]}")
-    r.answer("GET /api/experimental/automation", 404, "")
-    r.ended(call, failure(openhub.model.failure.Failure.Unreachable))
+    r.answer("GET /api/mcp$place", others, "{\"data\":[{\"name\":\"files\",\"status\":{\"status\":\"connected\"}}]}")
+    r.answer("GET /api/plugin$place", plugin, "")
+    for each in ["skill", "command", "agent", "integration"] { r.answer("GET /api/$each$place", others, "{\"data\":[]}") }
+    r.answer("GET /api/experimental/automation", if others == 200 { 404 } else { others }, "")
+    read_rare(mut r, others)
+}
+
+/// The lists of what is around: commands that run, references, pages and files.
+pub fn read_rare(mut r: Rig, status: u32) {
+    let place = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+    for each in ["shell", "pty", "reference", "experimental/artifacts"] { r.answer("GET /api/$each$place", status, "{\"data\":[]}") }
+    r.answer("GET /api/experimental/blob?limit=100", status, "{\"data\":[]}")
+}
+
+test "one list that cannot be read is named, and all of them together are a failure" {
+    let r = live()
+    let place = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+    let call = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+    read_lists(mut r, 500, 200)
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let seen = false
+    for event in r.events {
+        if event.fact is .Items { items, missing } {
+            seen = true
+            assert items.len() == 1 && missing.len() == 1 && missing[0] == openhub.model.item.Kind.Plugin
+        }
+    }
+    assert seen
+    let bad = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+    read_lists(mut r, 500, 500)
+    r.ended(bad, failure(openhub.model.failure.Failure.Broken { status: 500 }))
     let choose = r.send(openhub.adapter.contract.Command.ReadChoices("ses_a"))
     r.answer("GET /api/model$place", 200, "{\"data\":[]}")
     r.answer("GET /api/agent$place", 200, "{\"data\":[]}")
+    r.answer("GET /api/model/default$place", 200, "{\"data\":null}")
     r.ended(choose, openhub.adapter.contract.End.Done)
-    let found = false
+}
+
+test "an archived session leaves the list and keeps its folder" {
+    let r = live()
+    r.say("session.archived", "{\"sessionID\":\"ses_a\"}")
+    let gone = 0u64
+    for event in r.events { if event.fact is .IndexDelta { removed, .. } && removed.contains("ses_a") { gone += 1 } }
+    assert gone == 1
+    let _ = r.send(openhub.adapter.contract.Command.ReadChoices("ses_a"))
+    assert r.asks("GET /api/model?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork")
+}
+
+test "a list of sessions says that it has not ended, and goes on" {
+    let r = live()
+    let rows: Vec<str> = []
+    for i in 0..100 { rows.push(row("ses_o$i", "")) }
+    let filter = openhub.model.session.Filter.Archived
+    let _ = r.send(openhub.adapter.contract.Command.FindSessions(filter.clone()))
+    r.answer("GET /api/session?limit=100&order=desc&archived=true", 200, "{\"data\":[${std.text.join(rows, ",")}],\"cursor\":{\"next\":\"a b\"}}")
+    let next = ""
+    for event in r.events { if event.fact is .Sessions { next: .Some(at), more, .. } { next = at.clone(); assert !more } }
+    assert next == "a b"
+    let call = r.send(openhub.adapter.contract.Command.FindMore { filter, cursor: next })
+    r.answer("GET /api/session?limit=100&cursor=a%20b", 200, "{\"data\":[${row("ses_last", "")}],\"cursor\":{\"next\":\"z\"}}")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let last = false
+    for event in r.events { if event.fact is .Sessions { sessions, more: true, next } { last = sessions.len() == 1 && next is .None } }
+    assert last
+}
+
+test "a model that another client chose is told" {
+    let r = live()
+    r.say("session.model.selected", "{\"sessionID\":\"ses_a\",\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}}")
+    r.say("session.agent.selected", "{\"sessionID\":\"ses_a\",\"agent\":\"plan\"}")
+    let told: Vec<str> = []
+    for event in r.events { if event.fact is .Chosen { .. } { told.push(std.json.encode(event.fact)) } }
+    assert told.len() == 2 && told[0].contains("p/m2") && told[1].contains("plan")
+}
+
+test "everything that waits is told, with how it goes and what it brings" {
+    let r = talking()
+    r.say("session.execution.started", "{\"sessionID\":\"ses_a\"}")
+    r.say("session.inbox.enqueued", "{\"sessionID\":\"ses_a\",\"inboxID\":\"msg_q\",\"item\":{\"type\":\"user\",\"delivery\":\"queue\",\"payload\":{\"text\":\"later\",\"files\":[{},{}]}}}")
+    r.say("session.inbox.enqueued", "{\"sessionID\":\"ses_a\",\"inboxID\":\"msg_c\",\"item\":{\"type\":\"compaction\",\"delivery\":\"steer\"}}")
+    r.say("session.inbox.delivery.changed", "{\"sessionID\":\"ses_a\",\"inboxID\":\"msg_q\",\"delivery\":\"steer\"}")
+    let last: Vec<openhub.model.queue.Queued> = []
+    for event in r.events { if event.fact is .QueueState { queue, .. } { last = queue.clone() } }
+    assert last.len() == 2 && last[0].steers && last[0].files == 2 && last[0].text == "later"
+    assert last[1].kind == openhub.model.queue.Waits.Summary
+    let call = r.send(openhub.adapter.contract.Command.SendLater { session: "ses_a", client_id: "msg_q" })
+    assert r.at("PATCH /api/session/ses_a/inbox/msg_q").body == "{\"delivery\":\"queue\"}"
+    r.answer("PATCH /api/session/ses_a/inbox/msg_q", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+}
+
+priv fn last_title(r: Rig) -> str {
+    let out = ""
     for event in r.events {
-        if event.fact is .Choices { .. } { found = true }
-        assert !(event.fact is .Items { .. })
+        if event.fact is .BlockAdded { block, .. } && block.body is .Step { title, .. } { out = title.clone() }
+        if event.fact is .BlockReplaced { block, .. } && block.body is .Step { title, .. } { out = title.clone() }
     }
-    assert found
+    out
+}
+
+test "thinking is shown while it goes on, and its end is the whole" {
+    let r = talking()
+    let part = "\"sessionID\":\"ses_a\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0"
+    r.say("session.reasoning.started", "{$part}")
+    r.say("session.reasoning.delta", "{$part,\"delta\":\"First.\\nLook at \"}")
+    r.say("session.reasoning.delta", "{$part,\"delta\":\"the file\"}")
+    assert last_title(r) == "Look at the file"
+    r.say("session.reasoning.ended", "{$part,\"text\":\"First.\\nLook at the file\"}")
+    assert last_title(r) == "First."
+}
+
+test "an answer that was cut off does not look finished, and a retry says when" {
+    let r = talking()
+    r.say("session.retry.scheduled", "{\"sessionID\":\"ses_a\",\"assistantMessageID\":\"msg_1\",\"attempt\":2,\"at\":1800000005000,\"error\":{\"type\":\"x\",\"message\":\"busy\"}}")
+    r.say("session.step.ended", "{\"sessionID\":\"ses_a\",\"assistantMessageID\":\"msg_1\",\"finish\":\"length\"}")
+    let all: Vec<str> = []
+    for event in r.events { all.push(std.json.encode(event)) }
+    let text = std.text.join(all, "\n")
+    assert text.contains("\"text\":\"busy (2)\",\"failed\":false,\"again\":1800000005000") && text.contains("\"Stopped\":{\"why\":\"Length\"}")
+    // After it went on the line has no time any more.
+    assert text.contains("\"text\":\"busy (2)\",\"failed\":false}")
+    // Read again, both are still there.
+    let blocks: Vec<openhub.model.block.Block> = []
+    openhub.adapter.opencode.read.message(std.json.Cursor.new("{\"id\":\"msg_9\",\"type\":\"assistant\",\"content\":[],\"finish\":\"content-filter\",\"retry\":{\"attempt\":1,\"at\":5,\"error\":{\"message\":\"m\"}},\"time\":{\"created\":1}}"), "ses_a", mut blocks)
+    assert blocks.len() == 2 && blocks[0].body is .Notice { again: .Some(5), .. } && blocks[1].body is .Stopped { why: openhub.model.block.Stop.Filter }
+}
+
+test "a running command shows what it wrote so far" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.ReadOutput("h|ses_a|msg_1|call_1"))
+    let place = "location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+    r.answer("GET /api/shell?$place", 200, "{\"data\":[{\"id\":\"sh_1\",\"metadata\":{\"callID\":\"call_1\"}}]}")
+    r.answer("GET /api/shell/sh_1/output?$place&limit=1048576", 200, "{\"data\":{\"output\":\"half\",\"cursor\":4,\"size\":4,\"truncated\":false}}")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let text = ""
+    for event in r.events { if event.fact is .OutputText { text: got, .. } { text = got.clone() } }
+    assert text == "half"
+    // It has ended before the question arrived.
+    let _ = r.send(openhub.adapter.contract.Command.ReadOutput("h|ses_a|msg_1|call_1"))
+    r.answer("GET /api/shell?$place", 200, EMPTY)
+    assert r.asks("GET /api/session/ses_a/message/msg_1")
+}
+
+test "a server that does not know the names of the events sends all of them" {
+    let r = recorded()
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    r.answer("GET /api/info", 200, INFO)
+    assert r.at("GET /api/event").url.contains("?types=permission.asked&types=")
+    // Without one of these a session of another client would never appear, or never leave.
+    for each in ["session.created", "session.forked", "session.deleted", "session.archived", "session.unarchived", "session.moved"] {
+        assert r.at("GET /api/event").url.contains("types=$each&")
+    }
+    r.answer("GET /api/event", 400, "{\"_tag\":\"InvalidRequestError\"}")
+    assert r.at("GET /api/event").url.ends_with("/api/event")
+    r.join()
+    assert r.asks(LIST)
 }
 
 test "giving up a call ends it once and stops its exchange" {
@@ -940,4 +1237,37 @@ test "the credential is only ever in a header" {
     let r = talking()
     for each in r.open { assert each.auth == BASIC }
     for event in r.events { assert !std.json.encode(event).contains("TEST-ONLY") }
+}
+
+priv fn second() -> str { SHELL.replace("per_1", "per_2").replace("call_1", "call_2") }
+
+priv fn two_asked() -> Rig {
+    let r = live()
+    r.say("permission.asked", SHELL)
+    r.answer(INPUT, 200, tool_message("{\"command\":\"rm\"}"))
+    r.say("permission.asked", second())
+    r.answer(INPUT, 200, tool_message("{\"command\":\"rm\"}").replace("call_1", "call_2"))
+    r
+}
+
+test "what an answer of this phone ends besides is not blamed on another device" {
+    let r = two_asked()
+    let _ = r.send(openhub.adapter.contract.Command.Answer { request: "per_1", decision: openhub.model.request.Decision.Deny })
+    r.say("permission.replied", "{\"requestID\":\"per_1\",\"reply\":\"reject\"}")
+    r.say("permission.replied", "{\"requestID\":\"per_2\",\"reply\":\"reject\"}")
+    assert r.closed_by("per_1") == .Some(openhub.model.request.ClosedBy.ThisPhone)
+    assert r.closed_by("per_2") == .Some(openhub.model.request.ClosedBy.Unknown)
+    // Without an answer of this phone it was somebody else.
+    let q = two_asked()
+    q.say("permission.replied", "{\"requestID\":\"per_2\",\"reply\":\"reject\"}")
+    assert q.closed_by("per_2") == .Some(openhub.model.request.ClosedBy.AnotherClient)
+}
+
+test "when another device was faster with another answer, this phone does not claim it" {
+    let r = two_asked()
+    let call = r.send(openhub.adapter.contract.Command.Answer { request: "per_1", decision: openhub.model.request.Decision.Deny })
+    r.say("permission.replied", "{\"requestID\":\"per_1\",\"reply\":\"once\"}")
+    assert r.closed_by("per_1") == .Some(openhub.model.request.ClosedBy.AnotherClient)
+    r.answer("POST /api/session/ses_a/permission/per_1/reply", 404, "{}")
+    r.ended(call, openhub.adapter.contract.End.Unavailable)
 }

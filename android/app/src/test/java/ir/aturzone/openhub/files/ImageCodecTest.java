@@ -37,14 +37,16 @@ public final class ImageCodecTest {
             refused(() -> ImageCodec.ask(unhex("01000000ffffffff01000000")));
         });
         test("half red and blue as RGBA", () -> equal(DECODED, hex(ImageCodec.decoded(2, 1, new int[] {0x80FF0000, 0xFF0000FF}))));
-        test("only PNG and JPEG are read, whatever they are called", () -> {
+        test("only PNG, JPEG, WebP and GIF are read, whatever they are called", () -> {
             check(ImageCodec.known(unhex("89504e470d0a1a0a00")));
             check(ImageCodec.known(unhex("ffd8ffe0")));
             check(!ImageCodec.known(unhex("89504e470d0a1a")));
             check(!ImageCodec.known(new byte[0]));
-            check(!ImageCodec.known("GIF89a....".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            check(ImageCodec.known("GIF89a....".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
             check(!ImageCodec.known("<svg xmlns=".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
-            check(!ImageCodec.known("RIFF....WEBP".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            check(ImageCodec.known("RIFF....WEBP".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            check(!ImageCodec.known("RIFF....WAVE".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+            check(!ImageCodec.known("RIFF....WEB".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
         });
         test("a picture keeps its shape within the limits and never grows", () -> {
             int pixels = 786432;

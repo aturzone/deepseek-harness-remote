@@ -32,6 +32,14 @@ pub fn build(door: Door, method: str, path: str, body: str) -> openhub.model.wir
     openhub.model.wire.Request { method: method.clone(), url: "${door.address}$path", headers, body: bytes }
 }
 
+/// Bytes as they are, for a file.
+pub fn upload(door: Door, path: str, body: Vec<u8>) -> openhub.model.wire.Request {
+    let request = build(door, "POST", path, "")
+    request.headers.push(openhub.model.wire.Header { name: "Content-Type", value: "application/octet-stream" })
+    request.body = body.clone()
+    request
+}
+
 /// Bytes instead of JSON, at most the first `most`.
 pub fn bytes(door: Door, path: str, most: u64) -> openhub.model.wire.Request {
     let request = get(door, path)
@@ -50,8 +58,14 @@ pub fn socket(door: Door, path: str) -> openhub.model.wire.Request {
     request
 }
 
-pub fn stream(door: Door) -> openhub.model.wire.Request {
-    let request = get(door, "/api/event")
+/// The events that this adapter reads. The server keeps the others to itself: pieces of tool input, screens of other
+/// clients, and what plugins tell each other.
+priv const EVENTS: str = "permission.asked permission.replied form.created form.replied form.cancelled project.updated experimental.job.updated mcp.status.changed mcp.resources.changed plugin.updated skill.updated command.updated agent.updated provider.updated model.updated integration.updated credential.updated credential.switched config.updated vcs.branch.updated worktree.updated shell.created shell.exited shell.deleted pty.created pty.exited pty.deleted artifact.updated reference.updated session.created session.forked session.deleted session.archived session.unarchived session.renamed session.viewed session.moved session.status session.permissions session.metadata.updated session.model.selected session.agent.selected session.usage.updated session.execution.started session.execution.succeeded session.execution.failed session.execution.interrupted session.inbox.enqueued session.inbox.delivered session.inbox.cancelled session.inbox.delivery.changed session.text.started session.text.delta session.text.ended session.reasoning.started session.reasoning.delta session.reasoning.ended session.step.ended session.step.failed session.retry.scheduled session.tool.input.started session.tool.called session.tool.progress session.tool.success session.tool.failed session.synthetic session.skill.activated session.shell.started session.shell.ended session.compaction.started session.compaction.ended session.compaction.failed session.revert.staged session.revert.cleared session.revert.committed session.instructions.updated"
+
+/// `chosen`: only the events above.
+pub fn stream(door: Door, chosen: bool) -> openhub.model.wire.Request {
+    let query = if chosen { "?types=${EVENTS.replace(" ", "&types=")}" } else { "" }
+    let request = get(door, "/api/event$query")
     request.headers[0] = openhub.model.wire.Header { name: "Accept", value: "text/event-stream" }
     request.events = true
     request.silence = STREAM_SILENCE
@@ -111,6 +125,35 @@ pub fn file_uri(folder: str, path: str) -> str {
 /// One more part of a query that may be empty.
 pub fn with(place: str, more: str) -> str { if place == "" { "?$more" } else { "$place&$more" } }
 
+/// `{"start":0,"end":3,"text":"@me"}` for the first place where a text has it. The server counts as JavaScript does, in
+/// UTF-16. None when it is not there.
+pub fn mention(text: str, part: str) -> Option<str> {
+    let from: u64 = 0
+    while from + part.len() <= text.len() {
+        let at = from + (text[from..text.len()].find(part) catch { NotFound {} => return .None })
+        let end = at + part.len()
+        // `@build` is not in `@builder`.
+        if end == text.len() || !is_name(text.byte(end)) {
+            return .Some("{\"start\":${units(text[0..at])},\"end\":${units(text[0..end])},\"text\":${quote(part)}}")
+        }
+        from = end
+    }
+    .None
+}
+
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' }
+
+/// A character of four bytes is two units, any other is one.
+priv fn units(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 128 || c >= 192 { n += 1 }
+        if c >= 240 { n += 1 }
+    }
+    n
+}
+
 pub fn session(id: str, rest: str) -> str { "/api/session/${escape(id)}$rest" }
 
 /// Why a request was refused, for the statuses that every operation shares. None for one that depends on
@@ -133,6 +176,35 @@ pub fn refusal(status: u32, headers: Vec<openhub.model.wire.Header>, body: str, 
         return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
     }
     .None
+}
+
+/// Why one request was refused, once it is known that the server itself can be used. The words are those of the server:
+/// it knows which field, which name or which limit it was.
+pub fn refused(status: u32, body: str) -> openhub.model.failure.Failure {
+    let words = openhub.adapter.opencode.read.short(message_of(body).trim().clone(), WORDS)
+    let small = std.text.ascii_lower_str(words)
+    let off = small.contains("not enabled") || small.contains("disabled") || small.contains("experimental flag")
+        || small.contains("feature") || small.contains("unavailable")
+    if off && (status == 403 || status == 503) { return openhub.model.failure.Failure.SwitchedOff(words) }
+    if words != "" { return openhub.model.failure.Failure.Refused(words) }
+    if status == 403 { return openhub.model.failure.Failure.Forbidden }
+    if status >= 500 { return openhub.model.failure.Failure.Broken(status.to_u64()) }
+    openhub.model.failure.Failure.Protocol("status $status")
+}
+
+/// Bytes of a message of the server that are shown.
+priv const WORDS: u64 = 300
+
+/// What an error body says to people. A page of a proxy says nothing.
+pub fn message_of(body: str) -> str {
+    if !openhub.adapter.opencode.read.is_json(body) { return "" }
+    let c = std.json.Cursor.new(body)
+    let kind = c.kind() catch { std.json.Bad { .. } => return "" }
+    if kind != std.json.Kind.Object { return "" }
+    let words = openhub.adapter.opencode.read.text(c, "message")
+    if words != "" { return words }
+    if openhub.adapter.opencode.read.child(c, "data") is .Some(data) { return openhub.adapter.opencode.read.text(data, "message") }
+    ""
 }
 
 pub fn broken(why: openhub.model.wire.Why) -> openhub.model.failure.Failure {

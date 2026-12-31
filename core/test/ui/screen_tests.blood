@@ -390,7 +390,7 @@ test "editable field ids match the formulas the app uses" {
     assert has_field(hub, openhub.screen.fields.hub_question(1, 1))
     assert !has_field(hub, openhub.screen.fields.hub_question(0, 1))
     let session = session_frame(dark(), .English)
-    assert has_field(session, openhub.screen.fields.session_question(1, 1))
+    assert has_field(session, openhub.screen.fields.hub_question(1, 1))
     assert has_field(session, openhub.screen.fields.composer())
     let settings = settings_frame(light(), .English)
     assert has_field(settings, openhub.screen.fields.settings_hex())
@@ -837,4 +837,40 @@ test "shared helpers format failures, words and choices" {
     assert !openhub.screen.common.answer_complete(question_request(), draft.clone())
     draft.push(openhub.model.request.Answer { field: "note".clone(), values: ["ok".clone()] })
     assert openhub.screen.common.answer_complete(question_request(), draft)
+}
+
+/// Every press that a frame of the Hub can send.
+priv fn presses(w: ui.Scene<openhub.screen.hub.Msg>) -> Vec<openhub.screen.hub.Msg> {
+    let out: Vec<openhub.screen.hub.Msg> = []
+    for b in w.bindings { for m in b.msgs { out.push(m.clone()) } }
+    out
+}
+
+test "a refusal can have a reason, and a question can be dismissed, where the source takes them" {
+    for l in [dark(), light(), fa(), large()] {
+        let c = hub_case(l, if l.rtl { .Persian } else { .English })
+        let plain = hub_at(c, WIDTH, 3000.0)
+        for m in presses(plain) { assert !(m is .Card { msg } && (msg is .Explain { .. } || msg is .Dismiss { .. })) }
+        c.view.hub.sources.entries[0].capabilities.deny_reasons = true
+        let asked = question_entry()
+        if asked.request.kind is .Question { fields, .. } {
+            asked.request.kind = .Question { fields: fields.clone(), dismissable: true }
+        }
+        c.view.hub.approvals.entries = [approval_entry(), asked]
+        let explain = false
+        let dismiss = false
+        for m in presses(hub_at(c, WIDTH, 3000.0)) {
+            if m is .Card { msg } && msg is .Explain { on, .. } && on { explain = true }
+            if m is .Card { msg: other } && other is .Dismiss { .. } { dismiss = true }
+        }
+        assert explain && dismiss
+        // With the field open the refusal waits for words.
+        c.view.hub.approvals.entries[0].reason = .Some("")
+        let open = hub_at(c, WIDTH, 3000.0)
+        for m in presses(open) { assert !(m is .Card { msg: sent } && sent is .Answer { decision, .. } && decision is .DenyBecause { .. }) }
+        for i in 0..open.slab.laid.target.len() {
+            let r = open.slab.laid.target[i]
+            assert r.x >= -0.01 && r.x + r.w <= WIDTH + 0.01
+        }
+    }
 }

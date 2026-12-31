@@ -1,0 +1,279 @@
+/// What a session starts with, what goes with a message, files for the phone, numbers, and the rarer things of an OpenCode
+/// server. The answers have the form that version 2.7.0 gave on a computer without a network.
+namespace openhub.test.opencode_more
+
+priv const PLACE: str = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+priv const DONE: openhub.adapter.contract.End = openhub.adapter.contract.End.Done
+
+priv fn count(r: openhub.test.opencode.Rig, what: str) -> u64 {
+    let n: u64 = 0
+    for event in r.events { if std.json.encode(event).contains(what) { n += 1 } }
+    n
+}
+
+priv fn subject(thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: id.clone() }
+}
+
+priv fn open(mut r: openhub.test.opencode.Rig, thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> u64 {
+    r.send(openhub.adapter.contract.Command.OpenForm { session: "ses_a", subject: subject(thing, act, id) })
+}
+
+priv fn form(r: openhub.test.opencode.Rig) -> openhub.model.form.Form {
+    let out = openhub.model.form.Form { id: "", subject: subject(.Source, .Reload, "") }
+    for each in r.events { if each.fact is .FormShown { form } { out = form.clone() } }
+    out
+}
+
+priv fn fill(mut r: openhub.test.opencode.Rig, answers: Vec<(str, str)>) -> u64 {
+    let f = form(r)
+    let list = openhub.model.request.first_answers(f.fields)
+    for each in answers {
+        let (id, value) = each
+        list.retain { a => a.field != id }
+        list.push(openhub.model.request.Answer { field: id.clone(), values: [value.clone()] })
+    }
+    r.send(openhub.adapter.contract.Command.SendForm { form: f.id.clone(), subject: f.subject.clone(), answers: list })
+}
+
+test "a session starts with the model, the agent and the rules that were chosen" {
+    let r = openhub.test.opencode.live()
+    let read = r.send(openhub.adapter.contract.Command.ReadStart("/home/user/work"))
+    r.answer("GET /api/model$PLACE", 200, "{\"data\":[{\"id\":\"m1\",\"providerID\":\"p\",\"name\":\"Model one\",\"enabled\":true}]}")
+    r.answer("GET /api/agent$PLACE", 200, "{\"data\":[{\"id\":\"plan\",\"name\":\"plan\",\"mode\":\"primary\"}]}")
+    r.answer("GET /api/model/default$PLACE", 200, "{\"data\":{\"id\":\"m1\",\"providerID\":\"p\",\"name\":\"Model one\"}}")
+    r.ended(read, DONE)
+    assert count(r, "\"usual\":\"Model one\"") == 1
+    let _ = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "c1", folder: "/home/user/work", title: "", model: "p/m1", agent: "plan", allowed: openhub.model.session.Allowed.Reading
+    })
+    let body = r.at("POST /api/session").body
+    assert body.contains("\"model\":{\"id\":\"m1\",\"providerID\":\"p\"}") || body.contains("\"model\":{\"providerID\":\"p\",\"id\":\"m1\"}")
+    assert body.contains("\"agent\":\"plan\"")
+    // The last rule that fits counts, so everything is refused first.
+    assert body.contains("\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"read\"")
+    assert !body.contains("\"action\":\"edit\"") && !body.contains("\"action\":\"shell\"")
+}
+
+test "nothing that was not chosen is sent" {
+    let r = openhub.test.opencode.live()
+    let _ = r.send(openhub.adapter.contract.Command.Create { client_id: "c1", folder: "/home/user/work", title: "" })
+    let body = r.at("POST /api/session").body
+    assert !body.contains("model") && !body.contains("agent") && !body.contains("permissions")
+}
+
+test "a name in the text is counted as the server counts, and one that was deleted is not sent" {
+    assert openhub.adapter.opencode.api.mention("سلام 😀 @build", "@build") is .Some(place) && place == "{\"start\":8,\"end\":14,\"text\":\"@build\"}"
+    assert openhub.adapter.opencode.api.mention("ask @builder", "@build") is .None
+    assert openhub.adapter.opencode.api.mention("@builder and @build.", "@build") is .Some(second) && second.starts_with("{\"start\":13,")
+    let r = openhub.test.opencode.live()
+    let mentions: Vec<openhub.model.item.Mention> = [
+        openhub.model.item.Mention { kind: .Agent, id: "build", name: "build" }, openhub.model.item.Mention { kind: .Skill, id: "sk", name: "gone" }
+    ]
+    let _ = r.send(openhub.adapter.contract.Command.Prompt {
+        client_id: "c1", session: "ses_a", text: "ask @build", mode: openhub.adapter.contract.Mode.Send, files: [], mentions
+    })
+    let body = r.at("POST /api/session/ses_a/prompt").body
+    assert body.contains("\"agents\":[{\"name\":\"build\",\"mention\":{\"start\":4,\"end\":10,\"text\":\"@build\"}}]") && !body.contains("skills")
+}
+
+test "a command takes files along, and what waits is read when the step ends" {
+    let r = openhub.test.opencode.live()
+    let files: Vec<openhub.model.file.Upload> = [openhub.model.file.Upload { name: "a.txt", mime: "", origin: .Path { path: "src/a.txt" } }]
+    let _ = r.send(openhub.adapter.contract.Command.RunCommand { session: "ses_a", name: "review", text: "x", mode: openhub.adapter.contract.Mode.Steer, files })
+    let body = r.at("POST /api/session/ses_a/command").body
+    assert body.contains("/home/user/work/src/a.txt") && body.contains("\"delivery\":\"steer\"")
+    let on = r.send(openhub.adapter.contract.Command.PassOn("ses_a"))
+    r.answer("POST /api/session/ses_a/interrupt?resume=true", 200, "{\"interrupted\":true}")
+    r.ended(on, DONE)
+}
+
+test "a file of the folder and a stored one are given out whole" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.TakeFile { session: "ses_a", media: "x|ses_a||out/a.pdf", name: "out/a.pdf" })
+    r.answer("GET /api/fs/read/out%2Fa.pdf$PLACE", 200, "PDF")
+    r.ended(call, DONE)
+    assert count(r, "\"Exported\"") == 1 && count(r, "\"name\":\"a.pdf\"") == 1
+    let stored = r.send(openhub.adapter.contract.Command.TakeFile { session: "ses_a", media: "b|blob_1", name: "b.bin" })
+    r.answer("GET /api/experimental/blob/blob_1/content", 200, "BIN")
+    r.ended(stored, DONE)
+    // A path that leaves the folder is never asked for.
+    let started = r.started
+    let _ = r.send(openhub.adapter.contract.Command.TakeFile { session: "ses_a", media: "x|ses_a||../secret", name: "secret" })
+    assert r.started == started && count(r, "\"Exported\"") == 2
+}
+
+test "what was used is counted by the server" {
+    let r = openhub.test.opencode.live()
+    let all = r.send(openhub.adapter.contract.Command.ReadDetail { session: "", kind: .Statistics, id: "all" })
+    r.answer("GET /api/experimental/session/stats?tools=summary&from=0", 200, "{\"data\":{\"range\":{\"from\":0,\"to\":9},\"sessions\":2,\"subagents\":0,\"prompts\":5,\"steps\":7,\"tokens\":{\"input\":100,\"output\":20,\"reasoning\":3,\"cache\":{\"read\":4,\"write\":5}},\"cost\":1.25,\"tools\":{\"mode\":\"summary\",\"totals\":{\"calls\":9,\"succeeded\":8,\"failed\":1,\"unfinished\":0}},\"activeDays\":1,\"streak\":1,\"activity\":[],\"models\":[{\"model\":{\"id\":\"m1\",\"providerID\":\"p\"},\"cost\":1.25}]}}")
+    r.ended(all, DONE)
+    assert count(r, "{\"name\":\"cost\",\"value\":\"1250000\"}") == 1 && count(r, "{\"name\":\"=p/m1\",\"value\":\"1250000\"}") == 1
+    let context = r.send(openhub.adapter.contract.Command.ReadDetail { session: "ses_a", kind: .Context, id: "" })
+    r.answer("GET /api/experimental/session/ses_a/context/raw", 200, "{\"data\":{\"sessionID\":\"ses_a\",\"parts\":[{\"category\":\"baseline\",\"title\":\"Base\",\"tokens\":267},{\"category\":\"baseline\",\"title\":\"Tools\",\"tokens\":33},{\"category\":\"messages\",\"title\":\"Hi\",\"tokens\":2}]}}")
+    r.ended(context, DONE)
+    assert count(r, "{\"name\":\"+baseline\",\"value\":\"300\"}") == 1 && count(r, "{\"name\":\"=Hi\",\"value\":\"2\"}") == 1
+}
+
+test "commands that run and stored files are listed, and pages only where they are switched on" {
+    let r = openhub.test.opencode.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadItems("ses_a"))
+    for kind in ["mcp", "plugin", "skill", "command", "agent", "integration", "reference"] { r.answer("GET /api/$kind$PLACE", 200, "{\"data\":[]}") }
+    r.answer("GET /api/experimental/automation", 200, "{\"data\":[]}")
+    r.answer("GET /api/shell$PLACE", 200, "{\"data\":[{\"id\":\"sh_1\",\"status\":\"running\",\"command\":\"npm run dev\",\"cwd\":\"/home/user/work\",\"shell\":\"/bin/bash\",\"file\":\"/x\",\"metadata\":{},\"time\":{\"started\":1}}]}")
+    r.answer("GET /api/pty$PLACE", 200, "{\"data\":[{\"id\":\"pty_1\",\"title\":\"Terminal\",\"command\":\"/bin/sh\",\"args\":[],\"cwd\":\"/home/user/work\",\"status\":\"running\",\"pid\":3}]}")
+    r.answer("GET /api/experimental/artifacts$PLACE", 403, "{\"_tag\":\"ForbiddenError\",\"message\":\"Artifacts are disabled\"}")
+    r.answer("GET /api/experimental/blob?limit=100", 200, "{\"data\":[{\"type\":\"file\",\"id\":\"blob_1\",\"sessionID\":\"ses_a\",\"mime\":\"text/plain\",\"bytes\":5,\"name\":\"a b.txt\",\"time\":{\"created\":1,\"updated\":1}}]}")
+    r.ended(call, DONE)
+    let seen = false
+    for event in r.events {
+        if event.fact is .Items { items, missing } {
+            seen = true
+            assert missing.len() == 0 && items.len() == 3
+            assert items[0].id == "sh_1" && items[0].name == "npm run dev" && items[1].id == "pty_1" && items[2].kind == openhub.model.item.Kind.Media
+        }
+    }
+    assert seen
+    let one = r.send(openhub.adapter.contract.Command.ReadDetail { session: "ses_a", kind: .Media, id: "blob_1" })
+    r.answer("GET /api/experimental/blob/blob_1", 200, "{\"data\":{\"type\":\"file\",\"id\":\"blob_1\",\"mime\":\"text/plain\",\"bytes\":5,\"name\":\"a b.txt\"}}")
+    r.ended(one, DONE)
+    assert count(r, "\"media\":\"b|blob_1\"") == 1
+}
+
+test "variables of a shell go to the server and are never told back" {
+    let r = openhub.test.opencode.sealed()
+    let _ = open(mut r, .Environment, .Change, "")
+    assert form(r).is_secret()
+    let call = fill(mut r, [("environment", "TOKEN=SECRET-7")])
+    assert r.at("PUT /api/session/ses_a/environment").body == "{\"variables\":{\"TOKEN\":\"SECRET-7\"}}"
+    r.answer("PUT /api/session/ses_a/environment", 204, "")
+    r.ended(call, DONE)
+    assert count(r, "SECRET") == 0
+}
+
+test "a search asks who searches, and says when nobody can" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, .Search, .Use, "")
+    r.answer("GET /api/websearch/provider$PLACE", 200, "{\"data\":[]}")
+    assert form(r).nothing && form(r).fields.len() == 0
+    let other = openhub.test.opencode.live()
+    let _ = open(mut other, .Search, .Use, "")
+    other.answer("GET /api/websearch/provider$PLACE", 200, "{\"data\":[{\"id\":\"exa\",\"name\":\"Exa\"}]}")
+    let call = fill(mut other, [("query", " blood ")])
+    assert other.at("POST /api/websearch$PLACE").body == "{\"query\":\"blood\",\"providerID\":\"exa\"}"
+    other.answer("POST /api/websearch$PLACE", 200, "{\"data\":{\"providerID\":\"exa\",\"results\":[{\"url\":\"https://a.example/\",\"title\":\"A\",\"content\":\"About\",\"time\":{}},{\"url\":\"javascript:alert(1)\",\"title\":\"B\",\"time\":{}}]}}")
+    other.ended(call, DONE)
+    let found = form(other)
+    assert found.fields.len() == 3 && found.fields[2].address == "https://a.example/" && !found.nothing
+}
+
+test "a stored session comes back out of its file, and any other file is refused" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, .Import, .Add, "ses_b.json")
+    let call = fill(mut r, [])
+    r.answer("GET /api/fs/read/ses_b.json$PLACE", 200, "{\"info\":{\"id\":\"ses_b\",\"title\":\"Old\"},\"messages\":[]}")
+    let body = r.at("POST /api/experimental/session/import").body
+    assert body.contains("\"id\":\"ses_b\"") && body.contains("\"directory\":\"/home/user/work\"") && body.contains("\"messages\":[]")
+    r.answer("POST /api/experimental/session/import", 200, "{\"data\":{\"id\":\"ses_b\",\"projectID\":\"p1\",\"title\":\"Old\",\"time\":{\"created\":1,\"updated\":2},\"location\":{\"directory\":\"/home/user/work\"}}}")
+    r.ended(call, DONE)
+    let _ = open(mut r, .Import, .Add, "package.json")
+    let bad = fill(mut r, [])
+    r.answer("GET /api/fs/read/package.json$PLACE", 200, "{\"name\":\"x\"}")
+    r.ended(bad, openhub.adapter.contract.End.Unsupported)
+    assert !r.asks("POST /api/experimental/session/import")
+}
+
+test "the size of a terminal is sent as whole numbers within limits" {
+    let r = openhub.test.opencode.talking()
+    let _ = open(mut r, .Terminal, .Change, "pty_1")
+    r.answer("GET /api/experimental/persistent-pty/pty_1", 200, "{\"data\":{\"id\":\"pty_1\",\"title\":\"sh\",\"size\":{\"cols\":80,\"rows\":24}}}")
+    let f = form(r)
+    assert f.asks && f.fields.len() == 2 && f.fields[0].first == ["80"]
+    let _ = fill(mut r, [("columns", "9999")])
+    assert !r.asks("PUT /api/experimental/persistent-pty/pty_1")
+    let call = fill(mut r, [("columns", "50"), ("rows", "20")])
+    assert r.at("PUT /api/experimental/persistent-pty/pty_1").body == "{\"size\":{\"cols\":50,\"rows\":20}}"
+    r.answer("PUT /api/experimental/persistent-pty/pty_1", 200, "{\"data\":{\"id\":\"pty_1\"}}")
+    r.ended(call, DONE)
+}
+
+test "settings of the computer are changed by name, and the usual one takes them away" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, .Shell, .Change, "")
+    r.answer("GET /api/config/shell", 200, "[{\"path\":\"/bin/bash\",\"name\":\"bash\",\"acceptable\":true},{\"path\":\"/bin/odd\",\"name\":\"odd\",\"acceptable\":false}]")
+    assert form(r).fields[0].options == ["default", "/bin/bash"]
+    let _ = fill(mut r, [("shell", "/bin/bash")])
+    assert r.at("PATCH /api/experimental/config").body == "{\"shell\":\"/bin/bash\"}"
+    let other = openhub.test.opencode.live()
+    let _ = open(mut other, .Agent, .Change, "build")
+    other.answer("GET /api/model$PLACE", 200, "{\"data\":[]}")
+    let _ = fill(mut other, [("model", "default")])
+    assert other.at("PATCH /api/experimental/config").body == "{\"agents\":{\"build\":{\"model\":null}}}"
+}
+
+test "a folder gets versions, a project a command, and a running command ends" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, .Repository, .Add, "")
+    assert form(r).asks && form(r).name == "/home/user/work"
+    let made = fill(mut r, [])
+    r.answer("POST /api/vcs/init$PLACE", 409, "{\"_tag\":\"ConflictError\",\"message\":\"Project already has version control\"}")
+    assert form(r).trouble == "Project already has version control"
+    let _ = made
+    let _ = open(mut r, .Project, .Change, "")
+    r.answer("GET /api/project", 200, "[{\"id\":\"p1\",\"canonical\":\"/home/user/work\",\"commands\":{\"start\":\"npm i\"},\"sandboxes\":[]}]")
+    assert form(r).fields[1].first == ["npm i"]
+    let _ = fill(mut r, [("name", "Mine")])
+    // What was left as it is stays out of it.
+    assert r.at("PATCH /api/project/p1").body == "{\"name\":\"Mine\"}"
+    let stop = openhub.test.opencode.live()
+    let _ = open(mut stop, .Process, .Remove, "sh_1")
+    stop.answer("GET /api/shell/sh_1$PLACE", 200, "{\"data\":{\"id\":\"sh_1\",\"status\":\"running\",\"command\":\"npm run dev\",\"cwd\":\"/home/user/work\"}}")
+    assert form(stop).asks && form(stop).name == "npm run dev"
+    let _ = fill(mut stop, [])
+    assert stop.asks("DELETE /api/shell/sh_1$PLACE")
+}
+
+test "a picture is made only by a model that can, and goes to the phone" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, .Picture, .Add, "")
+    r.answer("GET /api/model$PLACE", 200, "{\"data\":[{\"id\":\"m1\",\"providerID\":\"p\",\"name\":\"Words\",\"enabled\":true}]}")
+    assert form(r).nothing
+    let other = openhub.test.opencode.live()
+    let _ = open(mut other, .Picture, .Add, "")
+    other.answer("GET /api/model$PLACE", 200, "{\"data\":[{\"id\":\"i1\",\"providerID\":\"p\",\"name\":\"Paints\",\"type\":\"image\",\"enabled\":true}]}")
+    let call = fill(mut other, [("prompt", "a boat")])
+    assert other.at("POST /api/experimental/generate/image").body.contains("\"prompt\":\"a boat\"")
+    other.answer("POST /api/experimental/generate/image", 200, "{\"data\":{\"images\":[{\"type\":\"image\",\"data\":\"iVBORw==\",\"mime\":\"image/png\"}]}}")
+    other.ended(call, DONE)
+    assert count(other, "\"Exported\"") == 1
+}
+
+test "what a session has cost follows the server while it is open" {
+    let r = openhub.test.opencode.talking()
+    let spent = "\"cost\":0.0123,\"tokens\":{\"input\":10,\"output\":4,\"reasoning\":1,\"cache\":{\"read\":6,\"write\":2}}"
+    r.say("session.usage.updated", "{\"sessionID\":\"ses_a\",$spent}")
+    r.say("session.usage.updated", "{\"sessionID\":\"ses_other\",$spent}")
+    let last: Option<openhub.model.item.Spent> = .None
+    let n: u64 = 0
+    for event in r.events {
+        if event.fact is .Spending { session, spent } {
+            assert session == "ses_a"
+            last = .Some(spent.clone())
+            n += 1
+        }
+    }
+    assert n == 1
+    assert last == .Some(openhub.model.item.Spent { cost: 12300, input: 10, output: 4, reasoning: 1, cache_read: 6, cache_write: 2 })
+}
+
+test "folders of a project are looked for before they are listed, and a refusal does not hide the list" {
+    for status in [204u32, 400u32] {
+        let r = openhub.test.opencode.live()
+        let call = r.send(openhub.adapter.contract.Command.ReadWorktrees("ses_a"))
+        assert r.at("POST /api/worktree/refresh").body == "{\"projectID\":\"p1\"}" && !r.asks("GET /api/worktree?projectID=p1")
+        r.answer("POST /api/worktree/refresh", status, if status == 204 { "" } else { "{\"message\":\"no\"}" })
+        r.answer("GET /api/worktree?projectID=p1", 200, "[{\"directory\":\"/home/user/trees/a\"}]")
+        r.ended(call, DONE)
+        assert count(r, "/home/user/trees/a") == 1
+    }
+}

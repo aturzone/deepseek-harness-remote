@@ -301,17 +301,48 @@ pub fn printed(body: str) -> i64 {
     openhub.adapter.opencode.read.number(output, "tail")
 }
 
+/// `2027-01-31T09:00:00Z` for a Unix time in milliseconds.
+pub fn moment(ms: i64) -> str {
+    let seconds = std.i64.div_floor(ms, 1000)
+    let day = std.i64.div_floor(seconds, 86400)
+    let rest = seconds - day * 86400
+    // Days since 0000-03-01, so that a leap day is the last one of its year.
+    let z = day + 719468
+    let era = std.i64.div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
+    "$y-${two(m)}-${two(d)}T${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)}Z"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
 // --- Items
 
-/// Only those that are connected: the server knows more than a hundred it could connect.
+/// Those that are connected, and then the ones that could be. What belongs to a server for tools is said there.
 pub fn providers(body: str) -> Vec<openhub.model.item.Item> {
     let out: Vec<openhub.model.item.Item> = []
+    let others: Vec<openhub.model.item.Item> = []
     for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
         let c = std.json.Cursor.new(row)
         let id = openhub.adapter.opencode.read.text(c, "id")
         let connections = openhub.adapter.opencode.read.elements(c, "connections")
-        if id == "" || connections.len() == 0 { continue }
-        let state = openhub.model.item.State.On
+        if id == "" { continue }
+        let state = if connections.len() == 0 { openhub.model.item.State.Off } else { openhub.model.item.State.On }
+        let acts: Vec<openhub.model.form.Act> = []
+        for each in openhub.adapter.opencode.read.elements(c, "methods") {
+            let way = openhub.adapter.opencode.read.text(std.json.Cursor.new(each), "type")
+            if acts.len() == 0 && (way == "key" || way == "oauth" || way == "command" || way == "external") { acts.push(openhub.model.form.Act.SignIn) }
+        }
+        if connections.len() == 0 {
+            // Nothing can be done from here, or it is not about models.
+            if acts.len() == 0 { continue }
+            if openhub.adapter.opencode.read.child(c, "metadata") is .Some(about) && openhub.adapter.opencode.read.text(about, "source") == "mcp" { continue }
+        }
         let detail = ""
         for each in connections {
             let k = std.json.Cursor.new(each)
@@ -322,10 +353,12 @@ pub fn providers(body: str) -> Vec<openhub.model.item.Item> {
             }
         }
         let name = openhub.adapter.opencode.read.text(c, "name")
-        out.push(openhub.model.item.Item {
-            kind: openhub.model.item.Kind.Provider, name: if name == "" { id.clone() } else { name }, id, detail, state
-        })
+        let item = openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Provider, name: if name == "" { id.clone() } else { name }, id, detail, state, acts
+        }
+        if connections.len() == 0 { others.push(item) } else { out.push(item) }
     }
+    for each in others { out.push(each.clone()) }
     out
 }
 
@@ -342,9 +375,15 @@ pub fn automations(body: str) -> Vec<openhub.model.item.Item> {
             switchable: status != "done"
             // The server refuses one that is paused, and one that waits for an event.
             runnable: status == "active" && !trigger(c).starts_with("event")
+            acts: [.Change, .Remove], does: openhub.adapter.opencode.extra.does(c)
         })
     }
     out
+}
+
+priv fn does(c: std.json.Cursor) -> str {
+    let .Some(action) = openhub.adapter.opencode.read.child(c, "action") else { return "" }
+    if openhub.adapter.opencode.read.text(action, "type") == "shell" { openhub.model.form.SHELL.clone() } else { "" }
 }
 
 /// `every 5m`, `cron 0 9 * * *`, `at …` or `event …`.
@@ -354,6 +393,143 @@ priv fn trigger(c: std.json.Cursor) -> str {
     "$kind ${openhub.adapter.opencode.read.text(t, kind)}".trim().clone()
 }
 
+/// Commands that the server runs apart from its terminals, and the plain terminals.
+pub fn processes(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        // What has ended is in the session that began it.
+        if id == "" || openhub.adapter.opencode.read.text(c, "status") != "running" { continue }
+        let name = openhub.adapter.opencode.read.text(c, "title")
+        if name == "" { name = openhub.adapter.opencode.read.text(c, "command") }
+        out.push(openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Process, id, name: openhub.adapter.opencode.read.short(name, 200)
+            detail: openhub.adapter.opencode.read.text(c, "cwd"), state: openhub.model.item.State.On, acts: [.Remove]
+        })
+    }
+    out
+}
+
+pub fn references(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let name = openhub.adapter.opencode.read.text(c, "name")
+        if name == "" || openhub.adapter.opencode.read.flag(c, "hidden") { continue }
+        let detail = openhub.adapter.opencode.read.text(c, "description")
+        if detail == "" { detail = openhub.adapter.opencode.read.text(c, "path") }
+        out.push(openhub.model.item.Item { kind: openhub.model.item.Kind.Reference, id: name.clone(), name, detail, state: openhub.model.item.State.On })
+    }
+    out
+}
+
+pub fn artifacts(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        out.push(openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Artifact, id, name: openhub.adapter.opencode.read.text(c, "title")
+            detail: openhub.adapter.opencode.read.text(c, "visibility"), state: openhub.model.item.State.On, acts: [.Change, .Remove]
+        })
+    }
+    out
+}
+
+/// What the server keeps of pictures, sounds and files.
+pub fn stored(body: str) -> Vec<openhub.model.item.Item> {
+    let out: Vec<openhub.model.item.Item> = []
+    for row in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(row)
+        let id = openhub.adapter.opencode.read.text(c, "id")
+        if id == "" { continue }
+        let mime = openhub.adapter.opencode.read.text(c, "mime")
+        let name = openhub.adapter.opencode.read.base(openhub.adapter.opencode.read.text(c, "name"))
+        out.push(openhub.model.item.Item {
+            kind: openhub.model.item.Kind.Media, id, name: if name == "" { mime.clone() } else { name }, detail: mime
+            state: openhub.model.item.State.On, acts: [.Change, .Remove]
+        })
+    }
+    out
+}
+
+/// Whole numbers, and money in millionths.
+pub fn spent(c: std.json.Cursor) -> openhub.model.item.Spent {
+    let out = openhub.model.item.Spent { cost: micros(c, "cost") }
+    let .Some(t) = openhub.adapter.opencode.read.child(c, "tokens") else { return out }
+    out.input = openhub.adapter.opencode.read.number(t, "input").to_u64()
+    out.output = openhub.adapter.opencode.read.number(t, "output").to_u64()
+    out.reasoning = openhub.adapter.opencode.read.number(t, "reasoning").to_u64()
+    if openhub.adapter.opencode.read.child(t, "cache") is .Some(cache) {
+        out.cache_read = openhub.adapter.opencode.read.number(cache, "read").to_u64()
+        out.cache_write = openhub.adapter.opencode.read.number(cache, "write").to_u64()
+    }
+    out
+}
+
+pub fn micros(c: std.json.Cursor, key: str) -> u64 {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return 0 }
+        if value.kind()? != std.json.Kind.Number { return 0 }
+        let n = value.as_f64()?
+        if n <= 0.0 || n > 9000000000.0 { return 0 }
+        std.f64.round(n * 1000000.0).to_u64()
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+/// What was used in a time, under neutral names that core/text/ has words for. `m` before a name: money.
+priv fn statistics(c: std.json.Cursor) -> Vec<openhub.model.item.Line> {
+    let lines: Vec<openhub.model.item.Line> = []
+    for key in ["sessions", "subagents", "prompts", "steps", "activeDays", "streak"] {
+        line(mut lines, key, "${openhub.adapter.opencode.read.number(c, key)}")
+    }
+    let all = spent(c)
+    line(mut lines, "cost", "${all.cost}")
+    line(mut lines, "input", "${all.input}")
+    line(mut lines, "output", "${all.output}")
+    line(mut lines, "reasoning", "${all.reasoning}")
+    line(mut lines, "cacheRead", "${all.cache_read}")
+    line(mut lines, "cacheWrite", "${all.cache_write}")
+    if openhub.adapter.opencode.read.child(c, "tools") is .Some(tools) && openhub.adapter.opencode.read.child(tools, "totals") is .Some(totals) {
+        line(mut lines, "calls", "${openhub.adapter.opencode.read.number(totals, "calls")}")
+        line(mut lines, "failed", "${openhub.adapter.opencode.read.number(totals, "failed")}")
+    }
+    for each in openhub.adapter.opencode.read.elements(c, "models") {
+        let m = std.json.Cursor.new(each)
+        let .Some(model) = openhub.adapter.opencode.read.child(m, "model") else { continue }
+        // The name of a model is no name of ours, so it has a mark before it.
+        line(mut lines, "=${openhub.adapter.opencode.read.model_id(model)}", "${micros(m, "cost")}")
+    }
+    lines
+}
+
+/// What fills the context: the sum of each kind, and then the parts in the order in which the model reads them.
+priv fn context(c: std.json.Cursor) -> Vec<openhub.model.item.Line> {
+    let names: Vec<str> = []
+    let sums: Vec<i64> = []
+    let parts: Vec<openhub.model.item.Line> = []
+    for each in openhub.adapter.opencode.read.elements(c, "parts") {
+        let p = std.json.Cursor.new(each)
+        let kind = openhub.adapter.opencode.read.text(p, "category")
+        let tokens = openhub.adapter.opencode.read.number(p, "tokens")
+        let at: Option<u64> = .None
+        for i in 0..names.len() { if names[i] == kind { at = .Some(i) } }
+        if at is .Some(i) { sums[i] += tokens } else {
+            names.push(kind)
+            sums.push(tokens)
+        }
+        if parts.len() < SHOWN_PARTS { line(mut parts, "=${openhub.adapter.opencode.read.short(openhub.adapter.opencode.read.text(p, "title"), 200)}", "$tokens") }
+    }
+    let lines: Vec<openhub.model.item.Line> = []
+    for i in 0..names.len() { line(mut lines, "+${names[i]}", "${sums[i]}") }
+    for each in parts { lines.push(each.clone()) }
+    lines
+}
+
+priv const SHOWN_PARTS: u64 = 200
+
 priv fn line(mut out: Vec<openhub.model.item.Line>, name: str, value: str) {
     if value != "" { out.push(openhub.model.item.Line { name: name.clone(), value: value.clone() }) }
 }
@@ -361,6 +537,24 @@ priv fn line(mut out: Vec<openhub.model.item.Line>, name: str, value: str) {
 /// None when the list does not have the item.
 pub fn detail(kind: openhub.model.item.Kind, id: str, body: str) -> Option<openhub.model.item.Detail> {
     let lines: Vec<openhub.model.item.Line> = []
+    let accounts: Vec<openhub.model.item.Account> = []
+    if kind == openhub.model.item.Kind.Statistics || kind == openhub.model.item.Kind.Context || kind == openhub.model.item.Kind.Process
+        || kind == openhub.model.item.Kind.Media {
+        let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
+        if kind == openhub.model.item.Kind.Statistics { lines = statistics(c) }
+        if kind == openhub.model.item.Kind.Context { lines = context(c) }
+        if kind == openhub.model.item.Kind.Process {
+            line(mut lines, "folder", openhub.adapter.opencode.read.text(c, "cwd"))
+            return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text: openhub.adapter.opencode.read.text(c, "output") })
+        }
+        if kind == openhub.model.item.Kind.Media {
+            line(mut lines, "type", openhub.adapter.opencode.read.text(c, "mime"))
+            line(mut lines, "bytes", "${openhub.adapter.opencode.read.number(c, "bytes")}")
+            line(mut lines, "session", openhub.adapter.opencode.read.text(c, "sessionID"))
+            return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text: "", media: "b|$id" })
+        }
+        return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text: "" })
+    }
     if kind == openhub.model.item.Kind.Mcp {
         // The catalogue of all servers. One without resources is not in it, which is an answer too.
         let .Some(all) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return .None }
@@ -407,9 +601,38 @@ pub fn detail(kind: openhub.model.item.Kind, id: str, body: str) -> Option<openh
                 let k = std.json.Cursor.new(each)
                 let name = openhub.adapter.opencode.read.text(k, "label")
                 if name == "" { name = openhub.adapter.opencode.read.text(k, "name") }
-                line(mut lines, openhub.adapter.opencode.read.text(k, "type"), name)
-                if openhub.adapter.opencode.read.child(k, "status") is .Some(status) { text = openhub.adapter.opencode.read.text(status, "message") }
+                let needs = false
+                if openhub.adapter.opencode.read.child(k, "status") is .Some(status) {
+                    text = openhub.adapter.opencode.read.text(status, "message")
+                    needs = openhub.adapter.opencode.read.text(status, "status") == "needs_auth"
+                }
+                let own_id = openhub.adapter.opencode.read.text(k, "id")
+                if openhub.adapter.opencode.read.text(k, "type") == "credential" && own_id != "" {
+                    accounts.push(openhub.model.item.Account {
+                        id: "$id|$own_id", name: if name == "" { own_id } else { name }, how: openhub.adapter.opencode.read.text(k, "method"), needs_sign_in: needs
+                    })
+                } else { line(mut lines, openhub.adapter.opencode.read.text(k, "type"), name) }
             }
+            // What the server takes from its environment. Only the names.
+            for each in openhub.adapter.opencode.read.elements(c, "methods") {
+                let m = std.json.Cursor.new(each)
+                if openhub.adapter.opencode.read.text(m, "type") != "env" { continue }
+                for name in openhub.adapter.opencode.read.elements(m, "names") {
+                    line(mut lines, "environment", std.json.Cursor.new(name).as_str() catch { std.json.Bad { .. } => "" })
+                }
+            }
+        } else if kind == openhub.model.item.Kind.Reference {
+            line(mut lines, "path", openhub.adapter.opencode.read.text(c, "path"))
+            if openhub.adapter.opencode.read.child(c, "source") is .Some(source) {
+                line(mut lines, "repository", openhub.adapter.opencode.read.text(source, "repository"))
+                line(mut lines, "branch", openhub.adapter.opencode.read.text(source, "branch"))
+            }
+        } else if kind == openhub.model.item.Kind.Artifact {
+            line(mut lines, "provider", openhub.adapter.opencode.read.text(c, "provider"))
+            line(mut lines, "visibility", openhub.adapter.opencode.read.text(c, "visibility"))
+            let url = openhub.adapter.opencode.read.text(c, "url")
+            // One that only the computer can open leads nowhere from here.
+            if openhub.model.link.is_page(url) && !url.contains("](") { text = "[$url]($url)" }
         } else if kind == openhub.model.item.Kind.Automation {
             line(mut lines, "trigger", trigger(c))
             line(mut lines, "status", openhub.adapter.opencode.read.text(c, "status"))
@@ -421,7 +644,7 @@ pub fn detail(kind: openhub.model.item.Kind, id: str, body: str) -> Option<openh
                 text = openhub.adapter.opencode.read.text(action, if does == "shell" { "command" } else { does })
             }
         }
-        return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text })
+        return .Some(openhub.model.item.Detail { kind, id: id.clone(), lines, text, accounts })
     }
     .None
 }

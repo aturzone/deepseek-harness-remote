@@ -30,7 +30,7 @@ priv fn setup(
     let some = false
     if caps.models {
         let now = match choices {
-            .Some(c) => chosen(c.models, c.model, words)
+            .Some(c) => if c.model is .None && c.usual != "" { openhub.text.format.fill(words.choose_usual_name, "{name}", c.usual) } else { chosen(c.models, c.model, words) }
             .None => ""
         }
         line(look, mut v, "model", words.details_model, now, openhub.ui.icon.Icon.Settings, .OpenModels)
@@ -74,8 +74,16 @@ priv fn work(
         (caps.jobs, "jobs", words.jobs_title.clone(), .Clock, .Jobs)
         (terminals, "terminals", words.terminal_title.clone(), .Command, .Terminals)
         (caps.rules || caps.instructions, "rules", words.rules_title.clone(), .Check, .Rules)
+        (caps.environment, "environment", words.form_environment.clone(), .Settings, form(.Environment, .Change))
+        (caps.edit_project, "project", words.form_project.clone(), .Folder, form(.Project, .Change))
+        (caps.web_search, "search", words.form_search.clone(), .Search, form(.Search, .Use))
+        (caps.make_pictures, "picture", words.form_picture.clone(), .New, form(.Picture, .Add))
     ]
     list(look, mut v, "work", words.details_work, ways, opened)
+}
+
+priv fn form(thing: openhub.model.form.Thing, act: openhub.model.form.Act) -> openhub.screen.manage.Goal {
+    openhub.screen.manage.Goal.Form { subject: openhub.screen.manage.subject(thing, act, "") }
 }
 
 /// Where the session comes from, where it can go back to, and where it works.
@@ -134,7 +142,7 @@ priv fn limits(
             if each.resets is .Some(at) {
                 let line = openhub.text.format.fill(words.limit_resets, "{date}", openhub.text.format.date(lang, at, 0))
                 let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
-                v.text_box("resets$i", openhub.text.format.fill(line, "{time}", openhub.text.format.time(lang, at, 0)), .Fill, .Hug, quiet)
+                v.text_box("resets$i", openhub.text.format.fill(line, "{time}", openhub.text.format.time(lang, at, view.hub.zone)), .Fill, .Hug, quiet)
             }
         }
     })
@@ -156,9 +164,10 @@ priv fn context(
 ) {
     let caps = view.caps()
     let usage = view.hub.catalog.usage_of(view.source, view.session)
+    let spent = view.hub.catalog.spent_of(view.source, view.session)
     let asking = view.asked == openhub.screen.manage.Asked.Compact
     // Nothing is known yet and nothing can be done.
-    if usage is .None && !caps.compact { return }
+    if usage is .None && spent is .None && !caps.compact { return }
     let section = openhub.ui.system.layout.section_open(look, mut v, "context", words.details_context, opened, 1)
     openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
         if usage is .Some(u) {
@@ -175,6 +184,17 @@ priv fn context(
                 percent = openhub.text.format.fill(words.settings_percent, "{n}", openhub.text.format.number(lang, hundred))
             }
             openhub.ui.components.meter.draw(look, mut v, "usage", words.details_context, amount, share, percent)
+        }
+        if spent is .Some(all) {
+            openhub.screen.manage.figure(look, mut v, "cost", words.spent_cost, openhub.text.format.money(lang, all.cost, words))
+            let tokens = openhub.text.format.fill(words.spent_tokens, "{input}", openhub.text.format.number(lang, all.input + all.cache_read + all.cache_write))
+            openhub.screen.manage.figure(look, mut v, "tokens", words.usage_title, openhub.text.format.fill(tokens, "{output}", openhub.text.format.number(lang, all.output + all.reasoning)))
+        }
+        if caps.statistics {
+            openhub.ui.components.action.draw(
+                look, mut v, "parts", words.context_title, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                if view.live() { .Some(.Go { to: .Item { kind: .Context, id: "" } }) } else { .None },
+            )
         }
         if caps.compact {
             if asking {
@@ -226,14 +246,7 @@ priv fn copy(
                 view.when(true, .Ask { what: .Export }),
             )
         }
-        if view.hub.workspace.saved_of(view.source, view.session) is .Some(how) {
-            let (text, signal): (str, openhub.ui.tokens.Signal) = match how {
-                .Done => (words.export_done.clone(), .Done)
-                .Failed => (words.export_failed.clone(), .Failed)
-                .TooLarge => (words.export_too_large.clone(), .Failed)
-            }
-            openhub.ui.components.notice.draw(look, mut v, "saved", text, signal, "", .None)
-        }
+        openhub.screen.manage.saved(look, mut v, view, words)
     })
     v.end(move section)
 }

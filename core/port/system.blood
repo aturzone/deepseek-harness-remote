@@ -12,7 +12,14 @@ pub enum Event {
     PowerSave { on: bool }
     /// The phone has a network again, or has lost it.
     Network { usable: bool }
+    /// Minutes east of UTC.
+    Zone { minutes: i64 }
 }
+
+/// What Java adds to the minutes.
+priv const ZONE_BASE: i64 = 1440
+/// No place is further from UTC.
+priv const ZONE_MOST: i64 = 1080
 
 /// None for a message that is no known system event; the caller counts it.
 pub fn read(message: openhub.port.frame.Message) -> Option<Event> {
@@ -33,6 +40,13 @@ pub fn read(message: openhub.port.frame.Message) -> Option<Event> {
         let .Some(covered) = openhub.port.frame.read_flag(message.payload) else { return .None }
         return .Some(Event.Covered { covered })
     }
+    if message.op == openhub.port.frame.SYSTEM_ZONE {
+        if message.payload.len() != 4 { return .None }
+        // Written with an offset, so that the number is never negative.
+        let minutes = std.bytes.load_u32_le(message.payload, 0).to_i64() - ZONE_BASE
+        if minutes < -ZONE_MOST || minutes > ZONE_MOST { return .None }
+        return .Some(Event.Zone { minutes })
+    }
     if message.op == openhub.port.frame.SYSTEM_LOCALE {
         let tag = try { std.text.from_utf8_slice(message.payload)? } catch { std.Malformed { .. } => return .None }
         if tag.len() == 0 { return .None }
@@ -45,6 +59,9 @@ pub fn read(message: openhub.port.frame.Message) -> Option<Event> {
 pub fn bars(dark_icons: bool) -> Vec<u8> {
     openhub.port.frame.flag(openhub.port.frame.SYSTEM_BARS, dark_icons)
 }
+
+/// The frame that keeps the screen out of pictures, recordings and the list of recent apps, or lets it in again.
+pub fn secure(on: bool) -> Vec<u8> { openhub.port.frame.flag(openhub.port.frame.SYSTEM_SECURE, on) }
 
 /// The frame that copies `text` to the phone's clipboard. Empty when it does not fit one event.
 pub fn clipboard(text: str) -> Vec<u8> {

@@ -16,22 +16,30 @@ test "a new file gets every step and the version" {
 
 test "a phone of the first version gets only what is new" {
     let plan = openhub.store.migrate.plan(1)
-    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(1).len() + openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + 1
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(1).len() + openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + 1
     for sql in openhub.store.schema.step(1) { assert !sql.starts_with("CREATE TABLE sources") }
 }
 
 test "a phone of the second version keeps its rows and gets only the new tables" {
     let plan = openhub.store.migrate.plan(2)
-    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + 1
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + 1
     for sql in openhub.store.schema.step(2) { assert sql.starts_with("CREATE ") }
 }
 
-test "a phone of the third version gets the table of allowed terminals, empty, and nothing else changes" {
-    assert openhub.store.schema.VERSION == 4 && openhub.store.schema.step(3).len() == 1
+test "a phone of the fourth version gets the table of allowed changes, empty, and nothing else changes" {
+    assert openhub.store.schema.VERSION == 6 && openhub.store.schema.step(3).len() == 1 && openhub.store.schema.step(4).len() == 1
     assert openhub.store.schema.step(3)[0].starts_with("CREATE TABLE terminal_access ")
-    let plan = openhub.store.migrate.plan(3)
-    assert plan is .Migrate(statements) && statements.len() == 2
-        && statements[0].sql == openhub.store.schema.step(3)[0] && statements[1].sql.starts_with("INSERT OR REPLACE INTO meta ")
+    assert openhub.store.schema.step(4)[0].starts_with("CREATE TABLE change_access ")
+    let plan = openhub.store.migrate.plan(4)
+    assert plan is .Migrate(statements) && statements.len() == 5
+        && statements[0].sql == openhub.store.schema.step(4)[0] && statements[4].sql.starts_with("INSERT OR REPLACE INTO meta ")
+}
+
+test "allowing changes binds the source and never fails for one that is not saved" {
+    let on = openhub.store.queries.allow_changes("s1")
+    assert on.sql.contains("SELECT id FROM sources WHERE id = ?") && on.args.len() == 1 && on.args[0] is .Text(id) && id == "s1"
+    let off = openhub.store.queries.refuse_changes("s1")
+    assert off.sql.starts_with("DELETE FROM change_access ") && off.args.len() == 1
 }
 
 test "allowing a terminal binds the source and never fails for one that is not saved" {
@@ -70,4 +78,20 @@ test "a changed source is updated before it is inserted" {
     assert both[0].sql.starts_with("UPDATE ")
     assert both[1].sql.starts_with("INSERT OR IGNORE ")
     assert both[0].args.len() == 6 && both[1].args.len() == 6
+}
+
+test "a phone of the fifth version keeps its sessions and learns where they work" {
+    let steps = openhub.store.schema.step(5)
+    assert steps.len() == 3
+    for sql in steps { assert sql.starts_with("ALTER TABLE sessions ADD COLUMN ") }
+    // A row that is there already needs a value for it.
+    assert steps[0].contains("folder TEXT NOT NULL DEFAULT ''")
+    let row = openhub.store.queries.SessionRow {
+        source: "s1", id: "x", project: .None, title: "T", state: 0, unread: false, last_activity: .None
+        folder: "/work", parent: .Some("p"), copy_of: .None
+    }
+    for each in openhub.store.queries.put_session(row) {
+        assert each.args.len() == 10 && each.args[5] is .Text(folder) && folder == "/work" && each.args[6] is .Text(parent) && parent == "p"
+        assert each.args[7] is .Null && each.args[9] is .Text(id) && id == "x"
+    }
 }

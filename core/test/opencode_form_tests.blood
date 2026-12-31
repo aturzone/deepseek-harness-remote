@@ -1,0 +1,534 @@
+/// What a phone changes on an OpenCode server, request by request. The Rig of `opencode_tests` is the server.
+namespace openhub.test.opencode_form
+
+priv const PLACE: str = "?location%5Bdirectory%5D=%2Fhome%2Fuser%2Fwork"
+priv const DONE: openhub.adapter.contract.End = openhub.adapter.contract.End.Done
+priv const GONE: openhub.adapter.contract.End = openhub.adapter.contract.End.Unavailable
+
+priv fn subject(thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: id.clone() }
+}
+
+/// The form that was shown last.
+priv fn form(r: openhub.test.opencode.Rig) -> openhub.model.form.Form {
+    let out = openhub.model.form.Form { id: "", subject: subject(.Source, .Reload, "") }
+    for each in r.events { if each.fact is .FormShown { form } { out = form.clone() } }
+    out
+}
+
+priv fn ended(r: openhub.test.opencode.Rig) -> str {
+    let out = ""
+    for each in r.events { if each.fact is .FormEnded { form } { out = form.clone() } }
+    out
+}
+
+priv fn open(mut r: openhub.test.opencode.Rig, session: str, about: openhub.model.form.Subject) -> u64 {
+    r.send(openhub.adapter.contract.Command.OpenForm { session: session.clone(), subject: about.clone() })
+}
+
+/// `field=value`, and everything else as the form proposes it.
+priv fn fill(mut r: openhub.test.opencode.Rig, answers: Vec<str>) -> u64 {
+    let f = form(r)
+    let list: Vec<openhub.model.request.Answer> = []
+    for each in openhub.model.request.first_answers(f.fields) { list.push(each.clone()) }
+    for each in answers {
+        let cut = each.find("=") ?? each.len()
+        let id = each[0..cut].clone()
+        list.retain { a => a.field != id }
+        if cut + 1 < each.len() { list.push(openhub.model.request.Answer { field: id, values: [each[cut + 1..each.len()].clone()] }) }
+    }
+    r.send(openhub.adapter.contract.Command.SendForm { form: f.id.clone(), subject: f.subject.clone(), answers: list })
+}
+
+priv fn answer_bytes(mut r: openhub.test.opencode.Rig, what: str, status: u32, body: str) {
+    let id = r.at(what).id
+    r.arrive(id, openhub.model.wire.Event.Head { status, headers: [openhub.model.wire.Header { name: "content-type", value: "text/plain" }] })
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(body)
+    r.arrive(id, openhub.model.wire.Event.Chunk(bytes))
+    r.arrive(id, openhub.model.wire.Event.Done)
+    r.open.retain { each => each.id != id }
+}
+
+priv fn everything(r: openhub.test.opencode.Rig) -> str {
+    let out = ""
+    for each in r.events { out.push(std.json.encode(each)) }
+    out
+}
+
+test "a server for tools is added with its words apart, and its values go only to the server" {
+    let r = openhub.test.opencode.sealed()
+    r.ended(open(mut r, "ses_a", subject(.Mcp, .Add, "")), DONE)
+    let f = form(r)
+    assert f.asks && f.is_secret() && f.secrets.contains("environment") && f.secrets.contains("headers")
+    let call = fill(mut r, ["name=my files", "command=npx -y 'a server'", "environment=TOKEN=hush-1\nB=2"])
+    let what = "PUT /api/experimental/mcp/my%20files$PLACE"
+    assert r.at(what).body == "{\"config\":{\"type\":\"local\",\"command\":[\"npx\",\"-y\",\"a server\"],\"environment\":{\"TOKEN\":\"hush-1\",\"B\":\"2\"}}}"
+    r.answer(what, 204, "")
+    r.ended(call, DONE)
+    assert ended(r) == f.id && !everything(r).contains("hush-1")
+}
+
+test "a remote server for tools has an address and headers, and can start switched off" {
+    let r = openhub.test.opencode.sealed()
+    let _ = open(mut r, "ses_a", subject(.Mcp, .Change, "web"))
+    let _ = fill(mut r, ["where=remote", "url=https://example.org/mcp", "headers=Authorization: Bearer hush-2", "enabled=false"])
+    assert r.at("PUT /api/experimental/mcp/web$PLACE").body
+        == "{\"config\":{\"type\":\"remote\",\"url\":\"https://example.org/mcp\",\"headers\":{\"Authorization\":\"Bearer hush-2\"},\"disabled\":true}}"
+    let q = openhub.test.opencode.live()
+    let _ = open(mut q, "ses_a", subject(.Mcp, .Remove, "web"))
+    let call = fill(mut q, [])
+    q.answer("DELETE /api/experimental/mcp/web$PLACE", 404, "{\"_tag\":\"McpServerNotFoundError\",\"message\":\"No server web\"}")
+    assert !everything(q).contains("FormEnded")
+    q.ended(call, GONE)
+}
+
+test "a form that is not complete, not open or not the newest sends nothing" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Mcp, .Add, ""))
+    let old = form(r).id
+    let started = r.started
+    r.ended(fill(mut r, ["name=x", "command='open"]), GONE)
+    r.ended(fill(mut r, ["name=", "command=a"]), GONE)
+    let _ = open(mut r, "ses_a", subject(.Mcp, .Add, ""))
+    assert form(r).id != old
+    let late = r.send(openhub.adapter.contract.Command.SendForm { form: old, subject: subject(.Mcp, .Add, ""), answers: [] })
+    r.ended(late, GONE)
+    assert r.started == started
+}
+
+test "a plugin is updated by its package, and one that is a file is not" {
+    let r = openhub.test.opencode.live()
+    let call = open(mut r, "ses_a", subject(.Plugin, .Update, "deck"))
+    let list = "{\"data\":[{\"id\":\"deck\",\"name\":\"Deck\",\"source\":{\"type\":\"package\",\"target\":\"deck@latest\",\"version\":\"1.0.0\"}},{\"id\":\"own\",\"source\":{\"type\":\"file\",\"path\":\"/x\"}}]}"
+    r.answer("GET /api/plugin$PLACE", 200, list)
+    r.ended(call, DONE)
+    assert form(r).about.contains("1.0.0") && form(r).asks
+    let go = fill(mut r, [])
+    assert r.at("POST /api/plugin/update$PLACE").body == "{\"targets\":[\"deck@latest\"]}"
+    r.answer("POST /api/plugin/update$PLACE", 200, "{\"data\":[]}")
+    r.ended(go, DONE)
+    let own = open(mut r, "ses_a", subject(.Plugin, .Update, "own"))
+    r.answer("GET /api/plugin$PLACE", 200, list)
+    r.ended(own, GONE)
+}
+
+test "a file is written only when it is still what was read" {
+    let r = openhub.test.opencode.live()
+    let read = "GET /api/fs/read/src%2Fa.txt$PLACE"
+    let write = "POST /api/experimental/fs/write$PLACE&path=src%2Fa.txt"
+    let call = open(mut r, "ses_a", subject(.File, .Change, "src/a.txt"))
+    answer_bytes(mut r, read, 200, "one\r\ntwo\r\n")
+    r.ended(call, DONE)
+    assert form(r).asks && form(r).fields[0].first == ["one\ntwo\n"]
+    let first = fill(mut r, ["content=one\n2\n"])
+    assert !r.asks(write)
+    answer_bytes(mut r, read, 200, "one\r\nTWO\r\n")
+    r.ended(first, openhub.test.opencode.failure(.Changed))
+    assert !r.asks(write)
+    let again = fill(mut r, ["content=one\n2\n"])
+    answer_bytes(mut r, read, 200, "one\r\ntwo\r\n")
+    // Its own kind of line ends stays.
+    assert r.at(write).body == "one\r\n2\r\n"
+    r.answer(write, 204, "")
+    r.ended(again, DONE)
+}
+
+test "a file that is gone, is no text, or is too long is not edited" {
+    let read = "GET /api/fs/read/a.txt$PLACE"
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.File, .Change, "a.txt"))
+    answer_bytes(mut r, read, 200, "x")
+    let call = fill(mut r, ["content=y"])
+    r.answer(read, 404, "{\"message\":\"gone\"}")
+    r.ended(call, openhub.test.opencode.failure(.Changed))
+    let long = ""
+    for _ in 0..7000 { long.push("0123456789") }
+    for body in [long, "a\u{0}b", "a\r\nb\n", "a\rb"] {
+        let q = openhub.test.opencode.live()
+        let bad = open(mut q, "ses_a", subject(.File, .Change, "a.txt"))
+        answer_bytes(mut q, read, 200, body)
+        q.ended(bad, openhub.adapter.contract.End.Unsupported)
+    }
+}
+
+test "a new file is never written over another one, and never outside of the folder" {
+    let r = openhub.test.opencode.live()
+    let read = "GET /api/fs/read/notes%2Fnew.md$PLACE"
+    let write = "POST /api/experimental/fs/write$PLACE&path=notes%2Fnew.md"
+    r.ended(open(mut r, "ses_a", subject(.File, .Add, "notes")), DONE)
+    assert form(r).fields[0].first == ["notes/"]
+    let started = r.started
+    for path in ["../x", "/etc/passwd", "a/../../b", "~/x", "notes/"] { 
+        let call = fill(mut r, ["path=$path", "content=x"])
+        r.ended(call, openhub.test.opencode.failure(.Forbidden))
+    }
+    assert r.started == started
+    let there = fill(mut r, ["path=notes/new.md", "content=x"])
+    answer_bytes(mut r, read, 200, "other")
+    r.ended(there, openhub.test.opencode.failure(.Taken))
+    let free = fill(mut r, ["path=notes/new.md", "content=x"])
+    r.answer(read, 404, "{\"message\":\"no\"}")
+    assert !r.asks(write)
+    r.answer("GET /api/fs/list$PLACE&path=notes", 404, "{\"message\":\"no\"}")
+    assert r.at(write).body == "x"
+    r.answer(write, 204, "")
+    r.ended(free, DONE)
+    // A path that leads out is not even asked for.
+    r.ended(open(mut r, "ses_a", subject(.File, .Change, "../secret")), GONE)
+}
+
+priv const WAYS: str = "{\"data\":{\"id\":\"acme\",\"name\":\"Acme\",\"connections\":[],\"methods\":[{\"type\":\"key\",\"label\":\"API key\"},{\"type\":\"oauth\",\"id\":\"web\",\"label\":\"Browser\",\"form\":[{\"type\":\"string\",\"key\":\"region\",\"title\":\"Region\",\"required\":true}]},{\"type\":\"env\",\"names\":[\"ACME_KEY\"]}]}}"
+
+test "a key goes into one request and is in no event" {
+    let r = openhub.test.opencode.sealed()
+    let call = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    r.ended(call, DONE)
+    let f = form(r)
+    assert f.name == "Acme" && f.secrets == ["m0.key"] && f.fields[0].options == ["API key", "Browser"]
+    let go = fill(mut r, ["method=API key", "m0.key=hush-3", "label=Work"])
+    let what = "POST /api/integration/acme/connect/key"
+    assert r.at(what).body == "{\"key\":\"hush-3\",\"label\":\"Work\"}"
+    r.answer(what, 200, "{\"data\":{}}")
+    r.ended(go, DONE)
+    assert !everything(r).contains("hush-3")
+}
+
+test "a sign-in in the browser is waited for, and its end closes the form" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let first = form(r).id
+    let begin = "POST /api/integration/acme/connect/oauth"
+    let go = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    assert r.at(begin).body == "{\"methodID\":\"web\",\"answer\":{\"region\":\"eu\"}}"
+    r.answer(begin, 200, "{\"data\":{\"attemptID\":\"at_1\",\"url\":\"https://acme.example/go\",\"instructions\":\"Say yes\",\"mode\":\"auto\",\"time\":{\"created\":1,\"expires\":1900000000000}}}")
+    r.ended(go, DONE)
+    let f = form(r)
+    assert f.id != first && f.waits && f.is_shown_only() && f.fields[0].address == "https://acme.example/go" && f.expires is .Some(_)
+    let poll = "GET /api/integration/acme/connect/oauth/at_1"
+    assert !r.asks(poll)
+    r.wait(2000)
+    r.answer(poll, 200, "{\"data\":{\"status\":\"pending\"}}")
+    // A fault of the way there is no answer.
+    r.wait(2000)
+    r.fail(poll, openhub.model.wire.Why.Unreachable)
+    r.wait(2000)
+    r.answer(poll, 200, "{\"data\":{\"status\":\"complete\"}}")
+    assert ended(r) == f.id
+    r.wait(5000)
+    assert !r.asks(poll)
+}
+
+test "a code from the page is handed over once, and a failed sign-in starts again with the reason" {
+    let r = openhub.test.opencode.sealed()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    r.answer("POST /api/integration/acme/connect/oauth", 200, "{\"data\":{\"attemptID\":\"at_2\",\"url\":\"https://acme.example/go\",\"instructions\":\"\",\"mode\":\"code\",\"time\":{\"created\":1,\"expires\":2}}}")
+    let f = form(r)
+    assert !f.waits && !f.is_shown_only() && f.secrets == ["code"]
+    let go = fill(mut r, ["code=hush-4"])
+    let what = "POST /api/integration/acme/connect/oauth/at_2/complete"
+    assert r.at(what).body == "{\"code\":\"hush-4\"}"
+    r.answer(what, 400, "{\"_tag\":\"IntegrationAuthorizationError\",\"message\":\"Wrong code\"}")
+    assert !everything(r).contains("hush-4") && ended(r) == ""
+    r.wait(2000)
+    r.answer("GET /api/integration/acme/connect/oauth/at_2", 200, "{\"data\":{\"status\":\"failed\",\"message\":\"Not you\"}}")
+    let next = form(r)
+    assert next.id != f.id && next.trouble == "Not you" && next.fields[0].id == "method"
+    let _ = go
+}
+
+test "a sign-in that is left is given up on the server" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    r.answer("POST /api/integration/acme/connect/oauth", 200, "{\"data\":{\"attemptID\":\"at_3\",\"url\":\"https://acme.example/go\",\"instructions\":\"\",\"mode\":\"auto\",\"time\":{\"created\":1,\"expires\":2}}}")
+    let f = form(r)
+    let close = r.send(openhub.adapter.contract.Command.CloseForm { form: f.id.clone(), subject: f.subject.clone() })
+    r.ended(close, DONE)
+    assert r.asks("DELETE /api/integration/acme/connect/oauth/at_3")
+    r.wait(5000)
+    assert !r.asks("GET /api/integration/acme/connect/oauth/at_3")
+}
+
+test "a sign-in that ran out says so" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    r.answer("POST /api/integration/acme/connect/oauth", 200, "{\"data\":{\"attemptID\":\"at_4\",\"url\":\"https://acme.example/go\",\"instructions\":\"\",\"mode\":\"auto\",\"time\":{\"created\":1,\"expires\":2}}}")
+    r.wait(2000)
+    r.answer("GET /api/integration/acme/connect/oauth/at_4", 200, "{\"data\":{\"status\":\"expired\"}}")
+    assert form(r).lapsed && form(r).fields[0].id == "method"
+}
+
+test "a command on the computer is shown before it runs" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "cli"))
+    r.answer("GET /api/integration/cli", 200, "{\"data\":{\"id\":\"cli\",\"name\":\"Cli\",\"connections\":[],\"methods\":[{\"type\":\"command\",\"id\":\"login\",\"label\":\"Log in\",\"command\":[\"acme\",\"login\"]}]}}")
+    assert form(r).asks && form(r).about == "acme login"
+    let _ = fill(mut r, [])
+    r.answer("POST /api/integration/cli/connect/command", 200, "{\"data\":{\"attemptID\":\"c1\",\"mode\":\"auto\",\"time\":{\"created\":1,\"expires\":2}}}")
+    assert form(r).waits && form(r).fields.len() == 0
+    r.wait(2000)
+    r.answer("GET /api/integration/cli/connect/command/c1", 200, "{\"data\":{\"status\":\"pending\",\"message\":\"Open the other window\"}}")
+    assert form(r).about == "Open the other window"
+}
+
+test "a server for tools signs in with the account that it names" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Mcp, .SignIn, "mail"))
+    r.answer("GET /api/mcp$PLACE", 200, "{\"data\":[{\"name\":\"mail\",\"integrationID\":\"mcp_mail\",\"status\":{\"status\":\"needs_auth\"}}]}")
+    r.answer("GET /api/integration/mcp_mail$PLACE", 200, "{\"data\":{\"id\":\"mcp_mail\",\"name\":\"mail\",\"connections\":[],\"methods\":[{\"type\":\"oauth\",\"id\":\"o\",\"label\":\"OAuth\"}]}}")
+    let _ = fill(mut r, [])
+    assert r.at("POST /api/integration/mcp_mail/connect/oauth$PLACE").body == "{\"methodID\":\"o\"}"
+}
+
+test "an account is renamed, used and removed by its own id, and never read" {
+    let about = "{\"data\":{\"id\":\"acme\",\"name\":\"Acme\",\"methods\":[],\"connections\":[{\"type\":\"credential\",\"id\":\"cr_1\",\"label\":\"Work\",\"method\":\"key\",\"status\":{\"status\":\"connected\"}}]}}"
+    let cases: Vec<(openhub.model.form.Act, str, str)> = [
+        (.Change, "PATCH /api/credential/cr_1", "{\"label\":\"Home\"}"), (.Use, "POST /api/credential/cr_1/activate", ""), (.Remove, "DELETE /api/credential/cr_1", "")
+    ]
+    for each in cases {
+        let (act, what, body) = each
+        let r = openhub.test.opencode.live()
+        let _ = open(mut r, "", subject(.Account, act, "acme|cr_1"))
+        r.answer("GET /api/integration/acme", 200, about)
+        assert form(r).name == "Work" && form(r).asks == (act == openhub.model.form.Act.Remove)
+        let call = fill(mut r, if act == openhub.model.form.Act.Change { ["label=Home"] } else { [] })
+        assert r.at(what).body == body && !r.asks("GET /api/credential")
+        r.answer(what, 204, "")
+        r.ended(call, DONE)
+        let other = open(mut r, "", subject(.Account, act, "acme|cr_9"))
+        r.answer("GET /api/integration/acme", 200, about)
+        r.ended(other, GONE)
+    }
+}
+
+priv const AUTO: str = "/api/experimental/automation"
+
+test "an automation is made for its session, and a changed one sends only what was changed" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Automation, .Add, ""))
+    let call = fill(mut r, ["name=Water", "when=every", "every=1 hour", "does=prompt", "do_prompt=Look again"])
+    assert r.at("POST $AUTO").body
+        == "{\"name\":\"Water\",\"trigger\":{\"type\":\"every\",\"every\":\"1 hour\"},\"action\":{\"type\":\"prompt\",\"prompt\":\"Look again\"},\"sessionID\":\"ses_a\"}"
+    r.answer("POST $AUTO", 400, "{\"_tag\":\"AutomationInvalidError\",\"message\":\"That is no time\"}")
+    assert everything(r).contains("That is no time")
+    let _ = call
+    let own = "{\"data\":{\"id\":\"au_1\",\"name\":\"Water\",\"trigger\":{\"type\":\"at\",\"at\":\"in 20 minutes\"},\"action\":{\"type\":\"prompt\",\"prompt\":\"Look\",\"to\":{\"session\":\"ses_b\"}},\"expires\":1801386000000,\"status\":\"active\"}}"
+    let _ = open(mut r, "ses_a", subject(.Automation, .Change, "au_1"))
+    r.answer("GET $AUTO/au_1", 200, own)
+    let when: Vec<str> = []
+    for each in form(r).fields { if each.id == "expires" { when = each.first.clone() } }
+    assert when == ["2027-01-31T09:00:00Z"]
+    let _ = fill(mut r, ["name=Rain"])
+    // A time that counts from now would be another time when it is sent again.
+    assert r.at("PATCH $AUTO/au_1").body == "{\"name\":\"Rain\"}"
+}
+
+test "what an automation has besides stays, and it can be deleted" {
+    let r = openhub.test.opencode.live()
+    let own = "{\"data\":{\"id\":\"au_1\",\"name\":\"Water\",\"trigger\":{\"type\":\"cron\",\"cron\":\"0 9 * * *\",\"tz\":\"Europe/Berlin\"},\"action\":{\"type\":\"prompt\",\"prompt\":\"Look\",\"to\":{\"session\":\"ses_b\"}},\"status\":\"active\"}}"
+    let _ = open(mut r, "", subject(.Automation, .Change, "au_1"))
+    r.answer("GET $AUTO/au_1", 200, own)
+    let _ = fill(mut r, ["do_prompt=Look twice"])
+    assert r.at("PATCH $AUTO/au_1").body == "{\"name\":\"Water\",\"action\":{\"type\":\"prompt\",\"prompt\":\"Look twice\",\"to\":{\"session\":\"ses_b\"}}}"
+    let q = openhub.test.opencode.live()
+    let _ = open(mut q, "", subject(.Automation, .Remove, "au_1"))
+    q.answer("GET $AUTO/au_1", 200, own)
+    assert form(q).asks && form(q).name == "Water"
+    let call = fill(mut q, [])
+    q.answer("DELETE $AUTO/au_1", 204, "")
+    q.ended(call, DONE)
+}
+
+test "a worktree is made from a branch, and the session goes there when it is wanted" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Worktree, .Add, ""))
+    r.answer("GET /api/vcs/branch$PLACE&limit=100", 200, "{\"data\":[\"main\",\"next\"]}")
+    assert form(r).fields[0].options == ["main", "next"]
+    let call = fill(mut r, ["branch=next", "name=try"])
+    assert r.at("POST /api/worktree").body == "{\"projectID\":\"p1\",\"from\":\"/home/user/work\",\"branch\":\"next\",\"name\":\"try\"}"
+    r.answer("POST /api/worktree", 200, "{\"directory\":\"/home/user/trees/try\"}")
+    assert r.at("POST /api/session/ses_a/move").body == "{\"directory\":\"/home/user/trees/try\"}"
+    r.answer("POST /api/session/ses_a/move", 204, "")
+    r.ended(call, DONE)
+}
+
+test "a worktree with work in it goes only after the server has said so and the user again" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Worktree, .Remove, "/home/user/trees/try"))
+    let first = form(r).id
+    let _ = fill(mut r, [])
+    assert r.at("DELETE /api/worktree").body == "{\"projectID\":\"p1\",\"directory\":\"/home/user/trees/try\",\"force\":false}"
+    r.answer("DELETE /api/worktree", 400, "{\"name\":\"WorktreeError\",\"data\":{\"message\":\"Has changes\",\"forceRequired\":true}}")
+    let f = form(r)
+    assert f.id != first && f.trouble == "Has changes" && f.asks && f.fields.len() == 1 && ended(r) == ""
+    let call = fill(mut r, ["force=true"])
+    assert r.at("DELETE /api/worktree").body.contains("\"force\":true")
+    r.answer("DELETE /api/worktree", 204, "")
+    r.ended(call, DONE)
+}
+
+test "an instruction keeps the kind that it had" {
+    let r = openhub.test.opencode.live()
+    let list = "GET /api/experimental/session/ses_a/instructions/entries"
+    let body = "{\"data\":[{\"key\":\"tone\",\"value\":\"Short\"},{\"key\":\"facts\",\"value\":{\"a\":1}}]}"
+    let _ = open(mut r, "ses_a", subject(.Instruction, .Change, "facts"))
+    r.answer(list, 200, body)
+    let _ = fill(mut r, ["value={\"a\":2}"])
+    assert r.at("PUT /api/experimental/session/ses_a/instructions/entries/facts").body == "{\"value\":{\"a\":2}}"
+    let _ = open(mut r, "ses_a", subject(.Instruction, .Change, "tone"))
+    r.answer(list, 200, body)
+    let _ = fill(mut r, ["value=7"])
+    assert r.at("PUT /api/experimental/session/ses_a/instructions/entries/tone").body == "{\"value\":\"7\"}"
+    let _ = open(mut r, "ses_a", subject(.Instruction, .Remove, "tone"))
+    let _ = fill(mut r, [])
+    assert r.asks("DELETE /api/experimental/session/ses_a/instructions/entries/tone")
+    // Without a session there is nothing to add to.
+    r.ended(open(mut r, "", subject(.Instruction, .Add, "")), GONE)
+}
+
+test "rules of a session change on top of what the server has at that moment" {
+    let r = openhub.test.opencode.live()
+    let info = "GET /api/session/ses_a"
+    let two = "{\"data\":{\"id\":\"ses_a\",\"permissions\":[{\"action\":\"edit\",\"resource\":\"*\",\"effect\":\"ask\"},{\"action\":\"bash\",\"resource\":\"a|b\",\"effect\":\"deny\"}]}}"
+    let read = r.send(openhub.adapter.contract.Command.ReadSessionRules { session: "ses_a" })
+    r.answer(info, 200, two)
+    r.ended(read, DONE)
+    assert everything(r).contains("\"resource\":\"a|b\",\"effect\":\"Deny\"")
+    let _ = open(mut r, "ses_a", subject(.SessionRule, .Add, ""))
+    let _ = fill(mut r, ["effect=allow", "action=webfetch", "resource=*"])
+    r.answer(info, 200, two)
+    assert r.at("PATCH /api/session/ses_a").body.ends_with(",{\"action\":\"webfetch\",\"resource\":\"*\",\"effect\":\"allow\"}]}")
+    r.answer("PATCH /api/session/ses_a", 204, "")
+    let _ = open(mut r, "ses_a", subject(.SessionRule, .Remove, "1|deny|bash|a|b"))
+    assert form(r).name.contains("a|b")
+    let gone = fill(mut r, [])
+    r.answer(info, 200, "{\"data\":{\"id\":\"ses_a\",\"permissions\":[]}}")
+    r.ended(gone, openhub.test.opencode.failure(.Changed))
+}
+
+test "what is always allowed can be changed, and it asks again first" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Rule, .Change, "per_1"))
+    r.answer("GET /api/permission/saved?projectID=p1", 200, "{\"data\":[{\"id\":\"per_1\",\"projectID\":\"p1\",\"action\":\"bash\",\"resource\":\"ls *\"}]}")
+    assert form(r).asks
+    let _ = fill(mut r, ["resource=ls -l *"])
+    assert r.at("PATCH /api/permission/saved/per_1").body == "{\"action\":\"bash\",\"resource\":\"ls -l *\"}"
+}
+
+test "another device is let in with a link that is shown and not kept" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Source, .Pair, ""))
+    assert form(r).asks
+    let call = fill(mut r, [])
+    r.answer("POST /api/pair", 200, "{\"code\":\"hush5\",\"expires_in\":300}")
+    r.ended(call, DONE)
+    assert form(r).code.ends_with("/auth/connect/hush5") && form(r).is_secret() && form(r).expires is .Some(_)
+    let _ = open(mut r, "", subject(.Source, .Reload, ""))
+    let _ = fill(mut r, [])
+    assert r.asks("POST /api/location/reload")
+}
+
+test "a time is written as the server reads it" {
+    assert openhub.adapter.opencode.extra.moment(0) == "1970-01-01T00:00:00Z"
+    assert openhub.adapter.opencode.extra.moment(951782400000) == "2000-02-29T00:00:00Z"
+    assert openhub.adapter.opencode.extra.moment(1801386000000) == "2027-01-31T09:00:00Z"
+    assert openhub.adapter.opencode.extra.moment(-1000) == "1969-12-31T23:59:59Z"
+}
+
+test "nothing hidden is sent where others on the way could read it" {
+    // At home without encryption: the form says so, and a key that is sent all the same goes nowhere.
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    assert form(r).bare
+    let started = r.started
+    let _ = fill(mut r, ["method=API key", "m0.key=hush-9"])
+    assert r.started == started && !everything(r).contains("hush-9") && ended(r) == ""
+    // What needs no key works there.
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    assert r.asks("POST /api/integration/acme/connect/oauth")
+    // The near end of a forward is on this phone.
+    for address in ["http://127.0.0.1:4096", "http://localhost:4096", "http://[::1]:4096", "https://a.example"] {
+        let q = openhub.test.opencode.live_at(address)
+        let _ = open(mut q, "ses_a", subject(.Mcp, .Add, ""))
+        assert !form(q).bare
+    }
+    for address in ["http://127.0.0.10:4096", "http://localhost.example:4096", "http://100.64.0.2:4096"] {
+        assert !openhub.adapter.opencode.reach.is_sealed(address)
+    }
+}
+
+test "a server for tools without a secret is added over any way" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "ses_a", subject(.Mcp, .Add, ""))
+    let _ = fill(mut r, ["name=files", "command=npx files"])
+    assert r.asks("PUT /api/experimental/mcp/files$PLACE")
+}
+
+test "a new file does not go over one that is behind a link out of the folder" {
+    let r = openhub.test.opencode.live()
+    r.ended(open(mut r, "ses_a", subject(.File, .Add, "shared")), DONE)
+    let call = fill(mut r, ["path=shared/notes.txt", "content=x"])
+    // The server reads nothing there, but would write.
+    r.answer("GET /api/fs/read/shared%2Fnotes.txt$PLACE", 404, "{\"message\":\"no\"}")
+    r.answer("GET /api/fs/list$PLACE&path=shared", 200, "{\"data\":[{\"path\":\"shared/notes.txt\",\"type\":\"file\"}]}")
+    r.ended(call, openhub.test.opencode.failure(.Taken))
+    assert !r.asks("POST /api/experimental/fs/write$PLACE&path=shared%2Fnotes.txt")
+}
+
+test "an empty file is opened and changed" {
+    let r = openhub.test.opencode.live()
+    let read = "GET /api/fs/read/a.py$PLACE"
+    let first = open(mut r, "ses_a", subject(.File, .Change, "a.py"))
+    r.answer(read, 416, "")
+    r.ended(first, DONE)
+    let call = fill(mut r, ["content=one\r\ntwo"])
+    r.answer(read, 416, "")
+    // Pasted line ends become those of the file.
+    assert r.at("POST /api/experimental/fs/write$PLACE&path=a.py").body == "one\ntwo"
+    r.answer("POST /api/experimental/fs/write$PLACE&path=a.py", 204, "")
+    r.ended(call, DONE)
+    let look = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: "a.py" })
+    r.answer(read, 416, "")
+    r.ended(look, DONE)
+}
+
+test "a sign-in is asked about again after the connection was lost" {
+    let r = openhub.test.opencode.live()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    r.answer("POST /api/integration/acme/connect/oauth", 200, "{\"data\":{\"attemptID\":\"at_5\",\"url\":\"https://acme.example/go\",\"instructions\":\"\",\"mode\":\"auto\",\"time\":{\"created\":1,\"expires\":2}}}")
+    let poll = "GET /api/integration/acme/connect/oauth/at_5"
+    r.wait(2000)
+    assert r.asks(poll)
+    r.fail("GET /api/event", openhub.model.wire.Why.Unreachable)
+    r.wait(1000)
+    r.read_all("", "")
+    r.wait(3000)
+    r.answer(poll, 200, "{\"data\":{\"status\":\"complete\"}}")
+    assert ended(r) == form(r).id
+}
+
+test "a page that was pasted is only handed over, and the server says later whether it worked" {
+    let r = openhub.test.opencode.sealed()
+    let _ = open(mut r, "", subject(.Provider, .SignIn, "acme"))
+    r.answer("GET /api/integration/acme", 200, WAYS)
+    let _ = fill(mut r, ["method=Browser", "m1.f.region=eu"])
+    r.answer("POST /api/integration/acme/connect/oauth", 200, "{\"data\":{\"attemptID\":\"at_6\",\"url\":\"https://acme.example/go\",\"instructions\":\"\",\"mode\":\"auto\",\"paste\":true,\"time\":{\"created\":1,\"expires\":2}}}")
+    let go = fill(mut r, ["code=hush-6"])
+    r.answer("POST /api/integration/acme/connect/oauth/at_6/complete", 200, "{\"data\":{}}")
+    r.ended(go, DONE)
+    assert ended(r) == "" && form(r).waits && form(r).is_shown_only()
+    r.wait(2000)
+    r.answer("GET /api/integration/acme/connect/oauth/at_6", 200, "{\"data\":{\"status\":\"failed\",\"message\":\"Not you\"}}")
+    assert ended(r) == "" && form(r).trouble == "Not you" && !everything(r).contains("hush-6")
+}

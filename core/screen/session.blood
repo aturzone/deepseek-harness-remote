@@ -15,6 +15,9 @@ pub enum Msg {
     TakeBack { client_id: str }
     /// A message that waits reaches the running turn now.
     SendNow { client_id: str }
+    SendLater { client_id: str }
+    /// Ends the step, so that what waits for its end is read now.
+    PassOn
     /// Asks the phone for a file.
     Attach
     DropFile { at: u64 }
@@ -29,6 +32,8 @@ pub enum Msg {
     OpenPicture { media: str, name: str }
     RetryPicture { media: str }
     Card { msg: openhub.screen.request_card.Msg }
+    /// Goes to the screen with the whole address.
+    OpenLink { address: str }
 }
 
 pub struct View {
@@ -76,7 +81,7 @@ pub fn draw(
     openhub.screen.common.problem_notice(look, mut v, view.hub, view.source, words, Msg.DismissProblem)
     set_back(look, mut v, view, words)
     transcript(look, mut v, view, words, lang)
-    waiting(look, mut v, view, words)
+    waiting(look, mut v, view, words, lang)
     // A few files stand above the composer. More of them, or a low screen, would leave no room for the conversation.
     let files = view.hub.compose.files_of(view.source, view.session)
     let above = !low && !look.sizes.is_large() && files.len() <= ABOVE
@@ -183,7 +188,9 @@ priv fn set_back(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, wo
 }
 
 /// Messages that wait for the end of the turn. Each one can go back to the composer.
-priv fn waiting(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+priv fn waiting(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
     let queue = view.transcript.queue
     if queue.len() == 0 || !view.transcript.loaded { return }
     let can = view.source_state is .Live && view.hub.capabilities(view.source.clone()).queue
@@ -204,21 +211,55 @@ priv fn waiting(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, wor
         let box = ui.Box { gap: openhub.ui.tokens.SPACE_12, align: if large { .Start } else { .Center } }
         let row = if large { v.open_col_at("prompt", i, box) } else { v.open_row_at("prompt", i, box) }
         let body = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.ink)
-        v.text_box("text", openhub.screen.common.brief(each.text, words), .Fill, .Hug, body)
+        let said = v.open_col("said", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+        v.text_box("text", queued_text(each, words), .Fill, .Hug, body)
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("how", queued_note(each, words, lang), .Fill, .Hug, quiet)
+        v.end(move said)
         openhub.ui.components.action.short(
-            look, mut v, "back", words.queue_take_back, openhub.ui.components.action.Tone.Line,
+            look, mut v, "back", if each.kind == openhub.model.queue.Waits.Prompt { words.queue_take_back.clone() } else { words.action_cancel.clone() },
+            openhub.ui.components.action.Tone.Line,
             if can { .Some(Msg.TakeBack { client_id: each.client_id.clone() }) } else { .None },
         )
         if view.transcript.running && view.hub.capabilities(view.source).steer {
+            let id = each.client_id.clone()
+            let msg = if each.steers { Msg.SendLater { client_id: id } } else { Msg.SendNow { client_id: id } }
             openhub.ui.components.action.icon(
-                look, mut v, "now", words.queue_now, openhub.ui.icon.Icon.Steer, openhub.ui.components.action.Tone.Line,
-                openhub.ui.tokens.TARGET, if can { .Some(Msg.SendNow { client_id: each.client_id.clone() }) } else { .None },
+                look, mut v, "now", if each.steers { words.queue_later.clone() } else { words.queue_now.clone() },
+                if each.steers { openhub.ui.icon.Icon.Clock } else { openhub.ui.icon.Icon.Steer }, openhub.ui.components.action.Tone.Line,
+                openhub.ui.tokens.TARGET, if can { .Some(move msg) } else { .None },
             )
+            if each.steers && view.hub.capabilities(view.source).pass_on {
+                openhub.ui.components.action.icon(
+                    look, mut v, "pass", words.queue_pass_on, openhub.ui.icon.Icon.Steer, openhub.ui.components.action.Tone.Line,
+                    openhub.ui.tokens.TARGET, if can { .Some(Msg.PassOn) } else { .None },
+                )
+            }
         }
         v.end(move row)
         i += 1
     }
     v.end(move g)
+}
+
+priv fn queued_text(each: openhub.model.queue.Queued, words: openhub.text.format.Words) -> str {
+    match each.kind {
+        .Prompt => openhub.screen.common.brief(each.text, words)
+        .Note => if each.text == "" { words.queue_note.clone() } else { openhub.screen.common.brief(each.text, words) }
+        .Summary => words.queue_summary.clone()
+        .Move => openhub.text.format.fill(words.queue_move, "{folder}", each.text)
+    }
+}
+
+/// When it goes, what it is when nobody typed it, and how many files it has.
+priv fn queued_note(each: openhub.model.queue.Queued, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> str {
+    let parts: Vec<str> = []
+    if each.kind == openhub.model.queue.Waits.Note && each.text != "" { parts.push(words.queue_note.clone()) }
+    parts.push(if each.steers { words.queue_steers.clone() } else { words.queue_waits.clone() })
+    if each.files > 0 { parts.push(openhub.text.format.count(lang, each.files, words.queue_file_one, words.queue_files)) }
+    let out = parts[0].clone()
+    for i in 1..parts.len() { out = openhub.text.format.fill(openhub.text.format.fill(words.source_line, "{state}", parts[i]), "{source}", out) }
+    out
 }
 
 /// While a turn runs and something is typed: when the message shall arrive. Stop stands beside it, because the main tile
@@ -435,11 +476,20 @@ priv fn block(
                     look, mut v, key, text.clone(), openhub.screen.common.rtl_text(text), "",
                 )
             } else {
-                openhub.screen.parts.answer(look, mut v, key, openhub.text.markdown.parse(markdown), lang)
+                openhub.screen.parts.answer(look, mut v, key, openhub.text.markdown.parse(markdown), words, lang, |move at| Msg.OpenLink { address: at })
             }
         }
         .Code { text, .. } => openhub.ui.components.code_well.draw(look, mut v, key, text),
-        .Notice { text, failed } => {
+        .Stopped { why } => openhub.ui.components.notice.draw(
+            look, mut v, key, if why == openhub.model.block.Stop.Length { words.stopped_length.clone() } else { words.stopped_filter.clone() },
+            openhub.ui.tokens.Signal.Failed, "", .None,
+        )
+        .Notice { text: said, failed, again } => {
+            let text = said.clone()
+            if again is .Some(at) {
+                let clock = openhub.text.format.time(lang, at, view.hub.zone)
+                text = openhub.text.format.fill(openhub.text.format.fill(words.notice_again, "{time}", clock), "{text}", said)
+            }
             let signal = if failed { openhub.ui.tokens.Signal.Failed } else { openhub.ui.tokens.Signal.Quiet }
             openhub.ui.components.notice.draw(look, mut v, key, text, signal, "", .None)
         }
@@ -472,7 +522,21 @@ priv fn block(
                 Msg.RetryPicture { media: own },
             )
         }
-        .File { name, mime, .. } => openhub.screen.parts.media(look, mut v, key, name, mime, false, words.media_on_computer, words)
+        .File { name, mime, media, .. } => {
+            let can = view.hub.capabilities(view.source).save_files
+            let .Some(id) = media else {
+                openhub.screen.parts.media(look, mut v, key, name, mime, false, words.media_on_computer, words)
+                return
+            }
+            if !can {
+                openhub.screen.parts.media(look, mut v, key, name, mime, false, words.media_on_computer, words)
+                return
+            }
+            let said = openhub.ui.components.file_tile.Words { name: if name == "" { words.file_title.clone() } else { name.clone() }, note: mime.clone() }
+            openhub.ui.components.file_tile.draw(look, mut v, key, said, .File, .Some(openhub.ui.components.file_tile.Action<Msg> {
+                label: words.action_open.clone(), icon: .Open, msg: .Some(Msg.OpenPicture { media: id.clone(), name: openhub.screen.common.brief(name, words) })
+            }))
+        }
         .Tasks { tasks, .. } => openhub.screen.parts.tasks(look, mut v, key, tasks, words, lang)
         .Child { session, title, state, .. } => openhub.screen.parts.child(
             look, mut v, key, title, state, words, .Some(Msg.OpenChild { session: session.clone() }),

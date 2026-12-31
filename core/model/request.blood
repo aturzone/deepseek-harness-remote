@@ -6,7 +6,43 @@ namespace openhub.model.request
 pub enum Scope { Once, Session, Always }
 
 @derive(Copy, Eq, std.Json)
-pub enum FieldKind { Text, Choice, Choices }
+pub enum FieldKind {
+    Text
+    Choice
+    Choices
+    /// Yes or no. The values are `YES` and `NO`; a screen says them in the language of the user.
+    Flag
+    /// A page to open outside the app. Its value is `YES` once it was opened.
+    Link
+}
+
+pub const YES: str = "true"
+pub const NO: str = "false"
+
+/// What a text must be. The words of a pattern are shown, and the source checks it.
+@derive(Copy, Eq, std.Json)
+pub enum Format {
+    Any
+    Email
+    Address
+    Date
+    Moment
+    Number
+    Whole
+    /// Words of a command line (`openhub.model.typed`).
+    Command
+    /// A name and a value on each line.
+    Pairs
+}
+
+/// Shown only when the other field has this value, or has another one.
+@derive(Eq, std.Json)
+pub struct Condition {
+    pub field: str
+    /// As the user sees it, as in `Field.options`.
+    pub value: str
+    pub equal: bool = true
+}
 
 @derive(Eq, std.Json)
 pub struct Field {
@@ -16,6 +52,51 @@ pub struct Field {
     pub kind: FieldKind
     /// Empty for `Text`.
     pub options: Vec<str> = []
+    /// A short name above the question. Empty when there is only one of them.
+    @std.Json(omit_empty) pub title: str = ""
+    /// It may stay without an answer.
+    pub optional: bool = false
+    /// All of them must hold, or the field is not there.
+    @std.Json(omit_empty) pub conditions: Vec<Condition> = []
+    /// The user may answer in own words beside the options.
+    pub own: bool = false
+    /// An example inside the empty field.
+    @std.Json(omit_empty) pub hint: str = ""
+    /// What the source proposes.
+    @std.Json(omit_empty) pub first: Vec<str> = []
+    @std.Json(omit_empty) pub format: Option<Format> = Option.None
+    /// Characters of a text, or how many options.
+    @std.Json(omit_empty) pub least: Option<u64> = Option.None
+    @std.Json(omit_empty) pub most: Option<u64> = Option.None
+    /// Limits of a number, as the source wrote them.
+    @std.Json(omit_empty) pub low: str = ""
+    @std.Json(omit_empty) pub high: str = ""
+    @std.Json(omit_empty) pub pattern: str = ""
+    /// Where a `Link` leads, whole.
+    @std.Json(omit_empty) pub address: str = ""
+}
+
+/// Why an answer cannot be sent yet.
+@derive(Eq)
+pub enum Problem {
+    Missing
+    NotOpened
+    NotOffered
+    OnlyOne
+    TooShort { least: u64 }
+    TooLong { most: u64 }
+    TooFew { least: u64 }
+    TooMany { most: u64 }
+    TooSmall { low: str }
+    TooLarge { high: str }
+    NotNumber
+    NotWhole
+    NotEmail
+    NotAddress
+    NotDate
+    NotMoment
+    NotCommand
+    NotPairs
 }
 
 @derive(Eq, std.Json)
@@ -30,7 +111,19 @@ pub enum Kind {
         /// Where the full text is read, when the source keeps it.
         output: Option<str>
     }
-    Question { fields: Vec<Field> }
+    Question {
+        fields: Vec<Field>
+        /// In the words of the source. Empty when it has none.
+        @std.Json(omit_empty) title: str = ""
+        /// What asks, when that is not the agent itself, such as the name of a server.
+        @std.Json(omit_empty) asker: str = ""
+        /// Why it asks.
+        @std.Json(omit_empty) reason: str = ""
+        /// It can be closed without an answer.
+        dismissable: bool = false
+        /// Where it is asked, when no session that the user knows asks it.
+        @std.Json(omit_empty) folder: str = ""
+    }
 }
 
 @derive(Eq, std.Json)
@@ -53,11 +146,21 @@ pub struct Answer {
 pub enum Decision {
     Allow { scope: Scope }
     Deny
+    /// The agent reads the reason and goes on with it.
+    DenyBecause { reason: str }
     Answers { answers: Vec<Answer> }
+    /// Closes a question without an answer.
+    Dismiss
 }
 
 @derive(Copy, Eq, std.Json)
-pub enum ClosedBy { ThisPhone, AnotherClient, Harness }
+pub enum ClosedBy {
+    ThisPhone
+    AnotherClient
+    Harness
+    /// It is not open any more, and the source does not say why.
+    Unknown
+}
 
 /// Whether the decision is of the right kind and was offered. It says nothing about whether the user has
 /// seen the full text; that is the rule of the approval reducer.
@@ -65,11 +168,12 @@ pub fn Request.accepts(r: Request, decision: Decision) -> bool {
     match r.kind {
         .Approval { scopes, .. } => match decision {
             .Allow(scope) => offers(scopes, scope)
-            .Deny => true
-            .Answers { .. } => false
+            .Deny | .DenyBecause { .. } => true
+            .Answers { .. } | .Dismiss => false
         }
-        .Question(fields) => match decision {
+        .Question { fields, dismissable, .. } => match decision {
             .Answers(answers) => all_answered(fields, answers)
+            .Dismiss => dismissable
             _ => false
         }
     }
@@ -82,29 +186,192 @@ priv fn offers(scopes: Vec<Scope>, wanted: Scope) -> bool {
     false
 }
 
-/// Every field has an answer, and a choice was one of its options.
+/// Every field that is there has a usable answer. One that may stay empty may be left out.
 priv fn all_answered(fields: Vec<Field>, answers: Vec<Answer>) -> bool {
-    for field in fields {
-        let found = false
-        for answer in answers {
-            if answer.field == field.id && fits(field, answer) { found = true }
-        }
-        if !found { return false }
+    for i in 0..fields.len() {
+        if is_there(fields, i, answers) && problem(fields[i], values_of(answers, fields[i].id)) is .Some(_) { return false }
     }
     true
 }
 
-priv fn fits(field: Field, answer: Answer) -> bool {
-    if answer.values.len() == 0 { return false }
-    if field.kind == FieldKind.Choices || answer.values.len() == 1 {
-        if field.kind == FieldKind.Text { return true }
-        for value in answer.values {
-            if !field.options.contains(value) { return false }
-        }
-        return true
+pub fn values_of(answers: Vec<Answer>, field: str) -> Vec<str> {
+    for answer in answers {
+        if answer.field == field { return answer.values.clone() }
     }
+    []
+}
+
+/// Whether the conditions of a field hold. One on a field that has no answer, or is not there itself, does not.
+/// Only fields before it count, so this ends for every list.
+pub fn is_there(fields: Vec<Field>, at: u64, answers: Vec<Answer>) -> bool {
+    if at >= fields.len() { return false }
+    for condition in fields[at].conditions {
+        let holds = false
+        for i in 0..at {
+            if fields[i].id != condition.field || !is_there(fields, i, answers) { continue }
+            let values = values_of(answers, fields[i].id)
+            holds = !is_empty(values) && has(fields[i], values, condition.value) == condition.equal
+        }
+        if !holds { return false }
+    }
+    true
+}
+
+/// Two ways to write one number are one value.
+priv fn has(field: Field, values: Vec<str>, wanted: str) -> bool {
+    if values.contains(wanted) { return true }
+    let format = field.format ?? Format.Any
+    if format != Format.Number && format != Format.Whole { return false }
+    for value in values { if limit(value.trim()) is .Some(a) && limit(wanted) is .Some(b) && a == b { return true } }
     false
 }
+
+priv fn is_empty(values: Vec<str>) -> bool {
+    for value in values { if value != "" { return false } }
+    true
+}
+
+/// What is wrong with the answer to one field. None when it can be sent, or left out.
+pub fn problem(field: Field, values: Vec<str>) -> Option<Problem> {
+    if is_empty(values) {
+        if field.kind == FieldKind.Link { return .Some(Problem.NotOpened) }
+        return if field.optional { .None } else { .Some(Problem.Missing) }
+    }
+    if field.kind == FieldKind.Choices {
+        if field.least is .Some(least) && values.len() < least { return .Some(Problem.TooFew { least }) }
+        if field.most is .Some(most) && values.len() > most { return .Some(Problem.TooMany { most }) }
+    } else if values.len() != 1 {
+        return .Some(Problem.OnlyOne)
+    }
+    for value in values {
+        let offered = field.options.contains(value)
+        match field.kind {
+            .Choices => if !offered && !field.own { return .Some(Problem.NotOffered) }
+            .Choice => {
+                if !offered && !field.own { return .Some(Problem.NotOffered) }
+                if !offered && text_problem(field, value) is .Some(why) { return .Some(why.clone()) }
+            }
+            .Flag => if value != YES && value != NO { return .Some(Problem.NotOffered) }
+            .Link => if value != YES { return .Some(Problem.NotOpened) }
+            .Text => if text_problem(field, value) is .Some(why) { return .Some(why.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn text_problem(field: Field, value: str) -> Option<Problem> {
+    let format = field.format ?? Format.Any
+    if format == Format.Number || format == Format.Whole {
+        let typed = value.trim().clone()
+        // "inf" and "nan" are numbers for a computer and for nobody else.
+        for i in 0..typed.len() {
+            let c = typed.byte(i)
+            if (c >= 'a' && c <= 'z' && c != 'e') || (c >= 'A' && c <= 'Z' && c != 'E') { return .Some(Problem.NotNumber) }
+        }
+        let n = std.num.parse_f64(typed) catch { _ => return .Some(Problem.NotNumber) }
+        if format == Format.Whole && std.f64.floor(n) != n { return .Some(Problem.NotWhole) }
+        if limit(field.low) is .Some(low) && n < low { return .Some(Problem.TooSmall { low: field.low.clone() }) }
+        if limit(field.high) is .Some(high) && n > high { return .Some(Problem.TooLarge { high: field.high.clone() }) }
+        return .None
+    }
+    let size = length(value)
+    if field.least is .Some(least) && size < least { return .Some(Problem.TooShort { least }) }
+    if field.most is .Some(most) && size > most { return .Some(Problem.TooLong { most }) }
+    match format {
+        .Email => if !is_email(value) { return .Some(Problem.NotEmail) }
+        .Address => if !is_address(value) { return .Some(Problem.NotAddress) }
+        .Date => if value.len() != 10 || !is_day(value) { return .Some(Problem.NotDate) }
+        // The source reads more forms than this. All of them begin with a day.
+        .Moment => if value.len() < 10 || !is_day(value) { return .Some(Problem.NotMoment) }
+        .Command => if openhub.model.typed.words(value) is .None { return .Some(Problem.NotCommand) }
+        .Pairs => if openhub.model.typed.pairs(value) is .None { return .Some(Problem.NotPairs) }
+        _ => ()
+    }
+    .None
+}
+
+priv fn limit(text: str) -> Option<f64> {
+    if text == "" { return .None }
+    .Some(std.num.parse_f64(text) catch { _ => return .None })
+}
+
+/// Counted as most sources do: a character beyond the first plane counts twice.
+priv fn length(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xFFFFu32 { 2 } else { 1 } }
+    n
+}
+
+priv fn is_email(text: str) -> bool {
+    let at = text.find("@") ?? 0
+    if at == 0 || text.contains(" ") { return false }
+    let rest = text[at + 1..text.len()].clone()
+    if rest.contains("@") { return false }
+    let dot = std.text.rfind(rest, ".") catch { NotFound {} => return false }
+    dot > 0 && dot + 1 < rest.len()
+}
+
+priv fn is_address(text: str) -> bool {
+    let colon = text.find(":") ?? 0
+    if colon == 0 || colon + 1 >= text.len() || text.contains(" ") { return false }
+    let first = text.byte(0)
+    (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+}
+
+/// `2027-01-31` at the start of the text.
+priv fn is_day(text: str) -> bool {
+    for i in 0u64..10u64 {
+        let c = text.byte(i)
+        if i == 4 || i == 7 {
+            if c != '-' { return false }
+        } else if c < '0' || c > '9' { return false }
+    }
+    let year = digits(text, 0, 4)
+    let month = digits(text, 5, 7)
+    let day = digits(text, 8, 10)
+    if month < 1 || month > 12 || day < 1 { return false }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let most: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    day <= most
+}
+
+priv fn digits(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    n
+}
+
+/// What the user wrote beside the options of a choice. Empty when there is nothing.
+pub fn own_words(field: Field, values: Vec<str>) -> str {
+    for value in values { if !field.options.contains(value) { return value.clone() } }
+    ""
+}
+
+/// The answer after the own words were changed. For one choice they replace it.
+pub fn with_own_words(field: Field, values: Vec<str>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if field.kind == FieldKind.Choices || (field.kind == FieldKind.Choice && text == "") {
+        for value in values { if field.options.contains(value) { out.push(value.clone()) } }
+    }
+    if text != "" { out.push(text.clone()) }
+    out
+}
+
+/// What the source proposes, as the answers before the user has touched them. What it would refuse is left out.
+pub fn proposed(r: Request) -> Vec<Answer> { if r.kind is .Question { fields, .. } { first_answers(fields) } else { [] } }
+
+pub fn first_answers(fields: Vec<Field>) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    for field in fields {
+        // A page counts as opened only after it was.
+        if field.kind == FieldKind.Link || field.first.len() == 0 { continue }
+        if problem(field, field.first) is .None { out.push(Answer { field: field.id.clone(), values: field.first.clone() }) }
+    }
+    out
+}
+
+/// Whether somebody can write into the field.
+pub fn Field.is_written(f: Field) -> bool { f.kind == FieldKind.Text || (f.own && (f.kind == FieldKind.Choice || f.kind == FieldKind.Choices)) }
 
 /// Replaces the request with the same id, or adds it. True when it was known.
 pub fn put(mut requests: Vec<Request>, move request: Request) -> bool {

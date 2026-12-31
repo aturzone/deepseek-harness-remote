@@ -1,0 +1,177 @@
+/// The screen of a form and the ways that lead to one: every subject, every size, both directions and both themes.
+namespace openhub.test.ui.manage
+
+priv fn change_caps() -> openhub.model.capability.Capabilities {
+    let out = all_caps()
+
+    out.details = true
+    out.files = true
+    out.worktrees = true
+    out.relocate = true
+    out.rules = true
+    out.instructions = true
+    out.accounts = true
+    out.edit_items = true
+    out.edit_files = true
+    out.edit_worktrees = true
+    out.edit_instructions = true
+    out.edit_automations = true
+    out.edit_rules = true
+    out.serve = true
+    out
+}
+
+priv fn about(thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: id.clone() }
+}
+
+priv fn subjects() -> Vec<openhub.model.form.Subject> {
+    [
+        about(.Mcp, .Add, ""), about(.Mcp, .Change, "web"), about(.Mcp, .Remove, "web"), about(.Mcp, .SignIn, "web"), about(.Plugin, .Update, "deck")
+        about(.Provider, .Add, ""), about(.Provider, .SignIn, "acme"), about(.Account, .Change, "a|1"), about(.Account, .Use, "a|1"), about(.Account, .Remove, "a|1")
+        about(.Automation, .Add, ""), about(.Automation, .Change, "1"), about(.Automation, .Remove, "1"), about(.Worktree, .Add, ""), about(.Worktree, .Remove, "/w")
+        about(.File, .Add, ""), about(.File, .Change, "a.txt"), about(.Instruction, .Add, ""), about(.Instruction, .Change, "tone"), about(.Instruction, .Remove, "tone")
+        about(.Rule, .Change, "1"), about(.SessionRule, .Add, ""), about(.SessionRule, .Remove, "0|ask|edit|*"), about(.Source, .Reload, ""), about(.Source, .Pair, "")
+    ]
+}
+
+/// Every kind of field at once, with what a source can say.
+priv fn full(subject: openhub.model.form.Subject) -> openhub.model.form.Form {
+    openhub.model.form.Form {
+        id: "f1", subject: subject.clone(), name: "a-rather-long-name-without-a-single-space-in-it-2027", about: "Say yes on the page"
+        fields: [
+            openhub.model.request.Field { id: "name", label: "", kind: .Text }
+            openhub.model.request.Field { id: "where", label: "", kind: .Choice, options: ["local", "remote"], first: ["local"] }
+            openhub.model.request.Field { id: "content", label: "", kind: .Text, optional: true }
+            openhub.model.request.Field { id: "enabled", label: "", kind: .Flag }
+            openhub.model.request.Field { id: "page", label: "", kind: .Link, address: "https://acme.example/a/very/long/way/to/the/page?with=more", optional: true }
+        ]
+        long: ["content"], exact: ["content"], secrets: ["name"], asks: true, trouble: "Not this time", lapsed: true, expires: .Some(1800000000000)
+    }
+}
+
+priv fn filled(move form: openhub.model.form.Form, stage: openhub.state.editor.Stage) -> openhub.screen.manage.View {
+    let h = hub(change_caps())
+    h.access.changes = ["s1"]
+    let subject = form.subject.clone()
+    h.editor = openhub.state.editor.State {
+        source: "s1", session: "x", subject: .Some(subject), stage, form: .Some(form)
+        draft: [openhub.model.request.Answer { field: "name", values: ["x"] }, openhub.model.request.Answer { field: "where", values: ["local"] }, openhub.model.request.Answer { field: "enabled", values: ["true"] }]
+    }
+    view(h)
+}
+
+priv struct FormCase { look: openhub.ui.look.Look, view: openhub.screen.manage.View, subject: openhub.model.form.Subject, lang: openhub.text.format.Language }
+
+priv fn draw_form(c: FormCase, mut v: ui.View<openhub.screen.manage.Msg>) {
+    let words = openhub.text.format.words(c.lang)
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.manage.Msg>| {
+        openhub.screen.form.draw(c.look, mut sv, c.view, c.subject, words, c.lang)
+    })
+    v.end(move screen)
+}
+
+priv fn form_at(l: openhub.ui.look.Look, move view: openhub.screen.manage.View, subject: openhub.model.form.Subject, w: f32, h: f32) -> ui.Scene<openhub.screen.manage.Msg> {
+    let scene = ui.Scene.open<openhub.screen.manage.Msg>(256, w, h)
+    let shell = ui.FakeShell {}
+    let c = FormCase { look: l, view, subject: subject.clone(), lang: if l.rtl { .Persian } else { .English } }
+    let _ = scene.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_form)
+    scene
+}
+
+test "every form fits, in each look and on each size" {
+    let sizes: Vec<(f32, f32)> = [(360.0, 780.0), (800.0, 360.0), (1280.0, 800.0)]
+    for l in [dark(), look(1.0, true, true), look(2.0, false, false), look(2.0, true, false)] {
+        for size in sizes {
+            let (w, h) = size
+            for stage in [openhub.state.editor.Stage.Open, .Sure, .Sending] {
+                let form = full(about(.File, .Add, ""))
+                assert sound(form_at(l, filled(form.clone(), stage), form.subject, w, h), w)
+            }
+        }
+    }
+}
+
+test "every subject has a name, words for its button, and says what it does before it does it" {
+    for each in subjects() {
+        for rtl in [false, true] {
+            let words = openhub.text.format.words(if rtl { .Persian } else { .English })
+            assert openhub.screen.form.title(each, words) != ""
+            let form = openhub.model.form.Form { id: "f1", subject: each.clone(), name: "It", asks: true }
+            let s = form_at(look(1.0, rtl, false), filled(form, .Open), each, 360.0, 3000.0)
+            let confirm = main().child("confirm")
+            assert text_at(s, confirm.child("ask")) != "" || each.act == openhub.model.form.Act.SignIn || each.act == openhub.model.form.Act.Change || each.act == openhub.model.form.Act.Add
+            assert sent(s, confirm.child("answers").child("second")) is .Some(.SendForm)
+        }
+    }
+}
+
+test "a field has the id that the app looks for, and a choice says its words and sends its place" {
+    let form = full(about(.Mcp, .Add, ""))
+    let s = form_at(dark(), filled(form.clone(), .Open), form.subject, 360.0, 3000.0)
+    for at in [0u64, 2u64] {
+        let found = false
+        for f in s.slab.v.fields { if f.id == openhub.screen.fields.form_field(at) { found = true } }
+        assert found
+    }
+    let field = main().child("island").child("form").child("field")
+    assert text_at(s, field.index(1).index(0).child("label")) == openhub.text.format.words(.English).option_local
+    assert sent(s, field.index(1).index(1)) is .Some(.FillChoice { field: 1, option: 1 })
+    assert sent(s, field.index(4).child("open")) is .Some(.FillLink { field: 4 })
+    assert sent(s, main().child("send")) is .Some(.SendForm)
+    let sure = form_at(dark(), filled(form.clone(), .Sure), form.subject, 360.0, 3000.0)
+    assert !has(sure, main().child("send")) && sent(sure, main().child("confirm").child("answers").child("second")) is .Some(.ConfirmForm)
+    let going = form_at(dark(), filled(form.clone(), .Sending), form.subject, 360.0, 3000.0)
+    assert sent(going, main().child("send")) is .None && sent(going, field.index(1).index(1)) is .None
+}
+
+test "a command that runs by itself shows the other switch instead of a button" {
+    let form = openhub.model.form.Form {
+        id: "f1", subject: about(.Automation, .Add, ""), asks: true
+        fields: [openhub.model.request.Field { id: "does", label: "", kind: .Choice, options: ["code", "shell"], first: ["shell"] }]
+    }
+    let v = filled(form.clone(), .Open)
+    v.hub.editor.draft = [openhub.model.request.Answer { field: "does", values: ["shell"] }]
+    let s = form_at(dark(), v.clone(), form.subject, 360.0, 3000.0)
+    assert !has(s, main().child("send")) && sent(s, main().child("terminal").child("island").child("allow")) is .Some(.Ask { what: .Allow })
+    v.hub.access.sources = ["s1"]
+    let t = form_at(dark(), v, form.subject, 360.0, 3000.0)
+    assert sent(t, main().child("send")) is .Some(.SendForm)
+}
+
+test "the lists lead to forms only where the source has them" {
+    let h = hub(change_caps())
+    h.catalog.items[0].items[0].acts = [.SignIn, .Change, .Remove]
+    let s = shown(.Tools, view(h.clone()))
+    let add = main().child("mcp").child("island").child("add").child("go")
+    assert sent(s, add) is .Some(.Go { to: .Form { subject } }) && subject == about(.Mcp, .Add, "")
+    // A kind without a line has a place to add one.
+    assert has(s, main().child("automations").child("island").child("add")) && has(s, main().child("providers").child("island").child("add"))
+    let none = shown(.Tools, view(hub(all_caps())))
+    assert !has(none, add) && !has(none, main().child("automations"))
+    let source = shown(.Source, view(h))
+    assert sent(source, main().child("changes").child("island").child("allow")) is .Some(.Ask { what: .AllowChanges })
+    assert sent(source, main().child("computer").child("island").child("pair")) is .Some(.Go { to: .Form { .. } })
+    assert !has(shown(.Source, view(hub(all_caps()))), main().child("changes"))
+}
+
+test "a link for another device is shown whole and can be copied" {
+    let form = openhub.model.form.Form { id: "f1", subject: about(.Source, .Pair, ""), code: "http://studio:4096/auth/connect/abc", expires: .Some(1800000000000) }
+    let s = form_at(dark(), filled(form.clone(), .Open), form.subject, 360.0, 3000.0)
+    assert text_at(s, main().child("code").child("code")) == form.code && sent(s, main().child("copy")) is .Some(.CopyCode)
+    assert !has(s, main().child("send")) && !has(s, main().child("confirm"))
+}
+
+test "a form for a key says when the way is not encrypted" {
+    let subject = openhub.model.form.Subject { thing: .Provider, act: .SignIn, id: "acme" }
+    let form = full(subject.clone())
+    let plain = form_at(dark(), filled(form.clone(), .Open), subject, 360.0, 3000.0)
+    form.bare = true
+    let bare = form_at(dark(), filled(form, .Open), subject, 360.0, 3000.0)
+    assert !says_bare(plain) && says_bare(bare)
+}
+
+priv fn says_bare(s: ui.Scene<openhub.screen.manage.Msg>) -> bool {
+    (str.from_utf8(s.slab.v.decl.bytes.clone()) ?? "").contains("not encrypted")
+}

@@ -1,0 +1,1033 @@
+/// What can be filled in to change something on an OpenCode server, and the request that it becomes. No I/O and no state:
+/// `openhub.adapter.opencode` reads what a form needs and sends what comes out.
+///
+/// A key, a password or a header goes from the answers into the body of one request and nowhere else (I-9). The two lists
+/// of the server that hold such values, `/api/provider` and `GET /api/credential`, are never read.
+namespace openhub.adapter.opencode.forms
+
+/// A branch list longer than this is cut. Another name can be typed.
+pub const BRANCHES: u64 = 100
+
+/// A form that somebody fills in, and what is needed to send it.
+pub struct Held {
+    pub form: openhub.model.form.Form
+    pub session: str
+    pub folder: str
+    pub project: str
+    /// What the server said when the form was made. Never a credential.
+    pub base: str = ""
+    /// The file as it was read.
+    pub bytes: Vec<u8> = []
+    /// Its lines end as on Windows.
+    pub wide: bool = false
+    /// The sign-in that the server waits for, as a path.
+    pub attempt: str = ""
+    /// The server goes on by itself after it was handed the page, and only says later whether that worked.
+    pub goes_on: bool = false
+    /// When to ask how it stands. 0: nothing is asked.
+    pub poll_at: i64 = 0
+}
+
+pub struct Sending {
+    pub method: str
+    pub path: str
+    pub body: str = ""
+}
+
+priv fn get(c: std.json.Cursor, key: str) -> str { openhub.adapter.opencode.read.text(c, key) }
+priv fn quote(text: str) -> str { openhub.adapter.opencode.api.quote(text) }
+priv fn escape(text: str) -> str { openhub.adapter.opencode.api.escape(text) }
+
+priv fn data(body: str) -> Option<std.json.Cursor> {
+    if !openhub.adapter.opencode.read.is_json(body) { return .None }
+    openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data")
+}
+
+/// The two halves of the id of an account: who it is for, and its own.
+pub fn halves(id: str) -> (str, str) {
+    let at = std.text.rfind(id, "|") catch { NotFound {} => return (id.clone(), "") }
+    (id[0..at].clone(), id[at + 1..id.len()].clone())
+}
+
+// --- Reading
+
+/// What has to be read before the form can be shown. Empty: nothing.
+pub fn reads(held: Held) -> str {
+    let subject = held.form.subject.clone()
+    let place = openhub.adapter.opencode.api.at_folder(held.folder)
+    let id = subject.id.clone()
+    match subject.thing {
+        .Mcp => if subject.act == openhub.model.form.Act.SignIn { "/api/mcp$place" } else { "" }
+        .Plugin => "/api/plugin$place"
+        .Provider => if subject.act == openhub.model.form.Act.Add { "" } else { "/api/integration/${escape(id)}$place" }
+        .Account => {
+            let (owner, _) = halves(id)
+            "/api/integration/${escape(owner)}$place"
+        }
+        .Automation => if subject.act == openhub.model.form.Act.Add { "" } else { "/api/experimental/automation/${escape(id)}" }
+        .Worktree => if subject.act == openhub.model.form.Act.Add { "/api/vcs/branch${openhub.adapter.opencode.api.with(place, "limit=$BRANCHES")}" } else { "" }
+        .File => if subject.act == openhub.model.form.Act.Change { "/api/fs/read/${escape(id)}$place" } else { "" }
+        .Instruction => if subject.act == openhub.model.form.Act.Change { entries(held.session, "") } else { "" }
+        .Rule => {
+            if held.project == "" { "/api/permission/saved" } else { "/api/permission/saved?projectID=${escape(held.project)}" }
+        }
+        .SessionRule | .Source | .Environment | .Repository | .Import => ""
+        .Search => "/api/websearch/provider$place"
+        .Process => "${process(id)}$place"
+        .Artifact => "/api/experimental/artifacts$place"
+        .Media => "/api/experimental/blob/${escape(id)}"
+        .Project => "/api/project"
+        .Shell => "/api/config/shell"
+        .Agent | .Picture => "/api/model$place"
+        .Terminal => "/api/experimental/persistent-pty/${escape(id)}"
+    }
+}
+
+/// One command that runs, or one plain terminal of the server.
+pub fn process(id: str) -> str { if id.starts_with("pty") { "/api/pty/${escape(id)}" } else { "/api/shell/${escape(id)}" } }
+
+/// Where the settings that are not named stay as they are.
+priv const USUAL: str = "default"
+
+pub fn entries(session: str, key: str) -> str {
+    let end = if key == "" { "" } else { "/${escape(key)}" }
+    "/api/experimental/session/${escape(session)}/instructions/entries$end"
+}
+
+// --- Fields
+
+priv fn field(id: str, kind: openhub.model.request.FieldKind) -> openhub.model.request.Field {
+    openhub.model.request.Field { id: id.clone(), label: "", kind }
+}
+
+priv fn typed(id: str, optional: bool) -> openhub.model.request.Field {
+    let out = field(id, openhub.model.request.FieldKind.Text)
+    out.optional = optional
+    out
+}
+
+priv fn flag(id: str, on: bool) -> openhub.model.request.Field {
+    let out = field(id, openhub.model.request.FieldKind.Flag)
+    out.first = [if on { openhub.model.request.YES.clone() } else { openhub.model.request.NO.clone() }]
+    out
+}
+
+priv fn choice(id: str, options: Vec<str>, first: str) -> openhub.model.request.Field {
+    let out = field(id, openhub.model.request.FieldKind.Choice)
+    out.options = options.clone()
+    if first != "" { out.first = [first.clone()] }
+    out
+}
+
+priv fn only_if(move f: openhub.model.request.Field, id: str, value: str) -> openhub.model.request.Field {
+    f.conditions.push(openhub.model.request.Condition { field: id.clone(), value: value.clone() })
+    f
+}
+
+priv fn with_first(move f: openhub.model.request.Field, value: str) -> openhub.model.request.Field {
+    if value != "" { f.first = [value.clone()] }
+    f
+}
+
+/// The form of the subject, with what was read in `held.base`. None when the thing is not there any more.
+pub fn make(held: Held) -> Option<openhub.model.form.Form> {
+    let out = openhub.model.form.Form { id: held.form.id.clone(), subject: held.form.subject.clone() }
+    let act = out.subject.act
+    let id = out.subject.id.clone()
+    match out.subject.thing {
+        .Mcp => {
+            out.asks = true
+            out.name = id.clone()
+            if act == openhub.model.form.Act.Remove { return .Some(out) }
+            if act == openhub.model.form.Act.SignIn { return signing(out, held.base) }
+            if act == openhub.model.form.Act.Add { out.fields.push(typed("name", false)) }
+            let where_ = "where"
+            out.fields.push(choice(where_, ["local", "remote"], "local"))
+            let command = only_if(typed("command", false), where_, "local")
+            command.format = .Some(openhub.model.request.Format.Command)
+            out.fields.push(command)
+            out.fields.push(only_if(typed("cwd", true), where_, "local"))
+            let environment = only_if(typed("environment", true), where_, "local")
+            environment.format = .Some(openhub.model.request.Format.Pairs)
+            out.fields.push(environment)
+            let url = only_if(typed("url", false), where_, "remote")
+            url.format = .Some(openhub.model.request.Format.Address)
+            out.fields.push(url)
+            let headers = only_if(typed("headers", true), where_, "remote")
+            headers.format = .Some(openhub.model.request.Format.Pairs)
+            out.fields.push(headers)
+            out.fields.push(flag("enabled", true))
+            out.secrets = ["environment", "headers"]
+            out.long = ["environment", "headers"]
+            out.exact = ["name", "command", "cwd", "environment", "url", "headers"]
+        }
+        .Plugin => {
+            let (name, target, version) = plugin(held.base, id)
+            if target == "" { return .None }
+            out.name = name
+            out.about = if version == "" { target } else { "$target $version" }
+            out.asks = true
+        }
+        .Provider => {
+            if act == openhub.model.form.Act.SignIn { return signing(out, held.base) }
+            let url = typed("url", false)
+            url.format = .Some(openhub.model.request.Format.Address)
+            out.fields.push(url)
+            out.exact = ["url"]
+        }
+        .Account => {
+            let (_, own) = halves(id)
+            let .Some(c) = data(held.base) else { return .None }
+            let label: Option<str> = .None
+            for each in openhub.adapter.opencode.read.elements(c, "connections") {
+                let k = std.json.Cursor.new(each)
+                if get(k, "id") == own { label = .Some(get(k, "label")) }
+            }
+            let .Some(name) = label else { return .None }
+            out.name = name.clone()
+            out.about = get(c, "name")
+            out.asks = act == openhub.model.form.Act.Remove
+            if act == openhub.model.form.Act.Change { out.fields.push(with_first(typed("label", false), name)) }
+        }
+        .Automation => return automation(out, held)
+        .Worktree => {
+            out.asks = true
+            out.name = id.clone()
+            if act == openhub.model.form.Act.Remove { return .Some(out) }
+            let branches: Vec<str> = []
+            for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(held.base), "data") {
+                branches.push(std.json.Cursor.new(each).as_str() catch { std.json.Bad { .. } => continue })
+            }
+            let branch = choice("branch", branches, "")
+            branch.own = true
+            branch.optional = true
+            out.fields.push(branch)
+            out.fields.push(typed("name", true))
+            out.fields.push(typed("parent", true))
+            if held.session != "" { out.fields.push(flag("go", true)) }
+            out.exact = ["branch", "name", "parent"]
+        }
+        .File => {
+            out.name = id.clone()
+            out.asks = true
+            out.exact = ["path", "content"]
+            out.long = ["content"]
+            if act == openhub.model.form.Act.Add { out.fields.push(with_first(typed("path", false), if id == "" { "" } else { "$id/" })) }
+            let content = typed("content", true)
+            if act == openhub.model.form.Act.Change {
+                let .Some(text) = openhub.adapter.opencode.extra.as_text(held.bytes) else { return .None }
+                content = with_first(content, if held.wide { text.replace("\r\n", "\n") } else { text })
+            }
+            out.fields.push(content)
+        }
+        .Instruction => {
+            out.name = id.clone()
+            out.long = ["value"]
+            out.exact = ["key"]
+            if act == openhub.model.form.Act.Remove {
+                out.asks = true
+                return .Some(out)
+            }
+            if act == openhub.model.form.Act.Add {
+                let key = typed("key", false)
+                key.pattern = "a-z 0-9 . _ -"
+                out.fields.push(key)
+                out.fields.push(typed("value", false))
+                return .Some(out)
+            }
+            for each in openhub.adapter.opencode.extra.instructions(held.base) {
+                if each.name != id { continue }
+                out.fields.push(with_first(typed("value", false), each.value))
+                return .Some(out)
+            }
+            return .None
+        }
+        .Rule => {
+            for each in openhub.adapter.opencode.extra.rules(held.base) {
+                if each.id != id { continue }
+                out.name = "${each.action} ${each.resource}"
+                out.fields.push(with_first(typed("action", false), each.action))
+                out.fields.push(with_first(typed("resource", false), each.resource))
+                out.exact = ["action", "resource"]
+                out.asks = true
+                return .Some(out)
+            }
+            return .None
+        }
+        .SessionRule => {
+            out.asks = true
+            if act == openhub.model.form.Act.Remove {
+                let parts = rule_parts(id)
+                if parts.len() != 3 { return .None }
+                out.name = "${parts[0]} ${parts[1]}"
+                out.about = parts[2].clone()
+                return .Some(out)
+            }
+            out.fields.push(choice("effect", ["ask", "allow", "deny"], "ask"))
+            out.fields.push(typed("action", false))
+            out.fields.push(with_first(typed("resource", false), "*"))
+            out.exact = ["action", "resource"]
+        }
+        .Source => out.asks = act == openhub.model.form.Act.Pair
+        .Process => {
+            let .Some(c) = data(held.base) else { return .None }
+            out.asks = true
+            out.name = get(c, if id.starts_with("pty") { "title" } else { "command" })
+            if out.name == "" { out.name = get(c, "command") }
+            out.about = get(c, "cwd")
+        }
+        .Artifact => {
+            let found = false
+            for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(held.base), "data") {
+                let c = std.json.Cursor.new(each)
+                if get(c, "id") != id { continue }
+                found = true
+                out.name = get(c, "title")
+                out.about = get(c, "url")
+            }
+            if !found { return .None }
+            if act == openhub.model.form.Act.Remove { out.asks = true } else { out.fields.push(with_first(typed("title", false), out.name)) }
+        }
+        .Media => {
+            let .Some(c) = data(held.base) else { return .None }
+            out.name = get(c, "name")
+            out.about = get(c, "mime")
+            if act == openhub.model.form.Act.Remove { out.asks = true } else { out.fields.push(with_first(typed("title", false), out.name)) }
+        }
+        .Environment => {
+            // The server never says which ones there are.
+            let list = typed("environment", true)
+            list.format = .Some(openhub.model.request.Format.Pairs)
+            out.fields.push(list)
+            out.secrets = ["environment"]
+            out.long = ["environment"]
+            out.exact = ["environment"]
+            out.asks = true
+        }
+        .Project => {
+            let own = project(held)
+            let c = std.json.Cursor.new(own)
+            if get(c, "id") == "" { return .None }
+            out.name = get(c, "canonical")
+            out.fields.push(with_first(typed("name", true), get(c, "name")))
+            let start = ""
+            if openhub.adapter.opencode.read.child(c, "commands") is .Some(commands) { start = get(commands, "start") }
+            out.fields.push(with_first(typed("start", true), start))
+            out.long = ["start"]
+            out.exact = ["start"]
+            out.asks = true
+        }
+        .Repository => {
+            out.name = held.folder.clone()
+            out.asks = true
+        }
+        .Import => {
+            out.name = id.clone()
+            out.asks = true
+        }
+        .Search => {
+            let own = searchers(held)
+            if own is .Some(provider) {
+                out.fields.push(typed("query", false))
+                out.fields.push(provider)
+            } else { out.nothing = true }
+        }
+        .Shell => {
+            let names: Vec<str> = [USUAL.clone()]
+            for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new("{\"data\":${held.base}}"), "data") {
+                let c = std.json.Cursor.new(each)
+                if openhub.adapter.opencode.read.flag(c, "acceptable") && get(c, "path") != "" { names.push(get(c, "path")) }
+            }
+            out.fields.push(choice("shell", names, ""))
+            out.exact = ["shell"]
+            out.asks = true
+        }
+        .Agent => {
+            out.name = id.clone()
+            let names: Vec<str> = [USUAL.clone()]
+            for each in openhub.adapter.opencode.read.choices(held.base) { if names.len() <= BRANCHES { names.push(each.id.clone()) } }
+            let model = choice("model", names, "")
+            // One that is not in the beginning of a long list can be typed.
+            model.own = true
+            out.fields.push(model)
+            out.exact = ["model"]
+            out.asks = true
+        }
+        .Terminal => {
+            let .Some(c) = data(held.base) else { return .None }
+            let columns = ""
+            let rows = ""
+            if openhub.adapter.opencode.read.child(c, "size") is .Some(size) {
+                columns = "${openhub.adapter.opencode.read.number(size, "cols")}"
+                rows = "${openhub.adapter.opencode.read.number(size, "rows")}"
+            }
+            for each in [("columns", columns, "20", "500"), ("rows", rows, "5", "200")] {
+                let (name, now, low, high) = each
+                let one = with_first(typed(name, false), now)
+                one.format = .Some(openhub.model.request.Format.Whole)
+                one.low = low.clone()
+                one.high = high.clone()
+                out.fields.push(one)
+            }
+            out.asks = true
+        }
+        .Picture => {
+            let names: Vec<str> = []
+            for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(held.base), "data") {
+                let c = std.json.Cursor.new(each)
+                let on = c.bool_or("enabled", true) catch { std.json.Bad { .. } => true }
+                if on && get(c, "type") == "image" { names.push("${get(c, "providerID")}/${get(c, "id")}") }
+            }
+            if names.len() == 0 {
+                out.nothing = true
+                return .Some(out)
+            }
+            out.fields.push(choice("model", names, if names.len() == 1 { names[0].clone() } else { "" }))
+            out.fields.push(typed("prompt", false))
+            out.long = ["prompt"]
+            out.asks = true
+        }
+    }
+    .Some(out)
+}
+
+/// The project of the session, out of the list of all.
+priv fn project(held: Held) -> str {
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new("{\"data\":${held.base}}"), "data") {
+        let c = std.json.Cursor.new(each)
+        if get(c, "id") == held.project { return each.clone() }
+    }
+    "{}"
+}
+
+/// Who can search. None when nobody can.
+priv fn searchers(held: Held) -> Option<openhub.model.request.Field> {
+    let names: Vec<str> = []
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(held.base), "data") {
+        let id = get(std.json.Cursor.new(each), "id")
+        if id != "" { names.push(id) }
+    }
+    if names.len() == 0 { return .None }
+    .Some(choice("provider", names, names[0]))
+}
+
+/// What was found, below the words that were searched for.
+pub fn found(held: Held, id: str, answers: Vec<openhub.model.request.Answer>, body: str) -> Option<openhub.model.form.Form> {
+    let .Some(c) = data(body) else { return .None }
+    let out = openhub.model.form.Form { id: id.clone(), subject: held.form.subject.clone() }
+    let words = Answers { list: answers.clone() }
+    out.fields.push(with_first(typed("query", false), words.one("query")))
+    if searchers(held) is .Some(provider) {
+        if words.one("provider") != "" { provider.first = [words.one("provider")] }
+        out.fields.push(provider)
+    }
+    let own = out.fields.len()
+    for each in openhub.adapter.opencode.read.elements(c, "results") {
+        let r = std.json.Cursor.new(each)
+        let url = get(r, "url")
+        if !openhub.model.link.is_page(url) || out.fields.len() > 20 + own { continue }
+        let page = field("r${out.fields.len() - own + 1}", openhub.model.request.FieldKind.Link)
+        page.title = openhub.adapter.opencode.read.short(get(r, "title"), 200)
+        page.label = openhub.adapter.opencode.read.head(get(r, "content").trim().clone(), 400)
+        if page.label == "" { page.label = url.clone() }
+        page.address = url
+        page.optional = true
+        out.fields.push(page)
+    }
+    out.nothing = out.fields.len() == own
+    .Some(out)
+}
+
+/// The request that puts an exported session back, out of the bytes of its file. None when it is no such file.
+pub fn import(held: Held, bytes: Vec<u8>) -> Option<str> {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .None }
+    if !openhub.adapter.opencode.read.is_json(text) { return .None }
+    let c = std.json.Cursor.new(text)
+    let .Some(info) = openhub.adapter.opencode.read.child(c, "info") else { return .None }
+    let .Some(messages) = openhub.adapter.opencode.read.child(c, "messages") else { return .None }
+    let place = if held.folder == "" { "" } else { ",\"location\":{\"directory\":${quote(held.folder)}}" }
+    .Some("{\"info\":${openhub.adapter.opencode.read.raw(info)},\"messages\":${openhub.adapter.opencode.read.raw(messages)}$place}")
+}
+
+/// The name of a plugin, what the server updates it by, and its version. The target is empty for one that is no package.
+priv fn plugin(body: str, id: str) -> (str, str, str) {
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(each)
+        let name = get(c, "name")
+        let own = get(c, "id")
+        if own == "" { own = name.clone() }
+        if own != id { continue }
+        let .Some(source) = openhub.adapter.opencode.read.child(c, "source") else { break }
+        if get(source, "type") != "package" { break }
+        return (if name == "" { own } else { name }, get(source, "target"), get(source, "version"))
+    }
+    ("", "", "")
+}
+
+// --- Signing in
+
+/// The ways of signing in that a phone can use, one form for all of them.
+priv fn signing(move out: openhub.model.form.Form, body: str) -> Option<openhub.model.form.Form> {
+    let .Some(c) = data(body) else { return .None }
+    out.name = get(c, "name")
+    out.asks = false
+    let ways = methods(c)
+    if ways.len() == 0 { return .None }
+    let names: Vec<str> = []
+    for way in ways { names.push(way.name.clone()) }
+    if ways.len() > 1 { out.fields.push(choice("method", names, "")) }
+    for i in 0..ways.len() {
+        let m = std.json.Cursor.new(ways[i].body)
+        if ways[i].kind == "command" {
+            // The user sees which command it is before it runs on the computer.
+            let words: Vec<str> = []
+            for each in openhub.adapter.opencode.read.elements(m, "command") {
+                words.push(std.json.Cursor.new(each).as_str() catch { std.json.Bad { .. } => continue })
+            }
+            if out.about != "" { out.about.push("\n") }
+            out.about.push(std.text.join(words, " "))
+            out.asks = true
+        }
+        let list: Vec<openhub.model.request.Field> = []
+        if ways[i].kind == "key" {
+            list.push(typed("m$i.key", false))
+            out.secrets.push("m$i.key")
+            out.exact.push("m$i.key")
+        }
+        for each in inner(ways[i].body) {
+            let f = each.clone()
+            f.id = "m$i.f.${f.id}"
+            for k in 0..f.conditions.len() { f.conditions[k].field = "m$i.f.${f.conditions[k].field}" }
+            list.push(f)
+        }
+        for each in list { out.fields.push(if ways.len() > 1 { only_if(each.clone(), "method", names[i]) } else { each.clone() }) }
+    }
+    out.fields.push(typed("label", true))
+    .Some(out)
+}
+
+priv struct Way {
+    name: str
+    kind: str
+    id: str
+    body: str
+}
+
+/// What is set in the environment of the server can only be set there.
+priv fn methods(c: std.json.Cursor) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for each in openhub.adapter.opencode.read.elements(c, "methods") {
+        let m = std.json.Cursor.new(each)
+        let kind = get(m, "type")
+        if kind != "oauth" && kind != "command" && kind != "key" && kind != "external" { continue }
+        let name = get(m, "label")
+        // Without a label it has the word of the app for it.
+        if name == "" { name = kind.clone() }
+        for other in out { if other.name == name { name = "$name (${out.len() + 1})" } }
+        out.push(Way { name, kind, id: get(m, "id"), body: each.clone() })
+    }
+    out
+}
+
+priv fn inner(method: str) -> Vec<openhub.model.request.Field> {
+    let (_, shown) = openhub.adapter.opencode.read.form_fields(std.json.Cursor.new("{\"fields\":${form_of(method)}}"))
+    shown
+}
+
+priv fn form_of(method: str) -> str {
+    let .Some(f) = openhub.adapter.opencode.read.child(std.json.Cursor.new(method), "form") else { return "[]" }
+    openhub.adapter.opencode.read.raw(f)
+}
+
+/// The account of a server for tools, from the list of the servers. Empty when it has none.
+pub fn owner_of(body: str, name: str) -> str {
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(body), "data") {
+        let c = std.json.Cursor.new(each)
+        if get(c, "name") == name { return get(c, "integrationID") }
+    }
+    ""
+}
+
+/// The next step after a sign-in has begun: a page to open, and a code to bring back when the server wants one.
+pub fn begun(held: Held, id: str, body: str) -> Option<openhub.model.form.Form> {
+    let .Some(c) = data(body) else { return .None }
+    let out = openhub.model.form.Form { id: id.clone(), subject: held.form.subject.clone(), name: held.form.name.clone() }
+    if openhub.adapter.opencode.read.child(c, "time") is .Some(time) {
+        let at = openhub.adapter.opencode.read.number(time, "expires")
+        if at > 0 { out.expires = .Some(at) }
+    }
+    out.waits = true
+    let url = get(c, "url")
+    if url == "" { return .Some(out) }
+    out.about = get(c, "instructions")
+    let notice = get(c, "notice")
+    if notice != "" { out.about = if out.about == "" { notice } else { "${out.about}\n$notice" } }
+    let page = field("page", openhub.model.request.FieldKind.Link)
+    page.address = url
+    // It can be opened on another device too.
+    page.optional = true
+    out.fields.push(page)
+    out.waits = get(c, "mode") != "code"
+    if !out.waits || openhub.adapter.opencode.read.flag(c, "paste") {
+        out.fields.push(typed("code", false))
+        out.secrets = ["code"]
+        out.exact = ["code"]
+    }
+    .Some(out)
+}
+
+/// Whether the server also takes a pasted page, but ends the sign-in by itself.
+pub fn goes_on(body: str) -> bool {
+    let .Some(c) = data(body) else { return false }
+    get(c, "mode") != "code"
+}
+
+/// The folder of a path, empty for the first one.
+pub fn above(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { NotFound {} => return "" }
+    path[0..at].clone()
+}
+
+// --- Automations
+
+priv fn automation(move out: openhub.model.form.Form, held: Held) -> Option<openhub.model.form.Form> {
+    out.asks = true
+    let fresh = out.subject.act == openhub.model.form.Act.Add
+    let c = std.json.Cursor.new("{}")
+    if !fresh {
+        let .Some(own) = data(held.base) else { return .None }
+        c = own
+    }
+    out.name = get(c, "name")
+    if out.subject.act == openhub.model.form.Act.Remove { return .Some(out) }
+    out.fields.push(with_first(typed("name", false), out.name))
+    let kind = "every"
+    let when = ""
+    let zone = ""
+    if openhub.adapter.opencode.read.child(c, "trigger") is .Some(t) {
+        kind = get(t, "type")
+        when = get(t, kind)
+        zone = get(t, "tz")
+    }
+    // What waits for an event keeps that. The server can be told only by an agent what to wait for.
+    if kind != "event" {
+        out.fields.push(choice("when", ["every", "at", "cron"], kind))
+        for each in ["every", "at", "cron"] {
+            out.fields.push(with_first(only_if(typed(each, false), "when", each), if each == kind { when } else { "" }))
+        }
+        out.fields.push(with_first(typed("tz", true), zone))
+    }
+    let does = "prompt"
+    let what = ""
+    let agent = ""
+    if openhub.adapter.opencode.read.child(c, "action") is .Some(a) {
+        does = get(a, "type")
+        what = get(a, if does == "shell" { "command" } else { does })
+        if openhub.adapter.opencode.read.child(a, "to") is .Some(to) { agent = get(to, "subagent") }
+    }
+    let kinds: Vec<str> = if fresh && held.session == "" { ["code", "shell"] } else { ["prompt", "code", "shell"] }
+    // A message needs somebody who gets it, and that is a session.
+    if fresh && held.session == "" { does = "code" }
+    out.fields.push(choice(openhub.model.form.DOES, kinds, does))
+    for each in kinds {
+        out.fields.push(with_first(only_if(typed("do_$each", false), openhub.model.form.DOES, each), if each == does { what } else { "" }))
+    }
+    if kinds.contains("prompt") { out.fields.push(with_first(only_if(typed("agent", true), openhub.model.form.DOES, "prompt"), agent)) }
+    let until = ""
+    if openhub.adapter.opencode.read.number(c, "expires") > 0 { until = openhub.adapter.opencode.extra.moment(openhub.adapter.opencode.read.number(c, "expires")) }
+    out.fields.push(with_first(typed("expires", true), until))
+    out.fields.push(with_first(typed("timeout", true), get(c, "timeout")))
+    out.long = ["do_prompt", "do_code", "do_shell"]
+    out.exact = ["every", "at", "cron", "tz", "do_code", "do_shell", "agent", "expires", "timeout"]
+    .Some(out)
+}
+
+// --- Sending
+
+priv struct Answers {
+    list: Vec<openhub.model.request.Answer>
+}
+
+priv fn Answers.one(a: Answers, id: str) -> str {
+    let values = openhub.model.request.values_of(a.list, id)
+    if values.len() == 1 { values[0].clone() } else { "" }
+}
+
+priv fn Answers.on(a: Answers, id: str) -> bool { a.one(id) == openhub.model.request.YES }
+
+/// Whether all of these are as the form proposed them.
+priv fn same(held: Held, a: Answers, ids: Vec<str>) -> bool {
+    for id in ids {
+        let was = ""
+        for f in held.form.fields { if f.id == id && f.first.len() > 0 { was = f.first[0].clone() } }
+        if a.one(id) != was { return false }
+    }
+    true
+}
+
+/// `"key":"value"` when there is a value.
+priv fn put(mut parts: Vec<str>, key: str, value: str) {
+    if value != "" { parts.push("\"$key\":${quote(value)}") }
+}
+
+priv fn object(parts: Vec<str>) -> str { "{${std.text.join(parts, ",")}}" }
+
+/// The request that the answers become. None when they do not fit. A file and a rule of a session are read once more
+/// first, so `openhub.adapter.opencode` makes those requests itself.
+pub fn send(held: Held, answers: Vec<openhub.model.request.Answer>) -> Option<Sending> {
+    let a = Answers { list: answers.clone() }
+    let subject = held.form.subject.clone()
+    let act = subject.act
+    let id = subject.id.clone()
+    let place = openhub.adapter.opencode.api.at_folder(held.folder)
+    let parts: Vec<str> = []
+    match subject.thing {
+        .Mcp => {
+            if act == openhub.model.form.Act.SignIn {
+                if held.attempt != "" { return finish_sign_in(held, a) }
+                return begin(held, a, place)
+            }
+            let name = if act == openhub.model.form.Act.Add { a.one("name").trim().clone() } else { id }
+            let path = "/api/experimental/mcp/${escape(name)}$place"
+            if name == "" { return .None }
+            if act == openhub.model.form.Act.Remove { return .Some(Sending { method: "DELETE", path }) }
+            if a.one("where") == "local" {
+                let .Some(words) = openhub.model.typed.words(a.one("command")) else { return .None }
+                let list: Vec<str> = []
+                for word in words { list.push(quote(word)) }
+                parts.push("\"type\":\"local\"")
+                parts.push("\"command\":[${std.text.join(list, ",")}]")
+                put(mut parts, "cwd", a.one("cwd").trim())
+                let .Some(environment) = pairs(a.one("environment")) else { return .None }
+                if environment != "" { parts.push("\"environment\":$environment") }
+            } else {
+                parts.push("\"type\":\"remote\"")
+                put(mut parts, "url", a.one("url").trim())
+                let .Some(headers) = pairs(a.one("headers")) else { return .None }
+                if headers != "" { parts.push("\"headers\":$headers") }
+            }
+            if !a.on("enabled") { parts.push("\"disabled\":true") }
+            .Some(Sending { method: "PUT", path, body: "{\"config\":${object(parts)}}" })
+        }
+        .Plugin => {
+            let (_, target, _) = plugin(held.base, id)
+            if target == "" { return .None }
+            .Some(Sending { method: "POST", path: "/api/plugin/update$place", body: "{\"targets\":[${quote(target)}]}" })
+        }
+        .Provider => {
+            if act == openhub.model.form.Act.Add {
+                return .Some(Sending { method: "POST", path: "/api/experimental/integration/wellknown$place", body: "{\"url\":${quote(a.one("url").trim())}}" })
+            }
+            if held.attempt != "" { finish_sign_in(held, a) } else { begin(held, a, place) }
+        }
+        .Account => {
+            let (_, own) = halves(id)
+            let path = "/api/credential/${escape(own)}"
+            match act {
+                .Change => .Some(Sending { method: "PATCH", path, body: "{\"label\":${quote(a.one("label").trim())}}" })
+                .Use => .Some(Sending { method: "POST", path: "$path/activate" })
+                .Remove => .Some(Sending { method: "DELETE", path })
+                _ => .None
+            }
+        }
+        .Automation => {
+            let path = "/api/experimental/automation"
+            if act == openhub.model.form.Act.Remove { return .Some(Sending { method: "DELETE", path: "$path/${escape(id)}" }) }
+            let fresh = act == openhub.model.form.Act.Add
+            put(mut parts, "name", a.one("name").trim())
+            let when = a.one("when")
+            // What was not touched is not sent: "in 10 minutes" would count from now.
+            if when != "" && (fresh || !same(held, a, ["when", when.clone(), "tz"])) {
+                let t: Vec<str> = []
+                put(mut t, "type", when)
+                put(mut t, when, a.one(when).trim())
+                put(mut t, "tz", a.one("tz").trim())
+                parts.push("\"trigger\":${object(t)}")
+            }
+            let does = a.one(openhub.model.form.DOES)
+            let d: Vec<str> = []
+            let touched = fresh || !same(held, a, [openhub.model.form.DOES, "do_$does", "agent"])
+            put(mut d, "type", does)
+            put(mut d, if does == "shell" { "command" } else { does }, a.one("do_$does"))
+            if does == "prompt" {
+                if a.one("agent").trim() != "" { d.push("\"to\":${target(held.base, a.one("agent").trim())}") } else if kept(held.base, "to") is .Some(to) && !to.contains("\"subagent\"") {
+                    d.push("\"to\":$to")
+                }
+            }
+            // What the phone does not show must not be lost.
+            if does == "code" && kept(held.base, "args") is .Some(args) { d.push("\"args\":$args") }
+            if touched { parts.push("\"action\":${object(d)}") }
+            for key in ["expires", "timeout"] {
+                if !fresh && same(held, a, [key.clone()]) { continue }
+                let value = a.one(key).trim().clone()
+                if value != "" { put(mut parts, key, value) } else if !fresh { parts.push("\"$key\":false") }
+            }
+            if fresh {
+                if held.session != "" { put(mut parts, "sessionID", held.session) } else { put(mut parts, "directory", held.folder) }
+                return .Some(Sending { method: "POST", path, body: object(parts) })
+            }
+            .Some(Sending { method: "PATCH", path: "$path/${escape(id)}", body: object(parts) })
+        }
+        .Worktree => {
+            put(mut parts, "projectID", held.project)
+            if held.project == "" { return .None }
+            if act == openhub.model.form.Act.Remove {
+                put(mut parts, "directory", id)
+                parts.push("\"force\":${a.on("force")}")
+                return .Some(Sending { method: "DELETE", path: "/api/worktree", body: object(parts) })
+            }
+            put(mut parts, "from", held.folder)
+            put(mut parts, "branch", a.one("branch").trim())
+            put(mut parts, "directory", a.one("parent").trim())
+            put(mut parts, "name", a.one("name").trim())
+            .Some(Sending { method: "POST", path: "/api/worktree", body: object(parts) })
+        }
+        .Instruction => {
+            let key = if act == openhub.model.form.Act.Add { a.one("key").trim().clone() } else { id }
+            // An empty one would be the path of all of them.
+            if key == "" { return .None }
+            let path = entries(held.session, key)
+            if act == openhub.model.form.Act.Remove { return .Some(Sending { method: "DELETE", path }) }
+            let value = a.one("value")
+            // What was no text before stays what it was, as long as it is still that.
+            let plain = act == openhub.model.form.Act.Add || is_text(held.base, key) || !openhub.adapter.opencode.read.is_json(value)
+            .Some(Sending { method: "PUT", path, body: "{\"value\":${if plain { quote(value) } else { value }}}" })
+        }
+        .Rule => {
+            put(mut parts, "action", a.one("action").trim())
+            put(mut parts, "resource", a.one("resource"))
+            .Some(Sending { method: "PATCH", path: "/api/permission/saved/${escape(id)}", body: object(parts) })
+        }
+        .Source => {
+            let path = if act == openhub.model.form.Act.Pair { "/api/pair" } else { "/api/location/reload$place" }
+            .Some(Sending { method: "POST", path })
+        }
+        .Process => .Some(Sending { method: "DELETE", path: "${process(id)}$place" })
+        .Artifact => {
+            let path = "/api/experimental/artifacts/${escape(id)}$place"
+            if act == openhub.model.form.Act.Remove { return .Some(Sending { method: "DELETE", path }) }
+            // Its files stay as they are.
+            .Some(Sending { method: "PATCH", path, body: "{\"title\":${quote(a.one("title").trim())},\"files\":{}}" })
+        }
+        .Media => {
+            let path = "/api/experimental/blob/${escape(id)}"
+            if act == openhub.model.form.Act.Remove { return .Some(Sending { method: "DELETE", path }) }
+            .Some(Sending { method: "PATCH", path, body: "{\"name\":${quote(a.one("title").trim())}}" })
+        }
+        .Environment => {
+            let .Some(list) = pairs(a.one("environment")) else { return .None }
+            .Some(Sending {
+                method: "PUT", path: openhub.adapter.opencode.api.session(held.session, "/environment")
+                body: "{\"variables\":${if list == "" { "{}" } else { list }}}"
+            })
+        }
+        .Project => {
+            if !same(held, a, ["name"]) { parts.push("\"name\":${quote(a.one("name").trim())}") }
+            if !same(held, a, ["start"]) { parts.push("\"commands\":{\"start\":${quote(a.one("start").trim())}}") }
+            .Some(Sending { method: "PATCH", path: "/api/project/${escape(held.project)}", body: object(parts) })
+        }
+        .Repository => .Some(Sending { method: "POST", path: "/api/vcs/init$place" })
+        .Search => .Some(Sending { method: "POST", path: "/api/websearch$place", body: "{\"query\":${quote(a.one("query").trim())},\"providerID\":${quote(a.one("provider"))}}" })
+        .Shell => .Some(Sending { method: "PATCH", path: "/api/experimental/config", body: "{\"shell\":${setting(a.one("shell"))}}" })
+        .Agent => .Some(Sending {
+            method: "PATCH", path: "/api/experimental/config"
+            body: "{\"agents\":{${quote(id)}:{\"model\":${setting(a.one("model"))}}}}"
+        })
+        .Terminal => .Some(Sending {
+            method: "PUT", path: "/api/experimental/persistent-pty/${escape(id)}"
+            body: "{\"size\":{\"cols\":${whole(a.one("columns"))},\"rows\":${whole(a.one("rows"))}}}"
+        })
+        .Picture => {
+            let model = openhub.adapter.opencode.read.model_ref(a.one("model"))
+            if model == "" { return .None }
+            .Some(Sending { method: "POST", path: "/api/experimental/generate/image", body: "{\"model\":$model,\"prompt\":${quote(a.one("prompt").trim())}}" })
+        }
+        .File | .SessionRule | .Import => .None
+    }
+}
+
+/// null takes the setting away, and the server then does what it always does.
+priv fn setting(value: str) -> str { if value.trim() == "" || value == USUAL { "null" } else { quote(value.trim()) } }
+
+/// A number that a server reads: `080` is none.
+priv fn whole(text: str) -> str { "${std.text.parse_u64(text.trim()) catch { _ => 0u64 }}" }
+
+/// One JSON object of the names and values. Empty when there are none.
+priv fn pairs(text: str) -> Option<str> {
+    let .Some(list) = openhub.model.typed.pairs(text) else { return .None }
+    let parts: Vec<str> = []
+    for each in list { parts.push("${quote(each.name)}:${quote(each.value)}") }
+    .Some(if parts.len() == 0 { "" } else { object(parts) })
+}
+
+/// A part of the action of an automation, as the server has it.
+priv fn kept(base: str, key: str) -> Option<str> {
+    let .Some(c) = data(base) else { return .None }
+    let .Some(action) = openhub.adapter.opencode.read.child(c, "action") else { return .None }
+    let .Some(part) = openhub.adapter.opencode.read.child(action, key) else { return .None }
+    .Some(openhub.adapter.opencode.read.raw(part))
+}
+
+/// The same agent keeps the model that was chosen for it.
+priv fn target(base: str, agent: str) -> str {
+    if kept(base, "to") is .Some(to) && get(std.json.Cursor.new(to), "subagent") == agent { return to }
+    "{\"subagent\":${quote(agent)}}"
+}
+
+priv fn is_text(base: str, key: str) -> bool {
+    for each in openhub.adapter.opencode.read.elements(std.json.Cursor.new(base), "data") {
+        let c = std.json.Cursor.new(each)
+        if get(c, "key") != key { continue }
+        let .Some(value) = openhub.adapter.opencode.read.child(c, "value") else { return true }
+        let kind = value.kind() catch { std.json.Bad { .. } => return true }
+        return kind == std.json.Kind.Str
+    }
+    true
+}
+
+/// Which way the answers are for.
+priv fn way_of(held: Held, a: Answers) -> Option<(u64, Way)> {
+    let .Some(c) = data(held.base) else { return .None }
+    let ways = methods(c)
+    for i in 0..ways.len() {
+        if ways.len() == 1 || ways[i].name == a.one("method") {
+            let way = Way { name: ways[i].name.clone(), kind: ways[i].kind.clone(), id: ways[i].id.clone(), body: ways[i].body.clone() }
+            return .Some((i, way))
+        }
+    }
+    .None
+}
+
+priv fn begin(held: Held, a: Answers, place: str) -> Option<Sending> {
+    let .Some(found) = way_of(held, a) else { return .None }
+    let (at, way) = found
+    let .Some(c) = data(held.base) else { return .None }
+    let parts: Vec<str> = []
+    if way.kind == "key" { put(mut parts, "key", a.one("m$at.key").trim()) } else { put(mut parts, "methodID", way.id) }
+    let own: Vec<openhub.model.request.Answer> = []
+    let start = "m$at.f."
+    for each in a.list {
+        if each.field.starts_with(start) { own.push(openhub.model.request.Answer { field: each.field[start.len()..each.field.len()].clone(), values: each.values.clone() }) }
+    }
+    let (fields, _) = openhub.adapter.opencode.read.form_fields(std.json.Cursor.new("{\"fields\":${form_of(way.body)}}"))
+    if fields.len() > 0 {
+        let .Some(answer) = openhub.adapter.opencode.read.form_values(fields, own) else { return .None }
+        parts.push("\"answer\":$answer")
+    }
+    put(mut parts, "label", a.one("label").trim())
+    .Some(Sending { method: "POST", path: "/api/integration/${escape(get(c, "id"))}/connect/${way.kind}$place", body: object(parts) })
+}
+
+/// The path under which the server knows the sign-in that has just begun. Empty when there is nothing to wait for.
+pub fn attempt(held: Held, path: str, body: str) -> str {
+    let _ = held
+    let .Some(c) = data(body) else { return "" }
+    let id = get(c, "attemptID")
+    if id == "" { return "" }
+    let end = path.find("?") catch { NotFound {} => path.len() }
+    "${path[0..end]}/${escape(id)}"
+}
+
+priv fn finish_sign_in(held: Held, a: Answers) -> Option<Sending> {
+    let place = openhub.adapter.opencode.api.at_folder(held.folder)
+    let code = a.one("code").trim().clone()
+    if code == "" { return .None }
+    .Some(Sending { method: "POST", path: "${held.attempt}/complete$place", body: "{\"code\":${quote(code)}}" })
+}
+
+// --- Rules of a session
+
+/// `n|effect|action|resource`. The resource can have the mark in it, so it comes last.
+priv fn rule_parts(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = id.clone()
+    for _ in 0..3 {
+        let at = rest.find("|") catch { NotFound {} => return [] }
+        out.push(rest[0..at].clone())
+        rest = rest[at + 1..rest.len()].clone()
+    }
+    [out[2].clone(), rest, out[1].clone()]
+}
+
+pub fn session_rules(body: str) -> Vec<openhub.model.item.SessionRule> {
+    let out: Vec<openhub.model.item.SessionRule> = []
+    let .Some(c) = data(body) else { return out }
+    let i: u64 = 0
+    for each in openhub.adapter.opencode.read.elements(c, "permissions") {
+        let r = std.json.Cursor.new(each)
+        let action = get(r, "action")
+        let resource = get(r, "resource")
+        let effect = get(r, "effect")
+        out.push(openhub.model.item.SessionRule {
+            id: "$i|$effect|$action|$resource", action, resource
+            effect: if effect == "allow" { openhub.model.item.Effect.Allow } else if effect == "deny" { openhub.model.item.Effect.Deny } else { openhub.model.item.Effect.Ask }
+        })
+        i += 1
+    }
+    out
+}
+
+/// The rules of the session with the change in them, from what the server has said a moment ago. None when the rule to
+/// remove is not there any more.
+pub fn new_rules(held: Held, answers: Vec<openhub.model.request.Answer>, body: str) -> Option<str> {
+    let .Some(c) = data(body) else { return .None }
+    let a = Answers { list: answers.clone() }
+    let subject = held.form.subject.clone()
+    let list: Vec<str> = []
+    let known = session_rules(body)
+    let i: u64 = 0
+    let hit = subject.act == openhub.model.form.Act.Add
+    for each in openhub.adapter.opencode.read.elements(c, "permissions") {
+        if i < known.len() && known[i].id == subject.id { hit = true } else { list.push(each.clone()) }
+        i += 1
+    }
+    if !hit { return .None }
+    if subject.act == openhub.model.form.Act.Add {
+        let parts: Vec<str> = []
+        put(mut parts, "action", a.one("action").trim())
+        put(mut parts, "resource", a.one("resource"))
+        put(mut parts, "effect", a.one("effect"))
+        list.push(object(parts))
+    }
+    .Some("{\"permissions\":[${std.text.join(list, ",")}]}")
+}
+
+// --- Files
+
+/// The bytes to write. None when nothing was read that could be compared.
+pub fn content(held: Held, answers: Vec<openhub.model.request.Answer>) -> Vec<u8> {
+    let a = Answers { list: answers.clone() }
+    let text = a.one("content")
+    // What is pasted can have other ends than the file.
+    text = text.replace("\r\n", "\n")
+    if held.wide { text = text.replace("\n", "\r\n") }
+    let out: Vec<u8> = []
+    out.push_bytes(text)
+    out
+}
+
+/// Where it goes, below the folder of the session. Empty when it would leave that folder: the server does not look.
+pub fn path_of(held: Held, answers: Vec<openhub.model.request.Answer>) -> str {
+    let subject = held.form.subject.clone()
+    let a = Answers { list: answers.clone() }
+    let path = if subject.act == openhub.model.form.Act.Add { a.one("path").trim().clone() } else { subject.id.clone() }
+    if path == "" || path.ends_with("/") || !openhub.model.file.is_below(path) { return "" }
+    path
+}
+
+/// Whether the text can be shown in a field and come back as it was.
+pub fn editable(bytes: Vec<u8>) -> bool {
+    if bytes.len() > openhub.model.form.MOST_EDITED { return false }
+    let .Some(text) = openhub.adapter.opencode.extra.as_text(bytes) else { return false }
+    if text.len() != bytes.len() { return false }
+    let plain = text.replace("\r\n", "")
+    // One kind of line ending. A lone CR would be lost in a field.
+    !plain.contains("\r") && (!text.contains("\r\n") || !plain.contains("\n"))
+}
+
+/// Whether a folder was not removed because it has work in it that is nowhere else.
+pub fn wants_force(body: str) -> bool {
+    if !openhub.adapter.opencode.read.is_json(body) { return false }
+    let .Some(c) = openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") else { return false }
+    openhub.adapter.opencode.read.flag(c, "forceRequired")
+}

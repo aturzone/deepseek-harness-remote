@@ -91,7 +91,7 @@ priv fn draw(c: Case, mut v: ui.View<openhub.screen.manage.Msg>) {
             .Agents => openhub.screen.choose.draw(c.look, mut sv, c.view, true, words, c.lang)
             .Tools => openhub.screen.tools.draw(c.look, mut sv, c.view, false, words, c.lang)
             .Commands => openhub.screen.tools.draw(c.look, mut sv, c.view, true, words, c.lang)
-            .Run => openhub.screen.tools.run(c.look, mut sv, c.view, words)
+            .Run => openhub.screen.tools.run(c.look, mut sv, c.view, words, c.lang)
         }
     })
     v.end(move screen)
@@ -387,7 +387,7 @@ priv fn session_view(caps: openhub.model.capability.Capabilities, running: bool,
     openhub.screen.session.View {
         hub: v.hub.clone(), source: "s1", session: "x", title: "Weekly water report", source_name: "Studio", source_state: .Live
         transcript: openhub.state.session.Transcript { source: "s1", session: "x", running, loaded: true, queue: [
-            openhub.adapter.contract.Queued { client_id: "c7", text: "Then sort it" }
+            openhub.model.queue.Queued { client_id: "c7", text: "Then sort it" }
         ] }
         has_transcript: true, open_groups: [], compose_live: openhub.ui.components.field.Live { value: typed.clone() }
         marks: v.marks, lives: openhub.screen.common.Lives {}, any_sample: false, now: 1
@@ -524,7 +524,7 @@ test "a message that was taken back is in the composer once the source agreed" {
     for good in [true, false] {
         let h = hub(all_caps())
         h.sessions.transcripts.push(openhub.state.session.Transcript { source: "s1", session: "x", running: true, loaded: true, queue: [
-            openhub.adapter.contract.Queued { client_id: "c7", text: "Then sort it" }
+            openhub.model.queue.Queued { client_id: "c7", text: "Then sort it" }
         ] })
         let asks = fire(mut h, .Act { source: "s1", command: .Unqueue { session: "x", client_id: "c7" } })
         assert asks.len() == 1 && h.catalog.busy("s1") && h.compose.draft("s1", "x") == ""
@@ -555,4 +555,35 @@ test "the chosen model changes when the source took it, and reading does not hid
     let _ = fire(mut h, .Act { source: "s1", command: .Compact("x") })
     let _ = fire(mut h, .Fact { source: "s1", fact: .SourceState(.Stale { since: 1 }) })
     assert !h.catalog.busy("s1") && !h.catalog.sending("s1")
+}
+
+test "a new session can choose its model, its agent and what it may do, or leave it to the source" {
+    let h = hub(all_caps())
+    assert !has(shown(.New, view(h)), main().child("setup"))
+    h.sources.entries[0].capabilities.start_with = true
+    h.catalog.choices.push(openhub.state.catalog.Choices {
+        source: "s1", session: "", models: [choice("one/fast", "Fast", "One")], agents: [choice("plan", "Plan", "")], model: .None, agent: .None, usual: "Deep"
+    })
+    let v = view(h)
+    v.session = ""
+    let setup = main().child("setup")
+    let w = shown(.New, v.clone())
+    assert sent(w, setup.child("island").child("model")) is .Some(.OpenModels) && sent(w, setup.child("island").child("agent")) is .Some(.OpenAgents)
+    assert sent(w, setup.child("allowed").child("row2")) is .Some(.PickAllowed { allowed }) && allowed == openhub.model.session.Allowed.Reading
+    for l in [look(1.0, true, true), look(2.0, false, false), look(2.0, true, false)] { assert sound(at(.New, l, v.clone(), 360.0, 780.0), 360.0) }
+    // The source decides until something is chosen, and can decide again.
+    v.model = "one/fast"
+    let models = shown(.Models, v.clone())
+    assert sent(models, main().child("usual").child("row")) is .Some(.SetModel { id }) && id == ""
+    let inside = view(h)
+    assert !has(shown(.Models, move inside), main().child("usual"))
+}
+
+test "a command says how many files go with it" {
+    let h = hub(all_caps())
+    h.sources.entries[0].capabilities.uploads = true
+    let body = main().child("island").child("body")
+    assert !has(shown(.Run, view(h)), body.child("files"))
+    h.compose.drafts.push(openhub.state.compose.Draft { source: "s1", session: "x", text: "", files: [openhub.model.file.Upload { name: "a", mime: "", origin: .Path { path: "a" } }] })
+    assert has(shown(.Run, view(h)), body.child("files"))
 }

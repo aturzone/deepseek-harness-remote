@@ -30,6 +30,9 @@ pub struct SessionRow {
     pub state: i64
     pub unread: bool
     pub last_activity: Option<i64>
+    pub folder: str = ""
+    pub parent: Option<str> = Option.None
+    pub copy_of: Option<str> = Option.None
 }
 
 // --- meta
@@ -48,10 +51,12 @@ pub fn read_meta(key: str) -> openhub.port.db.Statement {
 
 /// The key under which `read_look` gives a source whose terminals are allowed. It is never a key of `meta`.
 pub const TERMINAL_ACCESS: str = "terminal_access"
+/// The same for one whose computer may be changed.
+pub const CHANGE_ACCESS: str = "change_access"
 
 /// One query returns everything the user has set, before the first frame.
 pub fn read_look() -> openhub.port.db.Statement {
-    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?) UNION ALL SELECT 'terminal_access', source FROM terminal_access ORDER BY 1, 2")
+    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?) UNION ALL SELECT 'terminal_access', source FROM terminal_access UNION ALL SELECT 'change_access', source FROM change_access ORDER BY 1, 2")
     s.args.push(text(META_ACCENT_DARK))
     s.args.push(text(META_ACCENT_LIGHT))
     s.args.push(text(META_APPEARANCE))
@@ -68,6 +73,18 @@ pub fn allow_terminal(source: str) -> openhub.port.db.Statement {
 
 pub fn refuse_terminal(source: str) -> openhub.port.db.Statement {
     let s = openhub.port.db.statement("DELETE FROM terminal_access WHERE source = ?")
+    s.args.push(text(source))
+    s
+}
+
+pub fn allow_changes(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR IGNORE INTO change_access (source) SELECT id FROM sources WHERE id = ?")
+    s.args.push(text(source))
+    s
+}
+
+pub fn refuse_changes(source: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM change_access WHERE source = ?")
     s.args.push(text(source))
     s
 }
@@ -179,16 +196,16 @@ pub fn put_project(row: ProjectRow) -> Vec<openhub.port.db.Statement> {
 
 // --- sessions
 
-/// Columns: source, id, project, title, state, unread, last_activity.
+/// Columns: source, id, project, title, state, unread, last_activity, folder, parent, copy_of.
 pub fn list_sessions(limit: u64) -> openhub.port.db.Statement {
-    let s = openhub.port.db.statement("SELECT source, id, project, title, state, unread, last_activity FROM sessions ORDER BY last_activity DESC, source, id LIMIT ?")
+    let s = openhub.port.db.statement("SELECT source, id, project, title, state, unread, last_activity, folder, parent, copy_of FROM sessions ORDER BY last_activity DESC, source, id LIMIT ?")
     s.args.push(int(limit.to_i64()))
     s
 }
 
 pub fn put_session(row: SessionRow) -> Vec<openhub.port.db.Statement> {
-    let update = openhub.port.db.statement("UPDATE sessions SET project = ?, title = ?, state = ?, unread = ?, last_activity = ? WHERE source = ? AND id = ?")
-    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sessions (project, title, state, unread, last_activity, source, id) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    let update = openhub.port.db.statement("UPDATE sessions SET project = ?, title = ?, state = ?, unread = ?, last_activity = ?, folder = ?, parent = ?, copy_of = ? WHERE source = ? AND id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sessions (project, title, state, unread, last_activity, folder, parent, copy_of, source, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     bind_session(mut update, row)
     bind_session(mut insert, row)
     pair(move update, move insert)
@@ -301,6 +318,9 @@ priv fn bind_session(mut s: openhub.port.db.Statement, row: SessionRow) {
     s.args.push(int(row.state))
     s.args.push(int(if row.unread { 1 } else { 0 }))
     s.args.push(int_or_null(row.last_activity))
+    s.args.push(text(row.folder))
+    s.args.push(text_or_null(row.parent))
+    s.args.push(text_or_null(row.copy_of))
     s.args.push(text(row.source))
     s.args.push(text(row.id))
 }

@@ -20,7 +20,11 @@ pub enum Msg {
     ShowAll { source: str, request: str }
     Appeared { source: str, request: str }
     Answer { source: str, request: str, decision: openhub.model.request.Decision }
-    AnswerFailed { source: str, request: str }
+    AnswerFailed { source: str, request: str, why: Option<openhub.model.failure.Failure> = Option.None }
+    DismissQuestion { source: str, request: str }
+    DenyReason { source: str, request: str, text: Option<str> }
+    /// A page outside the app. The app opens it, and `Link.Ended` follows.
+    Link { msg: openhub.state.link.Msg }
     RequestClosed { source: str, request: str, by: openhub.model.request.ClosedBy }
     RequestGone { source: str, request: str }
     Shown { source: str, request: str, end: bool }
@@ -47,13 +51,19 @@ pub enum Msg {
     DismissProblem
     /// The user allows the terminals and the shell of a source on this phone, or takes it back.
     AllowTerminal { source: str, on: bool }
+    /// The same for changing files, tool servers, plugins, folders and automations.
+    AllowChanges { source: str, on: bool }
+    /// The form on the screen. Its facts come with `Fact`.
+    Form { msg: openhub.state.editor.Msg }
     /// A file goes with the next prompt of the session. Too many are refused, and `compose.refused` says so.
     Attach { source: str, session: str, file: openhub.model.file.Upload }
     Detach { source: str, session: str, at: u64 }
+    /// Names an agent or a skill in the draft.
+    Mention { source: str, session: str, mention: openhub.model.item.Mention }
     /// Asks the phone for a file. The app does it, and `Attach` follows when the user has chosen one.
     PickFile { source: str, session: str }
     /// What this phone kept of a session. It never replaces what the source has said.
-    Cached { source: str, session: str, blocks: Vec<openhub.model.block.Block>, queue: Vec<openhub.adapter.contract.Queued>, saved: i64 }
+    Cached { source: str, session: str, blocks: Vec<openhub.model.block.Block>, queue: Vec<openhub.model.queue.Queued>, saved: i64 }
     /// The same for the open requests of a source that has not answered yet. None of them can be answered.
     CachedRequests { source: str, requests: Vec<openhub.model.request.Request> }
 }
@@ -69,7 +79,11 @@ pub struct State {
     pub catalog: openhub.state.catalog.State = openhub.state.catalog.State {}
     pub workspace: openhub.state.workspace.State = openhub.state.workspace.State {}
     pub pictures: openhub.state.picture.State = openhub.state.picture.State {}
+    pub link: openhub.state.link.State = openhub.state.link.State {}
     pub access: openhub.state.settings.Access = openhub.state.settings.Access {}
+    pub editor: openhub.state.editor.State = openhub.state.editor.State {}
+    /// Minutes that the clock of the phone is ahead of UTC.
+    pub zone: i64 = 0
     /// Increases once for each message that changed something visible.
     pub revision: u64 = 0
 }
@@ -83,6 +97,12 @@ pub fn State.gate(s: State, source: str, request: str) -> Option<openhub.model.a
 }
 
 pub fn State.any_sample(s: State) -> bool { s.sources.sample_active() }
+
+pub fn State.set_zone(mut s: State, minutes: i64) {
+    if s.zone == minutes { return }
+    s.zone = minutes
+    s.revision += 1
+}
 
 /// Replaces settings with what was read from the database before the first frame.
 pub fn State.restore_settings(mut s: State, value: openhub.state.settings.State) -> bool {
@@ -102,7 +122,38 @@ pub fn State.restore_access(mut s: State, value: openhub.state.settings.Access) 
 
 /// Whether the command may leave this phone, as far as its user is concerned.
 pub fn State.may(s: State, source: str, command: openhub.adapter.contract.Command) -> bool {
-    !openhub.state.catalog.needs_access(command) || s.access.allows(source)
+    if openhub.state.catalog.needs_access(command) && !s.access.allows(source) { return false }
+    if command is .RunItem { kind, id, .. } && !s.may_start(source, kind, id) { return false }
+    // Stopping it is always allowed.
+    if command is .SetItem { kind: other, id: which, on, .. } && on && !s.may_start(source, other, which) { return false }
+    !openhub.state.catalog.needs_changes(command) || s.access.allows_changes(source)
+}
+
+/// Whether an item may be started from this phone. A command that starts by itself needs what a terminal needs (D-50).
+pub fn State.may_start(s: State, source: str, kind: openhub.model.item.Kind, id: str) -> bool {
+    if s.access.allows(source) { return true }
+    for each in s.catalog.items_of(source) {
+        if each.kind == kind && each.id == id { return each.does != openhub.model.form.SHELL }
+    }
+    true
+}
+
+/// Whether the source has a form for the subject at all.
+pub fn State.fills(s: State, source: str, subject: openhub.model.form.Subject) -> bool {
+    openhub.adapter.contract.fills(s.capabilities(source), subject)
+}
+
+/// Whether the form for the subject may be opened now.
+pub fn State.may_open(s: State, source: str, subject: openhub.model.form.Subject) -> bool {
+    let command = openhub.adapter.contract.Command.OpenForm { session: "", subject: subject.clone() }
+    s.live(source) && openhub.adapter.contract.allows(s.capabilities(source), command) && s.may(source, command)
+}
+
+/// Whether the button of the form can be pressed now.
+pub fn State.can_send(s: State) -> bool {
+    let .Some(command) = s.editor.command() else { return false }
+    let source = s.editor.source.clone()
+    s.live(source) && !s.approvals.covered && openhub.adapter.contract.allows(s.capabilities(source), command) && s.may(source, command)
 }
 
 /// Whether terminals can be shown: the source has them, and the user allowed them here.
@@ -172,6 +223,8 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             let g = openhub.state.workspace.on(mut s.workspace, openhub.state.workspace.Msg.RemoveSource { source: source.clone() })
             // The row in the database goes with that of the source.
             let h = s.access.set(source, false)
+            if s.access.set_changes(source, false) { h = true }
+            if openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.RemoveSource { source: source.clone() }, mut asks, false, steady) { h = true }
             let _ = openhub.state.picture.on(mut s.pictures, openhub.state.picture.Msg.RemoveSource { source }, false, mut asks)
             changed = a || b || c || d || e || f || g || h
         }
@@ -240,9 +293,38 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                 changed = true
             }
         }
-        .AnswerFailed { source, request } => {
-            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.AnswerFailed { source, request }, mut asks, steady) {
+        .AnswerFailed { source, request, why } => {
+            if openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.AnswerFailed { source, request, why }, mut asks, steady) {
                 changed = true
+            }
+        }
+        .DismissQuestion { source, request } => {
+            if s.capabilities(source.clone()).questions
+                && openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Dismiss { source, request }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .DenyReason { source, request, text } => {
+            if s.capabilities(source.clone()).deny_reasons
+                && openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Reason { source, request, text }, mut asks, steady) {
+                changed = true
+            }
+        }
+        .Link { msg } => {
+            let goal = s.link.goal.clone()
+            let opened = if msg is .Ended { opened } { opened } else { false }
+            if openhub.state.link.on(mut s.link, move msg, steady) {
+                changed = true
+                if opened && goal is .Form { field } {
+                    let values: Vec<str> = [openhub.model.request.YES.clone()]
+                    let _ = openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.Draft { field: field.clone(), values }, mut asks, true, steady)
+                }
+                if opened && goal is .Field { source, request, field } {
+                    let values: Vec<str> = [openhub.model.request.YES.clone()]
+                    let _ = openhub.state.approval.on(mut s.approvals, openhub.state.approval.Msg.Draft {
+                        source: source.clone(), request: request.clone(), field: field.clone(), values
+                    }, mut asks, steady)
+                }
             }
         }
         .RequestClosed { source, request, by } => {
@@ -363,6 +445,20 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                 let _ = openhub.state.workspace.on(mut s.workspace, openhub.state.workspace.Msg.ForgetTerminals { source })
             }
         }
+        .AllowChanges { source, on } => {
+            if s.sources.find(source) is .None || !s.access.set_changes(source, on) { return [] }
+            changed = true
+            changes.push(openhub.state.settings.Change.Changes { source: source.clone(), on })
+            // What was being filled in may not be sent any more.
+            if !on && s.editor.source == source && s.editor.subject is .Some(subject) && openhub.model.form.changes_computer(subject) {
+                let _ = openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.Close, mut asks, false, steady)
+            }
+        }
+        .Form { msg } => {
+            if msg is .Open { source, subject, .. } && !s.may_open(source, subject) { return [] }
+            let able = s.can_send()
+            if openhub.state.editor.on(mut s.editor, move msg, mut asks, able, steady) { changed = true }
+        }
         .Act { source, command } => {
             // It has left the screen, whether or not its source can be told.
             if command is .LeaveTerminal(terminal) {
@@ -391,7 +487,12 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                         source: source.clone(), reads: openhub.state.catalog.reads(sending), after: after(s, source, sending)
                     }
                     if openhub.state.catalog.on(mut s.catalog, sent) { changed = true }
-                    if sending is .ExportSession(session) {
+                    let saves: Option<str> = match sending {
+                        .ExportSession(session) => .Some(session.clone())
+                        .TakeFile { session, .. } => .Some(session.clone())
+                        _ => .None
+                    }
+                    if saves is .Some(session) {
                         // What is said about the last file is about another one.
                         if openhub.state.workspace.on(mut s.workspace, openhub.state.workspace.Msg.Saved {
                             source: source.clone(), session: session.clone(), how: .None
@@ -424,6 +525,12 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
         .Attach { source, session, file } => {
             if s.capabilities(source.clone()).uploads
                 && openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Attach { source, session, file }, mut asks) {
+                changed = true
+            }
+        }
+        .Mention { source, session, mention } => {
+            if s.capabilities(source.clone()).mentions
+                && openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Mention { source, session, mention }, mut asks) {
                 changed = true
             }
         }
@@ -594,6 +701,8 @@ fn apply_fact(
             a || b
         }
         .Ended { .. } => false,
+        .FormShown { form } => openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.Shown { source: source.clone(), form }, mut asks, false, steady),
+        .FormEnded { form } => openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.Ended { source: source.clone(), form }, mut asks, false, steady),
         .Failed { failure } => {
             let a = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {
                 source: source.clone()

@@ -30,8 +30,17 @@ pub struct Entry {
     pub appeared: bool = false
     /// Steady monotonic milliseconds when this card appeared or its content or answers changed.
     pub changed_at: i64 = 0
-    /// Draft answers of a question.
+    /// Draft answers of a question. It begins with what the source proposes.
     pub draft: Vec<openhub.model.request.Answer> = []
+    /// Why the user refuses, while it is being written. None until the user wants to say it.
+    pub reason: Option<str> = Option.None
+    /// Why the last answer did not reach the request. It stays until the next one is sent.
+    pub trouble: Option<openhub.model.failure.Failure> = Option.None
+}
+
+/// Nothing has been seen, typed or loaded of it yet.
+fn fresh(source: str, request: openhub.model.request.Request, appeared: bool, now: i64) -> Entry {
+    Entry { source: source.clone(), request: request.clone(), appeared, changed_at: now, draft: openhub.model.request.proposed(request) }
 }
 
 @derive(Eq)
@@ -58,9 +67,14 @@ pub enum Msg {
     ReadFull { source: str, request: str }
     Shown { source: str, request: str, end: bool }
     Answer { source: str, request: str, decision: openhub.model.request.Decision }
-    AnswerFailed { source: str, request: str }
+    /// `why` is what the source said, when it said something.
+    AnswerFailed { source: str, request: str, why: Option<openhub.model.failure.Failure> = Option.None }
     Draft { source: str, request: str, field: str, values: Vec<str> }
     SubmitQuestion { source: str, request: str }
+    /// Closes a question without an answer.
+    Dismiss { source: str, request: str }
+    /// The reason of a refusal as it is typed. None takes the field away.
+    Reason { source: str, request: str, text: Option<str> }
     RemoveSource { source: str }
 }
 
@@ -244,11 +258,21 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             true
         }
         .Answer { source, request, decision } => answer(mut s, source, request, decision, now, mut out)
-        .AnswerFailed { source, request } => {
+        .AnswerFailed { source, request, why } => {
             let .Some(i) = s.find(source, request) else { return false }
             if s.entries[i].stage != openhub.model.approval_gate.Stage.Sending { return false }
             s.entries[i].stage = openhub.model.approval_gate.Stage.Open
+            s.entries[i].trouble = why
             s.entries[i].changed_at = now
+            true
+        }
+        .Reason { source, request, text } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            if s.entries[i].stage != openhub.model.approval_gate.Stage.Open || s.entries[i].reason == text { return false }
+            if !(s.entries[i].request.kind is .Approval { .. }) { return false }
+            // The buttons move when the field comes or goes, and not while it is written.
+            if s.entries[i].reason is .None || text is .None { s.entries[i].changed_at = now }
+            s.entries[i].reason = text
             true
         }
         .Draft { source, request, field, values } => {
@@ -262,20 +286,12 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
         }
         .SubmitQuestion { source, request } => {
             let .Some(i) = s.find(source, request) else { return false }
-            if s.entries[i].stage != openhub.model.approval_gate.Stage.Open || !s.is_live(source) || s.covered
-                || !s.entries[i].appeared {
-                return false
-            }
-            let decision = openhub.model.request.Decision.Answers(s.entries[i].draft.clone())
-            if !s.entries[i].request.accepts(decision.clone()) { return false }
-            if now - s.entries[i].changed_at < TAP_WAIT_MS { return false }
-            s.entries[i].stage = openhub.model.approval_gate.Stage.Sending
-            s.entries[i].changed_at = now
-            out.push(openhub.state.source.Ask {
-                source: source.clone()
-                command: openhub.adapter.contract.Command.Answer { request: request.clone(), decision: decision.clone() }
-            })
-            true
+            let decision = openhub.model.request.Decision.Answers(there(s.entries[i]))
+            respond(mut s, i, decision, now, mut out)
+        }
+        .Dismiss { source, request } => {
+            let .Some(i) = s.find(source, request) else { return false }
+            respond(mut s, i, openhub.model.request.Decision.Dismiss, now, mut out)
         }
         .RemoveSource { source } => {
             let before = s.entries.len()
@@ -285,6 +301,39 @@ pub fn on(mut s: State, move msg: Msg, mut out: Vec<openhub.state.source.Ask>, n
             s.entries.len() != before || had_live
         }
     }
+}
+
+/// The answers of the fields that are there. One that was answered before its condition ended is not sent.
+fn there(e: Entry) -> Vec<openhub.model.request.Answer> {
+    let out: Vec<openhub.model.request.Answer> = []
+    if e.request.kind is .Question { fields, .. } {
+        for k in 0..fields.len() {
+            let values = openhub.model.request.values_of(e.draft, fields[k].id)
+            if values.len() == 0 || !openhub.model.request.is_there(fields, k, e.draft) { continue }
+            out.push(openhub.model.request.Answer { field: fields[k].id.clone(), values })
+        }
+    }
+    out
+}
+
+/// Sends what the user decided about a question.
+fn respond(mut s: State, i: u64, decision: openhub.model.request.Decision, now: i64, mut out: Vec<openhub.state.source.Ask>) -> bool {
+    let e = s.entries[i].clone()
+    if e.stage != openhub.model.approval_gate.Stage.Open || !s.is_live(e.source) || s.covered || !e.appeared { return false }
+    if !(e.request.kind is .Question { .. }) || !e.request.accepts(decision.clone()) { return false }
+    if now - e.changed_at < TAP_WAIT_MS { return false }
+    send(mut s, i, decision, now, mut out)
+    true
+}
+
+fn send(mut s: State, i: u64, decision: openhub.model.request.Decision, now: i64, mut out: Vec<openhub.state.source.Ask>) {
+    s.entries[i].stage = openhub.model.approval_gate.Stage.Sending
+    s.entries[i].trouble = .None
+    s.entries[i].changed_at = now
+    out.push(openhub.state.source.Ask {
+        source: s.entries[i].source.clone()
+        command: openhub.adapter.contract.Command.Answer { request: s.entries[i].request.id.clone(), decision: decision.clone() }
+    })
 }
 
 fn set_live(mut s: State, source: str, live: bool, now: i64) -> bool {
@@ -319,35 +368,18 @@ fn snapshot(mut s: State, source: str, requests: Vec<openhub.model.request.Reque
     s.entries = keep
     for request in requests {
         let .Some(i) = s.find(source, request.id) else {
-            s.entries.push(Entry { source: source.clone(), request: request.clone(), changed_at: now })
+            s.entries.push(fresh(source, request, false, now))
             changed = true
             continue
         }
         if s.entries[i].request == request {
             if s.entries[i].stage == openhub.model.approval_gate.Stage.Closed {
-                let was = s.entries[i].appeared
-                s.entries[i].stage = openhub.model.approval_gate.Stage.Open
-                s.entries[i].closed_by = .None
-                s.entries[i].load = Load.None
-                s.entries[i].full_text = .None
-                s.entries[i].end_shown = false
-                s.entries[i].draft = []
-                s.entries[i].appeared = was
-                s.entries[i].changed_at = now
+                s.entries[i] = fresh(source, request, s.entries[i].appeared, now)
                 changed = true
             }
             continue
         }
-        let was = s.entries[i].appeared
-        s.entries[i].request = request.clone()
-        s.entries[i].stage = openhub.model.approval_gate.Stage.Open
-        s.entries[i].closed_by = .None
-        s.entries[i].load = Load.None
-        s.entries[i].full_text = .None
-        s.entries[i].end_shown = false
-        s.entries[i].draft = []
-        s.entries[i].appeared = was
-        s.entries[i].changed_at = now
+        s.entries[i] = fresh(source, request, s.entries[i].appeared, now)
         changed = true
     }
     changed
@@ -355,21 +387,12 @@ fn snapshot(mut s: State, source: str, requests: Vec<openhub.model.request.Reque
 
 fn open_request(mut s: State, source: str, request: openhub.model.request.Request, now: i64) -> bool {
     let .Some(i) = s.find(source, request.id) else {
-        s.entries.push(Entry { source: source.clone(), request: request.clone(), changed_at: now })
+        s.entries.push(fresh(source, request, false, now))
         return true
     }
     // The original request is kept; a duplicate arrival is harmless even after the text was loaded.
     if s.entries[i].request == request { return false }
-    let was = s.entries[i].appeared
-    s.entries[i].request = request.clone()
-    s.entries[i].stage = openhub.model.approval_gate.Stage.Open
-    s.entries[i].closed_by = .None
-    s.entries[i].load = Load.None
-    s.entries[i].full_text = .None
-    s.entries[i].end_shown = false
-    s.entries[i].draft = []
-    s.entries[i].appeared = was
-    s.entries[i].changed_at = now
+    s.entries[i] = fresh(source, request, s.entries[i].appeared, now)
     true
 }
 
@@ -380,17 +403,13 @@ fn answer(mut s: State, source: str, request: str, decision: openhub.model.reque
     let g = gate_of(s.entries[i], s.is_live(source))
     let allowed = match decision {
         .Allow { .. } => g.can_allow()
-        .Deny => g.can_deny()
-        .Answers { .. } => false
+        .Deny | .DenyBecause { .. } => g.can_deny()
+        // A question goes its own ways: `SubmitQuestion` and `Dismiss`.
+        .Answers { .. } | .Dismiss => false
     }
     if !allowed { return false }
     if !s.entries[i].request.accepts(decision.clone()) { return false }
-    s.entries[i].stage = openhub.model.approval_gate.Stage.Sending
-    s.entries[i].changed_at = now
-    out.push(openhub.state.source.Ask {
-        source: source.clone()
-        command: openhub.adapter.contract.Command.Answer { request: request.clone(), decision: decision.clone() }
-    })
+    send(mut s, i, decision, now, mut out)
     true
 }
 

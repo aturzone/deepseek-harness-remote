@@ -7,6 +7,11 @@ pub enum Msg {
     ShowAll { source: str, request: str }
     Choose { source: str, request: str, field: u64, option: u64 }
     SubmitQuestion { source: str, request: str }
+    Dismiss { source: str, request: str }
+    /// Opens or closes the field for the reason of a refusal.
+    Explain { source: str, request: str, on: bool }
+    /// Goes to the page that a field asks to open.
+    OpenLink { source: str, request: str, field: u64 }
 }
 
 pub fn draw(
@@ -25,7 +30,7 @@ pub fn draw(
     match entry.request.kind.clone() {
         .Approval { folder, scopes, .. } => {
             let action = openhub.text.format.reveal(entry.action())
-            let status = status_word(entry.clone(), live, words)
+            let status = status_word(entry.clone(), live, source_name, words)
             let card_words = openhub.ui.components.approval.Words {
                 title: words.approval_title.clone()
                 action
@@ -63,67 +68,107 @@ pub fn draw(
                     }
                 }
             }
+            if gate.can_deny() && hub.capabilities(source.clone()).deny_reasons {
+                reason(look, mut v, entry.reason, lives.find(openhub.screen.common.reason_key(source, request)), source, request, words)
+            }
         }
-        .Question { fields } => {
-            let status = status_word(entry.clone(), live, words)
+        .Question { fields, title, asker, reason, dismissable, folder } => {
+            let status = status_word(entry.clone(), live, source_name, words)
             let open = entry.stage == openhub.model.approval_gate.Stage.Open && live
-            let title = words.question_title.clone()
-            if fields.len() > 0 { title = fields[0].label.clone() }
-            let list: Vec<openhub.ui.components.question.Field> = []
+            let head = title.clone()
+            // One question alone is its own title.
+            if head == "" { head = if fields.len() == 1 && fields[0].label != "" { fields[0].label.clone() } else { words.question_title.clone() } }
             let draft: Vec<openhub.model.request.Answer> = entry.draft.clone()
-            for field in fields.clone() {
-                let values = openhub.screen.common.draft_values(draft.clone(), field.id.clone())
-                let choices: Vec<openhub.ui.components.question.Choice> = []
-                for option in field.options.clone() {
-                    choices.push(openhub.ui.components.question.Choice {
-                        label: option.clone()
-                        selected: values.contains(option)
-                    })
-                }
-                let kind = match field.kind {
-                    .Text => openhub.ui.components.question.Kind.Text
-                    .Choice => openhub.ui.components.question.Kind.Choice
-                    .Choices => openhub.ui.components.question.Kind.Choices
-                }
-                let key = openhub.screen.common.question_key(source.clone(), request.clone(), field.id.clone())
-                let live_field = lives.find(key)
-                list.push(openhub.ui.components.question.Field {
-                    label: field.label.clone()
-                    kind
-                    choices
-                    text: live_field
-                })
+            let list: Vec<openhub.ui.components.question.Field> = []
+            for i in 0..fields.len() {
+                if !openhub.model.request.is_there(fields, i, draft) { continue }
+                let key = openhub.screen.common.question_key(source.clone(), request.clone(), fields[i].id.clone())
+                list.push(field_of(fields[i], i, openhub.model.request.values_of(draft, fields[i].id), lives.find(key), words))
             }
             let complete = openhub.screen.common.answer_complete(entry.request.clone(), draft.clone())
-            let can_send = open && entry.appeared && complete && !hub.approvals.covered
-            let send: Option<Msg> = if can_send {
-                .Some(Msg.SubmitQuestion { source: source.clone(), request: request.clone() })
-            } else { .None }
+            let can_press = open && entry.appeared && !hub.approvals.covered
             let card_words = openhub.ui.components.question.Words {
-                title
+                title: head
+                from: if asker == "" { "" } else { openhub.text.format.fill(words.question_from, "{name}", asker) }
+                reason: reason.clone()
+                folder: if folder == "" { "" } else { openhub.text.format.fill(words.question_folder, "{folder}", folder) }
                 send: words.action_send.clone()
+                dismiss: if dismissable { words.action_dismiss.clone() } else { "" }
                 status
                 hint: words.question_text_hint.clone()
+                open: words.action_open_page.clone()
+                opened: words.question_opened.clone()
             }
-            let closed = entry.stage == openhub.model.approval_gate.Stage.Closed
-            draw_question(look, mut v, card_words, list, open, closed, send, source, request)
+            let send: Option<Msg> = if can_press && complete { .Some(Msg.SubmitQuestion { source: source.clone(), request: request.clone() }) } else { .None }
+            let dismiss: Option<Msg> = if can_press && dismissable { .Some(Msg.Dismiss { source: source.clone(), request: request.clone() }) } else { .None }
+            openhub.ui.components.question.draw(
+                look, mut v, "card", card_words, list, open, entry.stage == openhub.model.approval_gate.Stage.Closed,
+                |fi, ci| Msg.Choose { source: source.clone(), request: request.clone(), field: fi, option: ci },
+                |fi| Msg.OpenLink { source: source.clone(), request: request.clone(), field: fi },
+                move send, move dismiss,
+            )
         }
     }
 }
 
-priv fn draw_question(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, card_words: openhub.ui.components.question.Words,
-    list: Vec<openhub.ui.components.question.Field>, open: bool, closed: bool,
-    move send: Option<Msg>, source: str, request: str,
+/// Saying why is a further choice, so it stands below the answers and takes no room until it is wanted.
+priv fn reason(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, typed: Option<str>, live: openhub.ui.components.field.Live, source: str,
+    request: str, words: openhub.text.format.Words,
 ) {
-    openhub.ui.components.question.draw(
-        look, mut v, "card", card_words, list, open, closed,
-        |fi, ci| Msg.Choose { source: source.clone(), request: request.clone(), field: fi, option: ci },
-        move send,
+    let line = openhub.ui.components.action.Tone.Line
+    let .Some(text) = typed else {
+        openhub.ui.components.action.draw(
+            look, mut v, "explain", words.deny_reason, line, openhub.ui.tokens.TARGET,
+            .Some(Msg.Explain { source: source.clone(), request: request.clone(), on: true }),
+        )
+        return
+    }
+    let g = v.open_col("reason", ui.Box { gap: openhub.ui.tokens.SPACE_12 })
+    let live = live.clone()
+    live.hint = words.deny_reason_hint.clone()
+    openhub.ui.components.field.input_platform(look, mut v, "input", words.deny_reason_hint, live, .Some(look.colors.well), false, false)
+    let decision = openhub.model.request.Decision.DenyBecause { reason: text.trim().clone() }
+    let send: Option<Msg> = if text.trim() == "" { .None } else { .Some(Msg.Answer { source: source.clone(), request: request.clone(), decision }) }
+    openhub.ui.components.action_pair.draw(
+        look, mut v, "answers", words.action_cancel, .Some(Msg.Explain { source: source.clone(), request: request.clone(), on: false }),
+        words.deny_reason_send, move send,
     )
+    v.end(move g)
 }
 
-priv fn status_word(entry: openhub.state.approval.Entry, live: bool, words: openhub.text.format.Words) -> str {
+/// One field as the component draws it. The form of a source uses the same.
+pub fn field_of(
+    field: openhub.model.request.Field, at: u64, values: Vec<str>, live: openhub.ui.components.field.Live, words: openhub.text.format.Words,
+) -> openhub.ui.components.question.Field {
+    let choices: Vec<openhub.ui.components.question.Choice> = []
+    for option in field.options { choices.push(openhub.ui.components.question.Choice { label: option.clone(), selected: values.contains(option) }) }
+    if field.kind == openhub.model.request.FieldKind.Flag {
+        choices.push(openhub.ui.components.question.Choice { label: words.action_yes.clone(), selected: values.contains(openhub.model.request.YES) })
+        choices.push(openhub.ui.components.question.Choice { label: words.action_no.clone(), selected: values.contains(openhub.model.request.NO) })
+    }
+    let live = live.clone()
+    if field.hint != "" { live.hint = field.hint.clone() }
+    let problem = openhub.model.request.problem(field, values)
+    // An empty field is not wrong. The button waits for it, and nothing more has to be said.
+    let wrong = if problem is .Some(why) && why != openhub.model.request.Problem.Missing && why != openhub.model.request.Problem.NotOpened {
+        openhub.screen.common.answer_problem(why, words)
+    } else { "" }
+    let about = openhub.screen.common.answer_rules(field, words)
+    openhub.ui.components.question.Field {
+        at, name: field.title.clone(), label: field.label.clone()
+        kind: match field.kind {
+            .Text => .Text
+            .Choice | .Flag => .Choice
+            .Choices => .Choices
+            .Link => .Link
+        }
+        choices, text: live, own: if field.own && field.kind != openhub.model.request.FieldKind.Text { words.question_own.clone() } else { "" }
+        about, problem: wrong, address: openhub.text.format.reveal(field.address), opened: values.contains(openhub.model.request.YES)
+    }
+}
+
+priv fn status_word(entry: openhub.state.approval.Entry, live: bool, source: str, words: openhub.text.format.Words) -> str {
     if entry.stage == openhub.model.approval_gate.Stage.Sending { return words.request_sending.clone() }
     if entry.stage == openhub.model.approval_gate.Stage.Closed {
         let by = entry.closed_by
@@ -131,10 +176,11 @@ priv fn status_word(entry: openhub.state.approval.Entry, live: bool, words: open
             .Some(openhub.model.request.ClosedBy.ThisPhone) => return words.request_closed_this.clone(),
             .Some(openhub.model.request.ClosedBy.AnotherClient) => return words.request_closed_other.clone(),
             .Some(openhub.model.request.ClosedBy.Harness) => return words.request_closed_harness.clone(),
-            .None => return words.request_closed.clone()
+            .Some(openhub.model.request.ClosedBy.Unknown) | .None => return words.request_closed.clone()
         }
     }
     if !live { return words.request_offline.clone() }
+    if entry.trouble is .Some(why) { return openhub.screen.common.failure_text(why, source, words) }
     if entry.load == openhub.state.approval.Load.Asked { return words.request_loading.clone() }
     if entry.load == openhub.state.approval.Load.Failed { return words.request_cut_failed.clone() }
     if !entry.complete() { return words.request_cut_hint.clone() }

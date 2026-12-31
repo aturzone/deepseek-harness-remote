@@ -1,0 +1,70 @@
+/// Addresses that may leave the app for the browser of the phone. An address comes from an agent or a server, so it is
+/// checked before it is offered, and Java checks it again before it opens (`bridge/LinkCodec.java`, SECURITY §8).
+namespace openhub.model.link
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Not a page, or one whose address does not say where it leads.
+    Refused
+    /// Anyone on the way can read it and change it.
+    Bare
+    Sealed
+}
+
+pub const MOST: u64 = 8192
+
+pub fn check(address: str) -> Kind {
+    let (from, kind) = scheme(address)
+    if kind == Kind.Refused || address.len() > MOST { return Kind.Refused }
+    for c in address.chars() { if is_hidden(c) { return Kind.Refused } }
+    let end = authority_end(address, from)
+    if end == from { return Kind.Refused }
+    let named = false
+    for i in from..end {
+        let c = address.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        // "https://good.example@bad.example" leads to the second one, and letters of other scripts can look like these.
+        if !plain && c != '.' && c != '-' && c != '_' && c != ':' && c != '[' && c != ']' { return Kind.Refused }
+        // A port alone names no computer.
+        if i == from && !plain && c != '[' { return Kind.Refused }
+        if plain { named = true }
+    }
+    if named { kind } else { Kind.Refused }
+}
+
+pub fn is_page(address: str) -> bool { check(address) != Kind.Refused }
+
+/// The computer an address leads to, with its port. Empty for one that is refused.
+pub fn host(address: str) -> str {
+    if !is_page(address) { return "" }
+    let (from, _) = scheme(address)
+    address[from..authority_end(address, from)].clone()
+}
+
+priv fn scheme(address: str) -> (u64, Kind) {
+    for each in [("https://", Kind.Sealed), ("http://", Kind.Bare)] {
+        let (name, kind) = each
+        if address.len() <= name.len() { continue }
+        let same = true
+        for i in 0..name.len() {
+            let c = address.byte(i)
+            if c != name.byte(i) && !(c >= 'A' && c <= 'Z' && c + 32u8 == name.byte(i)) { same = false }
+        }
+        if same { return (name.len(), kind) }
+    }
+    (0, Kind.Refused)
+}
+
+priv fn authority_end(address: str, from: u64) -> u64 {
+    for i in from..address.len() {
+        let c = address.byte(i)
+        if c == '/' || c == '?' || c == '#' { return i }
+    }
+    address.len()
+}
+
+/// Spaces, control characters, a backslash that some browsers read as a slash, and marks that turn text around or hide it.
+priv fn is_hidden(c: u32) -> bool {
+    c <= 0x20u32 || (c >= 0x7Fu32 && c <= 0xA0u32) || c == 0x5Cu32 || c == 0xADu32 || c == 0x061Cu32 || (c >= 0x200Bu32 && c <= 0x200Fu32)
+        || (c >= 0x2028u32 && c <= 0x202Eu32) || (c >= 0x2060u32 && c <= 0x206Fu32) || c == 0xFEFFu32
+}

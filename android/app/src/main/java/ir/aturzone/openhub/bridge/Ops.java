@@ -24,6 +24,12 @@ public final class Ops {
     public static final int SYSTEM_POWER_SAVE = 10;
     /** Java to Blood. Payload: 1 when the phone gets a network, 0 when it loses it. */
     public static final int SYSTEM_NETWORK = 11;
+    /** Opens one page outside the app. Payload: its address, UTF-8. Done: empty, once another app has it. */
+    public static final int SYSTEM_OPEN_LINK = 12;
+    /** To Blood: minutes east of UTC now, plus one day so that the number is not negative. */
+    public static final int SYSTEM_ZONE = 13;
+    /** From Blood: 1 while a secret is on the screen, so that it is in no picture of the screen, else 0. */
+    public static final int SYSTEM_SECURE = 14;
 
     /** One statement without rows. Done: changed rows, u64. */
     public static final int DB_EXEC = 16;

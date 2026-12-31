@@ -3,6 +3,7 @@ package ir.aturzone.openhub;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -10,9 +11,11 @@ import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.WindowManager;
 import ir.aturzone.openhub.bridge.Bridge;
 import ir.aturzone.openhub.bridge.Message;
 import ir.aturzone.openhub.bridge.Ops;
@@ -39,6 +42,8 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
     private Saver saver;
     private Network network;
     private boolean powerRegistered;
+    /** A secret is on the screen, so a copy of it is one too. */
+    private boolean secret;
     private final BroadcastReceiver powerReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             reportPowerSave();
@@ -62,7 +67,7 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         picker = new Picker(this);
         saver = new Saver(this);
         network = new Network(this);
-        Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images()));
+        Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images(), new Links(this)));
         setContentView(view);
     }
 
@@ -123,11 +128,22 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
             view.setDarkStatusBarIcons(message.payload[0] == 1);
             return true;
         }
+        if (message.op == Ops.SYSTEM_SECURE && message.payload.length == 1) {
+            secret = message.payload[0] == 1;
+            getWindow().setFlags(secret ? WindowManager.LayoutParams.FLAG_SECURE : 0, WindowManager.LayoutParams.FLAG_SECURE);
+            return true;
+        }
         if (message.op == Ops.SYSTEM_CLIPBOARD) {
             ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (clipboard != null) {
                 String text = new String(message.payload, java.nio.charset.StandardCharsets.UTF_8);
-                clipboard.setPrimaryClip(ClipData.newPlainText("", text));
+                ClipData clip = ClipData.newPlainText("", text);
+                if (secret && Build.VERSION.SDK_INT >= 33) {
+                    PersistableBundle extras = new PersistableBundle();
+                    extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(extras);
+                }
+                clipboard.setPrimaryClip(clip);
             }
             return true;
         }
@@ -144,6 +160,8 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         int night = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
         byte dark = (byte) (night == Configuration.UI_MODE_NIGHT_YES ? 1 : 0);
         Bridge.send(new Message(Ops.SYSTEM_THEME, 0, new byte[] {dark}));
+        int zone = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000 + 1440;
+        Bridge.send(new Message(Ops.SYSTEM_ZONE, 0, new byte[] {(byte) zone, (byte) (zone >> 8), 0, 0}));
         String tag = getResources().getConfiguration().getLocales().get(0).toLanguageTag();
         Bridge.send(new Message(Ops.SYSTEM_LOCALE, 0,
                 tag.getBytes(java.nio.charset.StandardCharsets.UTF_8)));

@@ -64,6 +64,8 @@ priv enum Job {
     /// Making pixels of a picture.
     Decode { source: str, media: str }
     Save { source: str, session: str }
+    /// A page on its way to the browser.
+    Link
     Net { source: str, id: u64 }
     Random { source: str, id: u64 }
 }
@@ -84,6 +86,7 @@ priv enum Purpose {
     Output { output: str }
     Media { media: str }
     Manage
+    Form { subject: openhub.model.form.Subject }
 }
 
 priv struct Call {
@@ -132,7 +135,7 @@ pub struct Made {
 @derive(std.Json)
 priv struct Saved {
     blocks: Vec<openhub.model.block.Block>
-    queue: Vec<openhub.adapter.contract.Queued>
+    queue: Vec<openhub.model.queue.Queued>
 }
 
 pub struct Runner {
@@ -341,6 +344,10 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
                 r.deliver(mut app, source, own, openhub.model.wire.Event.Done, now)
             } else { r.deliver(mut app, source, own, openhub.model.wire.Event.Failed(openhub.model.wire.Why.Internal), now) }
         }
+        .Link => {
+            let msg = openhub.state.link.Msg.Ended { opened: end is .Done(_) }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Link { msg }, now)
+        }
         .Net { source, id: own } => {
             let event = match end {
                 .Done(_) => openhub.model.wire.Event.Done
@@ -390,6 +397,7 @@ priv fn Runner.system(mut r: Runner, mut app: openhub.app.headless.App, message:
     }
     match event {
         .Theme(dark) => r.apply(mut app, openhub.app.headless.Msg.SystemDark { dark }, now)
+        .Zone(minutes) => app.hub.set_zone(minutes)
         .Locale(tag) => r.apply(mut app, openhub.app.headless.Msg.SystemLocale { tag }, now)
         .PowerSave(on) => r.apply(mut app, openhub.app.headless.Msg.SystemPowerSave { on }, now)
         .Network(usable) => {
@@ -434,6 +442,11 @@ pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: op
             if app.hub.capabilities(source.clone()).uploads {
                 let _ = r.send(openhub.port.frame.FILE_PICK, openhub.port.file.pick(most), Job.Pick { source: source.clone(), session: session.clone() })
             }
+        }
+        .Link { msg: inner } => if inner is .Open && app.hub.link.can_open(now.mono) {
+            let address: Vec<u8> = []
+            address.push_bytes(app.hub.link.address)
+            let _ = r.send(openhub.port.frame.SYSTEM_OPEN_LINK, address, Job.Link)
         }
         _ => ()
     }
@@ -500,6 +513,7 @@ priv fn Runner.ask(mut r: Runner, mut app: openhub.app.headless.App, ask: openhu
         .Answer { request, .. } => Purpose.Answer(request)
         .ReadOutput(output) => Purpose.Output(output)
         .ReadMedia(media) => Purpose.Media(media)
+        .OpenForm { subject, .. } | .SendForm { subject, .. } => Purpose.Form(subject)
         other => if openhub.state.catalog.manages(other) { Purpose.Manage } else { Purpose.Other }
     }
     r.pending.push(Call { call, source: source.clone(), purpose })
@@ -607,11 +621,15 @@ priv fn Runner.ended(mut r: Runner, mut app: openhub.app.headless.App, call: u64
             if !good { let _ = r.dispatch(mut app, openhub.state.hub.Msg.OutputFailed { source, output }, now) }
         }
         .Media(media) => if !good { r.picture_failed(mut app, source, media, now) }
+        .Form(subject) => {
+            let msg = openhub.state.editor.Msg.Called { source, subject, end: end.clone() }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Form { msg }, now)
+        }
         .Answer(request) => {
             if end is .Unavailable {
                 let _ = r.dispatch(mut app, openhub.state.hub.Msg.RequestGone { source, request }, now)
             } else if !good {
-                let _ = r.dispatch(mut app, openhub.state.hub.Msg.AnswerFailed { source, request }, now)
+                let _ = r.dispatch(mut app, openhub.state.hub.Msg.AnswerFailed { source, request, why: if end is .Failed(why) { .Some(why.clone()) } else { .None } }, now)
             }
         }
     }
@@ -887,6 +905,7 @@ priv fn session_row(source: str, session: openhub.model.session.Session) -> open
     openhub.store.queries.SessionRow {
         source: source.clone(), id: session.id.clone(), project: session.project.clone(), title: session.title.clone()
         state: session.state.number(), unread: session.unread, last_activity: session.last_activity
+        folder: session.folder.clone(), parent: session.parent.clone(), copy_of: session.copy_of.clone()
     }
 }
 
@@ -1195,7 +1214,7 @@ priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) ->
         .Sources => 6
         .Addresses | .Credentials => 2
         .Projects => 4
-        .Sessions => 7
+        .Sessions => 10
         _ => return false
     }
     if rows.columns != wide { return false }
@@ -1218,10 +1237,13 @@ priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) ->
             })
             _ => {
                 let project = text_at(rows, i + 2)
+                let parent = text_at(rows, i + 8)
+                let copy_of = text_at(rows, i + 9)
                 r.sessions.push(openhub.store.queries.SessionRow {
                     source: first, id: text_at(rows, i + 1), project: if project == "" { .None } else { .Some(project) }
                     title: text_at(rows, i + 3), state: int_at(rows, i + 4) ?? 0i64, unread: int_at(rows, i + 5) == .Some(1)
-                    last_activity: int_at(rows, i + 6)
+                    last_activity: int_at(rows, i + 6), folder: text_at(rows, i + 7)
+                    parent: if parent == "" { .None } else { .Some(parent) }, copy_of: if copy_of == "" { .None } else { .Some(copy_of) }
                 })
             }
         }
@@ -1255,6 +1277,7 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
                 id: row.id.clone(), project: row.project.clone(), title: row.title.clone()
                 state: openhub.model.session.state_from(row.state) ?? openhub.model.session.State.Idle
                 unread: row.unread, last_activity: row.last_activity
+                folder: row.folder.clone(), parent: row.parent.clone(), copy_of: row.copy_of.clone()
             })
         }
         if r.kept[k].contact is .Some(since) {

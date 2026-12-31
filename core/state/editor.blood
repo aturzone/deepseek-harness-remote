@@ -1,0 +1,194 @@
+/// The one form that is on the screen, and what is typed into it. What is typed can be a key or a password: it is only
+/// here, it is gone when the form is left or done, and no store, draft or snapshot has it (I-9).
+namespace openhub.state.editor
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Closed
+    /// The source is asked what there is to fill in.
+    Loading
+    /// It did not say it.
+    Failed
+    Open
+    /// The user has pressed, and is asked once more.
+    Sure
+    Sending
+    Done
+}
+
+@derive(Eq)
+pub struct State {
+    pub source: str = ""
+    pub session: str = ""
+    pub subject: Option<openhub.model.form.Subject> = Option.None
+    pub stage: Stage = Stage.Closed
+    pub form: Option<openhub.model.form.Form> = Option.None
+    pub draft: Vec<openhub.model.request.Answer> = []
+    /// Why the last sending did not work.
+    pub trouble: Option<openhub.adapter.contract.End> = Option.None
+    /// Steady monotonic milliseconds of what is on the screen now.
+    pub since: i64 = 0
+}
+
+pub enum Msg {
+    Open { source: str, session: str, subject: openhub.model.form.Subject }
+    Shown { source: str, form: openhub.model.form.Form }
+    Ended { source: str, form: str }
+    /// The call for this subject has ended.
+    Called { source: str, subject: openhub.model.form.Subject, end: openhub.adapter.contract.End }
+    Draft { field: str, values: Vec<str> }
+    /// The button of the form. Where something is taken away or runs, it only asks.
+    Press
+    /// The answer to that question.
+    Confirm
+    Unsure
+    Close
+    RemoveSource { source: str }
+}
+
+/// What the button sends. None when nothing can be sent now.
+pub fn State.command(s: State) -> Option<openhub.adapter.contract.Command> {
+    let .Some(form) = s.form else { return .None }
+    if form.is_shown_only() || !form.complete(s.draft) || form.exposes(s.draft) { return .None }
+    let answers: Vec<openhub.model.request.Answer> = []
+    for i in 0..form.fields.len() {
+        if !openhub.model.request.is_there(form.fields, i, s.draft) { continue }
+        let values = openhub.model.request.values_of(s.draft, form.fields[i].id)
+        if values.len() > 0 { answers.push(openhub.model.request.Answer { field: form.fields[i].id.clone(), values }) }
+    }
+    .Some(openhub.adapter.contract.Command.SendForm { form: form.id.clone(), subject: form.subject.clone(), answers })
+}
+
+/// Why the last step did not work, as it is said of everything else that a source is asked to do.
+pub fn State.problem(s: State) -> Option<openhub.state.catalog.Problem> {
+    let .Some(end) = s.trouble else { return .None }
+    .Some(openhub.state.catalog.Problem { source: s.source.clone(), end: end.clone() })
+}
+
+/// Whether a press sends, instead of asking first.
+pub fn State.sends(s: State) -> bool {
+    if s.stage == Stage.Sure { return true }
+    let .Some(form) = s.form else { return false }
+    // Without a field the form itself is the question.
+    s.stage == Stage.Open && (!form.asks || form.fields.len() == 0)
+}
+
+priv fn State.is_about(s: State, source: str, subject: openhub.model.form.Subject) -> bool {
+    s.source == source && s.subject is .Some(own) && own == subject
+}
+
+/// Whether the source did not say what there is to fill in.
+pub fn State.is_stuck(s: State, source: str, subject: openhub.model.form.Subject) -> bool {
+    s.stage == Stage.Failed && s.is_about(source, subject)
+}
+
+priv fn State.leave(mut s: State, mut asks: Vec<openhub.state.source.Ask>) {
+    if s.form is .Some(form) && s.stage != Stage.Done {
+        asks.push(openhub.state.source.Ask { source: s.source.clone(), command: openhub.adapter.contract.Command.CloseForm {
+            form: form.id.clone(), subject: form.subject.clone()
+        } })
+    }
+    s = State {}
+}
+
+/// `able`: the phone may send now, as far as the hub knows. Returns whether anything visible changed.
+pub fn on(mut s: State, move msg: Msg, mut asks: Vec<openhub.state.source.Ask>, able: bool, steady: i64) -> bool {
+    let wanted = if msg is .Confirm { Stage.Sure } else { Stage.Open }
+    match msg {
+        .Open { source, session, subject } => {
+            if s.is_about(source, subject) && s.stage != Stage.Failed && s.stage != Stage.Closed { return false }
+            s.leave(mut asks)
+            let command = openhub.adapter.contract.Command.OpenForm { session: session.clone(), subject: subject.clone() }
+            asks.push(openhub.state.source.Ask { source: source.clone(), command })
+            s = State { source, session, subject: .Some(subject), stage: Stage.Loading, since: steady }
+            true
+        }
+        .Shown { source, form } => {
+            if !s.is_about(source, form.subject) || s.stage == Stage.Closed || s.stage == Stage.Done { return false }
+            let kept: Vec<openhub.model.request.Answer> = []
+            if s.form is .Some(old) && old.id == form.id {
+                // The same one again, such as after a mistake. What was typed stays.
+                for each in s.draft { kept.push(each.clone()) }
+            } else { kept = openhub.model.request.first_answers(form.fields) }
+            s.draft = kept
+            s.form = .Some(form)
+            s.stage = Stage.Open
+            s.trouble = .None
+            s.since = steady
+            true
+        }
+        .Ended { source, form } => {
+            if s.source != source || !(s.form is .Some(own) && own.id == form) { return false }
+            s.done()
+            true
+        }
+        .Called { source, subject, end } => {
+            if !s.is_about(source, subject) { return false }
+            if s.stage == Stage.Loading {
+                s.stage = Stage.Failed
+                s.trouble = .Some(end)
+                return true
+            }
+            if s.stage != Stage.Sending { return false }
+            if end is .Done { s.done() } else {
+                s.stage = Stage.Open
+                s.trouble = .Some(end)
+                s.since = steady
+            }
+            true
+        }
+        .Draft { field, values } => {
+            if s.stage != Stage.Open && s.stage != Stage.Sure { return false }
+            let .Some(form) = s.form else { return false }
+            let known = false
+            for each in form.fields { if each.id == field { known = true } }
+            if !known || openhub.model.request.values_of(s.draft, field) == values { return false }
+            s.draft.retain { a => a.field != field }
+            if values.len() > 0 { s.draft.push(openhub.model.request.Answer { field, values }) }
+            // The question was about something else.
+            s.stage = Stage.Open
+            true
+        }
+        .Press | .Confirm => {
+            if s.stage != wanted { return false }
+            let .Some(command) = s.command() else { return false }
+            if !able { return false }
+            if !s.sends() {
+                s.stage = Stage.Sure
+                s.since = steady
+                return true
+            }
+            let asked = s.form is .Some(form) && form.asks
+            // The finger that opened it is still on the way.
+            if asked && steady - s.since < openhub.state.approval.TAP_WAIT_MS { return false }
+            asks.push(openhub.state.source.Ask { source: s.source.clone(), command })
+            s.stage = Stage.Sending
+            s.trouble = .None
+            true
+        }
+        .Unsure => {
+            if s.stage != Stage.Sure { return false }
+            s.stage = Stage.Open
+            s.since = steady
+            true
+        }
+        .Close => {
+            if s.stage == Stage.Closed { return false }
+            s.leave(mut asks)
+            true
+        }
+        .RemoveSource { source } => {
+            if s.source != source || s.stage == Stage.Closed { return false }
+            s = State {}
+            true
+        }
+    }
+}
+
+/// What was typed goes at once. The subject stays, so that the screen knows where to go.
+priv fn State.done(mut s: State) {
+    s.stage = Stage.Done
+    s.form = .None
+    s.draft = []
+    s.trouble = .None
+}

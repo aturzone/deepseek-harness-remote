@@ -2,7 +2,7 @@
 
 Inventory for D-24. Read from the source of 0.4.1-alpha.1 (`c66d095128`) and the installed package of 0.3.0-rc.1, and checked against isolated servers of both versions with a scripted model on 2026-12-31. The owner's own server was not touched.
 
-**Not accepted yet, and not run on a phone.** Every Live word below comes from a host build of the app's own runner and adapter. The screens are the shared ones; none was changed for this harness except the second way to sign in.
+**Not accepted yet.** Every Live word below comes from a host build of the app's own runner and adapter, except that the pairing sign-in was also run once on the phone against an isolated 0.3.0-rc.1 server (code approved on the server, source Connected, C-49). The screens are the shared ones; none was changed for this harness except the second way to sign in.
 
 - **Adapter** says what `core/adapter/dsh/` and the shared state do. Three words say how it was checked:
   - *Live*: it worked against both running servers, unless a version is named.

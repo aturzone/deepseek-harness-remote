@@ -119,7 +119,7 @@ One versioned frame format in both directions:
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
 | media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan` |
 | file | `file.pick`, `file.decode`, `file.part`, `file.save` (§5.5) |
-| system | `cancel`, `done`, `fail`, `clipboard`, `open.external`, `haptic`, `insets`, `covered`, `network` (u8: 1 when the phone gets a network, 0 when it loses it; only while the app is in front), `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
+| system | `cancel`, `done`, `fail`, `clipboard`, `open_link`, `zone`, `secure`, `haptic`, `insets`, `covered`, `network` (u8: 1 when the phone gets a network, 0 when it loses it; only while the app is in front), `locale`, `theme`, `bars`, `font.scale`, `lifecycle` |
 
 Host-screen video (M7) would need a decoding op in Java. I-4 does not list one, so the M7 design gate must record that decision first.
 
@@ -176,6 +176,9 @@ Settled in D-38. The payload version of every op is 1 today.
 | `system.clipboard` | 7 | Event to Java: UTF-8 text for the clipboard |
 | `system.haptic` | 8 | Event to Java: one byte, 0 light or 1 strong |
 | `system.covered` | 9 | Event to Blood: 1 while the Activity is paused, else 0 |
+| `system.open_link` | 12 | Request to Java: an `http` or `https` address, at most 8 KiB, checked in Blood and again in Java. The browser of the user opens. `UNAVAILABLE` when there is none |
+| `system.zone` | 13 | Event to Blood: minutes that the phone is ahead of UTC, plus 1,440, u32 |
+| `system.secure` | 14 | Event to Java: 1 while the screen shows a secret, so that it stays out of screenshots and recents |
 | `db.exec`, `db.query`, `db.tx`, `db.migrate` | 16, 17, 18, 19 | Request to Java |
 | `db.discard` | 20 | Request to Java: moves a damaged file and its sidecars aside |
 | `net.http`, `net.socket` | 32, 37 | Request to Java: one exchange, or one WebSocket |
@@ -251,7 +254,7 @@ The bytes follow the request in `file.part`, because one body holds 4 MiB. More 
 
 | Limit | Value | Enforced in |
 | --- | --- | --- |
-| Types | PNG and JPEG, by their first bytes and not by their name | Java |
+| Types | PNG, JPEG, WebP and GIF (its first picture), by their first bytes and not by their name | Java |
 | Encoded | 8 MiB | Blood and Java |
 | Source size | 40,000,000 pixels; more is refused before decoding | Java |
 | Decoded | 786,432 pixels (3 MiB) and 2,048 on the longer side; a larger picture is scaled down | Asked by Blood, done by Java, checked again by Blood |
@@ -303,14 +306,15 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 | `requests` | Open approvals and questions of a source, as one body | Body |
 | `transcripts` | The end of a transcript and its queue, as one body: newest 30 sessions of a source, 200 blocks, 400 KB | Body |
 | `items` (M4) | Tools and other managed things: kind, name, state, revision | Details |
-| `drafts` | Unsent text, without its files | Body |
+| `drafts` | Unsent text, without its files. Never what is typed into a form (D-51) | Body |
+| `terminal_access`, `change_access` | Ids of the sources the user allowed that for | – |
 | `activity_days` | Finished and failed turns seen by this phone | – |
 | `push_routes` | Push instance, `ref`, peer key, expiry | Keys |
 
 - Terminal, voice and screen streams are not stored.
 - Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
 - Migrations run in one transaction on a copy; the old file is replaced only on success. `db.migrate` closes the database, which empties its write-ahead log, copies the file, runs the statements on the copy, syncs it and renames it over the old file.
-- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. The other tables come as later versions.
+- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. Version 4 (D-47) adds `terminal_access` and version 5 (D-50) `change_access`: the sources whose terminals this phone may use, and those where it may change the computer. Version 6 (D-52) adds folder, parent and origin to `sessions`. The other tables come as later versions.
 - SQL is limited to the SQLite of Android 10 (3.22): no upsert, `RETURNING`, `STRICT` or `DROP COLUMN`.
 - Removing a source deletes its rows, its vault key and its push route.
 

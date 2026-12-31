@@ -39,6 +39,44 @@ pub enum Screen {
     Output { source: str, session: str, output: str }
     /// One picture alone. `name` is its title.
     Picture { source: str, session: str, media: str, name: str }
+    /// Where a page outside the app leads, before it is opened. The address is in the state of the hub, and never in a
+    /// snapshot: a page for signing in can have a code in it (I-9).
+    Link { source: str }
+    /// What is changed on the computer. What is typed there is in the state of the hub, and never in a snapshot (I-9).
+    Form { source: str, session: str, subject: openhub.model.form.Subject }
+}
+
+priv const THINGS: [str; 23] = ["mcp", "plugin", "provider", "account", "automation", "worktree", "file", "instruction", "rule", "session_rule", "source", "process", "artifact", "media", "environment", "project", "repository", "import", "search", "shell", "agent", "terminal", "picture"]
+priv const ACTS: [str; 8] = ["add", "change", "remove", "sign_in", "update", "use", "reload", "pair"]
+
+priv fn all_things() -> Vec<openhub.model.form.Thing> {
+    [.Mcp, .Plugin, .Provider, .Account, .Automation, .Worktree, .File, .Instruction, .Rule, .SessionRule, .Source, .Process, .Artifact, .Media,
+     .Environment, .Project, .Repository, .Import, .Search, .Shell, .Agent, .Terminal, .Picture]
+}
+
+priv fn all_acts() -> Vec<openhub.model.form.Act> { [.Add, .Change, .Remove, .SignIn, .Update, .Use, .Reload, .Pair] }
+
+priv fn thing_name(thing: openhub.model.form.Thing) -> str {
+    let all = all_things()
+    for i in 0..all.len() { if all[i] == thing { return THINGS[i].clone() } }
+    ""
+}
+
+priv fn act_name(act: openhub.model.form.Act) -> str {
+    let all = all_acts()
+    for i in 0..all.len() { if all[i] == act { return ACTS[i].clone() } }
+    ""
+}
+
+priv fn subject_of(thing: str, act: str, id: str) -> Option<openhub.model.form.Subject> {
+    let things = all_things()
+    let acts = all_acts()
+    for i in 0..things.len() {
+        for k in 0..acts.len() {
+            if THINGS[i] == thing && ACTS[k] == act { return .Some(openhub.model.form.Subject { thing: things[i], act: acts[k], id: id.clone() }) }
+        }
+    }
+    .None
 }
 
 /// A snapshot holds texts, so a kind has a name of its own there.
@@ -51,11 +89,17 @@ priv fn kind_name(kind: openhub.model.item.Kind) -> str {
         .Agent => "agent"
         .Provider => "provider"
         .Automation => "automation"
+        .Process => "process"
+        .Reference => "reference"
+        .Artifact => "artifact"
+        .Media => "media"
+        .Statistics => "statistics"
+        .Context => "context"
     }
 }
 
 priv fn kind_of(name: str) -> Option<openhub.model.item.Kind> {
-    let all: Vec<openhub.model.item.Kind> = [.Mcp, .Plugin, .Skill, .Command, .Agent, .Provider, .Automation]
+    let all: Vec<openhub.model.item.Kind> = [.Mcp, .Plugin, .Skill, .Command, .Agent, .Provider, .Automation, .Process, .Reference, .Artifact, .Media, .Statistics, .Context]
     for kind in all { if kind_name(kind) == name { return .Some(kind) } }
     .None
 }
@@ -91,14 +135,17 @@ priv fn parts(screen: Screen) -> (u8, Vec<str>) {
         .Shell { source, session } => (25u8, [source.clone(), session.clone()])
         .Output { source, session, output } => (26u8, [source.clone(), session.clone(), output.clone()])
         .Picture { source, session, media, name } => (27u8, [source.clone(), session.clone(), media.clone(), name.clone()])
+        .Link { source } => (28u8, [source.clone()])
+        .Form { source, session, subject } => (29u8, [source.clone(), session.clone(), thing_name(subject.thing), act_name(subject.act), subject.id.clone()])
     }
 }
 
 priv fn texts(kind: u8) -> Option<u64> {
     if kind == 0 || kind == 1 || kind == 3 { return .Some(0) }
-    if kind == 4 || kind == 5 || kind == 13 { return .Some(1) }
+    if kind == 4 || kind == 5 || kind == 13 || kind == 28 { return .Some(1) }
     if kind == 11 || kind == 15 || kind == 24 || kind == 26 { return .Some(3) }
     if kind == 14 || kind == 22 || kind == 27 { return .Some(4) }
+    if kind == 29 { return .Some(5) }
     if kind == 2 || (kind >= 6 && kind <= 25) { return .Some(2) }
     .None
 }
@@ -138,6 +185,11 @@ priv fn screen_of(kind: u8, t: Vec<str>) -> Option<Screen> {
     if kind == 26 { return .Some(Screen.Output { source: t[0].clone(), session: t[1].clone(), output: t[2].clone() }) }
     if kind == 27 {
         return .Some(Screen.Picture { source: t[0].clone(), session: t[1].clone(), media: t[2].clone(), name: t[3].clone() })
+    }
+    if kind == 28 { return .Some(Screen.Link { source: t[0].clone() }) }
+    if kind == 29 {
+        let .Some(subject) = subject_of(t[2], t[3], t[4]) else { return .None }
+        return .Some(Screen.Form { source: t[0].clone(), session: t[1].clone(), subject })
     }
     .None
 }

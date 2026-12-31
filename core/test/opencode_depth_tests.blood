@@ -156,7 +156,7 @@ test "a file is read up to a limit, and one that is not text says how to get it"
     // The last character is cut in half.
     send_bytes(mut r, what, 206, "text/plain", "bytes 0-3/900", [104u8, 105u8, 33u8, 216u8])
     r.ended(call, DONE)
-    assert count(r, "{\"path\":\"src/a.txt\",\"text\":\"hi!\",\"size\":900,\"cut\":true,\"media\":null}") == 1
+    assert count(r, "{\"path\":\"src/a.txt\",\"text\":\"hi!\",\"size\":900,\"cut\":true,\"media\":null,\"whole\":\"x|ses_a||src/a.txt\"}") == 1
     let binary = r.send(openhub.adapter.contract.Command.ReadFile { session: "ses_a", path: "src/a.txt" })
     send_bytes(mut r, what, 200, "image/png", "", [137u8, 0u8, 1u8])
     r.ended(binary, DONE)
@@ -180,7 +180,7 @@ test "changes with a missing part are not shown as no changes" {
     r.answer("GET /api/vcs$PLACE", 200, "{\"data\":{\"branch\":{\"current\":\"work\"}}}")
     r.answer("GET /api/vcs/base$PLACE", 200, "{\"data\":{\"name\":\"main\"}}")
     r.answer("GET /api/vcs/diff$PLACE&mode=branch", 500, "")
-    r.ended(call, openhub.test.opencode.failure(openhub.model.failure.Failure.Unreachable))
+    r.ended(call, openhub.test.opencode.failure(openhub.model.failure.Failure.Broken { status: 500 }))
     assert count(r, "\"Changes\"") == 0
     // A session in which nothing was asked has changed nothing.
     let fresh = r.send(openhub.adapter.contract.Command.ReadChanges { session: "ses_a", against: openhub.model.change.Against.Session })
@@ -258,6 +258,7 @@ test "keys of a provider and headers of an agent never reach the phone's own dat
     for kind in ["mcp", "plugin", "skill", "command", "agent"] { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
     r.answer("GET /api/integration$PLACE", 200, "{\"data\":[{\"id\":\"openai\",\"name\":\"OpenAI\",\"connections\":[{\"type\":\"credential\",\"method\":\"key\",\"label\":\"work\",\"key\":\"SECRET-1\",\"value\":\"SECRET-2\"}]},{\"id\":\"other\",\"name\":\"Other\",\"connections\":[]}]}")
     r.answer("GET /api/experimental/automation", 200, "{\"data\":[{\"id\":\"aut_1\",\"name\":\"Nightly\",\"status\":\"active\",\"trigger\":{\"type\":\"every\",\"every\":\"1h\"}}]}")
+    openhub.test.opencode.read_rare(mut r, 200)
     r.ended(call, DONE)
     assert count(r, "\"kind\":\"Provider\",\"id\":\"openai\"") == 1 && count(r, "\"id\":\"other\"") == 0
     assert count(r, "\"kind\":\"Automation\"") == 1 && count(r, "every 1h") == 1
@@ -306,13 +307,15 @@ test "several changes of the tools are read once, and only where somebody looked
     let paths = ["mcp", "plugin", "skill", "command", "agent", "integration"]
     for kind in paths { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
     r.answer("GET /api/experimental/automation", 200, EMPTY)
+    openhub.test.opencode.read_rare(mut r, 200)
     let started = r.started
     for _ in 0..4 { r.say("mcp.status.changed", "{\"server\":\"x\"}") }
     assert r.started == started
     r.wait(600)
-    assert r.started == started + 7
+    assert r.started == started + 12
     for kind in paths { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
     r.answer("GET /api/experimental/automation", 200, EMPTY)
+    openhub.test.opencode.read_rare(mut r, 200)
     assert count(r, "\"Items\"") == 2 && r.wake is .None
 }
 
@@ -337,6 +340,7 @@ test "an automation is started once by hand, and only an automation" {
     // What the phone knows of the tools is read again.
     for kind in ["mcp", "plugin", "skill", "command", "agent", "integration"] { r.answer("GET /api/$kind$PLACE", 200, EMPTY) }
     r.answer("GET /api/experimental/automation", 200, EMPTY)
+    openhub.test.opencode.read_rare(mut r, 200)
     r.ended(call, DONE)
     let gone = r.send(openhub.adapter.contract.Command.RunItem { session: "ses_a", kind: .Automation, id: "old" })
     r.answer("POST /api/experimental/automation/old/run", 404, "{}")

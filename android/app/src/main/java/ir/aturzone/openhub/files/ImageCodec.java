@@ -15,6 +15,9 @@ public final class ImageCodec {
 
     private static final int[] PNG = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     private static final int[] JPEG = {0xFF, 0xD8, 0xFF};
+    private static final int[] GIF = {'G', 'I', 'F', '8'};
+    private static final int[] RIFF = {'R', 'I', 'F', 'F'};
+    private static final int[] WEBP = {'W', 'E', 'B', 'P'};
 
     /** What Blood asks for. */
     public static final class Ask {
@@ -41,15 +44,16 @@ public final class ImageCodec {
         return ask;
     }
 
-    /** Only PNG and JPEG, by their first bytes: what a server calls a file is not trusted. */
+    /** Only PNG, JPEG, WebP and GIF, by their first bytes: what a server calls a file is not trusted. */
     public static boolean known(byte[] bytes) {
-        return starts(bytes, PNG) || starts(bytes, JPEG);
+        return starts(bytes, PNG, 0) || starts(bytes, JPEG, 0) || starts(bytes, GIF, 0)
+                || (starts(bytes, RIFF, 0) && starts(bytes, WEBP, 8));
     }
 
-    private static boolean starts(byte[] bytes, int[] with) {
-        if (bytes.length < with.length) return false;
+    private static boolean starts(byte[] bytes, int[] with, int at) {
+        if (bytes.length < at + with.length) return false;
         for (int i = 0; i < with.length; i++) {
-            if ((bytes[i] & 0xFF) != with[i]) return false;
+            if ((bytes[at + i] & 0xFF) != with[i]) return false;
         }
         return true;
     }

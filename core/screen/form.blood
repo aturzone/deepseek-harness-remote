@@ -1,0 +1,332 @@
+/// One form for everything that a phone changes on the computer of a source, and for signing in there. The source says
+/// which fields there are (`openhub.model.form`); what they are called stands here. Nothing is sent by the first press when
+/// something is taken away, written or run.
+namespace openhub.screen.form
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    subject: openhub.model.form.Subject, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Form)
+    let about = if view.session != "" { view.title() } else { view.source_name() }
+    let frame = openhub.screen.manage.open(look, mut v, view, title(subject, words), about, words)
+    if openhub.model.form.changes_computer(subject) && !view.hub.access.allows_changes(view.source) {
+        allow(look, mut v, view, words, opened, 0)
+        openhub.screen.manage.close(mut v, move frame)
+        return
+    }
+    let editor = view.hub.editor
+    let own = editor.source == view.source && editor.subject is .Some(s) && s == subject
+    if own && editor.stage == openhub.state.editor.Stage.Failed {
+        let why = if editor.problem() is .Some(problem) { openhub.screen.common.problem_text(view.hub, problem, words) } else { words.load_failed.clone() }
+        openhub.ui.components.notice.draw(
+            look, mut v, "failed", why, openhub.ui.tokens.Signal.Failed, words.action_retry, .Some(.Reload),
+        )
+    } else if own && editor.form is .Some(form) {
+        body(look, mut v, view, form, words, lang)
+    } else if view.live() {
+        openhub.screen.manage.say(look, mut v, "loading", words.loading)
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn body(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    form: openhub.model.form.Form, words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let editor = view.hub.editor
+    let source = view.source_name()
+    if form.lapsed {
+        openhub.ui.components.notice.draw(look, mut v, "lapsed", words.form_lapsed, openhub.ui.tokens.Signal.Needs, "", .None)
+    }
+    if form.trouble != "" {
+        let s = openhub.text.format.fill(words.form_said, "{source}", source)
+        openhub.ui.components.notice.draw(
+            look, mut v, "said", openhub.text.format.fill(s, "{words}", form.trouble), openhub.ui.tokens.Signal.Failed, "", .None,
+        )
+    }
+    if editor.problem() is .Some(problem) {
+        let why = openhub.screen.common.problem_text(view.hub, problem, words)
+        openhub.ui.components.notice.draw(look, mut v, "trouble", why, openhub.ui.tokens.Signal.Failed, "", .None)
+    }
+    if form.code != "" {
+        openhub.screen.manage.say(look, mut v, "link", words.form_link)
+        openhub.ui.components.code_well.draw(look, mut v, "code", form.code)
+        until(look, mut v, view, form, words, lang)
+        openhub.ui.components.action.draw(
+            look, mut v, "copy", words.action_copy, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION, .Some(.CopyCode),
+        )
+        return
+    }
+    let sending = editor.stage == openhub.state.editor.Stage.Sending
+    if form.name != "" || form.about != "" || form.fields.len() > 0 {
+        openhub.ui.components.island.draw(look, mut v, "island", |mut v| { inside(look, mut v, view, form, !sending, words) })
+    }
+    if form.nothing {
+        let picture = form.subject.thing == openhub.model.form.Thing.Picture
+        // Without a field there is nobody who could do it.
+        let nobody = form.fields.len() == 0
+        let none = openhub.text.format.fill(words.form_no_search_provider, "{source}", source)
+        openhub.screen.manage.say(look, mut v, "nothing", if picture { words.form_no_picture_model } else if nobody { none } else { words.form_none_found })
+        if nobody { return }
+    }
+    if form.secrets.len() > 0 && form.bare {
+        let why = openhub.text.format.fill(words.form_key_bare, "{source}", source)
+        openhub.ui.components.notice.draw(look, mut v, "bare", why, openhub.ui.tokens.Signal.Needs, "", .None)
+    } else if form.secrets.len() > 0 {
+        openhub.screen.manage.say(look, mut v, "secret", openhub.text.format.fill(words.form_key_note, "{source}", source))
+    }
+    if form.subject == (openhub.model.form.Subject { thing: .Mcp, act: .Change, id: form.subject.id.clone() }) {
+        openhub.screen.manage.say(look, mut v, "again", openhub.text.format.fill(words.form_mcp_note, "{source}", source))
+    }
+    if form.waits {
+        openhub.screen.manage.say(look, mut v, "waiting", words.form_waiting)
+        v.describe_live_polite()
+    }
+    until(look, mut v, view, form, words, lang)
+    if form.is_shown_only() { return }
+    // Two different things are allowed for a command: that something runs by itself, and that a phone says what.
+    if openhub.model.form.runs_shell(editor.draft) && !view.hub.access.allows(view.source) {
+        openhub.screen.manage.say(look, mut v, "shell", words.changes_shell)
+        openhub.screen.terminal.allow(look, mut v, view, words, 1.0, 0)
+        return
+    }
+    let can = view.hub.can_send()
+    let go = verb(form.subject, words)
+    let ask = openhub.text.format.fill(question(form, editor.draft, words), "{source}", source)
+    // Without a field the form is the question itself.
+    let first = editor.stage == openhub.state.editor.Stage.Open && form.asks && form.fields.len() == 0
+    if editor.stage == openhub.state.editor.Stage.Sure || first {
+        let said = openhub.ui.components.confirm.Words { ask, cancel: words.action_cancel.clone(), go }
+        let answer: openhub.screen.manage.Msg = if first { .SendForm } else { .ConfirmForm }
+        let back: openhub.screen.manage.Msg = if first { .Back } else { .UnsureForm }
+        openhub.ui.components.confirm.draw(look, mut v, "confirm", said, move back, if can { .Some(move answer) } else { .None })
+        return
+    }
+    if !form.asks && ask != "" { openhub.screen.manage.say(look, mut v, "what", ask) }
+    openhub.ui.components.action.draw(
+        look, mut v, "send", if sending { words.request_sending.clone() } else { go }, openhub.ui.components.action.Tone.Accent,
+        openhub.ui.tokens.TARGET_DECISION, if can && !sending { .Some(.SendForm) } else { .None },
+    )
+}
+
+priv fn until(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, form: openhub.model.form.Form,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let .Some(at) = form.expires else { return }
+    openhub.screen.manage.say(look, mut v, "until", openhub.text.format.fill(words.form_until, "{time}", openhub.text.format.time(lang, at, view.hub.zone)))
+}
+
+priv fn inside(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, form: openhub.model.form.Form,
+    editable: bool, words: openhub.text.format.Words,
+) {
+    let g = v.open_col("form", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
+    if form.name != "" {
+        let name = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, look.colors.ink)
+        v.text_box("subject", openhub.text.format.reveal(form.name), .Fill, .Hug, name)
+    }
+    if form.about != "" {
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.quiet)
+        v.text_box("about", openhub.text.format.reveal(form.about), .Fill, .Hug, quiet)
+    }
+    let draft = view.hub.editor.draft
+    let list: Vec<openhub.ui.components.question.Field> = []
+    for i in 0..form.fields.len() {
+        if !openhub.model.request.is_there(form.fields, i, draft) { continue }
+        let field = form.fields[i].clone()
+        let named = field.label == ""
+        if named { field.label = label(form, field.id, words) }
+        // Its own words say it better than the pattern.
+        if form.subject.thing == openhub.model.form.Thing.Instruction { field.pattern = "" }
+        let live = view.lives.find(openhub.screen.common.form_key(form.id, field.id))
+        let shown = openhub.screen.request_card.field_of(field, i, openhub.model.request.values_of(draft, field.id), live, words)
+        for k in 0..field.options.len() {
+            if k < shown.choices.len() { shown.choices[k].label = option(form.fields[i], field.options[k], words) }
+        }
+        shown.exact = form.exact.contains(field.id)
+        shown.long = form.long.contains(field.id)
+        list.push(shown)
+    }
+    openhub.ui.components.question.fields(
+        look, mut v, list, openhub.ui.components.question.Labels {
+            title: "", hint: words.field_empty.clone(), open: words.action_open_page.clone(), opened: words.question_opened.clone()
+        }, editable, |fi, ci| .FillChoice { field: fi, option: ci }, |fi| .FillLink { field: fi },
+    )
+    v.end(move g)
+}
+
+/// The switch for one source, beside that for its terminals.
+pub fn allow(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32, order: u64,
+) {
+    let on = view.hub.access.allows_changes(view.source)
+    let name = view.source_name()
+    let section = openhub.ui.system.layout.section_open(look, mut v, "changes", words.changes_section, opened, order)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let note = if on { openhub.text.format.fill(words.changes_allow_on, "{source}", name) } else { words.changes_allow_off.clone() }
+    let said = openhub.ui.components.item_row.Words { title: words.changes_allow.clone(), note }
+    openhub.ui.components.item_row.draw(
+        look, mut v, "allow", said, .Icon { icon: .Settings }, .Switch { on },
+        .Some(if on { .RefuseChanges } else { .Ask { what: .AllowChanges } }),
+    )
+    if !on && view.asked == openhub.screen.manage.Asked.AllowChanges {
+        let seat = v.open_col("ask", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.screen.manage.confirm(
+            look, mut v, view, .AllowChanges, openhub.text.format.fill(words.changes_allow_ask, "{source}", name), words.terminal_allow_go, words,
+        )
+        v.end(move seat)
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+/// Whether the source of the screen can do anything that needs the switch.
+pub fn can_change(caps: openhub.model.capability.Capabilities) -> bool {
+    caps.edit_items || caps.edit_files || caps.edit_worktrees || caps.edit_automations || caps.edit_project || caps.edit_settings
+}
+
+// --- What it is called
+
+pub fn title(subject: openhub.model.form.Subject, words: openhub.text.format.Words) -> str {
+    let act = subject.act
+    let add = act == openhub.model.form.Act.Add
+    let remove = act == openhub.model.form.Act.Remove
+    let sign_in = act == openhub.model.form.Act.SignIn
+    match subject.thing {
+        .Mcp => if sign_in { words.action_sign_in.clone() } else if add { words.form_mcp_add.clone() } else if remove { words.form_mcp_remove.clone() } else { words.form_mcp_change.clone() }
+        .Plugin => words.form_plugin_update.clone()
+        .Provider => if add { words.form_provider_add.clone() } else { words.action_sign_in.clone() }
+        .Account => if remove { words.form_account_remove.clone() } else if act == openhub.model.form.Act.Use { words.form_account_use.clone() } else { words.form_account_change.clone() }
+        .Automation => if add { words.form_automation_add.clone() } else if remove { words.form_automation_remove.clone() } else { words.form_automation_change.clone() }
+        .Worktree => if add { words.form_worktree_add.clone() } else { words.form_worktree_remove.clone() }
+        .File => if add { words.form_file_add.clone() } else { words.form_file_change.clone() }
+        .Instruction => if add { words.form_instruction_add.clone() } else if remove { words.form_instruction_remove.clone() } else { words.form_instruction_change.clone() }
+        .Rule => words.form_rule_change.clone()
+        .SessionRule => if add { words.form_session_rule_add.clone() } else { words.form_session_rule_remove.clone() }
+        .Source => if act == openhub.model.form.Act.Pair { words.form_pair.clone() } else { words.form_reload.clone() }
+        .Process => words.form_process_stop.clone()
+        .Artifact => if remove { words.form_artifact_remove.clone() } else { words.form_artifact_change.clone() }
+        .Media => if remove { words.form_media_remove.clone() } else { words.form_media_change.clone() }
+        .Environment => words.form_environment.clone()
+        .Project => words.form_project.clone()
+        .Repository => words.form_repository.clone()
+        .Import => words.form_import.clone()
+        .Search => words.form_search.clone()
+        .Shell => words.form_shell.clone()
+        .Agent => words.form_agent.clone()
+        .Terminal => words.form_terminal.clone()
+        .Picture => words.form_picture.clone()
+    }
+}
+
+/// The word of the button, here and where the form is opened from.
+priv fn verb(subject: openhub.model.form.Subject, words: openhub.text.format.Words) -> str {
+    match subject.thing {
+        .Process => return words.form_process_stop.clone()
+        .Search => return words.action_search.clone()
+        .Terminal => return words.action_change_size.clone()
+        .Picture => return words.action_make.clone()
+        .Repository => return words.action_create.clone()
+        _ => ()
+    }
+    match subject.act {
+        .Add => if subject.thing == openhub.model.form.Thing.Worktree || subject.thing == openhub.model.form.Thing.Automation { words.action_create.clone() } else { words.action_add.clone() }
+        .Change => words.action_save.clone()
+        .Remove => words.action_remove.clone()
+        .SignIn => words.action_sign_in.clone()
+        .Update => words.action_update.clone()
+        .Use => words.action_use.clone()
+        .Reload => words.action_reload.clone()
+        .Pair => words.action_get_link.clone()
+    }
+}
+
+/// What will happen. Empty when the form says it by itself.
+priv fn question(form: openhub.model.form.Form, draft: Vec<openhub.model.request.Answer>, words: openhub.text.format.Words) -> str {
+    let act = form.subject.act
+    let add = act == openhub.model.form.Act.Add
+    let remove = act == openhub.model.form.Act.Remove
+    match form.subject.thing {
+        .Mcp => if act == openhub.model.form.Act.SignIn { if form.asks { words.ask_command.clone() } else { "" } } else if add { words.ask_mcp_add.clone() } else if remove { words.ask_mcp_remove.clone() } else { words.ask_mcp_change.clone() }
+        .Plugin => words.ask_plugin_update.clone()
+        .Provider => if form.asks { words.ask_command.clone() } else { "" }
+        .Account => if remove { words.ask_account_remove.clone() } else if act == openhub.model.form.Act.Use { words.ask_account_use.clone() } else { "" }
+        .Automation => if remove { words.ask_automation_remove.clone() } else { words.ask_automation.clone() }
+        .Worktree => {
+            if add { return words.ask_worktree_add.clone() }
+            if openhub.model.request.values_of(draft, "force").contains(openhub.model.request.YES) { return words.ask_worktree_force.clone() }
+            words.ask_worktree_remove.clone()
+        }
+        .File => if add { words.ask_file_add.clone() } else { words.ask_file_change.clone() }
+        .Instruction => if remove { words.ask_instruction_remove.clone() } else { "" }
+        .Rule => words.ask_rule_change.clone()
+        .SessionRule => {
+            if remove { return words.ask_session_rule_remove.clone() }
+            if openhub.model.request.values_of(draft, "effect").contains("allow") { return words.ask_session_rule_allow.clone() }
+            words.ask_session_rule_add.clone()
+        }
+        .Source => if act == openhub.model.form.Act.Pair { words.ask_pair.clone() } else { words.ask_reload.clone() }
+        .Process => words.ask_process_stop.clone()
+        .Artifact => if remove { words.ask_artifact_remove.clone() } else { "" }
+        .Media => if remove { words.ask_media_remove.clone() } else { "" }
+        .Environment => words.ask_environment.clone()
+        .Project => words.ask_project.clone()
+        .Repository => words.ask_repository.clone()
+        .Import => words.ask_import.clone()
+        .Search => ""
+        .Shell => words.ask_shell.clone()
+        .Agent => words.ask_agent.clone()
+        .Terminal => words.ask_terminal.clone()
+        .Picture => words.ask_picture.clone()
+    }
+}
+
+priv fn label(form: openhub.model.form.Form, id: str, words: openhub.text.format.Words) -> str {
+    if id.starts_with("m") && id.ends_with(".key") { return words.field_key.clone() }
+    if id == "key" { return words.field_instruction_key.clone() }
+    let known: Vec<(str, str)> = [
+        ("name", words.field_name.clone()), ("where", words.field_where.clone()), ("command", words.field_command.clone()), ("cwd", words.field_cwd.clone())
+        ("environment", words.field_environment.clone()), ("url", words.field_url.clone()), ("headers", words.field_headers.clone())
+        ("enabled", words.field_enabled.clone()), ("method", words.field_method.clone()), ("label", words.field_label.clone())
+        ("page", words.field_page.clone()), ("code", words.field_code.clone()), ("when", words.field_when.clone()), ("every", words.field_every.clone())
+        ("at", words.field_at.clone()), ("cron", words.field_cron.clone()), ("tz", words.field_tz.clone()), ("does", words.field_does.clone())
+        ("do_prompt", words.field_do_prompt.clone()), ("do_code", words.field_do_code.clone()), ("do_shell", words.field_do_shell.clone())
+        ("agent", words.field_agent.clone()), ("expires", words.field_expires.clone()), ("timeout", words.field_timeout.clone())
+        ("branch", words.field_branch.clone()), ("parent", words.field_parent.clone()), ("go", words.field_go.clone()), ("force", words.field_force.clone())
+        ("path", words.field_path.clone()), ("content", words.field_content.clone()), ("value", words.field_value.clone())
+        ("action", words.field_action.clone()), ("resource", words.field_resource.clone()), ("effect", words.field_effect.clone())
+        ("title", words.field_title.clone()), ("start", words.field_start.clone()), ("query", words.field_query.clone())
+        ("shell", words.field_shell.clone()), ("model", words.field_model.clone()), ("columns", words.field_columns.clone())
+        ("provider", words.field_provider.clone())
+        ("rows", words.field_rows.clone()), ("prompt", words.field_prompt.clone())
+    ]
+    let _ = form
+    for each in known {
+        let (key, text) = each
+        if key == id { return text.clone() }
+    }
+    // A name that nobody has given words is better than a field without one.
+    id.clone()
+}
+
+/// Options that the app has words for. Others are words of the source, such as a branch.
+priv fn option(field: openhub.model.request.Field, value: str, words: openhub.text.format.Words) -> str {
+    if field.label != "" { return value.clone() }
+    let known: Vec<(str, str, str)> = [
+        ("where", "local", words.option_local.clone()), ("where", "remote", words.option_remote.clone())
+        ("method", "key", words.option_key.clone()), ("method", "oauth", words.option_oauth.clone())
+        ("method", "command", words.option_command.clone()), ("method", "external", words.option_external.clone())
+        ("when", "every", words.option_every.clone()), ("when", "at", words.option_at.clone()), ("when", "cron", words.option_cron.clone())
+        ("does", "prompt", words.option_prompt.clone()), ("does", "code", words.option_code.clone()), ("does", "shell", words.option_shell.clone())
+        ("effect", "ask", words.option_ask.clone()), ("effect", "allow", words.option_allow.clone()), ("effect", "deny", words.option_deny.clone())
+        ("shell", "default", words.option_default.clone()), ("model", "default", words.option_default.clone())
+    ]
+    for each in known {
+        let (key, own, text) = each
+        if key == field.id && own == value { return text.clone() }
+    }
+    value.clone()
+}

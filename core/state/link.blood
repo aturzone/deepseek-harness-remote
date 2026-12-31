@@ -1,0 +1,64 @@
+/// A page outside the app, between the press on a link and the browser. The whole address is shown first, on a screen of
+/// its own, because the words of a link can say something else than where it leads.
+namespace openhub.state.link
+
+/// What waits for the page.
+@derive(Eq)
+pub enum Goal {
+    /// Nothing: the user only wants to read it.
+    Read
+    /// A question that asks to open it. It is answered only after the phone has opened the page.
+    Field { source: str, request: str, field: str }
+    /// The same of the form that is on the screen.
+    Form { field: str }
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Asked, Opening, Failed }
+
+/// Without an address there is nothing to open.
+@derive(Eq)
+pub struct State {
+    pub address: str = ""
+    pub goal: Goal = Goal.Read
+    pub stage: Stage = Stage.Asked
+    /// Steady monotonic milliseconds.
+    pub since: i64 = 0
+}
+
+pub enum Msg {
+    Ask { address: str, goal: Goal }
+    Open
+    Ended { opened: bool }
+    Close
+}
+
+/// Whether a press opens the page now. The app asks this before it tells the phone.
+pub fn State.can_open(s: State, steady: i64) -> bool {
+    s.address != "" && s.stage != Stage.Opening && steady - s.since >= openhub.state.approval.TAP_WAIT_MS
+}
+
+pub fn on(mut s: State, move msg: Msg, steady: i64) -> bool {
+    match msg {
+        .Ask { address, goal } => {
+            if !openhub.model.link.is_page(address) { return false }
+            s = State { address, goal, since: steady }
+            true
+        }
+        .Open => {
+            if !s.can_open(steady) { return false }
+            s.stage = Stage.Opening
+            true
+        }
+        .Ended { opened } => {
+            if s.stage != Stage.Opening { return false }
+            if opened { s = State {} } else { s.stage = Stage.Failed }
+            true
+        }
+        .Close => {
+            if s.address == "" { return false }
+            s = State {}
+            true
+        }
+    }
+}

@@ -24,7 +24,7 @@ priv fn question() -> openhub.model.request.Request {
     let options: Vec<str> = ["By name", "By month"]
     fields.push(openhub.model.request.Field { id: "order", label: "Order?", kind: openhub.model.request.FieldKind.Choice, options })
     fields.push(openhub.model.request.Field { id: "note", label: "Note?", kind: openhub.model.request.FieldKind.Text, options: [] })
-    openhub.model.request.Request { id: "q1", session: "s", opened: .Some(1000), kind: openhub.model.request.Kind.Question(fields) }
+    openhub.model.request.Request { id: "q1", session: "s", opened: .Some(1000), kind: openhub.model.request.Kind.Question { fields } }
 }
 
 priv fn must_gate(s: openhub.state.approval.State, source: str, request: str) -> openhub.model.approval_gate.Gate {
@@ -401,4 +401,120 @@ test "a question keeps a draft and sends only complete valid answers" {
         source: "a", request: "q1"
     }, mut asks, 6000)
     assert asks.len() == 2
+}
+
+priv fn field(id: str, kind: openhub.model.request.FieldKind) -> openhub.model.request.Field {
+    openhub.model.request.Field { id: id.clone(), label: "?", kind }
+}
+
+priv fn asked(fields: Vec<openhub.model.request.Field>, dismissable: bool) -> openhub.state.approval.State {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 0)
+    let request = openhub.model.request.Request { id: "q", session: "s", opened: .None, kind: openhub.model.request.Kind.Question { fields: fields.clone(), dismissable } }
+    let _ = snapshot(mut s, "a", [request], 0)
+    let _ = appeared(mut s, "a", "q", 0)
+    s
+}
+
+priv fn tell(mut s: openhub.state.approval.State, move msg: openhub.state.approval.Msg, now: i64) -> Vec<openhub.state.source.Ask> {
+    let asks: Vec<openhub.state.source.Ask> = []
+    let _ = openhub.state.approval.on(mut s, move msg, mut asks, now)
+    asks
+}
+
+priv fn write(mut s: openhub.state.approval.State, field: str, value: str) {
+    let _ = tell(mut s, .Draft { source: "a", request: "q", field: field.clone(), values: [value.clone()] }, 500)
+}
+
+test "a question begins with what is proposed, and sends only the fields that are there" {
+    let place = field("place", .Choice)
+    place.options = ["Production", "Staging"]
+    place.first = ["Production"]
+    let sure = field("sure", .Flag)
+    sure.conditions = [openhub.model.request.Condition { field: "place", value: "Production" }]
+    let note = field("note", .Text)
+    note.optional = true
+    let s = asked([place, sure, note], false)
+    let submit = openhub.state.approval.Msg.SubmitQuestion { source: "a", request: "q" }
+    // It is there now, and has no answer yet.
+    assert tell(mut s, submit.clone(), 1000).len() == 0
+    write(mut s, "sure", "true")
+    write(mut s, "place", "Staging")
+    let sent = tell(mut s, submit, 1000)
+    assert sent.len() == 1 && sent[0].command is .Answer { decision, .. } && decision is .Answers { answers } && answers.len() == 1 && answers[0].field == "place"
+}
+
+test "each kind of field says what is wrong with its answer" {
+    let whole = field("n", .Text)
+    whole.format = .Some(openhub.model.request.Format.Whole)
+    whole.low = "1"
+    whole.high = "9"
+    for each in [("4", ""), ("4.5", "whole"), ("0", "low"), ("10", "high"), ("x", "number"), ("nan", "number"), ("1e1", "high"), ("", "missing")] {
+        let (value, wanted) = each
+        let found = match openhub.model.request.problem(whole, [value.clone()]) {
+            .None => ""
+            .Some(.NotWhole) => "whole"
+            .Some(.TooSmall { .. }) => "low"
+            .Some(.TooLarge { .. }) => "high"
+            .Some(.NotNumber) => "number"
+            .Some(.Missing) => "missing"
+            _ => "other"
+        }
+        assert found == wanted
+    }
+    let formats: Vec<(openhub.model.request.Format, str, str)> = [
+        (.Email, "a@b.example", "a@b"), (.Address, "https://a.example", "a.example"), (.Date, "2028-02-29", "2027-02-29")
+        (.Moment, "2027-01-31T09:30:00Z", "tomorrow")
+    ]
+    for each in formats {
+        let (format, good, bad) = each
+        let f = field("t", .Text)
+        f.format = .Some(format)
+        assert openhub.model.request.problem(f, [good.clone()]) is .None && openhub.model.request.problem(f, [bad.clone()]) is .Some(_)
+    }
+    let long = field("t", .Text)
+    long.least = .Some(2)
+    long.most = .Some(3)
+    // A character beyond the first plane counts twice, as on the server.
+    assert openhub.model.request.problem(long, ["a"]) is .Some(.TooShort { .. }) && openhub.model.request.problem(long, ["\u{1F600}a"]) is .None
+    assert openhub.model.request.problem(long, ["\u{1F600}\u{1F600}"]) is .Some(.TooLong { .. })
+    let many = field("m", .Choices)
+    many.options = ["A", "B", "C"]
+    many.most = .Some(2)
+    assert openhub.model.request.problem(many, ["A", "B", "C"]) is .Some(.TooMany { .. })
+    assert openhub.model.request.problem(many, ["mine"]) is .Some(.NotOffered)
+    many.own = true
+    assert openhub.model.request.problem(many, ["A", "mine"]) is .None
+    assert openhub.model.request.with_own_words(many, ["A", "mine"], "yours") == ["A", "yours"] && openhub.model.request.own_words(many, ["A", "mine"]) == "mine"
+    assert openhub.model.request.problem(field("l", .Link), []) is .Some(.NotOpened)
+    assert openhub.model.request.problem(field("f", .Flag), ["maybe"]) is .Some(.NotOffered)
+}
+
+test "a question closes without an answer only where the source allows it, and after the wait" {
+    let dismiss = openhub.state.approval.Msg.Dismiss { source: "a", request: "q" }
+    let s = asked([field("t", .Text)], false)
+    assert tell(mut s, dismiss.clone(), 1000).len() == 0
+    let s = asked([field("t", .Text)], true)
+    assert tell(mut s, dismiss.clone(), 399).len() == 0
+    let sent = tell(mut s, dismiss.clone(), 400)
+    assert sent.len() == 1 && sent[0].command is .Answer { decision, .. } && decision is .Dismiss
+    assert tell(mut s, dismiss, 2000).len() == 0
+}
+
+test "a refusal can say why, and trouble with an answer stays until the next one" {
+    let s = openhub.state.approval.State {}
+    live(mut s, "a", true, 0)
+    let _ = snapshot(mut s, "a", [approval("p", true, .None)], 0)
+    let _ = appeared(mut s, "a", "p", 0)
+    let _ = tell(mut s, .Reason { source: "a", request: "p", text: .Some("") }, 1000)
+    let _ = tell(mut s, .Reason { source: "a", request: "p", text: .Some("Use trash") }, 1100)
+    let deny = openhub.state.approval.Msg.Answer { source: "a", request: "p", decision: .DenyBecause { reason: "Use trash" } }
+    // The buttons moved when the field came.
+    assert tell(mut s, deny.clone(), 1300).len() == 0
+    assert tell(mut s, deny.clone(), 1400).len() == 1
+    let why = openhub.model.failure.Failure.Refused { words: "no" }
+    let _ = tell(mut s, .AnswerFailed { source: "a", request: "p", why: .Some(why) }, 1500)
+    assert s.entry("a", "p") is .Some(e) && e.trouble is .Some(_) && e.reason == .Some("Use trash")
+    assert tell(mut s, deny, 2000).len() == 1
+    assert s.entry("a", "p") is .Some(e) && e.trouble is .None
 }

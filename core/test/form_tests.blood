@@ -1,0 +1,173 @@
+/// Forms that change something on a computer: what is typed, when it may leave the phone, and that it is kept nowhere.
+namespace openhub.test.form
+
+priv const CAPS: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities {
+    items: true, accounts: true, edit_items: true, edit_files: true, edit_worktrees: true, edit_instructions: true, edit_automations: true
+    edit_rules: true, serve: true, shell: true
+}
+
+priv fn hub() -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    let _ = openhub.state.hub.on(mut h, .AddSource { info: openhub.model.source.Source { id: "s1", name: "Studio", adapter: "a" }, capabilities: CAPS }, 1, 1)
+    let _ = openhub.state.hub.on(mut h, .Fact { source: "s1", fact: .SourceState(.Live) }, 1, 1)
+    h
+}
+
+priv fn asks(cmds: Vec<openhub.state.hub.Command>) -> Vec<openhub.adapter.contract.Command> {
+    let out: Vec<openhub.adapter.contract.Command> = []
+    for each in cmds { if each is .Ask { ask } { out.push(ask.command.clone()) } }
+    out
+}
+
+priv fn tell(mut h: openhub.state.hub.State, move msg: openhub.state.editor.Msg, at: i64) -> Vec<openhub.adapter.contract.Command> {
+    asks(openhub.state.hub.on(mut h, .Form { msg }, at, at))
+}
+
+priv fn subject(thing: openhub.model.form.Thing, act: openhub.model.form.Act) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: "x" }
+}
+
+priv fn text(id: str) -> openhub.model.request.Field { openhub.model.request.Field { id: id.clone(), label: "", kind: .Text } }
+
+priv fn show(mut h: openhub.state.hub.State, move form: openhub.model.form.Form, at: i64) {
+    let _ = openhub.state.hub.on(mut h, .Fact { source: "s1", fact: .FormShown { form } }, at, at)
+}
+
+test "a command line is split as a shell does it, and nothing is filled in" {
+    assert openhub.model.typed.words("npx -y 'my server' \"a \\\"b\\\"\" c\\ d $$HOME") is .Some(w)
+        && w == ["npx", "-y", "my server", "a \"b\"", "c d", "$$HOME"]
+    assert openhub.model.typed.words("run ''") is .Some(e) && e == ["run", ""]
+    for bad in ["", "  ", "'open", "\"open", "end\\"] { assert openhub.model.typed.words(bad) is .None }
+}
+
+test "names and values stand one on each line" {
+    assert openhub.model.typed.pairs("A=1\n\nB=x=y\nAuthorization: Bearer z") is .Some(p) && p.len() == 3
+        && p[1].name == "B" && p[1].value == "x=y" && p[2].name == "Authorization" && p[2].value == "Bearer z"
+    assert openhub.model.typed.pairs("") is .Some(none) && none.len() == 0
+    for bad in ["just a word", "=value"] { assert openhub.model.typed.pairs(bad) is .None }
+}
+
+test "nothing that changes the computer is asked for before the user has allowed it on this phone" {
+    let h = hub()
+    let things: Vec<openhub.model.form.Subject> = [
+        subject(.Mcp, .Add), subject(.Mcp, .Remove), subject(.Plugin, .Update), subject(.File, .Change), subject(.Worktree, .Add), subject(.Automation, .Add)
+    ]
+    for each in things {
+        assert !h.may_open("s1", each)
+        assert tell(mut h, .Open { source: "s1", session: "x", subject: each.clone() }, 10).len() == 0 && h.editor.stage == openhub.state.editor.Stage.Closed
+    }
+    // Signing in and what an agent is told are no changes of that kind.
+    for each in [subject(.Provider, .SignIn), subject(.Mcp, .SignIn), subject(.Instruction, .Add), subject(.SessionRule, .Add)] { assert h.may_open("s1", each) }
+    let cmds = openhub.state.hub.on(mut h, .AllowChanges { source: "s1", on: true }, 11, 11)
+    assert cmds.len() == 1 && cmds[0] is .Setting { change } && change == (openhub.state.settings.Change.Changes { source: "s1", on: true })
+    for each in things { assert h.may_open("s1", each) }
+    // It is another permission than the one for the terminal.
+    assert !h.access.allows("s1")
+}
+
+test "taking the permission back closes the form, and the source is told" {
+    let h = hub()
+    let _ = openhub.state.hub.on(mut h, .AllowChanges { source: "s1", on: true }, 1, 1)
+    let file = subject(.File, .Change)
+    assert tell(mut h, .Open { source: "s1", session: "x", subject: file.clone() }, 10).len() == 1
+    show(mut h, openhub.model.form.Form { id: "f1", subject: file.clone(), fields: [text("content")], asks: true }, 20)
+    let left = asks(openhub.state.hub.on(mut h, .AllowChanges { source: "s1", on: false }, 30, 30))
+    assert left.len() == 1 && left[0] is .CloseForm { form, .. } && form == "f1"
+    assert h.editor == (openhub.state.editor.State {})
+}
+
+test "what is written goes only with a second press, and not with the finger of the first" {
+    let h = hub()
+    let _ = openhub.state.hub.on(mut h, .AllowChanges { source: "s1", on: true }, 1, 1)
+    let file = subject(.File, .Change)
+    let _ = tell(mut h, .Open { source: "s1", session: "x", subject: file.clone() }, 10)
+    show(mut h, openhub.model.form.Form { id: "f1", subject: file.clone(), fields: [text("content")], asks: true }, 20)
+    assert tell(mut h, .Press, 1000).len() == 0 && h.editor.stage == openhub.state.editor.Stage.Open
+    let _ = tell(mut h, .Draft { field: "content", values: ["new"] }, 1000)
+    let _ = tell(mut h, .Draft { field: "other", values: ["x"] }, 1000)
+    assert h.editor.draft.len() == 1
+    assert tell(mut h, .Confirm, 2000).len() == 0
+    assert tell(mut h, .Press, 2000).len() == 0 && h.editor.stage == openhub.state.editor.Stage.Sure
+    assert tell(mut h, .Confirm, 2100).len() == 0
+    // Another text is another question.
+    let _ = tell(mut h, .Draft { field: "content", values: ["newer"] }, 2200)
+    assert h.editor.stage == openhub.state.editor.Stage.Open
+    let _ = tell(mut h, .Press, 3000)
+    let sent = tell(mut h, .Confirm, 4000)
+    assert sent.len() == 1 && sent[0] is .SendForm { form, answers, .. } && form == "f1" && answers.len() == 1 && answers[0].values == ["newer"]
+    // Once is once.
+    assert tell(mut h, .Confirm, 5000).len() == 0
+    let _ = tell(mut h, .Called { source: "s1", subject: file.clone(), end: .Failed(.Changed) }, 6000)
+    assert h.editor.stage == openhub.state.editor.Stage.Open && h.editor.draft[0].values == ["newer"] && h.editor.problem() is .Some(_)
+}
+
+test "a key is forgotten as soon as it is sent or the form is left" {
+    let h = hub()
+    let sign_in = subject(.Provider, .SignIn)
+    for leaves in [true, false] {
+        let _ = tell(mut h, .Open { source: "s1", session: "", subject: sign_in.clone() }, 10)
+        show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("m0.key")], secrets: ["m0.key"] }, 20)
+        let _ = tell(mut h, .Draft { field: "m0.key", values: ["sk-hidden"] }, 30)
+        if leaves {
+            let left = tell(mut h, .Close, 40)
+            assert left.len() == 1 && left[0] is .CloseForm { .. }
+        } else {
+            assert tell(mut h, .Press, 1000).len() == 1
+            let _ = tell(mut h, .Called { source: "s1", subject: sign_in.clone(), end: .Done }, 1100)
+            assert h.editor.stage == openhub.state.editor.Stage.Done
+        }
+        assert h.editor.draft.len() == 0 && h.editor.form is .None
+        let _ = tell(mut h, .Close, 1200)
+    }
+}
+
+test "a next step of the same subject starts empty, and one of another subject is not shown" {
+    let h = hub()
+    let sign_in = subject(.Provider, .SignIn)
+    let _ = tell(mut h, .Open { source: "s1", session: "", subject: sign_in.clone() }, 10)
+    show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("a")] }, 20)
+    let _ = tell(mut h, .Draft { field: "a", values: ["1"] }, 30)
+    show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("a")], trouble: "no" }, 40)
+    assert h.editor.draft.len() == 1
+    show(mut h, openhub.model.form.Form { id: "f2", subject: sign_in.clone(), waits: true }, 50)
+    assert h.editor.draft.len() == 0 && !h.can_send()
+    show(mut h, openhub.model.form.Form { id: "f9", subject: subject(.Rule, .Change) }, 60)
+    assert h.editor.form is .Some(f) && f.id == "f2"
+    let _ = openhub.state.hub.on(mut h, .Fact { source: "s1", fact: .FormEnded { form: "f1" } }, 70, 70)
+    assert h.editor.stage == openhub.state.editor.Stage.Open
+    let _ = openhub.state.hub.on(mut h, .Fact { source: "s1", fact: .FormEnded { form: "f2" } }, 80, 80)
+    assert h.editor.stage == openhub.state.editor.Stage.Done
+}
+
+test "a command that runs by itself needs both permissions" {
+    let h = hub()
+    let _ = openhub.state.hub.on(mut h, .AllowChanges { source: "s1", on: true }, 1, 1)
+    let add = subject(.Automation, .Add)
+    let _ = tell(mut h, .Open { source: "s1", session: "x", subject: add.clone() }, 10)
+    let does = openhub.model.request.Field { id: "does", label: "", kind: .Choice, options: ["prompt", "shell"], first: ["prompt"] }
+    show(mut h, openhub.model.form.Form { id: "f1", subject: add.clone(), fields: [does] }, 20)
+    assert h.can_send()
+    let _ = tell(mut h, .Draft { field: "does", values: ["shell"] }, 30)
+    assert !h.can_send() && tell(mut h, .Press, 1000).len() == 0
+    let _ = openhub.state.hub.on(mut h, .AllowTerminal { source: "s1", on: true }, 1, 1)
+    assert h.can_send() && tell(mut h, .Press, 2000).len() == 1
+}
+
+test "a source that goes away takes its form along" {
+    let h = hub()
+    let _ = tell(mut h, .Open { source: "s1", session: "", subject: subject(.Provider, .SignIn) }, 10)
+    let _ = openhub.state.hub.on(mut h, .RemoveSource { source: "s1" }, 20, 20)
+    assert h.editor == (openhub.state.editor.State {}) && !h.access.allows_changes("s1")
+}
+
+test "a key cannot be sent on a way that is not encrypted" {
+    let h = hub()
+    let sign_in = subject(.Provider, .SignIn)
+    let _ = tell(mut h, .Open { source: "s1", session: "", subject: sign_in.clone() }, 10)
+    show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("m0.key")], secrets: ["m0.key"], bare: true }, 20)
+    let _ = tell(mut h, .Draft { field: "m0.key", values: ["sk-hidden"] }, 30)
+    assert !h.can_send() && tell(mut h, .Press, 1000).len() == 0
+    // The same form over another way can go.
+    show(mut h, openhub.model.form.Form { id: "f1", subject: sign_in.clone(), fields: [text("m0.key")], secrets: ["m0.key"] }, 1100)
+    assert h.can_send()
+}

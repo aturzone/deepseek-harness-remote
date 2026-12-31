@@ -128,7 +128,7 @@ priv fn Phone.give(mut p: Phone, saved: Saved) {
     p.done(id, rows(4, saved.projects))
     assert !p.app.ready()
     id = p.id_of(openhub.port.frame.DB_QUERY)
-    p.done(id, rows(7, saved.sessions))
+    p.done(id, rows(10, saved.sessions))
     assert p.app.ready()
 }
 
@@ -146,7 +146,7 @@ priv fn known() -> Phone {
         addresses: [text("s7"), text(HOME)]
         credentials: [text("s7"), openhub.port.db.Value.Blob([1u8, 2u8, 3u8])]
         projects: [text("s7"), text("p1"), text("work"), int(5)]
-        sessions: [text("s7"), text("ses_a"), text("p1"), text("Cached"), int(0), int(1), int(9)]
+        sessions: [text("s7"), text("ses_a"), text("p1"), text("Cached"), int(0), int(1), int(9), text("/work"), text("ses_p"), openhub.port.db.Value.Null]
     })
     p
 }
@@ -193,12 +193,13 @@ priv fn Phone.answer(mut p: Phone, wanted: str, status: u32, body: str) {
         assert wanted == ""
         return
     }
-    assert target(sent) == wanted
+    let asked = target(sent)
+    assert asked == wanted || asked.starts_with("$wanted?types=")
     let head: Vec<u8> = []
     head.push_u16_le(status.to_u16())
     head.push_u16_le(0u16)
     p.reply(openhub.port.frame.NET_HEAD, sent.id, head)
-    if wanted.ends_with("/api/event") { return }
+    if wanted.contains("/api/event") { return }
     let bytes: Vec<u8> = []
     bytes.push_bytes(body)
     p.reply(openhub.port.frame.NET_CHUNK, sent.id, bytes)
@@ -225,9 +226,10 @@ priv fn Phone.source(p: Phone, id: str) -> Option<openhub.state.source.Entry> { 
 priv fn Phone.reach_live(mut p: Phone) {
     p.answer("GET $HOME/api/info", 200, INFO)
     p.answer("GET $HOME/api/event", 200, "")
-    p.answer("GET $HOME/api/session?limit=100&order=desc&archived=false", 200, "{\"data\":[{\"id\":\"ses_a\",\"title\":\"Fresh\",\"projectID\":\"p1\",\"time\":{\"created\":1,\"updated\":2}}]}")
+    p.answer("GET $HOME/api/session?limit=100&order=desc&archived=false&parentID=null", 200, "{\"data\":[{\"id\":\"ses_a\",\"title\":\"Fresh\",\"projectID\":\"p1\",\"time\":{\"created\":1,\"updated\":2}}]}")
     p.answer("GET $HOME/api/session/active", 200, "{\"data\":{}}")
     p.answer("GET $HOME/api/project", 200, "[]")
+    p.answer("GET $HOME/api/debug/location", 200, "[]")
 }
 
 test "signing in seals the credential, saves the source and goes live" {
@@ -766,4 +768,38 @@ test "the address of a kept source is known for the next sign-in, and never one 
         })
         assert q.runner.address_of("s7") == ""
     }
+}
+
+test "a page opens only from its own screen, and answers a question only once the phone has opened it" {
+    let p = live()
+    let request = openhub.model.request.Request {
+        id: "q1", session: "ses_a", opened: .None
+        kind: openhub.model.request.Kind.Question { fields: [openhub.model.request.Field {
+            id: "page", label: "", kind: openhub.model.request.FieldKind.Link, address: "https://tracker.example/login"
+        }] }
+    }
+    let _ = p.hub(openhub.state.hub.Msg.Fact { source: "s7", fact: openhub.adapter.contract.Fact.RequestOpened { request } })
+    let goal = openhub.state.link.Goal.Field { source: "s7", request: "q1", field: "page" }
+    // Something that is no page is not even asked about.
+    assert !p.hub(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Ask { address: "file:///etc/passwd", goal: goal.clone() } })
+    assert p.hub(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Ask { address: "https://tracker.example/login", goal } })
+    // The press that led here is not the one that opens it.
+    assert !p.hub(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Open })
+    p.now.mono += 500
+    assert p.hub(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Open })
+    let .Some(sent) = p.next(openhub.port.frame.SYSTEM_OPEN_LINK) else {
+        assert p.now.mono == 0
+        return
+    }
+    assert has(sent.payload, "https://tracker.example/login")
+    p.fail(sent.id, openhub.port.frame.FAIL_UNAVAILABLE)
+    assert p.app.hub.link.stage == openhub.state.link.Stage.Failed
+    let drafted = p.app.hub.approvals.entry("s7", "q1")
+    assert drafted is .Some(entry) && entry.draft.len() == 0
+    assert p.hub(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Open })
+    let id = p.id_of(openhub.port.frame.SYSTEM_OPEN_LINK)
+    p.done(id, [])
+    assert p.app.hub.link.address == ""
+    let drafted = p.app.hub.approvals.entry("s7", "q1")
+    assert drafted is .Some(entry) && entry.draft[0].values == [openhub.model.request.YES]
 }

@@ -22,6 +22,8 @@ pub enum Asked {
     Keep
     /// A file with the whole session leaves the source.
     Export
+    /// Files, servers, plugins, folders and automations of the source on this phone.
+    AllowChanges
 }
 
 /// Where a press can lead from here.
@@ -43,11 +45,13 @@ pub enum Goal {
     Terminal { id: str }
     Shell
     Picture { media: str, name: str }
+    /// What a source has to know before it changes something.
+    Form { subject: openhub.model.form.Subject }
 }
 
 /// A key that a phone has no key for.
 @derive(Copy, Eq)
-pub enum Key { Tab, Escape, Stop, Up, Down }
+pub enum Key { Tab, Escape, Stop, Up, Down, Left, Right, Home, End, PageUp, PageDown, Erase }
 
 pub enum Msg {
     Back
@@ -72,6 +76,8 @@ pub enum Msg {
     /// Where a new session starts.
     PickSource { source: str }
     PickFolder { folder: str }
+    /// What the new session may do.
+    PickAllowed { allowed: openhub.model.session.Allowed }
     Start
     Go { to: Goal }
     /// A session that the screen lists. It need not be in the index.
@@ -92,6 +98,8 @@ pub enum Msg {
     /// Opens or closes one line.
     Unfold { key: str }
     MoreText
+    /// The next page of a list of sessions.
+    MoreSessions { filter: openhub.model.session.Filter }
     /// The file on the screen goes with the next message.
     AttachThis
     DetachStep
@@ -102,11 +110,35 @@ pub enum Msg {
     /// The typed text and Enter.
     Enter
     Press { key: Key }
+    /// The typed letter together with Ctrl.
+    Control
     RunShell
     RetryPicture { media: str }
     CopyOutput
     /// An automation, once and now.
     RunItem { kind: openhub.model.item.Kind, id: str }
+    /// Goes to the screen with the whole address.
+    OpenLink { address: str }
+    /// Leaves the app for the page that this screen shows.
+    OpenPage
+    CopyAddress
+    RefuseChanges
+    /// These are about the form on the screen.
+    FillChoice { field: u64, option: u64 }
+    /// Goes to the page that a field asks to open.
+    FillLink { field: u64 }
+    SendForm
+    /// The second press.
+    ConfirmForm
+    UnsureForm
+    /// The code for another device.
+    CopyCode
+    /// The item on the screen is named in the next message.
+    MentionThis
+    /// A file of the source goes to this phone.
+    SaveFile { media: str, name: str }
+    /// The same thing about another time.
+    Range { id: str }
 }
 
 pub struct View {
@@ -124,6 +156,9 @@ pub struct View {
     pub shown_all: Vec<openhub.model.item.Kind> = []
     /// The project of a new session. Empty leaves it to the source.
     pub folder: str = ""
+    pub model: str = ""
+    pub agent: str = ""
+    pub allowed: openhub.model.session.Allowed = openhub.model.session.Allowed.Usual
     /// The file or folder, the item, the terminal, the output or the picture that the screen shows.
     pub at: str = ""
     /// The kind of the item.
@@ -140,6 +175,8 @@ pub struct View {
     pub images: openhub.screen.common.Images = openhub.screen.common.Images {}
     /// What the edges of the phone take from its width.
     pub side: f32 = 0.0
+    /// The fields of a form.
+    pub lives: openhub.screen.common.Lives = openhub.screen.common.Lives {}
 }
 
 pub fn View.entry(view: View) -> Option<openhub.state.source.Entry> { view.hub.sources.entry(view.source) }
@@ -258,6 +295,22 @@ pub fn way(
     openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon }, .Open, .Some(Msg.Go { to }))
 }
 
+/// A button that leads to a form.
+pub fn to_form(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, key: str, label: str, move subject: openhub.model.form.Subject,
+) {
+    let seat = v.open_col(key, ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+    openhub.ui.components.action.draw(
+        look, mut v, "go", label, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+        view.when(true, .Go { to: Goal.Form { subject } }),
+    )
+    v.end(move seat)
+}
+
+pub fn subject(thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: id.clone() }
+}
+
 /// A session of the source in a list. A press opens it.
 pub fn session_line(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, key: str, session: openhub.model.session.Session, value: str,
@@ -300,8 +353,40 @@ pub fn confirm(
 ) {
     let said = openhub.ui.components.confirm.Words { ask: ask.clone(), cancel: words.action_cancel.clone(), go: go.clone() }
     // Forgetting a source needs no connection, nor does what this phone may do with it.
-    let answer: Option<Msg> = if what == Asked.Remove || what == Asked.Allow { .Some(Msg.Confirm { what }) } else { view.when(true, Msg.Confirm { what }) }
+    let answer: Option<Msg> = if what == Asked.Remove || what == Asked.Allow || what == Asked.AllowChanges { .Some(Msg.Confirm { what }) } else { view.when(true, Msg.Confirm { what }) }
     openhub.ui.components.confirm.draw(look, mut v, "confirm", said, Msg.Ask { what: Asked.Nothing }, move answer)
+}
+
+/// A button that saves a file on this phone, and how the last saving ended.
+pub fn save(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, media: str, name: str, words: openhub.text.format.Words,
+) {
+    if !view.caps().save_files || media == "" { return }
+    openhub.ui.components.action.draw(
+        look, mut v, "save", words.file_save, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION,
+        view.when(true, .SaveFile { media: media.clone(), name: name.clone() }),
+    )
+    saved(look, mut v, view, words)
+}
+
+pub fn saved(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words) {
+    let .Some(how) = view.hub.workspace.saved_of(view.source, view.session) else { return }
+    let (text, signal): (str, openhub.ui.tokens.Signal) = match how {
+        .Done => (words.export_done.clone(), .Done)
+        .Failed => (words.export_failed.clone(), .Failed)
+        .TooLarge => (words.export_too_large.clone(), .Failed)
+    }
+    openhub.ui.components.notice.draw(look, mut v, "saved", text, signal, "", .None)
+}
+
+/// A quiet name and its value below it.
+pub fn figure(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, name: str, value: str) {
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box("name", name, .Fill, .Hug, quiet)
+    let ink = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Body, look.colors.ink)
+    v.text_box("value", value, .Fill, .Hug, ink)
+    v.end(move g)
 }
 
 /// The words of an item's state, and how strong they are said.

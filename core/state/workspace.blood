@@ -9,6 +9,8 @@ pub struct Found {
     pub source: str
     pub filter: openhub.model.session.Filter
     pub sessions: Vec<openhub.model.session.Session> = []
+    /// None: these are all.
+    pub next: Option<str> = Option.None
 }
 
 @derive(Eq)
@@ -92,6 +94,14 @@ pub struct Detail {
     pub detail: openhub.model.item.Detail
 }
 
+/// What one session may do, by its own rules.
+@derive(Eq)
+pub struct SessionRules {
+    pub source: str
+    pub session: str
+    pub rules: Vec<openhub.model.item.SessionRule>
+}
+
 @derive(Eq)
 pub struct Rules {
     pub source: str
@@ -127,6 +137,8 @@ pub struct State {
     /// The last one that was read, one for each session.
     pub details: Vec<Detail> = []
     pub rules: Vec<Rules> = []
+    /// Of the session that was asked about last.
+    pub session_rules: Option<SessionRules> = Option.None
     pub instructions: Vec<Instructions> = []
     pub limits: Vec<Limits> = []
 }
@@ -324,6 +336,7 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             s.details.retain { x => x.source != source }
             s.rules.retain { x => x.source != source }
             s.instructions.retain { x => x.source != source }
+            if s.session_rules is .Some(own) && own.source == source { s.session_rules = .None }
             s.limits.retain { x => x.source != source }
             before != s.size()
         }
@@ -338,8 +351,14 @@ priv fn State.size(s: State) -> u64 {
 
 priv fn learned(mut s: State, source: str, fact: openhub.adapter.contract.Fact) -> bool {
     match fact {
-        .Sessions { filter, sessions } => {
-            let next = Found { source: source.clone(), filter: filter.clone(), sessions: sessions.clone() }
+        .Sessions { filter, sessions, more, next: after } => {
+            let next = Found { source: source.clone(), filter: filter.clone(), sessions: [], next: after.clone() }
+            if more {
+                // Without the first ones there is nothing they could follow.
+                let .Some(old) = s.found_for(source, filter) else { return false }
+                next.sessions = old.sessions.clone()
+            }
+            for each in sessions { let _ = openhub.model.session.put(mut next.sessions, each.clone()) }
             if s.found.contains(next) { return false }
             s.found.retain { x => x.source != source || x.filter != filter }
             s.found.push(move next)
@@ -421,6 +440,12 @@ priv fn learned(mut s: State, source: str, fact: openhub.adapter.contract.Fact) 
             if s.details.contains(next) { return false }
             s.details.retain { x => x.source != source || x.session != session }
             s.details.push(move next)
+            true
+        }
+        .SessionRules { session, rules } => {
+            let next = Option.Some(SessionRules { source: source.clone(), session: session.clone(), rules: rules.clone() })
+            if s.session_rules == next { return false }
+            s.session_rules = next
             true
         }
         .Rules { rules, .. } => {

@@ -51,10 +51,12 @@ pub enum Command {
     /// The full text of a cut result or request.
     ReadOutput { output: str }
     /// `client_id` is chosen by the phone. The same id is never carried out twice.
-    Prompt { client_id: str, session: str, text: str, mode: Mode, files: Vec<openhub.model.file.Upload> }
+    Prompt { client_id: str, session: str, text: str, mode: Mode, files: Vec<openhub.model.file.Upload>, mentions: Vec<openhub.model.item.Mention> = [] }
     Answer { request: str, decision: openhub.model.request.Decision }
     /// Stop the running turn.
     Cancel { session: str }
+    /// Stop the running step and go on with the messages that were to reach it. Others keep waiting.
+    PassOn { session: str }
     /// Give up on a call that has not ended.
     Abort { call: u64 }
     /// Nobody looks any more. The adapter lets go of what costs power, after a short while.
@@ -65,7 +67,17 @@ pub enum Command {
     // Each of these needs its capability.
 
     /// A new session in a folder of the source. `Created` names it.
-    Create { client_id: str, folder: str, title: str }
+    /// With `model` or `agent` empty the source decides.
+    Create {
+        client_id: str
+        folder: str
+        title: str
+        model: str = ""
+        agent: str = ""
+        allowed: openhub.model.session.Allowed = openhub.model.session.Allowed.Usual
+    }
+    /// What a new session in the folder can run with. `Choices` answers, for the session with the empty name.
+    ReadStart { folder: str }
     Rename { session: str, title: str }
     Archive { session: str }
     Delete { session: str }
@@ -81,7 +93,7 @@ pub enum Command {
     /// Starts it once, now. What it does by itself stays as it was. `Items` follows.
     RunItem { session: str, kind: openhub.model.item.Kind, id: str }
     /// A command of the source, with what was typed after its name.
-    RunCommand { session: str, name: str, text: str }
+    RunCommand { session: str, name: str, text: str, mode: Mode = Mode.Queue, files: Vec<openhub.model.file.Upload> = [] }
     /// Replace the older part of the context by a summary.
     Compact { session: str }
     /// How full the context is. `Usage` answers.
@@ -90,6 +102,8 @@ pub enum Command {
     Unarchive { session: str }
     /// `Sessions` answers.
     FindSessions { filter: openhub.model.session.Filter }
+    /// The ones after `cursor` of the last `Sessions`.
+    FindMore { filter: openhub.model.session.Filter, cursor: str }
     /// A new session with everything before `block`, or with everything. `Created` names it.
     Fork { client_id: str, session: str, before: Option<str> }
     /// Takes back `block` and everything after it. With `files` the files go back too. The source stops a
@@ -104,6 +118,8 @@ pub enum Command {
     AskBeside { client_id: str, session: str, text: str }
     /// A prompt that waits reaches the running turn now.
     SendNow { session: str, client_id: str }
+    /// It waits for the end of the turn again.
+    SendLater { session: str, client_id: str }
     /// `Jobs` answers.
     ReadJobs { session: str }
     StopJob { session: str, job: str }
@@ -141,12 +157,23 @@ pub enum Command {
     ReadRules { session: str }
     /// It will be asked again.
     ForgetRule { session: str, rule: str }
+    /// What this one session may do. `SessionRules` answers.
+    ReadSessionRules { session: str }
     /// `Instructions` answers.
     ReadInstructions { session: str }
     /// `Limits` answers.
     ReadLimits { session: str }
     /// The whole session as a file. `Exported` answers.
     ExportSession { session: str }
+    /// The bytes of a file as they are, to be saved. `Exported` answers.
+    TakeFile { session: str, media: str, name: str }
+    /// What can be filled in to change something. `FormShown` answers. `session` may be empty.
+    OpenForm { session: str, subject: openhub.model.form.Subject }
+    /// `FormShown` answers when there is one more step, and `FormEnded` when it is done. An answer can hold a secret, so a
+    /// command has no text form (I-9).
+    SendForm { form: str, subject: openhub.model.form.Subject, answers: Vec<openhub.model.request.Answer> }
+    /// Nobody wants it any more. What was begun for it ends.
+    CloseForm { form: str, subject: openhub.model.form.Subject }
 }
 
 /// Whether a source with these capabilities may get the command. The caller asks before it sends; an
@@ -156,7 +183,7 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .WatchRequests => has.approvals || has.questions
         .ReadHistory { .. } => has.history
         .ReadOutput { .. } => has.output
-        .Prompt { mode, files, .. } => (files.len() == 0 || has.uploads) && match mode {
+        .Prompt { mode, files, mentions, .. } => (files.len() == 0 || has.uploads) && (mentions.len() == 0 || has.mentions) && match mode {
             .Send => true
             .Queue => has.queue
             .Steer => has.steer
@@ -164,10 +191,15 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .Answer { decision, .. } => match decision {
             .Allow(scope) => has.approvals && (scope == openhub.model.request.Scope.Once || has.approval_scopes)
             .Deny => has.approvals
-            .Answers { .. } => has.questions
+            .DenyBecause { .. } => has.approvals && has.deny_reasons
+            .Answers { .. } | .Dismiss => has.questions
         }
         .Cancel { .. } => has.cancel
-        .Create { .. } => has.create
+        .Create { model, agent, allowed, .. } => has.create
+            && (has.start_with || (model == "" && agent == "" && allowed == openhub.model.session.Allowed.Usual))
+        .ReadStart { .. } => has.start_with
+        .PassOn { .. } => has.pass_on
+        .TakeFile { .. } => has.save_files
         .Rename { .. } => has.rename
         .Archive { .. } | .Unarchive { .. } => has.archive
         .Delete { .. } => has.delete
@@ -177,10 +209,10 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .SetAgent { .. } => has.agents
         .ReadItems { .. } => has.items
         .SetItem { .. } => has.items
-        .RunCommand { .. } => has.commands
+        .RunCommand { files, .. } => has.commands && (files.len() == 0 || has.uploads)
         .Compact { .. } => has.compact
         .ReadUsage { .. } => has.usage
-        .FindSessions(filter) => match filter {
+        .FindSessions(filter) | .FindMore { filter, .. } => match filter {
             .Title { .. } | .Archived => has.search
             .Children { .. } => has.children
             .Beside { .. } => has.beside
@@ -189,7 +221,7 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .Revert { .. } | .Unrevert { .. } | .KeepRevert { .. } => has.revert
         .Move { .. } => has.relocate
         .AskBeside { .. } => has.beside
-        .SendNow { .. } => has.queue && has.steer
+        .SendNow { .. } | .SendLater { .. } => has.queue && has.steer
         .ReadJobs { .. } | .StopJob { .. } => has.jobs
         .Detach { .. } => has.detach
         .RunShell { .. } => has.shell
@@ -200,14 +232,42 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .ReadWorktrees { .. } => has.worktrees
         .ReadTerminals { .. } | .NewTerminal { .. } | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. }
         | .EndTerminal { .. } => has.terminals
-        .ReadDetail { .. } => has.details
+        .ReadDetail { kind, .. } => match kind {
+            .Statistics | .Context => has.statistics
+            _ => has.details
+        }
         .CheckItems { .. } => has.updates
         .ReadRules { .. } | .ForgetRule { .. } => has.rules
+        .ReadSessionRules { .. } => has.edit_rules
         .ReadInstructions { .. } => has.instructions
         .ReadLimits { .. } => has.limits
         .RunItem { .. } => has.items && has.run_items
         .ExportSession { .. } => has.export
+        .OpenForm { subject, .. } | .SendForm { subject, .. } | .CloseForm { subject, .. } => fills(has, subject)
         _ => true
+    }
+}
+
+/// Whether a source with these capabilities lets the subject be changed.
+pub fn fills(has: openhub.model.capability.Capabilities, subject: openhub.model.form.Subject) -> bool {
+    match subject.thing {
+        .Mcp => if subject.act == openhub.model.form.Act.SignIn { has.accounts } else { has.edit_items }
+        .Plugin => has.edit_items
+        .Provider | .Account => has.accounts
+        .Automation => has.edit_automations
+        .Worktree => has.edit_worktrees
+        .File => has.edit_files
+        .Instruction => has.edit_instructions
+        .Rule | .SessionRule => has.edit_rules
+        .Source => has.serve
+        .Process | .Artifact | .Media => has.edit_results
+        .Environment => has.environment
+        .Project | .Repository => has.edit_project
+        .Import => has.import_sessions
+        .Search => has.web_search
+        .Shell | .Agent => has.edit_settings
+        .Terminal => has.resize
+        .Picture => has.make_pictures
     }
 }
 
@@ -231,12 +291,6 @@ pub enum SignInStep {
     Code { display: str, expires: i64, other: bool }
     Waiting
     Done
-}
-
-@derive(Eq, std.Json)
-pub struct Queued {
-    pub client_id: str
-    pub text: str
 }
 
 @derive(Eq, std.Json)
@@ -278,7 +332,7 @@ pub enum Fact {
         /// Cursor of the page before these blocks.
         earlier: Option<str>
         running: bool
-        queue: Vec<Queued>
+        queue: Vec<openhub.model.queue.Queued>
     }
     HistoryPage { session: str, blocks: Vec<openhub.model.block.Block>, earlier: Option<str> }
     BlockAdded { session: str, block: openhub.model.block.Block }
@@ -287,7 +341,7 @@ pub enum Fact {
     BlockReplaced { session: str, block: openhub.model.block.Block }
     TurnState { session: str, running: bool }
     /// All prompts that wait, in order.
-    QueueState { session: str, queue: Vec<Queued> }
+    QueueState { session: str, queue: Vec<openhub.model.queue.Queued> }
     OutputText { output: str, text: str }
     Created { client_id: str, session: str }
     /// What can be chosen for a session and what it uses now. None: the source decides.
@@ -297,13 +351,26 @@ pub enum Fact {
         agents: Vec<openhub.model.item.Choice>
         model: Option<str>
         agent: Option<str>
+        /// The model that is used when none was chosen, by name. Empty when the source does not say it.
+        usual: str = ""
     }
     /// Everything there is. What is not in it is gone.
-    Items { items: Vec<openhub.model.item.Item> }
+    /// `missing` names the kinds that could not be read this time. Nothing is known about those.
+    Items { items: Vec<openhub.model.item.Item>, missing: Vec<openhub.model.item.Kind> = [] }
     /// Tokens of the context, and how many fit. `limit` is None when the source does not say it.
     Usage { session: str, used: u64, limit: Option<u64> }
-    /// What was found for the same `filter`.
-    Sessions { filter: openhub.model.session.Filter, sessions: Vec<openhub.model.session.Session> }
+    /// What the session has used since it began.
+    Spending { session: str, spent: openhub.model.item.Spent }
+    /// What the session runs with was changed, here or by another client. None: this one did not change.
+    Chosen { session: str, model: Option<str>, agent: Option<str> }
+    /// What was found for the same `filter`. With `more` they follow the ones before; otherwise they are the first.
+    Sessions {
+        filter: openhub.model.session.Filter
+        sessions: Vec<openhub.model.session.Session>
+        more: bool = false
+        /// For `FindMore`. None: there are no others.
+        next: Option<str> = Option.None
+    }
     /// None: nothing is taken back.
     Reverted { session: str, revert: Option<openhub.model.change.Revert> }
     /// All of a session and of the sessions that work for it.
@@ -326,11 +393,16 @@ pub enum Fact {
     TerminalEnded { terminal: str }
     Detail { session: str, detail: openhub.model.item.Detail }
     Rules { session: str, rules: Vec<openhub.model.item.Rule> }
+    SessionRules { session: str, rules: Vec<openhub.model.item.SessionRule> }
     Instructions { session: str, entries: Vec<openhub.model.item.Line> }
     /// Empty when the account has none.
     Limits { session: str, limits: Vec<openhub.model.item.Limit> }
     /// `name` has an ending that fits the type.
     Exported { session: str, name: str, mime: str, bytes: Vec<u8> }
+    /// The form that was asked for, or its next step.
+    FormShown { form: openhub.model.form.Form }
+    /// It is done. This can come long after its last call has ended, when the rest happens elsewhere.
+    FormEnded { form: str }
     /// The one end of a call. Results come before it.
     Ended { call: u64, end: End }
     /// Something went wrong outside a call.

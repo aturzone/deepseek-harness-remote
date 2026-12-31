@@ -1,0 +1,191 @@
+/// A form in the whole app: opened from a list, typed into, sent with two presses, and nothing of it left behind.
+namespace openhub.test.app
+
+priv const EDITS: openhub.model.capability.Capabilities = openhub.model.capability.Capabilities {
+    items: true, details: true, accounts: true, edit_items: true, edit_files: true, edit_worktrees: true, edit_instructions: true
+    edit_automations: true, edit_rules: true, serve: true, files: true, rules: true, instructions: true, terminals: true, shell: true
+}
+
+priv fn wanted(thing: openhub.model.form.Thing, act: openhub.model.form.Act, id: str) -> openhub.model.form.Subject {
+    openhub.model.form.Subject { thing, act, id: id.clone() }
+}
+
+priv fn a_form(id: str, subject: openhub.model.form.Subject, ids: Vec<str>) -> openhub.model.form.Form {
+    let out = openhub.model.form.Form { id: id.clone(), subject: subject.clone(), asks: true }
+    for each in ids { out.fields.push(openhub.model.request.Field { id: each.clone(), label: "", kind: .Text }) }
+    out
+}
+
+priv fn stage(p: Phone) -> openhub.state.editor.Stage { look(p, |s| s.model.app.hub.editor.stage) ?? .Closed }
+
+priv fn secured(p: Phone) -> bool { look(p, |s| s.model.secure_sent) ?? false }
+
+priv fn allowed(mut p: Phone, on: bool) needs { Host } {
+    silent(p)
+    tell(p, .Fact { source: "s1", fact: .CapabilityChanged(EDITS) })
+    if on { tell(p, .AllowChanges { source: "s1", on: true }) }
+}
+
+test "a form screen survives a snapshot without what was typed into it" {
+    for each in [wanted(.File, .Change, "a/b.txt"), wanted(.SessionRule, .Remove, "1|deny|bash|a|b"), wanted(.Source, .Pair, "")] {
+        let r = openhub.app.route.start()
+        let screen = openhub.app.route.Screen.Form { source: "s1", session: "x", subject: each.clone() }
+        let _ = openhub.app.route.on(mut r, .Open { screen: screen.clone() })
+        let bytes = r.encode()
+        assert openhub.app.route.decode(bytes) is .Some(back) && back.current() == screen
+        assert openhub.app.route.decode(bytes[0..bytes.len() - 1]) is .None
+    }
+}
+
+test "without the permission a form shows only the switch, and turning it on asks once more" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, false)
+        open_screen(mut p, .Form { source: "s1", session: "x", subject: wanted(.File, .Change, "a.txt") })
+        let island = deck().child("main").child("changes").child("island")
+        assert shown(p, island.child("allow")) && stage(p) == openhub.state.editor.Stage.Closed && rests(mut p)
+        tap(mut p, island.child("allow"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.access.allows_changes("s1")) == .Some(false)
+        tap(mut p, island.child("ask").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.access.allows_changes("s1")) == .Some(true)
+        // And then the source is asked by itself.
+        assert stage(p) == openhub.state.editor.Stage.Loading && shown(p, deck().child("main").child("loading"))
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a file is typed, asked about, sent, and the screen goes back when it is written" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, true)
+        let file = wanted(.File, .Change, "a.txt")
+        open_screen(mut p, .File { source: "s1", session: "x", path: "a.txt" })
+        open_screen(mut p, .Form { source: "s1", session: "x", subject: file.clone() })
+        let form = a_form("f1", file, ["content"])
+        form.long = ["content"]
+        form.exact = ["content"]
+        form.fields[0].first = ["old"]
+        tell(p, .Fact { source: "s1", fact: .FormShown { form } })
+        heard(mut p)
+        let main = deck().child("main")
+        let field = openhub.screen.fields.form_field(0)
+        assert shown(p, field) && shown(p, main.child("send")) && !secured(p)
+        tap(mut p, field)
+        let _ = run(mut p, SETTLED)
+        // It is the field of the native editor, with many lines.
+        assert look(p, |s| s.surface.inner.window.focused()) == .Some(field)
+        let wire: Vec<u8> = []
+        for _ in 0..4096 { wire.push(0u8) }
+        assert openhub.app.editor(p.handle, mut wire) > 0
+        change(p, |mut s| {
+            assert s.model.fill_slots.len() == 1 && s.model.fill_slots[0].editor.value == "old"
+            assert s.model.fill_slots[0].editor.keyboard == ui.android.Keyboard.Message && s.model.fill_slots[0].editor.no_cap_sentences
+        })
+        tell(p, .Form { msg: .Draft { field: "content", values: ["new"] } })
+        heard(mut p)
+        tap(mut p, main.child("send"))
+        let _ = run(mut p, SETTLED)
+        assert stage(p) == openhub.state.editor.Stage.Sure
+        tap(mut p, main.child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert stage(p) == openhub.state.editor.Stage.Sending && rests(mut p)
+        tell(p, .Fact { source: "s1", fact: .FormEnded { form: "f1" } })
+        heard(mut p)
+        assert now_at(p) is .File { .. } && stage(p) == openhub.state.editor.Stage.Closed
+        assert look(p, |s| s.model.fill_slots.len()) == .Some(0)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a key is hidden, keeps the screen out of pictures, and is gone with its screen" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, false)
+        let sign_in = wanted(.Provider, .SignIn, "acme")
+        open_screen(mut p, .Form { source: "s1", session: "", subject: sign_in.clone() })
+        let form = a_form("f1", sign_in, ["m0.key"])
+        form.asks = false
+        form.secrets = ["m0.key"]
+        tell(p, .Fact { source: "s1", fact: .FormShown { form } })
+        heard(mut p)
+        assert secured(p)
+        tell(p, .Form { msg: .Draft { field: "m0.key", values: ["hush"] } })
+        heard(mut p)
+        let field = openhub.screen.fields.form_field(0)
+        tap(mut p, field)
+        let _ = run(mut p, SETTLED)
+        // What the scene draws is dots. The native editor hides its own copy.
+        assert look(p, |s| str.from_utf8(s.surface.inner.window.slab.v.decl.bytes.clone()) ?? "hush") is .Some(drawn) && !drawn.contains("hush") && drawn.contains("\u{2022}")
+        let wire: Vec<u8> = []
+        for _ in 0..4096 { wire.push(0u8) }
+        assert openhub.app.editor(p.handle, mut wire) > 0
+        change(p, |mut s| {
+            assert s.model.fill_slots[0].editor.keyboard == ui.android.Keyboard.Password
+        })
+        tap(mut p, ui.key("screen").child("route").child("head").child("back"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == openhub.app.route.Screen.Hub && !secured(p) && look(p, |s| s.model.fill_slots.len()) == .Some(0)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a sign-in goes on while its page is open" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, false)
+        let sign_in = wanted(.Provider, .SignIn, "acme")
+        open_screen(mut p, .Form { source: "s1", session: "", subject: sign_in.clone() })
+        let form = openhub.model.form.Form { id: "f1", subject: sign_in, waits: true }
+        form.fields.push(openhub.model.request.Field { id: "page", label: "", kind: .Link, address: "https://acme.example/go", optional: true })
+        tell(p, .Fact { source: "s1", fact: .FormShown { form } })
+        heard(mut p)
+        tap(mut p, deck().child("main").child("island").child("form").child("field").index(0).child("open"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Link { .. } && stage(p) == openhub.state.editor.Stage.Open
+        tap(mut p, ui.key("screen").child("route").child("head").child("back"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Form { .. } && stage(p) == openhub.state.editor.Stage.Open
+        // Without a field to fill in there is nothing to send.
+        assert !shown(p, deck().child("main").child("send")) && shown(p, deck().child("main").child("waiting"))
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the screen of something that was removed closes with the form" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, true)
+        let gone = wanted(.Mcp, .Remove, "web")
+        open_screen(mut p, .Tools { source: "s1", session: "x" })
+        open_screen(mut p, .Item { source: "s1", session: "x", kind: .Mcp, id: "web" })
+        open_screen(mut p, .Form { source: "s1", session: "x", subject: gone.clone() })
+        tell(p, .Fact { source: "s1", fact: .FormShown { form: a_form("f1", gone, []) } })
+        heard(mut p)
+        let _ = run(mut p, SETTLED)
+        // The press that led here was the first one.
+        tap(mut p, deck().child("main").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert stage(p) == openhub.state.editor.Stage.Sending
+        tell(p, .Fact { source: "s1", fact: .FormEnded { form: "f1" } })
+        heard(mut p)
+        assert now_at(p) is .Tools { .. }
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a form that could not be read stays with its reason until the user tries again" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        allowed(mut p, true)
+        let subject = wanted(.File, .Change, "big.txt")
+        open_screen(mut p, .Form { source: "s1", session: "x", subject: subject.clone() })
+        assert stage(p) == openhub.state.editor.Stage.Loading
+        tell(p, .Form { msg: .Called { source: "s1", subject, end: .Unsupported } })
+        heard(mut p)
+        heard(mut p)
+        assert stage(p) == openhub.state.editor.Stage.Failed
+        assert openhub.app.close(p.handle)
+    }
+}

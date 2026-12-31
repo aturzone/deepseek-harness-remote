@@ -64,6 +64,25 @@ Commands of D-46. Each needs its capability, and `contract.allows` refuses it wi
 | `terminals` | `ReadTerminals`, `NewTerminal`, `WatchTerminal`, `LeaveTerminal`, `Type`, `EndTerminal` | `Terminals`, `TerminalShown`, `TerminalEnded` |
 | `details`, `rules`, `instructions`, `limits` | `ReadDetail`, `CheckItems` (needs `updates`), `ReadRules`, `ForgetRule`, `ReadInstructions`, `ReadLimits` | `Detail`, `Rules`, `Instructions`, `Limits` |
 
+Commands of D-50 to D-52. A form is one screen for every subject; `contract.fills` says which subjects a source has.
+
+| Capability | Commands | Facts |
+| --- | --- | --- |
+| `accounts`, `edit_items`, `edit_files`, `edit_worktrees`, `edit_instructions`, `edit_automations`, `edit_rules`, `edit_results`, `edit_project`, `edit_settings`, `environment`, `serve`, `import_sessions`, `web_search`, `make_pictures`, `resize` | `OpenForm(subject)`, `SendForm(answers)`, `CloseForm` | `FormShown` for the first and every further step, `FormEnded` |
+| `start_with` | `ReadStart`; `model`, `agent` and `allowed` of `Create` | `Choices` for the session with the empty name |
+| `mentions` | `mentions` of `Prompt` | – |
+| `statistics` | `ReadDetail` of `Statistics` and `Context` | `Detail`, `Spending` |
+| `save_files` | `TakeFile` | `Exported` |
+| `pass_on` | `PassOn`: the step stops, what waits goes on | `QueueState` |
+| `steer` | `SendLater`, the way back of `SendNow` | `QueueState` |
+| `search`, `children` | `FindMore` | `Sessions` with a cursor |
+| `rules` | `ReadSessionRules` | `SessionRules` |
+| `deny_reasons` | The decision `DenyBecause` | – |
+
+- A form names its secret fields. Their answers go into one request and into no fact (I-9).
+- A form is `bare` when the way to the source is not encrypted. Nothing hidden is sent then, whatever a screen asks for (D-51).
+- `needs_access` (D-47) and `needs_changes` (D-50) are asked by the shared state, not by an adapter.
+
 A result that a screen looked up goes to `core/state/workspace.blood`, which forgets it with its session or source.
 
 Events in M0: `SourceState`, `Found(version, capabilities)`, `CapabilityChanged`, `SignIn(step)`, `IndexSnapshot`, `IndexDelta`, `RequestsSnapshot`, `RequestOpened`, `RequestClosed(by)`, `SessionSnapshot`, `HistoryPage`, `BlockAdded`, `BlockAppended`, `BlockReplaced`, `TurnState`, `QueueState`, `OutputText`, `Ended`, `Failed(failure)`. With OpenCode came `Created`, `Choices`, `Items` and `Usage`. Later, with their capability: `StreamData`, `StreamClosed`.
@@ -166,12 +185,13 @@ Facts are from OpenCode CLI 2.6.7 and its docs **[V]** unless marked. On 2026-12
 | Index | `GET /api/session?limit&order=desc&archived=false&cursor`, `GET /api/session/active`, `GET /api/project` |
 | Session | `GET /api/session/{id}/message?limit&order=desc&cursor` for pages, `/inbox` for prompts that wait |
 | Prompt | `POST /api/session/{id}/prompt`. The id is chosen by the client and starts with `msg_`; the same id twice returns the same record |
-| Approvals | `GET /api/session/{id}/permission`; `POST …/{request}/reply` with `once`, `always` or `reject` gives `204`, a second reply `404` |
+| Everything that waits | `GET /api/debug/location` names the folders in which the server works. For each: `GET /api/form` and `GET /api/permission/request` with `location[directory]`. Questions of an MCP server belong to the session `global`, and a reply without the folder gets `404` |
+| Approvals | `GET /api/session/{id}/permission`; `POST …/{request}/reply` with `once`, `always` or `reject` and an optional `message` gives `204`, a second reply `404` |
 | Exact action | For a shell command `resources` holds the parsed parts, not the command. The exact input is read from the tool call in `GET …/message/{message}` |
-| Questions | `GET /api/session/{id}/form`; `POST …/{form}/reply` gives `204`, `400` for a wrong answer, `409` when it is closed |
+| Questions | `GET /api/session/{id}/form`; `DELETE …/{form}` dismisses it; `POST …/{form}/reply` gives `204`, `400` for a wrong answer, `409` when it is closed |
 | Session actions | `PATCH` and `DELETE` on the session; `/interrupt`, `/view`, `/model`, `/agent`, `/command`, `/compact` |
 | Lists | `GET /api/model`, `/agent`, `/command`, `/skill`, `/mcp`, `/plugin` with `location[directory]` |
-| Never read | `/api/credential`, `/api/config` and `/api/provider` contain keys, and an agent has the headers of its requests. Providers are read from `/api/integration`, only those that are connected |
+| Never read | `GET /api/credential`, `/api/config` and `/api/provider` contain keys, and an agent has the headers of its requests. Providers are read from `/api/integration`, only those that are connected |
 | Tool results | `metadata` of a tool: `files` (path, patch, counts) for edits, `todos` for the task list, `sessionID` for a subagent. Its status stays `running` for ever, so the state comes from the child itself. Pictures are `content` parts with a `data:` address |
 | Files in a prompt | `files: [{uri, name}]` with `data:` or `file://`. The event of the prompt does not have them; the message does |
 | Finding sessions | `search=`, `archived=true` and `parentID=` on the list; `GET /api/experimental/session/{id}/side` for questions beside a session |
@@ -180,6 +200,18 @@ Facts are from OpenCode CLI 2.6.7 and its docs **[V]** unless marked. On 2026-12
 | Changes | `GET /api/vcs`, `/vcs/base`, `/vcs/diff?mode=working\|branch`; `GET /api/session/{id}/diff?from=` needs the first prompt, or it tells only the last turn |
 | Terminals | `GET` and `POST /api/experimental/session/{id}/terminal` (`title`, `args` and `env` are required, and without `cwd` it starts in `/`); `GET /api/experimental/persistent-pty/{id}/snapshot` is the screen as text; WebSocket `…/connect?role=observer&cursor=`. An offset past the end closes with 4404, `exited` arrives as text. Only when `/api/info` says `capabilities.persistentPty` |
 | The rest | `/api/experimental/job`, `/api/permission/saved`, `/api/experimental/session/{id}/instructions/entries`, `/api/experimental/usage/limits`, `/api/experimental/automation`, `/api/mcp/resource`, `/api/plugin/check`, `/api/worktree` |
+| Sign-in | `GET /api/integration/{id}` has the methods. `…/connect/key`, `/connect/external`, `/connect/oauth` with `/{attempt}` and `/complete`, `/connect/command`. An attempt is asked about every 2 s while its screen is open and is deleted when it is left. Accounts: `PATCH`, `DELETE /api/credential/{id}`, `POST …/activate` |
+| MCP servers | `PUT` and `DELETE /api/experimental/mcp/{server}` change what runs, not the configuration: they are gone when the server starts again |
+| Files, writing | `POST /api/experimental/fs/write?path=` with the bytes. No revision, and no limit to a folder |
+| Worktrees | `POST` and `DELETE /api/worktree`; the latter answers `400` with `forceRequired` when work would be lost. The list knows a folder made by hand only after `POST /api/worktree/refresh` |
+| Automations | `POST`, `PATCH`, `DELETE /api/experimental/automation`. A shell action needs a session. Event triggers cannot be made over HTTP |
+| Permissions of a session | `permissions` of `PATCH /api/session/{id}` replaces all. The last rule that fits decides |
+| Shells | `GET /api/shell`, `…/{id}/output?cursor=` also while it runs, `DELETE` ends it |
+| Variables | `PUT /api/session/{id}/environment` replaces all and is never told back |
+| Import | `POST /api/experimental/session/import` with an export; `409` when the session is there |
+| Mentions | `mention: {start, end, text}` counts UTF-16 units |
+| Settings | `PATCH /api/experimental/config` with `shell` or `agents`; `null` takes a setting back |
+| Switched off | Artifacts answer `403`, others `503`, each with a message |
 | Experimental | `POST /api/experimental/mcp/{server}/connect` and `/disconnect`, `GET /api/experimental/session/{id}/context/usage`. The server may change these without notice |
 
 Retries wait 1 s, then twice as long up to 60 s, from the second on up to a quarter shorter (D-46). A network that returns, or the app coming to the front, ends the wait. At most 64 exchanges are open for a source; one more ends in `rate_limited`. `404`, `409` and `410` mean that the thing is gone or already done, `5xx` that the server does not answer now.
@@ -211,6 +243,8 @@ To settle in M4 **[U]**:
 - Settled in the same way: any status below 300 is success; `404` and `410` forget the route; anything else is tried three times and then dropped. The plain text is at most 2600 bytes.
 - What a direct endpoint would have to do **[V, 2.7.0]**: accept a sealed JSON message of up to 2,600 bytes by HTTPS, within three attempts. Without an HTTPS callback the server refuses the registration (tried: `400`, "callbackURL must be an https URL"), so an address in the home network does not do.
 - Not proven: a delivery end to end. It needs an HTTPS distributor that this environment does not have, so push stays off.
+- The nine calls that would be needed: `GET /push`, `PUT`, `PATCH` and `DELETE /push/device/{deviceID}`, `PUT` and `DELETE /push/device/{deviceID}/session/{sessionID}`, `PUT` and `DELETE /push/session/{sessionID}`, `PUT /push/settings`, all below `/api/experimental`. None is called, and no capability claims them (D-52).
+- On the phone it would need the connector of a UnifiedPush distributor, a receiver in the manifest, `POST_NOTIFICATIONS`, and `vault.agree` for the keys.
 - Whether the chosen distributor accepts a plain JSON body rather than requiring Web Push encryption.
 
 If the last one or the delivery fails, the fallback is a self-hosted forwarder in `openhubd` (M5), and OpenCode sources use Link mode until then.
@@ -297,8 +331,7 @@ Phone-side plugins are data (D-13): a signed-in source may offer a manifest with
 | Harness | `providers`, `accounts`, `harness_settings` |
 | Platform | `push`, `voice_out`, `voice_live` |
 
-Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. D-49 added `detach` (sending a running step to the background) and `updates` (asking whether plugins have a newer version). A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
-
+Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. D-48 added `run_items` and `export`. D-49 added `detach` (sending a running step to the background) and `updates` (asking whether plugins have a newer version). D-50 to D-52 added `deny_reasons`, `accounts`, `edit_items` (with it `mcp_manage` and `plugins`), `edit_files`, `edit_worktrees`, `edit_instructions`, `edit_automations`, `edit_rules`, `serve`, `start_with`, `mentions`, `statistics` (for `cost`), `edit_results`, `environment`, `edit_project`, `import_sessions`, `web_search`, `edit_settings`, `resize`, `make_pictures`, `save_files` and `pass_on`. A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
 ## 11. Failures
 
 | Class | Meaning | One action |

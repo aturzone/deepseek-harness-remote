@@ -15,7 +15,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Makes pixels of one PNG or JPEG with the decoder of the phone. The picture is scaled to the limits of Blood while it
+ * Makes pixels of one PNG, JPEG, WebP or GIF (its first picture) with the decoder of the phone. The picture is scaled to the limits of Blood while it
  * is read and turned as its camera says. Nothing of it is stored or logged.
  */
 public final class Images implements Router.Worker {

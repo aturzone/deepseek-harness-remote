@@ -1,0 +1,40 @@
+namespace openhub.test.link
+
+test "pages may open, and an unencrypted one is told apart" {
+    // The same addresses are in LinkCodecTest.java.
+    let pages: Vec<str> = ["https://example.com", "https://example.com/a?b=c#d", "HTTPS://Example.com:8443/x", "https://[::1]:80/", "https://example.com/@user/\u{633}"]
+    for each in pages {
+        assert openhub.model.link.check(each) == openhub.model.link.Kind.Sealed
+    }
+    assert openhub.model.link.check("http://192.168.1.20:4096/") == openhub.model.link.Kind.Bare
+    assert openhub.model.link.host("http://192.168.1.20:4096/x") == "192.168.1.20:4096"
+    assert openhub.model.link.host("https://a.example?x") == "a.example"
+}
+
+test "nothing else than a page may open" {
+    let others: Vec<str> = ["", "example.com", "javascript:alert(1)", "file:///etc/passwd", "intent://x#Intent;end", "content://a/b", "data:text/html,x", "tel:1",
+        "https:", "https://", "https:///path", "https://?q", "https://:80", "https://good.example@bad.example/", "https://g\u{43E}od.example/",
+        "https://a.example/ b", " https://a.example/", "https://a.example\\@b.example", "https://a.example/\u{202E}gpj", "https://a.example/\n",
+        "https://a.example/\u{200B}", "javascript:https://a.example"]
+    for each in others {
+        assert openhub.model.link.check(each) == openhub.model.link.Kind.Refused
+    }
+    let long = "https://a.example/"
+    while long.len() <= openhub.model.link.MOST { long.push("aaaaaaaaaaaaaaaa") }
+    assert !openhub.model.link.is_page(long)
+}
+
+test "a page opens after a second press that is not the first one, and only once" {
+    let s = openhub.state.link.State {}
+    assert !openhub.state.link.on(mut s, .Ask { address: "file:///etc/passwd", goal: .Read }, 1000)
+    assert s.address == ""
+    assert openhub.state.link.on(mut s, .Ask { address: "https://a.example/", goal: .Read }, 1000)
+    assert !openhub.state.link.on(mut s, .Open, 1200)
+    assert openhub.state.link.on(mut s, .Open, 1400)
+    assert !openhub.state.link.on(mut s, .Open, 2400)
+    assert openhub.state.link.on(mut s, .Ended { opened: false }, 2500)
+    assert s.stage == openhub.state.link.Stage.Failed
+    assert openhub.state.link.on(mut s, .Open, 2600)
+    assert openhub.state.link.on(mut s, .Ended { opened: true }, 2700)
+    assert s == openhub.state.link.State {}
+}

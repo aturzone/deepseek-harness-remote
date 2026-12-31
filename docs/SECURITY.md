@@ -85,9 +85,9 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 ## 8. Untrusted content
 
 - No HTML, script, remote style or font. Markdown becomes neutral blocks.
-- Remote images are not loaded automatically: a request would reveal the reader. Images delivered by the source are decoded with size limits (ARCHITECTURE §5.5): only PNG and JPEG, by their first bytes, through the decoder of the system, and never SVG or HTML. A failed picture is asked for again only by the user. Their bytes and pixels stay in memory and are never logged or stored.
+- Remote images are not loaded automatically: a request would reveal the reader. Images delivered by the source are decoded with size limits (ARCHITECTURE §5.5): only PNG, JPEG, WebP and GIF, by their first bytes, through the decoder of the system, and never SVG or HTML. A failed picture is asked for again only by the user. Their bytes and pixels stay in memory and are never logged or stored.
 - An exported session is a plain file with everything in it, also private text, paths and outputs. The app says so and wants a second press. The user chooses the place in the chooser of the system, so no storage permission is needed. The app keeps no copy.
-- External links show their real host and open in the browser after a tap.
+- External links show their full address first and open in the browser after a second tap. Only `http` and `https` without hidden characters open; Blood and Java both check it. An `http` page is marked as not encrypted.
 - Text from an agent, tool, plugin or watched event cannot look like app chrome: it is always inside a block that names its origin.
 - Terminal escape sequences are parsed for colour and position only; clipboard, title and link sequences are dropped.
 
@@ -104,7 +104,7 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 
 - App lock uses the system biometric or device credential. It covers the app, share target and notification actions.
 - Lock-screen notifications hide commands and titles by default.
-- `FLAG_SECURE` is set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
+- `FLAG_SECURE` is set by `system.secure` while a form has a hidden field or shows a pairing link (D-51). Long hidden fields, such as variables and headers, are readable while they are typed. The rest of this rule is open: it is to be set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
 - Only the launcher activity, share target, widget providers and push receiver are exported, each with validated input. Pending intents are immutable and explicit.
 - The manifest has `INTERNET` and `ACCESS_NETWORK_STATE` (D-46), which Android grants without asking. A file is chosen in the system's document chooser, so the app sees that one file and needs no storage permission.
 - Permissions are asked at first use: camera, microphone, notifications. No contacts, location or storage-wide permission.
@@ -140,12 +140,13 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 
 Changing a tool can be as powerful as running a command: a hook, an MCP server or a plugin is code on the computer.
 
+0. **Opt-in.** A change of the computer itself needs "Allow changes on this computer" for that source on this phone (D-50). It is off at first, takes a second press, is checked in the shared state, and is neither an approval nor the terminal access of 7.
 1. **Exact change.** `change_item` shows the full change before it is sent: every command, argument, path, address, requested right and the scope it applies to. The rules of §7 for cut text, hidden characters, covered windows and closed or offline sources apply here too.
 2. **Through the harness.** The phone sends a change only through an operation the harness offers, or one `openhubd` performs on a documented file. Gateway connectors are the exception: they are installed on the computer only (§11).
-3. **No silent overwrite.** A change names the revision it was made from; a newer one is shown, not replaced.
+3. **No silent overwrite.** A change names the revision it was made from; a newer one is shown, not replaced. OpenCode has no revisions of files: the bytes are read again right before the writing and compared. A change within that one request is not noticed.
 4. **Installing** names the publisher and origin. A catalogue description is the publisher's claim and is labelled so.
 5. **Widening rights** (permission mode, rule, sandbox) states its reach and lifetime, needs its own confirmation, and never happens as part of an approval.
-6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them. App and account sign-in finishes in the user's browser.
+6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them. App and account sign-in finishes in the user's browser. For OpenCode this holds for every hidden field (D-51): an `http` address gets none, except one of this phone itself, such as the near end of an SSH forward.
 7. **Terminal** input is full access to the computer as that user. It is off per source until enabled on the computer. Pasted text with several lines is shown before it is sent. OpenCode has no such switch on the computer: whoever has its password has its terminals. The adapter can do it (D-46), so for such a source the switch is on the phone: "Allow terminal and shell on this phone", for one source at a time, off until the user turns it on with a second press after reading what it means. The state layer refuses every command that lists, opens, watches, types into or ends a terminal, and every shell command, while it is off, whatever a screen asks for. Turning it off leaves a watched terminal at once and forgets its text. It is kept as the id of the source alone and goes when the source is removed. It protects against a mistake and a borrowed phone, not against someone who has the password of the server.
 8. **Files** stay inside folders allowed on the computer; the host resolves links before checking. The adapter also refuses `..`, absolute paths and `~` before it asks, because not every server does. Received files are never opened automatically.
 9. **Screen, browser and computer control** need consent on the computer, show an indicator there, and end with the screen, the connection or a stop from either side. An approval visible on the shared screen is still answered through its own card where the source provides one.

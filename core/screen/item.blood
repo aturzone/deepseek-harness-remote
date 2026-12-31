@@ -8,16 +8,31 @@ pub fn draw(
     let opened = openhub.screen.common.opening(look, mut v, .Item)
     let found: Option<openhub.model.item.Item> = .None
     for each in view.hub.catalog.items_of(view.source) { if each.kind == view.kind && each.id == view.at { found = .Some(each.clone()) } }
+    let figures = is_figures(view.kind)
     let name = match found {
         .Some(item) => item.name.clone()
-        .None => view.at.clone()
+        .None => if figures { openhub.screen.tools.title(view.kind, words) } else { view.at.clone() }
     }
-    let frame = openhub.screen.manage.open(look, mut v, view, name, openhub.screen.tools.title(view.kind, words), words)
+    let frame = openhub.screen.manage.open(look, mut v, view, name, if figures { if view.session != "" { view.title() } else { view.source_name() } } else { openhub.screen.tools.title(view.kind, words) }, words)
+    if view.kind == openhub.model.item.Kind.Statistics { range(look, mut v, view, words) }
     if found is .Some(item) { about(look, mut v, view, item, words, opened) }
     let detail = view.hub.workspace.detail_of(view.source, view.session)
     if detail is .Some(d) && d.kind == view.kind && d.id == view.at {
+        accounts(look, mut v, view, d.accounts, words, opened)
+        if figures {
+            numbers(look, mut v, d, words, lang, opened)
+            openhub.screen.manage.close(mut v, move frame)
+            return
+        }
         facts(look, mut v, d, words, lang, opened, found is .Some(item) && item.detail.trim() == d.text.trim())
-    } else if view.caps().details {
+        file_of(look, mut v, view, d, name, words)
+        if d.kind == openhub.model.item.Kind.Process {
+            openhub.ui.components.action.draw(
+                look, mut v, "again", words.output_refresh, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                view.when(true, .Reload),
+            )
+        }
+    } else if if figures { view.caps().statistics } else { view.caps().details } {
         openhub.screen.manage.missing(look, mut v, view, words)
     }
     openhub.screen.manage.close(mut v, move frame)
@@ -37,7 +52,7 @@ priv fn about(
     let locked = !item.switchable || item.state == openhub.model.item.State.NeedsSignIn
     let on = item.state == openhub.model.item.State.On || item.state == openhub.model.item.State.Starting
     let msg: Option<openhub.screen.manage.Msg> = if locked { .None } else {
-        view.when(true, .Switch { kind: item.kind, id: item.id.clone(), on: !on })
+        view.when(on || view.hub.may_start(view.source, item.kind, item.id), .Switch { kind: item.kind, id: item.id.clone(), on: !on })
     }
     let lead: openhub.ui.components.item_row.Lead = if item.state == openhub.model.item.State.Off { .Icon { icon: .Stop } } else { .Tile { signal } }
     openhub.ui.components.item_row.draw(look, mut v, "state", said, lead, if locked { .None } else { .Switch { on } }, move msg)
@@ -49,21 +64,88 @@ priv fn about(
         )
         v.end(move seat)
     }
+    let mentions = view.caps().mentions && view.session != "" && (item.kind == openhub.model.item.Kind.Agent || item.kind == openhub.model.item.Kind.Skill)
+    if mentions {
+        let seat = v.open_col("mention", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+        openhub.ui.components.action.draw(
+            look, mut v, "go", words.mention_go, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION, .Some(.MentionThis),
+        )
+        v.end(move seat)
+    }
+    let thing: Option<openhub.model.form.Thing> = match item.kind {
+        .Agent => .Some(.Agent)
+        .Process => .Some(.Process)
+        .Artifact => .Some(.Artifact)
+        .Media => .Some(.Media)
+        .Mcp => .Some(.Mcp)
+        .Plugin => .Some(.Plugin)
+        .Provider => .Some(.Provider)
+        .Automation => .Some(.Automation)
+        _ => .None
+    }
+    if thing is .Some(own) {
+        for i in 0..item.acts.len() {
+            let subject = openhub.screen.manage.subject(own, item.acts[i], item.id)
+            if !view.hub.fills(view.source, subject) { continue }
+            openhub.screen.manage.to_form(look, mut v, view, "act$i", openhub.screen.form.title(subject, words), subject)
+        }
+    }
     let runs = item.runnable && view.caps().run_items
     if runs {
         let seat = v.open_col("run", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
         openhub.ui.components.action.draw(
             look, mut v, "go", words.item_run, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION,
-            view.when(true, .RunItem { kind: item.kind, id: item.id.clone() }),
+            view.when(view.hub.may_start(view.source, item.kind, item.id), .RunItem { kind: item.kind, id: item.id.clone() }),
         )
         v.end(move seat)
     }
     v.end(move panel)
-    let why = if item.kind == openhub.model.item.Kind.Provider { words.item_provider.clone() } else if item.kind == openhub.model.item.Kind.Automation && !locked {
+    let why = if item.acts.len() > 0 && item.kind != openhub.model.item.Kind.Automation { "" } else if item.kind == openhub.model.item.Kind.Provider { words.item_provider.clone() } else if item.kind == openhub.model.item.Kind.Automation && !locked {
         words.item_automation.clone()
-    } else if locked && !gives { words.tools_on_computer.clone() } else { "" }
+    } else if locked && !gives && !mentions { words.tools_on_computer.clone() } else { "" }
     if why != "" { openhub.screen.manage.say(look, mut v, "why", why) }
     if runs { openhub.screen.manage.say(look, mut v, "once", words.item_run_note) }
+    let held = !view.hub.may_start(view.source, item.kind, item.id)
+    if held { openhub.screen.manage.say(look, mut v, "shell", words.changes_shell) }
+    v.end(move section)
+    if held { openhub.screen.terminal.allow(look, mut v, view, words, opened, 2) }
+}
+
+/// The sign-ins of a provider. What can be done with one stands below the line that was pressed.
+priv fn accounts(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    list: Vec<openhub.model.item.Account>, words: openhub.text.format.Words, opened: f32,
+) {
+    if list.len() == 0 { return }
+    let can = view.caps().accounts
+    let section = openhub.ui.system.layout.section_open(look, mut v, "accounts", words.item_accounts, opened, 1)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    for i in 0..list.len() {
+        let each = list[i].clone()
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let signal: openhub.ui.tokens.Signal = if each.needs_sign_in { .Needs } else { .Done }
+        let said = openhub.ui.components.item_row.Words {
+            title: each.name.clone(), note: each.how.clone(), value: if each.needs_sign_in { words.item_account_expired.clone() } else { "" }, signal
+        }
+        let picked = view.picked == each.id
+        openhub.ui.components.item_row.draw(
+            look, mut v, "row$i", said, .Tile { signal }, if can { .Choice { chosen: picked } } else { .None },
+            if can { .Some(.Pick { id: each.id.clone() }) } else { .None },
+        )
+        if !can || !picked { continue }
+        let acts = v.open_col("acts$i", ui.Box {})
+        let n: u64 = 0
+        let all: Vec<openhub.model.form.Act> = [.Use, .Change, .Remove]
+        for act in all {
+            // One account alone is in use already.
+            if act == openhub.model.form.Act.Use && list.len() == 1 { continue }
+            let subject = openhub.screen.manage.subject(.Account, act, each.id)
+            openhub.screen.manage.to_form(look, mut v, view, "act$n", openhub.screen.form.title(subject, words), subject)
+            n += 1
+        }
+        v.end(move acts)
+    }
+    v.end(move panel)
     v.end(move section)
 }
 
@@ -97,8 +179,107 @@ priv fn facts(
         v.end(move section)
     }
     if has_text {
+        // What a command writes is no text with marks.
+        if detail.kind == openhub.model.item.Kind.Process {
+            openhub.ui.components.code_well.draw(look, mut v, "text", detail.text)
+            return
+        }
         openhub.ui.components.island.draw(look, mut v, "text", |mut v| {
-            openhub.screen.parts.answer(look, mut v, "body", openhub.text.markdown.parse(detail.text), lang)
+            openhub.screen.parts.answer(look, mut v, "body", openhub.text.markdown.parse(detail.text), words, lang, |move at| .OpenLink { address: at })
         })
+    }
+}
+
+/// Numbers of the source, and no thing that is on or off.
+pub fn is_figures(kind: openhub.model.item.Kind) -> bool {
+    kind == openhub.model.item.Kind.Statistics || kind == openhub.model.item.Kind.Context
+}
+
+/// Since when. The adapter knows "all"; anything else is the last month.
+priv fn range(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, words: openhub.text.format.Words,
+) {
+    openhub.ui.components.chip.segments(
+        look, mut v, "range", [words.usage_month.clone(), words.usage_all.clone()], if view.at == "all" { 1u64 } else { 0u64 },
+        |i| .Range { id: if i == 1 { "all" } else { "month" } },
+    )
+}
+
+/// The picture of something that is one, and a button that keeps the file on this phone.
+priv fn file_of(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    detail: openhub.model.item.Detail, name: str, words: openhub.text.format.Words,
+) {
+    if detail.media == "" { return }
+    if view.caps().media && openhub.model.file.is_picture_name(name) {
+        let to = openhub.screen.manage.Goal.Picture { media: detail.media.clone(), name: openhub.screen.common.brief(name, words) }
+        openhub.ui.components.action.draw(
+            look, mut v, "open", words.action_open, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION, .Some(.Go { to }),
+        )
+    }
+    openhub.screen.manage.save(look, mut v, view, detail.media, name, words)
+}
+
+/// Statistics have neutral names here, and "=" before a model. For the context "+" stands before a kind and "=" before a part.
+priv fn numbers(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, detail: openhub.model.item.Detail,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let context = detail.kind == openhub.model.item.Kind.Context
+    let first: Vec<(str, str)> = []
+    let second: Vec<(str, str)> = []
+    for line in detail.lines {
+        let n = std.text.parse_u64(line.value) catch { _ => continue }
+        let part = line.name.starts_with("=")
+        let name = if part || line.name.starts_with("+") { line.name[1..line.name.len()].clone() } else { figure(line.name, words) }
+        let value = if !context && (part || line.name == "cost") { openhub.text.format.money(lang, n, words) } else { openhub.text.format.number(lang, n) }
+        if part { second.push((name, value)) } else { first.push((name, value)) }
+    }
+    if first.len() == 0 && second.len() == 0 {
+        openhub.screen.manage.say(look, mut v, "nothing", words.item_nothing)
+        return
+    }
+    table(look, mut v, "first", if context { words.context_kinds } else { words.usage_title }, first, opened, 0)
+    table(look, mut v, "second", if context { words.context_parts } else { words.usage_models }, second, opened, 1)
+}
+
+/// Lines that are drawn at once. A long session has thousands of parts.
+const MOST: u64 = 60
+
+priv fn table(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, key: str, title: str, lines: Vec<(str, str)>, opened: f32, order: u64,
+) {
+    if lines.len() == 0 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, key, title, opened, order)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+    let i: u64 = 0
+    for each in lines {
+        if i == MOST { break }
+        if i > 0 { openhub.ui.system.surface.rule(look, mut v, "rule$i") }
+        let (name, value) = each
+        openhub.screen.manage.figure(look, mut v, "row$i", name, value)
+        i += 1
+    }
+    })
+    v.end(move section)
+}
+
+priv fn figure(name: str, words: openhub.text.format.Words) -> str {
+    match name {
+        "sessions" => words.figure_sessions.clone()
+        "subagents" => words.figure_subagents.clone()
+        "prompts" => words.figure_prompts.clone()
+        "steps" => words.figure_steps.clone()
+        "activeDays" => words.figure_days.clone()
+        "streak" => words.figure_streak.clone()
+        "cost" => words.spent_cost.clone()
+        "input" => words.figure_input.clone()
+        "output" => words.figure_output.clone()
+        "reasoning" => words.figure_reasoning.clone()
+        "cacheRead" => words.figure_cache_read.clone()
+        "cacheWrite" => words.figure_cache_write.clone()
+        "calls" => words.figure_calls.clone()
+        "failed" => words.figure_failed.clone()
+        _ => name.clone()
     }
 }

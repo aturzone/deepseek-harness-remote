@@ -1020,9 +1020,9 @@ The reducer must also refuse a disabled action, because the flag only describes 
 | Paths on the computer | Only below the folder of the session. The phone refuses `..`, absolute paths and `~` itself | The server lists a folder outside when it is asked to |
 | Pictures and files in a transcript | A name, a type and a reference. The bytes come on request, at most 8 MB each, and 16 MB stay in memory | A snapshot of 50 messages could hold many megabytes |
 | Terminal | The picture that the server draws as text, at most 4 times a second. The socket says when to read it and carries the keys | The phone needs no terminal emulator. Colours are lost |
-| The size of a terminal | Never changed by the phone. It joins as an observer; the first key makes it the controller, which is what the server does | Somebody may be sitting at it |
+| The size of a terminal | Never changed by the phone (**changed by D-52**: only through a form). It joins as an observer; the first key makes it the controller, which is what the server does | Somebody may be sitting at it |
 | A terminal that can be typed in | Built in the adapter and gated by D-47: per-source phone opt-in, default off, refused in state | A password of the server already gives all of this, but SECURITY §14.7 asks for an explicit switch |
-| Editing files, updating plugins, adding MCP servers, credentials | Not offered | They change the computer or need a secret or a browser there |
+| Editing files, updating plugins, adding MCP servers, credentials | Not offered. **Replaced by D-50** | They change the computer or need a secret or a browser there |
 | `ACCESS_NETWORK_STATE` | Asked for. A default-network callback runs only while the app is in front | Without it a phone that is back in reach waits up to a minute |
 | Waiting times | From the second try on, up to a quarter shorter by a value from source and time | Phones must not all return at the same moment |
 | Push | Still off | Nobody could prove it here end to end; ADAPTERS §5.4 has the facts |
@@ -1080,7 +1080,60 @@ Verification: guards, Java 108/108, Blood 259/259, component frames 114/114, app
 | Versions | 0.3 and 0.4. Another one is refused with both versions shown | Method names and arguments differ between the two already |
 | Guard `brand` | `core/test/dsh_tests.blood` is exempt beside the adapter and the registry | Its recorded answers have the server's own names. No other test or screen may |
 
-Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 9 of those are replays of recorded traffic), component frames 114/114, app frames 27/27, SQL 51 statements, debug, sample and release builds. Image goldens were not run, because this host has no renderer for them. Against isolated servers of 0.3.0-rc.1 and 0.4.1-alpha.1 with a scripted model: what `docs/coverage/dsh.md` calls Live. **Not run on a phone**, and not against the owner's server.
+Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 9 of those are replays of recorded traffic), component frames 114/114, app frames 27/27, SQL 51 statements, debug, sample and release builds. Image goldens were not run, because this host has no renderer for them. Against isolated servers of 0.3.0-rc.1 and 0.4.1-alpha.1 with a scripted model: what `docs/coverage/dsh.md` calls Live. Phone (Xiaomi `sweet`, Android 13, debug build): Connect to isolated 0.3.0-rc.1 at 127.0.0.1:47200 through reverse port showed pairing code RWKBYU4G, server approved it, app showed "The source is ready", Done returned to Settings with the source Connected; not tested against the owner's server or a QR ticket.
+
+### D-50 The phone may change the computer, after an opt-in
+
+2026-12-31. The owner: "Nothing from OpenCode may remain that the remote does not let the user control and work with." This replaces the row "Editing files, updating plugins, adding MCP servers, credentials: not offered" of D-46, and "Read only by decision" for worktrees. Schema version 5.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Opt-in | "Allow changes on this computer" on the Source screen, for one source, off until a second press after a warning; one press turns it off | An MCP server, a plugin or a file can be code on the computer |
+| Apart from D-47 | A switch of its own, not a wider "Allow terminal and shell" | Editing a file and having a shell are not the same trust. An automation that runs a shell command needs both to be made or changed, and the terminal switch to be started or resumed. Pausing it is always allowed. Changes the plain "Run now" of D-48 for these |
+| Apart from approvals | It never answers an approval, and no approval turns it on | I-8 |
+| What it covers | MCP servers, plugin updates, automations, worktrees, files, variables of a session's shell, project settings, a new repository, the shell and agent models of the server | Everything that writes to the computer or decides what runs there. Turning on an MCP server or a plugin that the computer already has stays a plain press, as before |
+| What it does not cover | Sign-in and accounts, instructions, saved rules, permissions of a session, reload, pairing, import, search, generated pictures, ending what runs | They concern the harness or one session, as the actions of D-46 do. Each is a deliberate press, and what removes something asks twice |
+| Enforcement | `state/catalog.needs_changes` and `needs_access`, asked by `state/hub` when a form is opened, when it is sent, and in the last filter before a command leaves the app | A hidden button is no boundary |
+| Kept as | `change_access`, one row for each source, no secret; it goes with its source | As D-47 |
+
+### D-51 One form for everything that is filled in
+
+2026-12-31. The contract gets `OpenForm`, `SendForm`, `CloseForm` with `FormShown` and `FormEnded`. The adapter says which fields there are; one screen draws them for every subject.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Shape | `model/form`: a neutral thing and act, fields of the question card, and marks for secret, exact, long and "asks first" | Seventeen kinds of change need no screen of their own, and the next harness needs none either |
+| Second press | The adapter marks a form that takes something away or lets something run | It knows what the server does with it |
+| Secrets | What is typed lives in `state/editor` and in the one request. No draft, table, log, event or snapshot has it. The command has no text form. The screen is kept out of screenshots and recents, and one-line fields are drawn as dots | I-9 |
+| Unencrypted way | Nothing hidden is sent to an `http` address other than this phone itself (`127.0.0.1`, `localhost`, `[::1]`). The form says so, the state does not offer the button, and the adapter checks again | SECURITY §14.6 already asked for it. **It means that keys cannot be typed on a plain home-network address.** A private overlay is refused too, because its addresses do not prove that it encrypts |
+| Files | The file is read when it opens and again right before it is written. When a byte differs, nothing is written. A new file is refused when one is there. UTF-8 up to 64 KiB; line ends stay as they were | The server has no revision to compare. Between the second reading and the writing a gap of one request remains |
+| Paths | Only below the folder of the session, checked by the adapter. For a new file the folder is listed first, because the server writes through a link that leads out but says that nothing is there. A single file that is itself such a link is not listed, so it is not seen | The server writes wherever it is told |
+| Configuration | Only two named settings, sent alone. `/api/config` is never read | It can hold keys |
+| A pairing link for another device | It comes from the server over the same way as everything else, also over `http` | The credential of the source travels there with every request already |
+| A page of a sign-in | Its full address is shown, then it opens in the browser through `system.open_link`: only `http` and `https`, without hidden characters. An `http` page says that it is not encrypted | I-1 |
+
+### D-52 What OpenCode shows and does on the phone beyond D-46
+
+2026-12-31. Schema version 6. Contract, capabilities 40 to 61 and `docs/coverage/opencode.md` have the details.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Open questions | Read for every folder in which the server works, also of sessions that rest and of none. "Answered on another device" is said only when that is known. An answer of this phone can end other requests, which are then only called closed; and when another device was faster with another answer, the card says that | A question that nobody sees holds a tool for ever (I-10) |
+| Question card | Title, description, limits and conditions of the server; optional fields can stay empty; own words where they are allowed; Dismiss | The card can answer every form of the server |
+| Errors | The words of the server are shown, at most 300 bytes of its `message`. They are not searched for secrets, and they are not stored. A list that fails does not empty the others | "Did not answer" was not true |
+| Events | Only the types that the adapter reads. All of them when the server does not know a name | Every other piece costs power |
+| Size of a terminal | Only through a form with a second press; never by turning, zooming or opening. Replaces the row of D-46 | Somebody may be sitting at it |
+| A new session | Model, agent and what it may do can be chosen first, and stay chosen while the folder stays | |
+| Mentions | Sent as places in the text. After a restart of the app they are only text | The draft keeps no places |
+| Cost | The figures of the server, never sums of the phone | I-10 |
+| Pictures | WebP and GIF (its first picture) besides PNG and JPEG. Changes D-48 | The decoder of the phone has them |
+| Any other file | Can be saved, up to 8 MiB, at a place the user chooses | It cannot be shown |
+| Kept rows | `sessions` has folder, parent and origin | A start without a network knew too little |
+| Dictation, reading aloud, video, realtime voice | Not built | They need audio or video ops in Java and cost money at a provider. Nothing could be proven here |
+| Push | Still off. No registration code either | Without an HTTPS address the server refuses it, so it could only be a switch that does nothing (Q-4, ADAPTERS §5.4) |
+| Machines, spaces, calls of plugins, the phone as a tool | Left out by the owner | Switched off on the server, or without a form that could be drawn |
+
+Verification (merged with D-49 DSH and 3-drawing marks): guards, Java 111/111, Blood 419/419, component frames 138/138, app frames 36/36, 57 SQL statements, debug, sample and release builds; the release has nothing of the sample adapter. Against an isolated OpenCode 2.7.0 without a network, a provider or a model: see `docs/coverage/opencode.md`. Image goldens were not run. Phone (Xiaomi `sweet`, Android 13, release APK): fresh no-demo start, password sign-in to isolated 2.7.0 through reverse port, real sessions listed, Source screen shows "On the computer" actions and both opt-ins ("Allow changes on this computer" and "Allow terminal and shell on this phone", both off). Still untested on phone: the new forms, key entry, file editing, worktree/automation flows, link opening, and full field typing.
 
 ## 3. Open items for the owner
 

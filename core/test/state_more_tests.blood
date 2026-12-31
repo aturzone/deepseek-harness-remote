@@ -1,0 +1,111 @@
+/// Reducers for what a session starts with, what goes with a message, and what was used.
+namespace openhub.test.state_more
+
+priv fn hub(caps: openhub.model.capability.Capabilities) -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry { id: "s1", name: "Studio", adapter: "a", state: .Live, capabilities: caps })
+    h
+}
+
+priv fn fire(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg) -> Vec<openhub.adapter.contract.Command> {
+    let out: Vec<openhub.adapter.contract.Command> = []
+    for each in openhub.state.hub.on(mut h, move msg, 5, 5) { if each is .Ask { ask } { out.push(ask.command.clone()) } }
+    out
+}
+
+test "a name goes with the message only while it is written in it" {
+    let mention = openhub.model.item.Mention { kind: .Agent, id: "build", name: "build" }
+    let none = hub(openhub.model.capability.Capabilities {})
+    let _ = fire(mut none, .Mention { source: "s1", session: "x", mention: mention.clone() })
+    assert none.compose.draft("s1", "x") == ""
+    let h = hub(openhub.model.capability.Capabilities { mentions: true })
+    h.sessions.sessions.push(openhub.state.session.SessionEntry { source: "s1", session: openhub.model.session.Session { id: "x", project: .None, title: "", state: .Idle, last_activity: .None } })
+    let _ = fire(mut h, .ComposeSet { source: "s1", session: "x", text: "Ask" })
+    let _ = fire(mut h, .Mention { source: "s1", session: "x", mention: mention.clone() })
+    assert h.compose.draft("s1", "x") == "Ask @build "
+    let other = h.clone()
+    let _ = fire(mut other, .ComposeSet { source: "s1", session: "x", text: "Ask nobody" })
+    let sent = fire(mut h, .Send { source: "s1", session: "x" })
+    assert sent.len() == 1 && sent[0] is .Prompt { mentions, .. } && mentions == [mention]
+    let bare = fire(mut other, .Send { source: "s1", session: "x" })
+    assert bare.len() == 1 && bare[0] is .Prompt { mentions: left, .. } && left.len() == 0
+}
+
+test "a source is asked only for what it can do" {
+    let commands: Vec<openhub.adapter.contract.Command> = [
+        .ReadStart("/work"), .PassOn("x"), .TakeFile { session: "x", media: "m", name: "a" }, .ReadDetail { session: "x", kind: .Statistics, id: "all" }
+        .Create { client_id: "c", folder: "", title: "", model: "m", agent: "", allowed: .Usual }
+    ]
+    let few = openhub.model.capability.Capabilities { create: true, details: true, items: true }
+    let many = openhub.model.capability.Capabilities { create: true, details: true, items: true, start_with: true, pass_on: true, save_files: true, statistics: true }
+    for command in commands { assert !openhub.adapter.contract.allows(few, command) && openhub.adapter.contract.allows(many, command) }
+    let plain = openhub.adapter.contract.Command.Create { client_id: "c", folder: "", title: "" }
+    assert openhub.adapter.contract.allows(few, plain)
+}
+
+test "the size of a terminal needs the word of the user for terminals" {
+    let subject = openhub.model.form.Subject { thing: .Terminal, act: .Change, id: "t1" }
+    let h = hub(openhub.model.capability.Capabilities { terminals: true, resize: true })
+    assert fire(mut h, .Form { msg: .Open { source: "s1", session: "x", subject: subject.clone() } }).len() == 0
+    let _ = fire(mut h, .AllowTerminal { source: "s1", on: true })
+    assert fire(mut h, .Form { msg: .Open { source: "s1", session: "x", subject } }).len() == 1
+}
+
+test "settings of the computer need the word of the user for changes" {
+    for thing in [openhub.model.form.Thing.Environment, .Project, .Repository, .Shell, .Agent] {
+        let subject = openhub.model.form.Subject { thing, act: .Change, id: "" }
+        assert openhub.model.form.changes_computer(subject)
+        let h = hub(openhub.model.capability.Capabilities { environment: true, edit_project: true, edit_settings: true })
+        assert fire(mut h, .Form { msg: .Open { source: "s1", session: "x", subject: subject.clone() } }).len() == 0
+        let _ = fire(mut h, .AllowChanges { source: "s1", on: true })
+        assert fire(mut h, .Form { msg: .Open { source: "s1", session: "x", subject } }).len() == 1
+    }
+}
+
+test "what was spent is the last that the source said" {
+    let h = hub(openhub.model.capability.Capabilities { usage: true })
+    let first = openhub.model.item.Spent { cost: 5, input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 }
+    let second = openhub.model.item.Spent { cost: 9, input: 2, output: 2, reasoning: 0, cache_read: 0, cache_write: 0 }
+    for spent in [first, second.clone()] { let _ = fire(mut h, .Fact { source: "s1", fact: .Spending { session: "x", spent } }) }
+    assert h.catalog.spent_of("s1", "x") == .Some(second)
+    assert h.catalog.spent_of("s1", "y") is .None
+}
+
+test "money is short, and small sums keep their digits in both languages" {
+    let en = openhub.text.format.words(.English)
+    let fa = openhub.text.format.words(.Persian)
+    assert openhub.text.format.money(.English, 0, en) == "$$0.0000"
+    assert openhub.text.format.money(.English, 12300, en) == "$$0.0123"
+    assert openhub.text.format.money(.English, 1250000, en) == "$$1.25"
+    assert openhub.text.format.money(.English, 12996000, en) == "$$13.00"
+    assert openhub.text.format.money(.Persian, 1250000, fa).contains("۱٫۲۵")
+}
+
+test "Ctrl and one letter are one sign" {
+    assert openhub.model.typed.control("c") == .Some("\u{3}") && openhub.model.typed.control("Z") == .Some("\u{1A}")
+    for text in ["", "ab", "1", "é"] { assert openhub.model.typed.control(text) is .None }
+}
+
+test "a change that failed is still said when a list that was read beside it arrives" {
+    let h = hub(openhub.model.capability.Capabilities { commands: true, items: true })
+    let _ = fire(mut h, .Act { source: "s1", command: .RunCommand { session: "x", name: "review", text: "" } })
+    let _ = fire(mut h, .Act { source: "s1", command: .ReadItems("x") })
+    let _ = fire(mut h, .Acted { source: "s1", end: .Unavailable })
+    let _ = fire(mut h, .Acted { source: "s1", end: .Done })
+    assert h.catalog.problem is .Some(_) && !h.catalog.sending("s1")
+}
+
+test "an automation that runs a command is started only with the word of the user for terminals" {
+    let h = hub(openhub.model.capability.Capabilities { items: true, run_items: true })
+    let items: Vec<openhub.model.item.Item> = [
+        openhub.model.item.Item { kind: .Automation, id: "a", name: "a", detail: "", state: .On, does: openhub.model.form.SHELL.clone() }
+        openhub.model.item.Item { kind: .Automation, id: "b", name: "b", detail: "", state: .On }
+    ]
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Items { items } })
+    let run: openhub.adapter.contract.Command = .RunItem { session: "x", kind: .Automation, id: "a" }
+    let on: openhub.adapter.contract.Command = .SetItem { session: "x", kind: .Automation, id: "a", on: true }
+    assert !h.may("s1", run) && !h.may("s1", on)
+    assert h.may("s1", .SetItem { session: "x", kind: .Automation, id: "a", on: false }) && h.may("s1", .RunItem { session: "x", kind: .Automation, id: "b" })
+    let _ = fire(mut h, .AllowTerminal { source: "s1", on: true })
+    assert h.may("s1", run) && h.may("s1", on)
+}

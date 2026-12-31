@@ -11,12 +11,16 @@ pub struct Choices {
     /// None: the source decides.
     pub model: Option<str> = Option.None
     pub agent: Option<str> = Option.None
+    /// The name of the model that the source takes when none is chosen. Empty: it does not say it.
+    pub usual: str = ""
 }
 
 @derive(Eq)
 pub struct Items {
     pub source: str
     pub items: Vec<openhub.model.item.Item> = []
+    /// Kinds that could not be read the last time. What is listed of them may be out of date.
+    pub missing: Vec<openhub.model.item.Kind> = []
 }
 
 @derive(Eq)
@@ -25,6 +29,14 @@ pub struct Usage {
     pub session: str
     pub used: u64
     pub limit: Option<u64>
+}
+
+/// What a session has used since it began.
+@derive(Eq)
+pub struct Spending {
+    pub source: str
+    pub session: str
+    pub spent: openhub.model.item.Spent
 }
 
 @derive(Eq)
@@ -69,6 +81,7 @@ pub struct State {
     pub choices: Vec<Choices> = []
     pub items: Vec<Items> = []
     pub usage: Vec<Usage> = []
+    pub spending: Vec<Spending> = []
     /// The newest session that this phone started.
     pub created: Option<Created> = Option.None
     /// Why the last command of `manages` was not carried out. The next one that works clears it.
@@ -93,13 +106,13 @@ pub fn manages(command: openhub.adapter.contract.Command) -> bool {
     match command {
         .Create { .. } | .Rename { .. } | .Archive { .. } | .Delete { .. } | .Unqueue { .. } | .ReadChoices { .. }
         | .SetModel { .. } | .SetAgent { .. } | .ReadItems { .. } | .SetItem { .. } | .RunCommand { .. }
-        | .Compact { .. } | .ReadUsage { .. } | .Unarchive { .. } | .FindSessions { .. } | .Fork { .. } | .Revert { .. }
-        | .Unrevert { .. } | .KeepRevert { .. } | .Move { .. } | .AskBeside { .. } | .SendNow { .. } | .ReadJobs { .. }
+        | .Compact { .. } | .ReadUsage { .. } | .Unarchive { .. } | .FindSessions { .. } | .FindMore { .. } | .Fork { .. } | .Revert { .. }
+        | .Unrevert { .. } | .KeepRevert { .. } | .Move { .. } | .AskBeside { .. } | .SendNow { .. } | .SendLater { .. } | .ReadJobs { .. }
         | .StopJob { .. } | .Detach { .. } | .RunShell { .. } | .RunSkill { .. } | .FindFiles { .. } | .ReadFile { .. }
         | .ReadChanges { .. } | .ReadWorktrees { .. } | .ReadTerminals { .. } | .NewTerminal { .. }
         | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. } | .EndTerminal { .. } | .ReadDetail { .. }
-        | .CheckItems { .. } | .ReadRules { .. } | .ForgetRule { .. } | .ReadInstructions { .. } | .ReadLimits { .. }
-        | .RunItem { .. } | .ExportSession { .. } => true
+        | .CheckItems { .. } | .ReadRules { .. } | .ReadSessionRules { .. } | .ForgetRule { .. } | .ReadInstructions { .. } | .ReadLimits { .. }
+        | .RunItem { .. } | .ExportSession { .. } | .ReadStart { .. } | .TakeFile { .. } | .PassOn { .. } => true
         _ => false
     }
 }
@@ -108,10 +121,10 @@ pub fn manages(command: openhub.adapter.contract.Command) -> bool {
 /// wait for the last.
 pub fn reads(command: openhub.adapter.contract.Command) -> bool {
     match command {
-        .ReadChoices { .. } | .ReadItems { .. } | .ReadUsage { .. } | .FindSessions { .. } | .ReadJobs { .. } | .FindFiles { .. }
+        .ReadChoices { .. } | .ReadItems { .. } | .ReadUsage { .. } | .FindSessions { .. } | .FindMore { .. } | .ReadJobs { .. } | .FindFiles { .. }
         | .ReadFile { .. } | .ReadChanges { .. } | .ReadWorktrees { .. } | .ReadTerminals { .. }
-        | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. } | .ReadDetail { .. } | .ReadRules { .. } | .ReadInstructions { .. }
-        | .ReadLimits { .. } => true
+        | .WatchTerminal { .. } | .LeaveTerminal { .. } | .Type { .. } | .ReadDetail { .. } | .ReadRules { .. } | .ReadSessionRules { .. } | .ReadInstructions { .. }
+        | .ReadLimits { .. } | .ReadStart { .. } => true
         _ => false
     }
 }
@@ -122,6 +135,18 @@ pub fn needs_access(command: openhub.adapter.contract.Command) -> bool {
     match command {
         .ReadTerminals { .. } | .NewTerminal { .. } | .WatchTerminal { .. } | .Type { .. } | .EndTerminal { .. }
         | .RunShell { .. } => true
+        .OpenForm { subject, .. } => subject.thing == openhub.model.form.Thing.Terminal
+        // A command that starts by itself is a command.
+        .SendForm { subject, answers, .. } => subject.thing == openhub.model.form.Thing.Terminal || openhub.model.form.runs_shell(answers)
+        _ => false
+    }
+}
+
+/// Whether the command changes the computer of the source itself. The user allows that on this phone for each source,
+/// apart from the terminals (D-50).
+pub fn needs_changes(command: openhub.adapter.contract.Command) -> bool {
+    match command {
+        .OpenForm { subject, .. } | .SendForm { subject, .. } => openhub.model.form.changes_computer(subject)
         _ => false
     }
 }
@@ -184,10 +209,21 @@ pub fn State.items_of(s: State, source: str) -> Vec<openhub.model.item.Item> {
     []
 }
 
+/// Whether the last reading brought nothing about this kind.
+pub fn State.lacks(s: State, source: str, kind: openhub.model.item.Kind) -> bool {
+    for each in s.items { if each.source == source { return each.missing.contains(kind) } }
+    false
+}
+
 pub fn State.usage_of(s: State, source: str, session: str) -> Option<Usage> {
     for each in s.usage {
         if each.source == source && each.session == session { return .Some(each.clone()) }
     }
+    .None
+}
+
+pub fn State.spent_of(s: State, source: str, session: str) -> Option<openhub.model.item.Spent> {
+    for each in s.spending { if each.source == source && each.session == session { return .Some(each.spent.clone()) } }
     .None
 }
 
@@ -213,15 +249,26 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             was
         }
         .Fact { source, fact } => match fact {
-            .Choices { session, models, agents, model, agent } => {
-                let next = Choices { source: source.clone(), session: session.clone(), models, agents, model, agent }
+            .Choices { session, models, agents, model, agent, usual } => {
+                let next = Choices { source: source.clone(), session: session.clone(), models, agents, model, agent, usual }
                 if s.choices_of(source, session) is .Some(old) && old == next { return false }
                 s.choices.retain { c => c.source != source || c.session != session }
                 s.choices.push(next)
                 true
             }
-            .Items(items) => {
-                let next = Items { source: source.clone(), items }
+            .Chosen { session, model, agent } => {
+                let changed = false
+                for c in 0..s.choices.len() {
+                    if s.choices[c].source != source || s.choices[c].session != session { continue }
+                    if model is .Some(_) && s.choices[c].model != model { s.choices[c].model = model.clone(); changed = true }
+                    if agent is .Some(_) && s.choices[c].agent != agent { s.choices[c].agent = agent.clone(); changed = true }
+                }
+                changed
+            }
+            .Items { items, missing } => {
+                // What was known of a kind that is missing now is better than nothing.
+                for old in s.items_of(source) { if missing.contains(old.kind) { items.push(old.clone()) } }
+                let next = Items { source: source.clone(), items, missing }
                 for each in s.items {
                     if each == next { return false }
                 }
@@ -236,6 +283,13 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
                 s.usage.push(next)
                 true
             }
+            .Spending { session, spent } => {
+                let next = Spending { source: source.clone(), session: session.clone(), spent }
+                if s.spending.contains(next) { return false }
+                s.spending.retain { u => u.source != source || u.session != session }
+                s.spending.push(next)
+                true
+            }
             .Created { client_id, session } => {
                 let next = Option.Some(Created { source, client_id, session })
                 if s.created == next { return false }
@@ -246,8 +300,10 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
         }
         .Ended { source, end } => {
             let was = s.busy(source)
+            let bad = false
             for i in 0..s.sent.len() {
                 if s.sent[i].source != source { continue }
+                bad = s.sent[i].failed
                 if s.sent[i].left > 0 { s.sent[i].left -= 1 }
                 if !(end is .Done) { s.sent[i].failed = true }
                 if s.sent[i].left == 0 { s.sent[i].acting = false }
@@ -256,6 +312,8 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             // What was only read does not make up for a change that failed.
             let only_read = s.sending(source) && !was
             if end is .Done && only_read && s.problem is .Some(old) && !old.read { return freed }
+            // Neither does anything else that was on its way beside it.
+            if end is .Done && bad && s.problem is .Some(_) { return freed }
             let next: Option<Problem> = if end is .Done { .None } else { .Some(Problem { source, end, read: only_read }) }
             if s.problem == next { return freed }
             s.problem = next
@@ -272,6 +330,7 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             s.choices.retain { c => c.source != source }
             s.items.retain { i => i.source != source }
             s.usage.retain { u => u.source != source }
+            s.spending.retain { u => u.source != source }
             let changed = before != s.choices.len() + s.items.len() + s.usage.len()
             if s.created is .Some(made) && made.source == source { s.created = .None; changed = true }
             if s.problem is .Some(why) && why.source == source { s.problem = .None; changed = true }

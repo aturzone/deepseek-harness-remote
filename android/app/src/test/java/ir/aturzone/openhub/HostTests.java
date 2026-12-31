@@ -1,6 +1,7 @@
 package ir.aturzone.openhub;
 
 import ir.aturzone.openhub.bridge.BridgeTest;
+import ir.aturzone.openhub.bridge.LinkCodecTest;
 import ir.aturzone.openhub.files.ImageCodecTest;
 import ir.aturzone.openhub.files.PickCodecTest;
 import ir.aturzone.openhub.files.SaveCodecTest;
@@ -35,6 +36,7 @@ public final class HostTests {
         PickCodecTest.run(vectors);
         ImageCodecTest.run();
         SaveCodecTest.run();
+        LinkCodecTest.run();
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0 || passed == 0) System.exit(1);
     }
