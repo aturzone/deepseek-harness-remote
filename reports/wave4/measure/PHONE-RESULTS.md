@@ -4,7 +4,7 @@ Xiaomi 2209116AG (`sweet`), Android 13, release-mode probe APKs from wave 4, 60 
 
 | Point | Command | Result | State |
 | --- | --- | --- | --- |
-| P-7 idle | `tools/measure/frames idle` on `calm` probe (Hub) | 0 frames, 0 ticks in 14.0 s window | within target, provisional; Hub only |
+| P-7 idle | `tools/measure/frames idle` on `calm` probe (Hub, Settings, session) | 0 frames, 0 ticks in 14.0 / 13.0 / 14.0 s windows | within target, provisional; Connect not run |
 | P-3 tap | `tools/measure/frames tap --at 970 1541 --count 20 --back` on `needs_you` probe (Hub "Open session" row + Back) | finger up to present: median 23.5 ms / p95 34.0 / worst 62.6; Back: median 38.6 / p95 53.5 / worst 55.2 | within target, provisional; panel adds up to ~33 ms at 60 Hz |
 | P-1 start | `tools/measure/start --runs 3` on `needs_you` probe | first frame median 1,533 ms / p95 1,591 / worst 1,591 (resolution 10 ms) | OVER 700 ms target (information only until M1) |
 | P-9 size | `tools/measure/size` host | release 5,219,439; sample 5,342,319 (limit 6,000,000) | within target, host (D-129) |
