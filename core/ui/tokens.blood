@@ -100,6 +100,48 @@ pub const SCRIM: u32 = 0x0C0C0Cu32
 @derive(Copy, Eq)
 pub enum Signal { Quiet, Live, Done, Needs, Failed }
 
+/// The tones of one slice of the donut: its top, the light along the far edge of it, and its wall at the top and at the table.
+@derive(Copy, Eq)
+pub struct SliceInk {
+    pub top: u32
+    pub lit: u32
+    pub wall: u32
+    pub foot: u32
+}
+
+/// How many steps of ink there are for slices.
+pub const SLICE_STEPS: u64 = 6
+
+/// Step 0 is the strongest. Every step is a neutral between the island and ink. All of them can be seen on the island, and
+/// each is as far from the next one as the eye needs. In light mode the strongest is not ink itself, so that its wall can be.
+/// A wall is a deeper step of its own top, because the light comes from above.
+pub fn slice_ink(p: Palette, step: u64) -> SliceInk {
+    let dark = p.mode == Mode.Dark
+    let shares: [f32; 6] = if dark { [1.0, 0.83, 0.69, 0.557, 0.44, 0.345] } else { [0.88, 0.8, 0.717, 0.635, 0.55, 0.465] }
+    let top = mix(p.island, p.ink, shares[if step < SLICE_STEPS { step } else { SLICE_STEPS - 1 }])
+    sculpted(p, top)
+}
+
+/// The one neutral of every slice that is not chosen while another one is.
+pub fn slice_rest(p: Palette) -> SliceInk {
+    let own = sculpted(p, mix(p.island, p.ink, if p.mode == Mode.Dark { 0.16 } else { 0.12 }))
+    // Its light is only half as strong, so that it does not look like an outline.
+    SliceInk { lit: mix(own.top, own.lit, 0.5), ..own }
+}
+
+priv fn sculpted(p: Palette, top: u32) -> SliceInk {
+    let dark = p.mode == Mode.Dark
+    SliceInk {
+        top
+        lit: mix(top, ON_DARK, if dark { 0.42 } else { 0.4 })
+        wall: mix(top, ON_LIGHT, if dark { 0.36 } else { 0.3 })
+        foot: mix(top, ON_LIGHT, if dark { 0.56 } else { 0.46 })
+    }
+}
+
+/// How dark the shadow at the foot of the ring is.
+pub fn slice_shadow(mode: Mode) -> f32 { if mode == Mode.Dark { 0.6 } else { 0.15 } }
+
 // --- Contrast
 
 /// Smallest contrast of text, and of large text and meaningful shapes.
@@ -137,41 +179,46 @@ pub fn on_accent(accent: u32) -> u32 {
 
 /// The colour of a character until the user gives it another one, in both modes.
 pub const PERSONA: u32 = 0xFFFFFFu32
+/// Colours that can be chosen with one press: the usual white, graphite, red, amber, green and blue. Each of them is seen in
+/// both modes, with an edge or without one.
+pub const PERSONA_READY: [u32; 6] = [0xFFFFFFu32, 0x26262Au32, 0xE5484Du32, 0xF5B83Du32, 0x3FA372u32, 0x3D6BE5u32]
 
-/// What a character is painted with on `behind`. The colour that the user chose is `body`, and it is never altered.
+/// What a character is made of on `behind`. The colour that the user chose is `body`, and it is never altered.
 @derive(Copy, Eq)
 pub struct PersonaInk {
     pub body: u32
-    /// The filling of a soft body: a little of the colour on what is behind it.
-    pub soft: u32
-    /// The eyes on the body, and those on a soft one.
+    /// The thin edge of a body that could not be told from what is behind it: its own colour, lighter or darker, as far as a
+    /// shape needs. None when the body needs no help.
+    pub edge: Option<u32>
+    /// The eyes on a solid body, on one that lets through what is behind it, and in an empty one.
     pub eyes: u32
     pub soft_eyes: u32
-    /// The line that stands around a body which could not be told from what is behind it. None when none is needed.
-    pub contour: Option<u32>
-    /// The side of a large body that lies away from the light, and the glint on the other side.
-    pub shade: u32
-    pub soft_shade: u32
-    pub glint: u32
+    pub open_eyes: u32
 }
 
-pub fn persona_ink(p: Palette, color: u32, behind: u32) -> PersonaInk {
-    let contour = if contrast(color, behind) >= SHAPE_CONTRAST {
-        Option<u32>.None
-    } else if contrast(p.ink, behind) >= SHAPE_CONTRAST {
-        Option.Some(p.ink)
-    } else {
-        Option.Some(on_accent(behind))
+pub fn persona_ink(color: u32, behind: u32) -> PersonaInk {
+    let lost = contrast(color, behind) < SHAPE_CONTRAST
+    let to: u32 = if contrast(0xFFFFFFu32, behind) >= contrast(0x000000u32, behind) { 0xFFFFFFu32 } else { 0x000000u32 }
+    PersonaInk {
+        body: color
+        edge: if lost { Option.Some(until(color, to, behind)) } else { Option<u32>.None }
+        eyes: on_accent(color)
+        soft_eyes: through(luminance(behind) * 0.35 + luminance(color) * 0.65)
+        open_eyes: if lost { on_accent(behind) } else { color }
     }
-    // A tint of what is hardly to be seen would not be seen at all, and soft would look like solid. The contour lends it some.
-    let lent = contour ?? color
-    let soft = mix(mix(behind, color, 0.3), lent, if contour is .Some(_) { 0.16 } else { 0.0 })
-    let soft_shade = mix(mix(behind, color, 0.55), lent, if contour is .Some(_) { 0.32 } else { 0.0 })
-    // A light body has no lighter side, so its glint is a trace of the ink of its eyes.
-    let eyes = on_accent(color)
-    let glint = if luminance(color) > 0.5 { mix(color, eyes, 0.12) } else { mix(color, ON_DARK, 0.45) }
-    let shade = mix(color, if luminance(color) > 0.05 { ON_LIGHT } else { ON_DARK }, 0.25)
-    PersonaInk { body: color, soft, eyes, soft_eyes: on_accent(soft), contour, shade, soft_shade, glint }
+}
+
+// The eyes that read better on a surface with this much light.
+priv fn through(light: f64) -> u32 {
+    if ratio(luminance(ON_DARK), light) >= ratio(light, luminance(ON_LIGHT)) { ON_DARK } else { ON_LIGHT }
+}
+
+// `from` moved towards `to` in 1/256 steps, until it is a shape on `behind`.
+priv fn until(from: u32, to: u32, behind: u32) -> u32 {
+    let ground = luminance(behind)
+    let step: u32 = 0
+    while step < 256 && ratio(luminance(towards(from, to, step)), ground) < SHAPE_CONTRAST { step += 1 }
+    towards(from, to, step)
 }
 
 // The accent moved towards ink in 1/256 steps, only as far as text needs on ground, island and well.
@@ -338,28 +385,44 @@ pub const MARK_LARGE: f32 = 64.0
 pub const RING: f32 = 40.0
 /// The mark of the first run.
 pub const MARK_HERO: f32 = 96.0
-/// The donut of shares: its square, the radius of its hole, the corners of a slice and the gap between two.
-pub const DONUT: f32 = 148.0
-pub const DONUT_HOLE: f32 = 48.0
-pub const DONUT_CORNER: f32 = 4.0
-pub const DONUT_GAP: f32 = 4.0
-/// How much wider a chosen slice gets, and how much narrower the others.
-pub const DONUT_FORWARD: f32 = 5.0
-pub const DONUT_BACK: f32 = 3.0
-/// Tilted: how high the disc looks, its side, and how far a chosen slice stands above it.
-pub const DONUT_SQUASH: f32 = 0.8
-pub const DONUT_DEPTH: f32 = 8.0
-pub const DONUT_RISE: f32 = 4.0
+/// The plot of the donut. Everything on it is drawn on this grid, seen from above and lying on the table.
+pub const DONUT_W: f32 = 304.0
+pub const DONUT_H: f32 = 204.0
+/// The ring from above: its radius and the corners of a slice. The hole is a part of the radius.
+pub const DONUT_FLAT: f32 = 92.0
+pub const DONUT_FLAT_CORNER: f32 = 8.0
+/// The ring on the table: wider, seen at an angle, with a wall under it.
+pub const DONUT_DEEP: f32 = 130.0
+pub const DONUT_DEEP_CORNER: f32 = 10.0
+pub const DONUT_SQUASH: f32 = 0.6
+pub const DONUT_WALL: f32 = 24.0
+pub const DONUT_HOLE: f32 = 0.68
+/// Into how many straight pieces its circle is cut. None is seen as straight.
+pub const DONUT_ROUND: f32 = 72.0
+/// The air between two slices.
+pub const DONUT_GAP: f32 = 5.0
+/// A chosen slice: how much wider it gets from above; how far it comes out of the ring on the table, and how far up.
+pub const DONUT_SWELL: f32 = 7.0
+pub const DONUT_OUT: f32 = 16.0
+pub const DONUT_UP: f32 = 12.0
+/// How far above the table a slice is when it starts to fall, and how much smaller it starts from above.
+pub const DONUT_DROP: f32 = 46.0
+pub const DONUT_SHRINK: f32 = 14.0
+/// The light along the edge of a slice, and the shadow at its foot.
+pub const DONUT_BEVEL: f32 = 1.6
+pub const DONUT_SHADOW: f32 = 16.0
+/// Over which stretch of a wall, to either side, its tone is evened out.
+pub const DONUT_SOFT: f32 = 12.0
+/// How far beside the ring a finger may press.
+pub const DONUT_SLACK: f32 = SPACE_8
 /// The smallest part of the circle that can be seen and pressed.
-pub const DONUT_LEAST: f32 = 0.06
-/// The textures that tell shares apart: a line, the way to the next one, a dot, and the way to the next of those.
-pub const TEXTURE_LINE: f32 = 1.5
-pub const TEXTURE_STEP: f32 = 6.0
-pub const TEXTURE_DOT: f32 = 2.5
-pub const TEXTURE_DOT_STEP: f32 = 5.0
+pub const DONUT_LEAST: f32 = 0.045
 /// The sample of a share beside its word.
-pub const SAMPLE_W: f32 = 18.0
-pub const SAMPLE_H: f32 = 14.0
+pub const SWATCH: f32 = 10.0
+/// A small choice in the head of an island. It looks lower than it can be pressed.
+pub const SWITCH_H: f32 = 34.0
+/// How far a digit slides while it changes, as a part of its size.
+pub const ROLL: f32 = 0.6
 /// The least height of the text of a terminal.
 pub const TERMINAL_MIN_H: f32 = 132.0
 /// The small tile of something that has not docked yet.
@@ -368,6 +431,16 @@ pub const CUBE: f32 = 12.0
 pub const STEP_TILE: f32 = 28.0
 /// The figure of a session beside its word. In the title bar it is MARK_SMALL.
 pub const FIGURE: f32 = 28.0
+/// The figure on the stage of its own screen, and the one in a tile of a choice.
+pub const FIGURE_STAGE: f32 = 188.0
+/// On a low screen the large figure takes this much of the height, so that there is room to choose below it.
+pub const FIGURE_SHARE: f32 = 0.235
+pub const FIGURE_CHOICE: f32 = 44.0
+/// The bar below a chosen seat.
+pub const SEAT_BAR_W: f32 = 16.0
+pub const SEAT_BAR_H: f32 = 3.0
+/// How wide a drawn body fades out at its edge. The toolkit does not smooth the edge of a triangle, so a mesh brings its own.
+pub const FEATHER: f32 = 0.5
 /// A contour, and the line between two rows of one island.
 pub const HAIRLINE: f32 = 1.0
 /// How far a new island rises into its place.
@@ -389,6 +462,8 @@ pub const PLACEHOLDER_SHORT: f32 = 96.0
 pub const PICTURE_MAX_H: f32 = 320.0
 /// Lines of a field for a longer text, such as a file. The keyboard leaves room for about as many.
 pub const FIELD_LINES: u64 = 10
+/// Lines of a field for a message of a few sentences.
+pub const MESSAGE_LINES: u64 = 4
 pub const PICTURE_WAIT_H: f32 = 160.0
 /// Further down than any page is long. Scrolling there stops at the end of the page.
 pub const PAGE_END: f32 = 10000000.0

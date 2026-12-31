@@ -1069,6 +1069,40 @@ test "a prompt is sent once, and again after a lost answer with the same id" {
     assert r.asks("POST /api/session/prompt")
 }
 
+test "nobody is told that a prompt was not sent when it may have arrived" {
+    let path = "POST /api/session/prompt"
+    let unsure = failure(openhub.model.failure.Failure.Unreachable)
+    // The answer to the first sending was lost. What is said about the second one says nothing about it.
+    for each in [(429u32, ""), (404u32, ""), (403u32, ""), (401u32, ""), (200u32, bad("gateway/bad-request")), (200u32, bad("session/not-found"))] {
+        let r = talking()
+        let call = say(mut r, "m1", "x", openhub.adapter.contract.Mode.Send, [])
+        r.fail(path, openhub.model.wire.Why.Unreachable)
+        r.answer(path, each.0, each.1)
+        r.ended(call, unsure)
+    }
+    let garbled = talking()
+    let odd = say(mut garbled, "m1", "x", openhub.adapter.contract.Mode.Send, [])
+    garbled.fail(path, openhub.model.wire.Why.NotHttp)
+    garbled.ended(odd, unsure)
+}
+
+test "a server that breaks off does not say that a prompt was not sent" {
+    let unknown = failure(openhub.model.failure.Failure.Unreachable)
+    let refused = failure(openhub.model.failure.Failure.Refused("TEST-ONLY words"))
+    let cases: Vec<(u32, str, openhub.adapter.contract.End)> = [
+        (503u32, bad("gateway/bad-request"), unknown.clone())
+        (502u32, bad("gateway/unavailable"), unknown.clone())
+        (200u32, bad("gateway/unavailable"), unknown)
+        (200u32, bad("gateway/bad-request"), refused)
+    ]
+    for each in cases {
+        let r = talking()
+        let call = say(mut r, "m1", "Hi", openhub.adapter.contract.Mode.Send, [])
+        r.answer("POST /api/session/prompt", each.0, each.1)
+        r.ended(call, each.2)
+    }
+}
+
 test "files go first, and the prompt has them in order" {
     let r = talking()
     let files: Vec<openhub.model.file.Upload> = [upload("a.txt", "text/plain", "YQ=="), upload("b.png", "image/png", "Yg=="), upload("c.txt", "text/plain", "Yw==")]

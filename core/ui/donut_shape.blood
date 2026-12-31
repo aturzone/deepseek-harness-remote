@@ -1,8 +1,11 @@
-/// Geometry of the donut as plain numbers: how a circle is shared, where a slice starts and ends, how the disc is tilted,
-/// and what lies under a finger. `components/donut` draws it.
+/// Geometry of the donut as plain numbers: how a circle is shared, the outline of a soft slice, how it lies on the table,
+/// which of its walls can be seen, and what lies under a finger. `components/donut` paints it.
 ///
-/// Angles are in radians, clockwise from the top; in a right-to-left layout they run the other way round. A share is a
-/// part of the whole circle, from 0 to 1.
+/// There is one ring. `tip` says how far it has gone over: at 0 it is seen from above, at 1 it lies on the table, and
+/// everything between is drawn the same way. A share is a part of the whole circle, from 0 to 1, clockwise from the top.
+/// In a right-to-left layout the finished picture is mirrored.
+///
+/// All of it is worked out on the full plot of the tokens. `scale` makes the finished picture smaller where there is less room.
 namespace openhub.ui.donut_shape
 
 pub fn whole_turn() -> f32 { openhub.ui.shape.quarter_turn() * 4.0 }
@@ -32,109 +35,267 @@ pub fn shares(counts: Vec<u64>, least: f32) -> Vec<f32> {
     out
 }
 
-/// The disc in a square of `side`.
+/// The ring as it stands now.
 @derive(Copy, Eq)
-pub struct Disc {
-    pub side: f32
+pub struct Ring {
+    pub tip: f32
     pub outer: f32
     pub hole: f32
-    /// The radius of the corners of a slice.
     pub corner: f32
-    pub gap: f32
-    /// How high the tilted disc looks: 1 from above, less from the side.
-    pub squash: f32 = 1.0
-    /// How far its side reaches down.
-    pub drop: f32 = 0.0
+    /// How high a circle looks: 1 from above.
+    pub squash: f32
+    /// How far it has turned round.
+    pub turn: f32
+    /// The middle of the ring on the table. The middle of the plot is halfway between it and the middle of the tops.
+    pub x: f32
+    pub table: f32
+    pub scale: f32
 }
 
-/// `turned` from 0, seen from above, to 1, tilted and with its full side. The two knobs of the look are `hole` and `drop`.
-pub fn Disc.tilted(d: Disc, turned: f32, squash: f32, drop: f32) -> Disc {
-    Disc { squash: 1.0 - (1.0 - squash) * turned, drop: drop * turned, ..d }
-}
+/// How large the plot is in `room`: whole, or as wide as the room when that is narrower.
+pub fn scale(room: f32) -> f32 { ui.clamp01(room / openhub.ui.tokens.DONUT_W) }
 
-/// The place at `reach` from the middle, `up` above the disc.
-pub fn Disc.at(d: Disc, reach: f32, angle: f32, up: f32, rtl: bool) -> (f32, f32) {
-    let across = std.f32.sin(angle) * reach
-    (d.side / 2.0 + (if rtl { -across } else { across }), d.middle() - std.f32.cos(angle) * reach * d.squash - up)
-}
-
-/// The middle of the upper face. The face and the side below it stand in the middle of the square together.
-pub fn Disc.middle(d: Disc) -> f32 { (d.side - d.drop) / 2.0 }
-
-/// The line along which a round pen of the radius `corner` draws a slice, so that all corners are round. The pieces
-/// between two slices are as wide at the hole as outside.
-@derive(Copy, Eq)
-pub struct Slice {
-    pub outer: f32
-    pub inner: f32
-    pub outer_from: f32
-    pub outer_to: f32
-    pub inner_from: f32
-    pub inner_to: f32
-    /// The whole circle, without ends.
-    pub closed: bool = false
-}
-
-/// The slice between two shares, `grown` wider than the others. It grows outwards only, because the hole has words in it,
-/// and shrinks on both sides. None when there is no room for its corners.
-pub fn Disc.slice(d: Disc, from: f32, to: f32, grown: f32) -> Option<Slice> {
-    let outer = d.outer + grown - d.corner
-    let inner = d.hole - std.num.min<f32>(grown, 0.0) / 2.0 + d.corner
-    if to - from > 0.999 {
-        return .Some(Slice { outer, inner, outer_from: 0.0, outer_to: whole_turn(), inner_from: 0.0, inner_to: whole_turn(), closed: true })
+pub fn ring(tip: f32, scale: f32) -> Ring {
+    let outer = between(openhub.ui.tokens.DONUT_FLAT, openhub.ui.tokens.DONUT_DEEP, tip)
+    Ring {
+        tip, scale, outer, hole: outer * openhub.ui.tokens.DONUT_HOLE
+        corner: between(openhub.ui.tokens.DONUT_FLAT_CORNER, openhub.ui.tokens.DONUT_DEEP_CORNER, tip)
+        squash: between(1.0, openhub.ui.tokens.DONUT_SQUASH, tip)
+        turn: whole_turn() * tip
+        x: openhub.ui.tokens.DONUT_W / 2.0
+        table: (openhub.ui.tokens.DONUT_H + openhub.ui.tokens.DONUT_WALL * tip) / 2.0
     }
-    let a = from * whole_turn()
-    let b = to * whole_turn()
-    let half = (b - a) / 2.0
-    let away = d.gap / 2.0 + d.corner
-    if half <= 0.0 || turn(away, outer) >= half { return .None }
-    // Close to the hole a narrow slice has no room for two ends. There it comes to one point.
-    let far = turn(away, inner)
-    let (deep, bent) = if far < half { (inner, far) } else { (away / std.f32.sin(half), half) }
-    let near = turn(away, outer)
-    .Some(Slice { outer, inner: deep, outer_from: a + near, outer_to: b - near, inner_from: a + bent, inner_to: b - bent })
 }
 
-/// The point between the four corners of the slice: `along` from its start to its end, `out` from the hole outwards.
-pub fn Slice.spot(s: Slice, along: f32, out: f32) -> (f32, f32) {
-    let low = s.inner_from + (s.inner_to - s.inner_from) * along
-    let high = s.outer_from + (s.outer_to - s.outer_from) * along
-    (s.inner + (s.outer - s.inner) * out, low + (high - low) * out)
+priv fn between(from: f32, to: f32, share: f32) -> f32 { from + (to - from) * share }
+
+/// Where a slice is on its own way: picked up, still above the ring, risen out of the table. Each may go a little past 1.
+@derive(Copy, Eq)
+pub struct Moves {
+    pub lift: f32 = 0.0
+    pub drop: f32 = 0.0
+    pub rise: f32 = 1.0
 }
 
-/// How long the slice is in the middle of its band.
-pub fn Slice.length(s: Slice) -> f32 {
-    ((s.outer_to - s.outer_from) * s.outer + (s.inner_to - s.inner_from) * s.inner) / 2.0
+/// One slice of the ring as it is drawn. Its outline has two sides with equally many points, both in the direction of the
+/// clock: `far` goes round the outside with half of each cut, `near` round the hole. So everything between them is a strip.
+pub struct Slice {
+    pub far: Vec<ui.canvas.Pt>
+    pub near: Vec<ui.canvas.Pt>
+    /// The whole ring. Its two ends meet and are no edge.
+    pub closed: bool
+    /// The place of the ring's middle for this slice, how high its top is above its foot, and how high a circle looks.
+    pub x: f32
+    pub y: f32
+    pub tall: f32
+    pub squash: f32
+    /// How far its foot is above the table.
+    pub up: f32
+    pub scale: f32
 }
 
-// The angle under which `away` beside a ray is seen at `reach`.
-priv fn turn(away: f32, reach: f32) -> f32 {
-    if reach <= away { return openhub.ui.shape.quarter_turn() }
-    std.f32.atan2(away, std.f32.sqrt(reach * reach - away * away))
+/// The slice from one share to another. None when it is too narrow to have a form.
+pub fn Ring.slice(r: Ring, from: f32, to: f32, m: Moves) -> Option<Slice> {
+    let flat = 1.0 - r.tip
+    let small = openhub.ui.tokens.DONUT_SHRINK * m.drop * flat
+    let outer = r.outer + openhub.ui.tokens.DONUT_SWELL * m.lift * flat - small
+    let hole = r.hole - small
+    let share = to - from
+    let closed = share > 0.9995
+    if share <= 0.0 { return .None }
+    let half = share * whole_turn() / 2.0
+    // A slice that comes or goes gets finer corners and less air, so it grows out of nothing. One that is nearly the whole
+    // ring closes its gap in the same way.
+    let sin = if half < openhub.ui.shape.quarter_turn() { std.f32.sin(half) } else { 1.0 }
+    let open = if share > 0.95 { std.num.max<f32>((1.0 - share) / 0.05, 0.0) } else { 1.0 }
+    let air = if closed { 0.0 } else { std.num.min<f32>(openhub.ui.tokens.DONUT_GAP / 2.0, sin * hole / 3.0) * open }
+    let room = if sin < 0.99 { (sin * hole - air) / (1.0 - sin) * 0.9 } else { r.corner }
+    let corner = if closed { 0.0 } else { std.num.min<f32>(std.num.min<f32>(r.corner, room), (outer - hole) / 2.0) * open }
+    if outer <= hole { return .None }
+    let middle = (from + to) / 2.0 * whole_turn() + r.turn
+    let a = from * whole_turn() + r.turn
+    let b = to * whole_turn() + r.turn
+    let quarter = openhub.ui.shape.quarter_turn()
+    let off = air + corner
+    let go = asin(off / (outer - corner))
+    let gi = asin(off / (hole + corner))
+    let steps = std.num.max<f32>(std.f32.ceil(share * openhub.ui.tokens.DONUT_ROUND), 2.0).to_u64()
+    let far: Vec<ui.canvas.Pt> = []
+    let near: Vec<ui.canvas.Pt> = []
+    if !closed {
+        bend(mut far, spot(a + go, outer - corner), corner, a - quarter, a + go)
+        bend(mut near, spot(a + gi, hole + corner), corner, a - quarter, a + gi - quarter * 2.0)
+    }
+    let first: u64 = if closed { 0 } else { 1 }
+    let last: u64 = if closed { steps + 1 } else { steps }
+    for i in first..last {
+        let along = i.to_f32() / steps.to_f32()
+        far.push(spot(between(a + go, b - go, along), outer))
+        near.push(spot(between(a + gi, b - gi, along), hole))
+    }
+    if !closed {
+        bend(mut far, spot(b - go, outer - corner), corner, b - go, b + quarter)
+        bend(mut near, spot(b - gi, hole + corner), corner, b - gi + quarter * 2.0, b + quarter)
+    }
+    // At the back a slice goes up as well as out. At the front the two would cancel each other, so there it only comes forward.
+    let out = openhub.ui.tokens.DONUT_OUT * m.lift * r.tip
+    let front = std.num.max<f32>(-std.f32.cos(middle), 0.0)
+    .Some(Slice {
+        far, near, closed
+        x: r.x + std.f32.sin(middle) * out
+        y: r.table - std.f32.cos(middle) * out * r.squash
+        up: (openhub.ui.tokens.DONUT_UP * m.lift * (1.0 - front) + openhub.ui.tokens.DONUT_DROP * m.drop) * r.tip
+        tall: std.num.max<f32>(openhub.ui.tokens.DONUT_WALL * m.rise, 0.0)
+        squash: r.squash, scale: r.scale
+    })
+}
+
+/// How many pieces a round corner has.
+priv const BENDS: u64 = 5
+
+priv fn asin(x: f32) -> f32 {
+    if x >= 1.0 { return openhub.ui.shape.quarter_turn() }
+    std.f32.atan2(x, std.f32.sqrt(1.0 - x * x))
+}
+
+/// The point at an angle from the top, round the middle.
+priv fn spot(angle: f32, reach: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(std.f32.sin(angle) * reach, -std.f32.cos(angle) * reach) }
+
+priv fn bend(mut out: Vec<ui.canvas.Pt>, middle: ui.canvas.Pt, reach: f32, from: f32, to: f32) {
+    for i in 0..BENDS + 1 {
+        let p = spot(between(from, to, i.to_f32() / BENDS.to_f32()), reach)
+        out.push(p.translate(middle.x, middle.y))
+    }
+}
+
+/// The outline as one line in the direction of the clock: round the outside, and back round the hole.
+pub fn Slice.outline(s: Slice) -> Vec<ui.canvas.Pt> {
+    let out = s.far.clone()
+    let n = s.near.len()
+    for i in 0..n { out.push(s.near[n - 1 - i]) }
+    out
+}
+
+/// Where a point of the slice is on the finished plot, `high` above its foot.
+pub fn Slice.at(s: Slice, p: ui.canvas.Pt, high: f32, rtl: bool) -> ui.canvas.Pt {
+    let x = if rtl { openhub.ui.tokens.DONUT_W - s.x - p.x } else { s.x + p.x }
+    ui.canvas.Pt.new(x * s.scale, (s.y + p.y * s.squash - s.up - high) * s.scale)
+}
+
+/// A stretch of the outline that faces the user, as points from above.
+pub struct Run {
+    pub line: Vec<ui.canvas.Pt>
+    /// How near it is. What is nearer is painted later.
+    pub near: f32
+}
+
+/// The walls that can be seen: the stretches where the outline runs from right to left.
+pub fn Slice.walls(s: Slice) -> Vec<Run> {
+    let out: Vec<Run> = []
+    if s.tall <= 0.0 { return out }
+    if s.closed {
+        // Two lines without ends: the outside, and the hole the other way round.
+        let back = s.near.clone()
+        back.reverse()
+        facing(mut out, s.far, false)
+        facing(mut out, back, false)
+        return out
+    }
+    facing(mut out, s.outline(), true)
+    out
+}
+
+priv fn facing(mut out: Vec<Run>, points: Vec<ui.canvas.Pt>, joined: bool) {
+    let n = points.len()
+    let edges = if joined { n } else { n - 1 }
+    // It starts at an edge that cannot be seen, so that no stretch is cut in two.
+    let start: u64 = 0
+    for i in 0..edges { if !seen(points, i) { start = i; break } }
+    let line: Vec<ui.canvas.Pt> = []
+    for k in 0..edges + 1 {
+        let i = (start + k) % edges
+        if k < edges && seen(points, i) {
+            if line.len() == 0 { line.push(points[i]) }
+            line.push(points[(i + 1) % n])
+        } else if line.len() > 0 {
+            let sum: f32 = 0.0
+            for p in line { sum += p.y }
+            out.push(Run { near: sum / line.len().to_f32(), line: line.clone() })
+            line = []
+        }
+    }
+}
+
+priv fn seen(points: Vec<ui.canvas.Pt>, i: u64) -> bool { points[(i + 1) % points.len()].x < points[i].x - 0.0001 }
+
+// --- Under a finger
+
+/// Whether the top of the slice, or one of its walls, is at this place of the plot.
+pub fn Slice.covers(s: Slice, x: f32, y: f32, rtl: bool) -> bool {
+    let p = ui.canvas.Pt.new(x, y)
+    if s.closed {
+        let sides: [Vec<ui.canvas.Pt>; 2] = [s.far.clone(), s.near.clone()]
+        let across = (x / s.scale - openhub.ui.tokens.DONUT_W / 2.0).abs()
+        let down = (y / s.scale - s.y + s.up + s.tall) / s.squash
+        let reach = std.f32.sqrt(across * across + down * down)
+        if reach <= -sides[0][0].y && reach >= -sides[1][0].y { return true }
+    } else {
+        let top: Vec<ui.canvas.Pt> = []
+        for q in s.outline() { top.push(s.at(q, s.tall, rtl)) }
+        if holds(top, p) { return true }
+    }
+    for run in s.walls() {
+        let wall: Vec<ui.canvas.Pt> = []
+        for q in run.line { wall.push(s.at(q, s.tall, rtl)) }
+        let n = run.line.len()
+        for i in 0..n { wall.push(s.at(run.line[n - 1 - i], 0.0, rtl)) }
+        if holds(wall, p) { return true }
+    }
+    false
+}
+
+priv fn holds(ring: Vec<ui.canvas.Pt>, p: ui.canvas.Pt) -> bool {
+    let odd = false
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+    }
+    odd
 }
 
 @derive(Copy, Eq)
 pub enum Hit {
+    /// `at` is the place in the list of shares.
     Slice { at: u64 }
     Middle
     Outside
 }
 
-/// What lies at `x`, `y` of the square. `ends` is where each slice ends, as a share. Each half of a gap belongs
-/// to the slice beside it, and a finger may miss the outer edge by `slack`.
-pub fn Disc.hit(d: Disc, x: f32, y: f32, ends: Vec<f32>, slack: f32, rtl: bool) -> Hit {
-    let across = if rtl { d.side / 2.0 - x } else { x - d.side / 2.0 }
-    let down = (y - d.middle()) / d.squash
+/// A slice with its place in the list of shares.
+pub struct Placed {
+    pub at: u64
+    pub slice: Slice
+}
+
+/// What lies at `x`, `y` of the finished plot. `drawn` is every slice in the order in which it is painted, so the last one that
+/// covers the place is the one the user sees there. A finger that hits a gap or just misses the ring means the slice
+/// beside it. `ends` is where each slice ends, as a share.
+pub fn Ring.hit(r: Ring, x: f32, y: f32, drawn: Vec<Placed>, ends: Vec<f32>, rtl: bool) -> Hit {
+    let found: Option<u64> = .None
+    for each in drawn { if each.slice.covers(x, y, rtl) { found = .Some(each.at) } }
+    if found is .Some(at) { return .Slice { at } }
+    // Halfway up the wall, where the tops and the feet are equally far away.
+    let across = if rtl { r.x - x / r.scale } else { x / r.scale - r.x }
+    let down = (y / r.scale - openhub.ui.tokens.DONUT_H / 2.0) / r.squash
     let reach = std.f32.sqrt(across * across + down * down)
-    // Below the front edge one sees the side of a slice, which is as good as its face.
-    if reach > d.outer && down > 0.0 && d.drop > 0.0 {
-        let above = std.num.max<f32>(down - d.drop / d.squash, 0.0)
-        reach = std.num.min<f32>(reach, std.num.max<f32>(std.f32.sqrt(across * across + above * above), d.hole))
-    }
-    if reach < d.hole { return .Middle }
-    if reach > d.outer + slack { return .Outside }
-    let angle = std.f32.atan2(across, -down)
-    let share = (if angle < 0.0 { angle + whole_turn() } else { angle }) / whole_turn()
+    if reach < r.hole { return .Middle }
+    let slack = openhub.ui.tokens.DONUT_SLACK + openhub.ui.tokens.DONUT_WALL * r.tip / 2.0
+    if reach > r.outer + slack { return .Outside }
+    let angle = std.f32.atan2(across, -down) - r.turn
+    while angle < 0.0 { angle = angle + whole_turn() }
+    let share = angle / whole_turn()
     let from: f32 = 0.0
     let last: Option<u64> = .None
     for i in 0..ends.len() {

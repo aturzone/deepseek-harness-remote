@@ -46,6 +46,7 @@ pub enum Reach {
 pub struct Around {
     pub session: str
     pub source: str
+    /// Those that are chosen, and the one that the message is about.
     pub pieces: Vec<openhub.model.handoff.Piece>
     pub reach: Reach
     /// The app is in front.
@@ -64,6 +65,14 @@ pub struct State {
     /// Exactly what is shown and sent.
     pub text: str = ""
     pub findings: Vec<openhub.model.handoff.Finding> = []
+    /// `text` as it is drawn. Made once, because it can be long.
+    pub parts: Vec<openhub.model.handoff.Part> = []
+    /// Characters of `text` that nobody would see.
+    pub hidden: u64 = 0
+    /// How it was said that the text gets there. Another way has to be looked at again.
+    pub mode: openhub.adapter.contract.Mode = openhub.adapter.contract.Mode.Send
+    /// What is being written looks like it holds a secret, so nobody may take a picture of it.
+    pub secret_note: bool = false
     /// Something that was chosen is not the same any more, so the text has to be looked at again.
     pub changed: bool = false
     /// The session that was started for this text.
@@ -71,6 +80,8 @@ pub struct State {
     pub trouble: Option<openhub.adapter.contract.End> = Option.None
     /// The command that is on its way, or was last.
     pub client: str = ""
+    /// The source that was asked for a new session with `client` and has not told it yet.
+    pub asked: str = ""
     /// Sessions that a text went to, oldest first.
     pub links: Vec<openhub.model.handoff.Link> = []
     /// Steady monotonic milliseconds of what is on the screen now.
@@ -162,27 +173,81 @@ pub fn State.links_of(s: State, source: str, session: str) -> Vec<openhub.model.
     out
 }
 
-/// Everything of a session that this phone has loaded and that is text, in its order, and then its changed files.
-pub fn pieces(
-    sessions: openhub.state.session.State, workspace: openhub.state.workspace.State, source: str, session: str,
-    phrases: openhub.model.handoff.Phrases,
+priv const BLOCK: str = "block:"
+
+/// The changed files of a session as a piece, each comparison with an id of its own.
+priv fn compared(
+    workspace: openhub.state.workspace.State, source: str, session: str, phrases: openhub.model.handoff.Phrases,
 ) -> Vec<openhub.model.handoff.Piece> {
     let out: Vec<openhub.model.handoff.Piece> = []
-    if sessions.find_transcript(source, session) is .Some(t) {
-        for block in sessions.transcripts[t].blocks {
-            let output: Option<str> = match block.body {
-                .Step { output: named, .. } => if named is .Some(id) { sessions.output(source, id) } else { .None }
-                _ => .None
-            }
-            if openhub.model.handoff.piece(block, output, phrases) is .Some(p) { out.push(p.clone()) }
-        }
-    }
     let kinds: Vec<(openhub.model.change.Against, str)> = [(.Commit, "changes:commit"), (.Branch, "changes:branch"), (.Session, "changes:session")]
     for each in kinds {
         let (against, id) = each
         if workspace.changes_of(source, session, against) is .Some(found) && found.files.len() > 0 {
-            out.push(openhub.model.handoff.changes(id, found.files, phrases))
+            let made = openhub.model.handoff.changes(id, found.files, phrases)
+            made.against = .Some(against)
+            out.push(made)
         }
+    }
+    out
+}
+
+priv fn piece_of(
+    sessions: openhub.state.session.State, source: str, block: openhub.model.block.Block, phrases: openhub.model.handoff.Phrases,
+) -> Option<openhub.model.handoff.Piece> {
+    let output: Option<str> = match block.body {
+        .Step { output: named, .. } => if named is .Some(id) { sessions.output(source, id) } else { .None }
+        _ => .None
+    }
+    openhub.model.handoff.piece(block, output, phrases)
+}
+
+/// The pieces with the ids in `wanted` that this phone has, in the order of the session, and then the changed files. Nothing
+/// else is copied: a session can be long, and this runs with everything that arrives.
+pub fn pieces(
+    sessions: openhub.state.session.State, workspace: openhub.state.workspace.State, source: str, session: str,
+    phrases: openhub.model.handoff.Phrases, wanted: Vec<str>,
+) -> Vec<openhub.model.handoff.Piece> {
+    let out: Vec<openhub.model.handoff.Piece> = []
+    let blocks: Vec<str> = []
+    let files = false
+    for id in wanted { if id.starts_with(BLOCK) { blocks.push(id[BLOCK.len()..id.len()].clone()) } else if id != "" { files = true } }
+    if blocks.len() > 0 && sessions.find_transcript(source, session) is .Some(t) {
+        for block in sessions.transcripts[t].blocks {
+            if blocks.contains(block.id) && piece_of(sessions, source, block, phrases) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    if files { for each in compared(workspace, source, session, phrases) { if wanted.contains(each.id) { out.push(each.clone()) } } }
+    out
+}
+
+/// What is offered to go along.
+pub struct Shelf {
+    /// Changed files first, then the newest.
+    pub pieces: Vec<openhub.model.handoff.Piece>
+    /// Earlier ones were left out.
+    pub more: bool
+}
+
+/// The changed files, the newest `most` parts of the session, and what is chosen, wherever it stands.
+pub fn shelf(
+    sessions: openhub.state.session.State, workspace: openhub.state.workspace.State, source: str, session: str,
+    phrases: openhub.model.handoff.Phrases, picked: Vec<str>, most: u64,
+) -> Shelf {
+    let out = Shelf { pieces: compared(workspace, source, session, phrases), more: false }
+    let .Some(t) = sessions.find_transcript(source, session) else { return out }
+    let left: u64 = 0
+    for id in picked { if id.starts_with(BLOCK) { left += 1 } }
+    let n: u64 = 0
+    let i = sessions.transcripts[t].blocks.len()
+    while i > 0 && (n < most || left > 0 || !out.more) {
+        i -= 1
+        let chosen = left > 0 && picked.contains("block:${sessions.transcripts[t].blocks[i].id}")
+        if n >= most && !chosen && out.more { continue }
+        let .Some(piece) = piece_of(sessions, source, sessions.transcripts[t].blocks[i], phrases) else { continue }
+        if chosen { left -= 1 }
+        if n >= most && !chosen { out.more = true } else { out.pieces.push(piece.clone()) }
+        n += 1
     }
     out
 }
@@ -236,6 +301,7 @@ pub fn on(
         .Note { text } => {
             if s.stage != Stage.Writing || s.note == text { return false }
             s.note = text
+            s.secret_note = openhub.model.handoff.has_secret(s.note)
             s.changed = false
             true
         }
@@ -253,13 +319,18 @@ pub fn on(
         .Aim { target } => {
             if s.stage != Stage.Writing || s.target is .Some(old) && old == target { return false }
             s.target = .Some(target)
+            s.made = ""
             s.changed = false
             true
         }
         .Look => {
             let text = s.message(around)
+            let .Can { mode } = around.reach else { return false }
             if !s.can_look(around, text) { return false }
+            s.mode = mode
             s.findings = openhub.model.handoff.secrets(text)
+            s.parts = openhub.model.handoff.shown(text, s.findings)
+            s.hidden = openhub.model.handoff.hidden(text)
             s.text = text
             s.stage = Stage.Preview
             s.changed = false
@@ -283,13 +354,13 @@ pub fn on(
                 s.since = steady
                 return true
             }
-            let .Can { mode } = around.reach else { return false }
             let .Some(target) = s.target.clone() else { return false }
             s.trouble = .None
             match target {
-                .Session { source, session } => s.send(source, session, mode, mut compose, mut asks, mut changes, now)
+                .Session { source, session } => s.send(source, session, s.mode, mut compose, mut asks, mut changes, now)
                 .New { source, folder } => {
                     s.client = compose.next_client_id()
+                    s.asked = source.clone()
                     s.stage = Stage.Creating
                     asks.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.Create {
                         client_id: s.client.clone(), folder: folder.clone(), title: ""
@@ -304,9 +375,14 @@ pub fn on(
             true
         }
         .Created { source, client, session } => {
-            if !s.owns(client) || !(s.target is .Some(.New { source: wanted, .. }) && wanted == source) { return false }
-            s.made = session.clone()
-            s.target = .Some(Target.Session { source: source.clone(), session: session.clone() })
+            if !s.owns(client) || s.asked != source { return false }
+            s.asked = ""
+            // Only while the page still speaks of this command. After that the user has seen, and may have chosen, another
+            // place for the text, and it goes nowhere else.
+            if s.in_flight() || s.stage == Stage.Unknown {
+                s.made = session.clone()
+                s.target = .Some(Target.Session { source: source.clone(), session: session.clone() })
+            }
             if s.stage == Stage.Creating {
                 s.send(source, session, .Send, mut compose, mut asks, mut changes, now)
                 return true
@@ -329,9 +405,9 @@ pub fn on(
                 s.trouble = .None
                 if !creating {
                     s.note = ""
+                    s.secret_note = false
                     s.picked = []
-                    s.text = ""
-                    s.findings = []
+                    s.forget_text()
                 }
                 return true
             }
@@ -356,12 +432,18 @@ pub fn on(
                 return true
             }
             if !(s.target is .Some(target) && target.source() == source) { return gone }
+            // There is nothing left to say or to open.
+            if s.stage == Stage.Sent {
+                s = State { links: s.links.clone() }
+                return true
+            }
             s.target = .None
             s.made = ""
-            if s.in_flight() { s.stage = .Unknown } else if s.stage == Stage.Preview || s.stage == Stage.Sure {
-                s.rewrite(steady)
-                s.changed = true
-            }
+            // No answer of it can mean anything here any more.
+            s.client = ""
+            s.asked = ""
+            if s.in_flight() { s.stage = .Unknown } else if s.stage == Stage.Preview || s.stage == Stage.Sure { s.rewrite(steady) }
+            if s.stage == Stage.Writing { s.changed = true }
             true
         }
         .Kept { links } => {
@@ -375,10 +457,13 @@ pub fn on(
     }
 }
 
-/// Runs after every change of the state. When what was chosen is not what was shown any more, the text has to be made and
+/// Whether something on the screen depends on the rest of the state.
+pub fn State.watches(s: State) -> bool { s.stage == Stage.Writing || s.stage == Stage.Preview || s.stage == Stage.Sure }
+
+/// Runs after every change of the state while it `watches`. When what was chosen is not what was shown any more, the text has to be made and
 /// looked at again; a piece that is gone is taken out, and that is said too.
 pub fn State.refresh(mut s: State, around: Around, steady: i64) -> bool {
-    if s.stage != Stage.Writing && s.stage != Stage.Preview && s.stage != Stage.Sure { return false }
+    if !s.watches() { return false }
     let gone: Vec<str> = []
     for id in s.picked {
         let there = false
@@ -390,7 +475,7 @@ pub fn State.refresh(mut s: State, around: Around, steady: i64) -> bool {
         if gone.len() > 0 { s.changed = true }
         return gone.len() > 0
     }
-    if gone.len() == 0 && around.reach is .Can { .. } && s.message(around) == s.text { return false }
+    if gone.len() == 0 && around.reach is .Can { mode } && mode == s.mode && s.message(around) == s.text { return false }
     s.rewrite(steady)
     s.changed = true
     true
@@ -398,9 +483,15 @@ pub fn State.refresh(mut s: State, around: Around, steady: i64) -> bool {
 
 priv fn State.rewrite(mut s: State, steady: i64) {
     s.stage = Stage.Writing
+    s.forget_text()
+    s.since = steady
+}
+
+priv fn State.forget_text(mut s: State) {
     s.text = ""
     s.findings = []
-    s.since = steady
+    s.parts = []
+    s.hidden = 0
 }
 
 /// The text goes to a session, exactly as it was shown. Until the end is known, the link says that it is not.

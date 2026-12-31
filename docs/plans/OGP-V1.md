@@ -78,7 +78,7 @@ The gateway checks in this order and stops at the first failure:
 3. Header size, method and path, else `400`, `404` or `405`.
 4. Upgrade and subprotocol, else `426`; for files the ticket, else `403`.
 5. Handshake (§4.3), else close with `4401`.
-6. Token in the sealed `hello` (§4.10), else `bye` and close with `4401`.
+6. Token in the sealed `hello` (§4.10), else `bye` and close with `4401`. On a pairing connection: `pair.redeem` instead (§4.6).
 
 ### 2.4 Host and Origin
 
@@ -197,7 +197,7 @@ gateway public key is known to the phone before (QR)
 
 - After the handshake each direction has its own key and a counter from 0. The counter is the nonce. It is not sent, because a WebSocket keeps the order.
 - A frame that does not open ends the connection at once. A frame that was changed, repeated, left out or moved therefore ends it. Nothing is skipped or tried again.
-- After every 65,536 frames in one direction **[P]** both sides apply the Noise function `Rekey` to that key. No message is needed. Old keys are wiped. This protects frames of the past. It does not heal a key that was stolen.
+- After every 65,536 frames in one direction **[P]** both sides apply the Noise function `Rekey` to that key. No message is needed. The counter goes on and is not set back, as Noise has it. Old keys are wiped. This protects frames of the past. It does not heal a key that was stolen.
 - After 24 hours **[P]** the gateway ends the connection with `1001` and the phone makes a new one with fresh ephemeral keys. Resume (§5.3) makes this cheap. This does heal.
 - Keys are never kept over a connection. There is no session ticket and no data in the first message.
 
@@ -243,7 +243,7 @@ A transfer that broke continues with a **new** ticket and key and a first part. 
 
 ### 4.10 Hello and welcome
 
-The first sealed frame in each direction settles the rest. Nothing else is accepted before it. Without `hello` the gateway closes after 5 s **[P]** with `4408`.
+The first sealed frame in each direction settles the rest. Nothing else is accepted before it, except on a pairing connection (§4.6): that one has no `hello` and ends after `pair.done`, and the phone connects again. Without `hello` the gateway closes after 5 s **[P]** with `4408`.
 
 ```json
 {"v":1,"t":"hello","id":"…","body":{
@@ -385,6 +385,10 @@ received ─► accepted ─► done | failed | refused
 - `refused` means that nothing happened.
 - **`unknown`** means that the command was handed over and no confirmation came: the gateway or the harness stopped in between. The gateway asks the harness by the client id if the harness supports that. Otherwise the state stays `unknown`. **It never repeats the command by itself** (D-95).
 
+**On the wire.** Each change of state is one frame `cmd` with `re` and `body: {"state":"…","code":"…","result":{…}}`. `code` is one of §11 and stands only with `failed` and `refused`. `result` depends on the command; for `session.create` it is `{"session":"…"}`. The answer to `cmd.state` has the same form.
+
+**Still open, and it blocks the gate:** the fields of `history`, `request.text`, `file.get`, `file.put`, `bye`, `beat`, `pair.wait` and `pair.done`. Their purpose is in this text, their form is not.
+
 ### 7.3 After a lost connection
 
 A command without an answer is not repeated automatically. The phone asks with `cmd.state` and the old `id`:
@@ -408,8 +412,8 @@ Nothing is queued on the phone to be sent later (D-46). A press after a failure 
 2. The terminal shows a QR code and the same content as text: `{"ogp":1,"key":"<public key of the gateway>","code":"XXXX-XXXX-XXXX-XXXX","urls":["…"]}`.
 3. The phone reads it only in its scanner or by a tap on paste. It shows the host and the fingerprint of the key first. An `openhub://` link never pairs (SECURITY §6).
 4. The phone stores the key, makes a device key and tries the addresses with the handshake of §4.3, without the code. The first one where it succeeds is the computer.
-5. The phone sends the code once, on that connection only: `pair.redeem` with `code` and `name`. The code is used up from here on, whatever follows.
-6. Phone and terminal show the same four digits: the first 8 bytes of SHA-256 over `ogp1-digits`, one zero byte and the handshake hash, as u64, big endian, modulo 10,000. The user confirms on the computer **[P]**.
+5. The phone sends the code once, on that connection only: `pair.redeem` with `code` and `name`. A correct code is used up from here on, whatever follows.
+6. The gateway checks the code and answers `pair.wait`. The computer shows six digits, and **the phone shows its own only after `pair.wait` has opened**. A phone whose code was used by somebody else therefore shows none. The digits are the first 8 bytes of SHA-256 over `ogp1-digits`, one zero byte and the handshake hash, as u64, big endian, modulo 1,000,000. The user compares them and confirms on the computer **[P]**. The handshake hash is made of what can be seen on the way, so the digits alone could be matched by trying; the order of these steps is what stops that.
 7. `pair.done` carries the device token. Without a confirmation in 60 s **[P]** no token is made and the device key is forgotten.
 
 A QR code that somebody else made leads to somebody else's computer. The phone cannot notice that. The code is to be scanned from the user's own screen.
@@ -418,7 +422,7 @@ A QR code that somebody else made leads to somebody else's computer. The phone c
 | --- | --- |
 | Lifetime | 5 minutes (ADAPTERS §6). It also ends when the command ends or the gateway restarts |
 | Strength | 16 characters of a 32-letter alphabet, 80 random bits **[P]** |
-| Guessing | 5 wrong codes in total end the pairing **[P]**. The count is not per address (§2). Only someone who knows the gateway key, so who saw a QR code, can try at all |
+| Guessing | 5 wrong codes in total end the pairing **[P]**. The count is not per address (§2). Only someone who knows the gateway key, so who saw a QR code, can try at all. While a pairing is open, at most 10 handshakes with unknown device keys are completed; the next one ends the pairing **[P]** |
 | Replay | One use. The first correct code consumes it before the answer is written |
 | On the way | Sealed for the pinned gateway key (§4.6) |
 | At rest | Only in memory, as SHA-256, compared in constant time |
@@ -453,7 +457,7 @@ The switches on the phone (D-47, D-50) stay in addition. Both must allow it.
 
 1. The phone sends `token.rotate` every 30 days **[P]** or when the user asks.
 2. The gateway stores the hash of a new token next to the old one and answers with it.
-3. The old token ends when the new one is first used, or the new one ends unused after 10 minutes. A lost answer therefore locks nobody out.
+3. The old token ends when the new one is first used, or the new one ends unused after 10 minutes. The phone keeps both until a `welcome` has answered the new one. It tries the new one first, and the old one only after `unauthorized`. So neither a lost answer nor a lost connection locks anybody out.
 4. An old token that is used after its end is refused. The computer and the user's other phones are told, because two holders of one token are a sign of theft.
 
 ### 8.4 Revoking
@@ -475,10 +479,10 @@ I-8, SECURITY §7 and D-97 apply in full. This part says what the wire must carr
 
 ```json
 {"id":"rq_1","rev":1,"kind":"approval","session":"s1",
- "source":{"harness":"…","agent":"…","tool":"…"},
+ "source":{"harness":"h1","agent":"main","tool":"shell"},
  "cwd":"/home/u/app","exact":true,
  "action":{"form":"command","text":"rm -rf build","bytes":12},
- "digest":"5a17a4fe…036f",
+ "digest":"78a83328…8c8b",
  "options":[{"id":"once","effect":"allow_once"},{"id":"no","effect":"deny"}]}
 ```
 
@@ -495,9 +499,9 @@ A summary written by an agent or model may be sent apart as `note`. It is labell
 
 ### 9.2 Digest
 
-SHA-256 over the bytes `ogp1-action` and one zero byte, then for each of `id`, `rev` in decimal, `kind`, `cwd` and the full action text: the length in bytes as u32, big endian, then the UTF-8 bytes.
+SHA-256 over the bytes `ogp1-action` and one zero byte, then for each of `id`, `rev` in decimal, `kind`, `session`, `source.harness`, `source.agent`, `source.tool`, `cwd` and the full action text: the length in bytes as u32, big endian, then the UTF-8 bytes. A field that the harness did not give counts as empty, with the length 0.
 
-The phone computes it from the text it shows and sends it with the answer. The gateway compares it with the action it holds. **The digest proves that both mean the same text. It does not prove who sent it.**
+The phone computes it from the text it shows and sends it with the answer. The gateway compares it with the action it holds. **The digest proves that both mean the same action, source and folder (I-8). It does not prove who sent it.**
 
 ### 9.3 Long actions
 
@@ -511,7 +515,7 @@ The phone computes it from the text it shows and sends it with the answer. The g
 
 ```json
 {"v":1,"t":"request.answer","id":"…","body":{
-  "request":"rq_1","rev":1,"option":"once","digest":"5a17a4fe…036f",
+  "request":"rq_1","rev":1,"option":"once","digest":"78a83328…8c8b",
   "conn":"<from welcome>","beat":118}}
 ```
 
@@ -584,7 +588,7 @@ SECURITY §1 and REPORT §12 apply. This adds the gateway.
 | G-2 | The same page opens a **WebSocket**. Browsers allow that across origins | Browsers always send `Origin` there: `403`. Without it the handshake would still fail | As G-1 |
 | G-3 | **DNS rebinding**: the page's own name now points to `127.0.0.1`, so the page counts as same origin | `Host` must be in the exact list of the port: `421`. No wildcard, no suffix. Then the handshake | – |
 | G-4 | Somebody guesses the pairing code | The gateway key is needed first. Then 80 bits, 5 tries, only while `openhubd pair` runs | Someone who saw the QR code can end the pairing |
-| G-5 | Someone photographs the QR code | One use, 5 minutes, four digits from the handshake, confirmed on the computer | The user confirms without looking |
+| G-5 | Someone photographs the QR code | One use, 5 minutes, six digits that a phone shows only when its own code was taken (§8.1), confirmed on the computer | The user confirms without looking |
 | G-6 | **Replay** of recorded bytes | Fresh keys and a counter for each connection. A repeated message 1 leads to nothing (§4.3). `id` once per device; `conn` and `beat` for approvals | – |
 | G-7 | A listener, or a machine in the middle, on a plain home network | The sealed channel and the pinned key | Times and sizes. No second layer: a fault in our channel shows everything there |
 | G-8 | **A stolen phone** | App lock, sealed key and token, revoke with closing of open connections, scopes, expiry without use | An unlocked open app until it is revoked. Cached text on the phone |
@@ -621,17 +625,17 @@ Vectors are JSON in `fixtures/gateway/`, with stand-in values only (TESTING §3)
 | Resume | Exact end, one missing, window exceeded, other epoch, `after` in the future, connection lost in a snapshot, merged event with `from`, duplicate |
 | Flow | No credit, slow phone, `sub.reset`, an approval while a session is loud |
 | Commands | Repeat, conflict, crash before and after the handover, `never_seen` and then a late arrival |
-| Pairing | Right, wrong five times, old, used, two at once, lost answer, restart |
+| Pairing | Right, wrong five times, eleven unknown device keys, no digits without `pair.wait`, old, used, two at once, lost answer, restart |
 | Tokens | Rotation with lost answer, old token after rotation, revoke with an open socket and a running file |
 | Approvals | Digest; hidden characters; long text in parts; one byte missing; old `rev`; old `beat`; other `conn`; two phones at once; harness gone after the answer |
 
-First digest vectors, computed with Python's `hashlib`. Fields: `rq_1`, `approval`, `/home/u/app`.
+First digest vectors, computed with Python's `hashlib`. Fields: `rq_1`, `approval`, session `s1`, harness `h1`, agent `main`, tool `shell`, `/home/u/app`.
 
 | `rev` | Action text | SHA-256 |
 | --- | --- | --- |
-| 1 | `rm -rf build` | `5a17a4fe07f0ddab05c865e9c5928836fc7fb7388c9f6d4f2e3b9c20900a036f` |
-| 2 | `rm -rf build` | `f4840b7dbacd0d559cb3a0cf9ffeda4a9b07b7670392199ae87971efc9d67c29` |
-| 1 | `rm -rf ` + U+202E + `build` | `0c9689ade42a20ce564b933321c7a4052bf84824ae99ec25575627fa1c338ed5` |
+| 1 | `rm -rf build` | `78a83328664a0343cd2d6af22d195bd5a31d61fd3a62513f48b1d6f683458c8b` |
+| 2 | `rm -rf build` | `44fb5b1ddfc80024a02ed731f4b1791a820f5371a27a01562a026eb184926bd2` |
+| 1 | `rm -rf ` + U+202E + `build` | `c66587a9d7ff6203c3a65b26386d59ddd30f5772d96ea64a6d10bf1ff4ba4faa` |
 
 First handshake vector, for the arithmetic only. The prologue is the six bytes `ogp.v1`, not yet that of §4.3. The private keys are 32 equal bytes: device static `11`, device ephemeral `22`, gateway static `33`, gateway ephemeral `44`. Handshake hash after message 2: `ac4065c008f1bdc66124eb00ba6bd7bd1c508550a50b08bfc26c8520696e055f`. Blood and Python agree on it.
 
@@ -641,7 +645,7 @@ First handshake vector, for the arithmetic only. The prologue is the six bytes `
 
 | # | Question | Proposal |
 | --- | --- | --- |
-| O-1 | Confirm four digits on the computer at pairing? | Yes. One more step, but it stops a photographed code |
+| O-1 | Confirm six digits on the computer at pairing? | Yes. One more step, but it stops a photographed code |
 | O-2 | May a paired phone approve at once, or is `approve` switched on separately? | At once. Approving is the main use |
 | O-3 | On a plain home-network address OGP is now sealed. Does such a source still count as "not encrypted" (D-17, SECURITY §14.6)? | Yes, for now: the mark stays and no keys are typed there. Decide again after the second reading |
 | O-4 | "Stopping `openhubd` leaves the user's agents intact" (ROADMAP §8). An agent over stdio loses its pipe when the gateway ends | Read it as: sessions and files can be continued, the running turn ends. A helper process that holds the pipes would be a larger design |

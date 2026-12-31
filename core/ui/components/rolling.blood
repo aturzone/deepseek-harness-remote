@@ -1,0 +1,118 @@
+/// A number that rolls to its next value, digit by digit. Each digit is a wheel of its own: it slides a little up or down
+/// and gives way to the next one. A wheel that the new number does not need closes.
+namespace openhub.ui.components.rolling
+
+/// `number` is a count as the language writes it, with or without marks between the thousands. `widest` is the longest one
+/// that is ever shown here, so every wheel is there from the start. The caller says the number to TalkBack.
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, number: str, widest: str,
+    style: openhub.ui.typography.Style, color: u32,
+) {
+    let font = look.font(style)
+    let ink = v.style(ui.Style { color: .Some(openhub.ui.look.paint(color)), font })
+    let (zero, mark) = signs(widest)
+    let shown = values(number)
+    let places = values(widest).len()
+    let cut = v.measure_text(mark, font)
+    // Digits run from left to right in every language.
+    let ground = v.style(ui.Style { direction: .LeftToRight })
+    let g = v.open_row(key, ui.Box { w: .Hug, style: ground })
+    for i in 0..places {
+        // Counted from the ones, so that a wheel stays the same one when the number gets shorter.
+        let place = places - 1 - i
+        let has = place < shown.len()
+        let open = openhub.ui.system.moving.follow(look, mut v, "open$place", if has { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Figure)
+        let value = openhub.ui.system.moving.follow(
+            look, mut v, "value$place", if has { shown[place].to_f32() } else { 0.0 }, openhub.ui.motion.Moment.Figure,
+        )
+        wheel(look, mut v, "wheel$place", zero, value, open, style, ink)
+        if place > 0 && place % 3 == 0 {
+            let cell = cell_open(look, mut v, "mark$place", cut * open, style, open)
+            v.text("sign", mark, ink)
+            v.end(move cell)
+        }
+    }
+    v.end(move g)
+}
+
+priv fn wheel<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, zero: u32, value: f32, open: f32,
+    style: openhub.ui.typography.Style, ink: ui.StyleId,
+) {
+    let at = std.num.max<f32>(std.num.min<f32>(value, 9.0), 0.0)
+    let low = std.f32.floor(at)
+    let part = at - low
+    // Persian digits are not equally wide, so a wheel is as wide as what it shows.
+    let font = look.font(style)
+    let first = v.measure_text(glyph(zero, low.to_u32()), font)
+    let next = if part > 0.0 { v.measure_text(glyph(zero, low.to_u32() + 1u32), font) } else { first }
+    let wide = between(first, next, part)
+    let slide = look.sizes.of(style) * openhub.ui.tokens.ROLL
+    let g = v.open_stack(key, frame(look, mut v, wide * open, style, open))
+    v.decorative()
+    // Between two digits the lower one leaves upwards and the higher one comes from below.
+    if part < 1.0 { face(mut v, "low", glyph(zero, low.to_u32()), slide * (1.0 - part), fade(1.0 - part), ink) }
+    if part > 0.0 { face(mut v, "high", glyph(zero, low.to_u32() + 1u32), slide * (2.0 - part), fade(part), ink) }
+    v.end(move g)
+}
+
+/// The width on the way from one digit to the next.
+pub fn between(first: f32, next: f32, part: f32) -> f32 { first + (next - first) * part }
+
+/// Halfway both digits are faint, so that one never reads as a part of the other.
+priv fn fade(share: f32) -> f32 { share * share }
+
+priv fn face<Msg>(mut v: ui.View<Msg>, key: str, digit: str, down: f32, seen: f32, ink: ui.StyleId) {
+    let fade = v.style(ui.Style { opacity: seen })
+    let g = v.open_col(key, ui.Box { align: .Center, pad: ui.Insets { top: down }, style: fade })
+    v.text("digit", digit, ink)
+    v.end(move g)
+}
+
+priv fn cell_open<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, wide: f32, style: openhub.ui.typography.Style, open: f32,
+) -> ui.Group {
+    let box = frame(look, mut v, wide, style, open)
+    let g = v.open_col(key, ui.Box { align: .Center, justify: .Center, ..box })
+    v.decorative()
+    g
+}
+
+/// As high as a line, with room for a digit on its way above and below.
+priv fn frame<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, wide: f32, style: openhub.ui.typography.Style, open: f32) -> ui.Box {
+    let clip = v.style(ui.Style { clip_children: true, opacity: open * open })
+    ui.Box { style: clip, ..ui.Box.fixed(wide, height(look, style)) }
+}
+
+pub fn height(look: openhub.ui.look.Look, style: openhub.ui.typography.Style) -> f32 {
+    look.sizes.line(style) + look.sizes.of(style) * openhub.ui.tokens.ROLL * 2.0
+}
+
+// --- Digits
+
+/// The zero of the script the number is written in, and the mark between its thousands.
+priv fn signs(number: str) -> (u32, str) {
+    let zero: u32 = 48
+    let mark = ""
+    for c in number.chars() {
+        if c >= 0x06F0u32 && c <= 0x06F9u32 { zero = 0x06F0u32 } else if !(c >= 48u32 && c <= 57u32) { mark = ""; mark.push_scalar(c) }
+    }
+    (zero, mark)
+}
+
+/// Its digits from the ones on.
+pub fn values(number: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in number.chars() {
+        if c >= 48u32 && c <= 57u32 { out.push(c - 48u32) }
+        if c >= 0x06F0u32 && c <= 0x06F9u32 { out.push(c - 0x06F0u32) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn glyph(zero: u32, value: u32) -> str {
+    let out = ""
+    out.push_scalar(zero + value)
+    out
+}

@@ -81,7 +81,10 @@ test "a text goes from one sample session to another, exactly as it was shown, a
             tell(p, .Fact { source: own.source.clone(), fact: .SessionSnapshot { session: own.session.clone(), blocks: [block], earlier: .None, running: false, queue: [] } })
             heard(mut p)
             press(mut p, main.child("parts").child("island").child("block:b1"))
-            press(mut p, main.child("to").child("island").child("session.${own.to_source}.${own.to}"))
+            // The first few are listed, and the others are one press away.
+            let row = main.child("to").child("island").child("session.${own.to_source}.${own.to}")
+            if !shown(p, row) { press(mut p, main.child("to").child("more")) }
+            press(mut p, row)
             scrolled(mut p, END)
             tap(mut p, docked(main.child("go").child("island")))
             let _ = run(mut p, SETTLED)
@@ -95,7 +98,7 @@ test "a text goes from one sample session to another, exactly as it was shown, a
             // The sample adapter takes its time.
             let _ = run(mut p, 1200)
             assert handoff_stage(p) == openhub.state.handoff.Stage.Sent && shown(p, main.child("ended"))
-            press(mut p, main.child("open"))
+            press(mut p, docked(main.child("ended")))
             let _ = run(mut p, 1200)
             assert now_at(p) == (openhub.app.route.Screen.Session { source: own.to_source.clone(), session: own.to.clone() })
             assert times(said(p, own.to_source, own.to), text) == 1
@@ -134,7 +137,7 @@ test "a text starts a new sample session" {
         assert handoff_stage(p) == openhub.state.handoff.Stage.Sent && now_at(p) is .Handoff { .. }
         assert look(p, |s| s.model.app.hub.sessions.sessions.len()) == .Some(before + 1)
         let made = look(p, |s| s.model.app.hub.handoff.made.clone()) ?? ""
-        press(mut p, main.child("open"))
+        press(mut p, docked(main.child("ended")))
         let _ = run(mut p, 1200)
         assert now_at(p) == (openhub.app.route.Screen.Session { source: own.to_source.clone(), session: made.clone() })
         assert times(said(p, own.to_source, made), text) == 1
@@ -191,10 +194,106 @@ test "the largest text with the shortest lines is all on the screen" {
         heard(mut p)
         scrolled(mut p, 10000000.0)
         assert seen(p, docked(deck().child("main").child("go").child("island")).child("press")).pressable
-        let whole = deck().child("main").child("whole")
+        let whole = deck().child("main").child("text").child("whole")
         let count = openhub.model.handoff.parts(look(p, |s| s.model.app.hub.handoff.text.clone()) ?? "", []).len()
         let last = count - 1
         assert shown(p, whole.child("part$last")) && shown(p, whole.child("part0"))
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "no text becomes thousands of parts, and all of it is in them" {
+    // Nothing but findings, and findings between other lines.
+    for each in ["pwd=a1b\n", "pwd=a1b2\nx\n", "pwd=a1b2\nب\n", "\n"] {
+        let text = ""
+        while text.len() < openhub.model.handoff.MOST { text.push(each) }
+        let findings = openhub.model.handoff.secrets(text)
+        let parts = openhub.model.handoff.parts(text, findings)
+        let all: Vec<str> = []
+        let next: u64 = 1
+        let inside: u64 = 0
+        for part in parts {
+            assert part.line == next && part.last >= part.line
+            next = part.last + 1
+            all.push(part.text.clone())
+            if part.found { for one in findings { if one.line >= part.line && one.line <= part.last { inside += 1 } } }
+        }
+        assert parts.len() <= 402 && std.text.join(all, "\n") == text && inside == findings.len()
+    }
+}
+
+/// The shortest of a few runs, so that other work on the computer matters little.
+priv fn time_of(text: str) -> u64 needs { std.sys.Clock } {
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let from = std.sys.Clock.now()
+        let _ = openhub.model.handoff.secrets(text)
+        let took = std.sys.Clock.now() - from
+        if took < best { best = took }
+    }
+    best
+}
+
+test "no text makes the check for secrets slow" {
+    provide { std.sys.Clock.Live } {
+        for unit in ["sk-", "eyJ", "password=x(", "password=", "bearer ", "authorization: basic ", "curl -u ", "SG.", "https://a:", "ghp_-", "token:\"", "رمز "] {
+            // Four times the text takes about four times as long, and not sixteen times.
+            let small = ""
+            while small.len() < openhub.model.handoff.MOST / 4 { small.push(unit) }
+            let large = ""
+            for _ in 0..4 { large.push(small) }
+            assert time_of(large) < time_of(small) * 9 + 1000000
+        }
+    }
+}
+
+test "each page of it starts at its top, and a warning leads to its line" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), true)
+        let _ = run(mut p, SETTLED)
+        let own = pair(p)
+        begin(mut p, own)
+        let main = deck().child("main")
+        assert !secured(p)
+        let note = ""
+        for i in 0..120 { note.push("line $i\n") }
+        note.push(std.text.join(["pass", "word=hunter22"], ""))
+        handed(p, .Note { text: note })
+        heard(mut p)
+        // No picture of it can be taken while it is typed.
+        assert secured(p) && handoff_stage(p) == openhub.state.handoff.Stage.Writing
+        handed(p, .Aim { target: .Session { source: own.to_source.clone(), session: own.to.clone() } })
+        heard(mut p)
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("go").child("island")))
+        let _ = run(mut p, SETTLED)
+        assert handoff_stage(p) == openhub.state.handoff.Stage.Preview && secured(p)
+        let to = seen(p, main.child("to").child("island").child("chosen")).rect
+        assert to.y > 0.0 && to.y + to.h < HEIGHT
+        tap(mut p, main.child("found").child("island").child("row0"))
+        let _ = run(mut p, SETTLED)
+        let at = look(p, |s| s.model.app.hub.handoff.findings[0].line) ?? 0u64
+        let line = seen(p, openhub.screen.handoff.line_id(at)).rect
+        assert line.w > 0.0 && line.y > 0.0 && line.y + line.h < HEIGHT && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the way to the changed files and back keeps what was written" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), true)
+        let _ = run(mut p, SETTLED)
+        let own = pair(p)
+        begin(mut p, own)
+        tell(p, .Fact { source: own.source.clone(), fact: .CapabilityChanged(openhub.model.capability.Capabilities { create: true, changes: true }) })
+        handed(p, .Note { text: "Not yet" })
+        heard(mut p)
+        press(mut p, deck().child("main").child("parts").child("island").child("changes"))
+        assert now_at(p) is .Changes { .. }
+        tap(mut p, ui.key("screen").child("route").child("head").child("back"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Handoff { .. } && handoff_stage(p) == openhub.state.handoff.Stage.Writing
+        assert look(p, |s| s.model.app.hub.handoff.note.clone()) == .Some("Not yet")
         assert openhub.app.close(p.handle)
     }
 }

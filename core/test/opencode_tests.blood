@@ -752,6 +752,48 @@ test "a prompt of the phone keeps its name, and a lost answer repeats the same p
     assert !r.asks("POST /api/session/ses_a/prompt")
 }
 
+test "nobody is told that a prompt was not sent when it may have arrived" {
+    let path = "POST /api/session/ses_a/prompt"
+    let words = "{\"_tag\":\"InvalidRequestError\",\"message\":\"No\"}"
+    let unsure = failure(openhub.model.failure.Failure.Unreachable)
+    // The answer to the first sending was lost. What is said about the second one says nothing about it.
+    for each in [(429u32, ""), (404u32, words.clone()), (400u32, words.clone()), (403u32, ""), (401u32, REFUSED), (401u32, "")] {
+        let r = talking()
+        let call = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+        r.fail(path, openhub.model.wire.Why.Unreachable)
+        r.answer(path, each.0, each.1)
+        r.ended(call, unsure)
+    }
+    // The same words about the only sending are certain.
+    let sure = talking()
+    let refused = sure.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    sure.answer(path, 400, words)
+    sure.ended(refused, failure(openhub.model.failure.Failure.Refused("No")))
+    // A fault of the server while it carried it out, and an answer that cannot be read.
+    let broken = talking()
+    let fault = broken.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    broken.answer(path, 500, words)
+    broken.ended(fault, failure(openhub.model.failure.Failure.Broken(500)))
+    // It can say that it is unavailable after it has begun. Only a refusal of the request itself is certain.
+    let busy = talking()
+    let away = busy.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    busy.answer(path, 503, "{\"message\":\"Service unavailable\"}")
+    busy.ended(away, failure(openhub.model.failure.Failure.Broken(503)))
+    let off = talking()
+    let denied = off.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    off.answer(path, 403, "{\"message\":\"Prompts are disabled\"}")
+    off.ended(denied, failure(openhub.model.failure.Failure.SwitchedOff("Prompts are disabled")))
+    let garbled = talking()
+    let odd = garbled.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    garbled.fail(path, openhub.model.wire.Why.NotHttp)
+    garbled.ended(odd, unsure)
+    // The connection ends for a reason of its own while the prompt is on its way.
+    let cut = talking()
+    let call = cut.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "ses_a", text: "x", mode: .Send, files: [] })
+    cut.answer("GET /api/event", 401, REFUSED)
+    cut.ended(call, unsure)
+}
+
 test "without a connection a command fails at once and is not kept for later" {
     let r = talking()
     r.fail("GET /api/event", openhub.model.wire.Why.Unreachable)

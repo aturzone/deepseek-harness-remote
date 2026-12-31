@@ -76,20 +76,33 @@ priv fn text_at(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> str {
     str.from_utf8(out) ?? ""
 }
 
-priv fn top() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck").child("main") }
+priv fn studio() -> ui.Id { ui.key("screen").child("route").child("studio") }
+
+priv fn stage() -> ui.Id { studio().child("side").child("stage") }
+
+priv fn top() -> ui.Id { studio().child("scroll").child("page").child("deck").child("main") }
+
+priv fn tray() -> ui.Id { top().child("parts").child("island") }
 
 priv fn tile(section: str, across: u64, i: u64) -> ui.Id {
     let line = i / across * across
-    top().child(section).child("island").child("list").child("line$line").child("choice$i")
+    tray().child(section).child("line$line").child("choice$i")
+}
+
+priv fn opened(session: str, part: openhub.screen.persona.Part) -> openhub.screen.manage.View {
+    let v = view(session)
+    v.paint.part = part
+    v
 }
 
 test "the screen fits and can be pressed, in every look and on each size" {
     for s in [
         Setting {}, Setting { light: true, rtl: true }, Setting { scale: 2.0 }, Setting { scale: 2.0, rtl: true, light: true }
-        Setting { reduced: true }, Setting { w: 800.0, h: 360.0 }, Setting { w: 1280.0, h: 800.0, light: true }, Setting { w: 320.0, scale: 2.0 }
+        Setting { reduced: true }, Setting { w: 800.0, h: 360.0 }, Setting { w: 1280.0, h: 800.0, light: true }, Setting { w: 320.0 }, Setting { w: 320.0, scale: 2.0 }
     ] {
-        for session in ["x", ""] {
-            let v = view(session)
+        for part in openhub.screen.persona.PARTS { for session in ["x", ""] { for typing in [false, true] {
+            let v = opened(session, part)
+            v.paint.typing = typing
             put(mut v, session, .Color { rgb: .Some(0x777777u32) })
             put(mut v, session, .Name { text: "Ada Lovelace of London" })
             let w = at(s, move v)
@@ -102,27 +115,35 @@ test "the screen fits and can be pressed, in every look and on each size" {
             for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
             // Even the one that works stands still here, because it is a picture of a state.
             assert !w.slab.v.decl.drifting()
-        }
+            // The hint wraps between the same insets as the other notes.
+            if !typing {
+                let .Some(n) = node(w, top().child("states").child("note").child("text")) else { assert false; return }
+                let r = w.slab.laid.target[n]
+                assert r.x >= openhub.ui.tokens.SPACE_24 && r.x + r.w <= s.w - openhub.ui.tokens.SPACE_24
+            }
+        } } }
     }
 }
 
 test "each picture sends what it shows, and the chosen one is marked" {
-    let w = at(Setting {}, view("x"))
     let usual = openhub.model.persona.usual("x")
+    let w = at(Setting {}, opened("x", .Shape))
     for i in 0u64..6u64 {
         assert sent(w, tile("shape", 3, i)) is .Some(.Shape { shape }) && shape == openhub.model.persona.SHAPES[i]
+        assert chosen(w, tile("shape", 3, i)) == (openhub.model.persona.SHAPES[i] == usual.shape)
     }
+    let w = at(Setting {}, opened("x", .Eyes))
     for i in 0u64..4u64 {
         assert sent(w, tile("eyes", 4, i)) is .Some(.Eyes { eyes }) && eyes == openhub.model.persona.EYES[i]
     }
+    let w = at(Setting {}, opened("x", .Surface))
     for i in 0u64..3u64 {
         assert sent(w, tile("treatment", 3, i)) is .Some(.Treatment { treatment }) && treatment == openhub.model.persona.TREATMENTS[i]
     }
-    for i in 0u64..7u64 {
-        let line = i / 3 * 3
-        let id = top().child("preview").child("island").child("states").child("line$line").child("choice$i")
-        assert sent(w, id) is .Some(.Show { pose }) && pose == openhub.ui.figure.POSES[i]
-        assert text_at(w, id.child("word")) != ""
+    let w = at(Setting {}, opened("x", .Colour))
+    for i in 0u64..6u64 {
+        let id = tray().child("colour").child("ready").child("line0").child("choice$i")
+        assert sent(w, id) is .Some(.Color { action }) && action is .Commit { color } && color.to_rgb() == openhub.ui.tokens.PERSONA_READY[i]
     }
     // Nothing was chosen, so there is nothing to go back from.
     assert has(w, top().child("default").child("go")) && sent(w, top().child("default").child("go")) is .None
@@ -131,46 +152,73 @@ test "each picture sends what it shows, and the chosen one is marked" {
     assert sent(at(Setting {}, move own), top().child("default").child("go")) is .Some(.Default)
 }
 
-test "the pictures of a line are of one height, also when one word needs two lines" {
-    for s in [Setting {}, Setting { scale: 2.0 }] {
-        let across: u64 = if s.scale > 1.0 { 2 } else { 3 }
+priv fn chosen(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> bool {
+    let .Some(i) = node(w, id) else { return false }
+    let d = w.slab.v.decl
+    d.styles[d.style[i].to_u64()].border_w == openhub.ui.tokens.STROKE
+}
+
+test "for a source nothing is marked until it is chosen" {
+    let v = opened("", .Shape)
+    let w = at(Setting {}, v.clone())
+    for i in 0u64..6u64 { assert !chosen(w, tile("shape", 3, i)) }
+    put(mut v, "", .Shape { shape: .Dome })
+    let w = at(Setting {}, move v)
+    for i in 0u64..6u64 { assert chosen(w, tile("shape", 3, i)) == (i == 3) }
+}
+
+test "the states can be looked at from everywhere, and stand in two lines where there is no room" {
+    for s in [Setting {}, Setting { w: 320.0 }, Setting { scale: 2.0 }, Setting { rtl: true }] {
         let w = at(s, view("x"))
-        let states = top().child("preview").child("island").child("states")
-        let high: f32 = 0.0
+        let list = (if s.scale > 1.0 { top().child("states") } else { studio().child("side") }).child("rail").child("list")
+        let across: u64 = if s.w < 360.0 { 4 } else { 7 }
         for i in 0u64..7u64 {
             let line = i / across * across
-            let .Some(n) = node(w, states.child("line$line").child("choice$i")) else {
-                assert s.scale < 0.0
-                continue
-            }
-            let r = w.slab.laid.target[n]
-            if i == line { high = r.h }
-            assert r.h == high
-            let .Some(word) = node(w, states.child("line$line").child("choice$i").child("word")) else { continue }
-            let t = w.slab.laid.target[word]
-            // And no word leaves its tile.
-            assert t.y + t.h <= r.y + r.h && t.x >= r.x && t.x + t.w <= r.x + r.w
+            assert sent(w, list.child("line$line").child("choice$i")) is .Some(.Show { pose }) && pose == openhub.ui.figure.POSES[i]
         }
     }
 }
 
-test "the preview says that it is one, and whose look it is" {
-    let island = top().child("preview").child("island")
+test "tabs open one tray at a time, and large words have all of them below each other" {
+    let w = at(Setting {}, opened("x", .Eyes))
+    assert has(w, tray().child("eyes")) && !has(w, tray().child("shape")) && !has(w, tray().child("colour"))
+    for i in 0u64..4u64 {
+        assert sent(w, tray().child("tabs").child("row").child("part$i")) is .Some(.Open { part }) && part == openhub.screen.persona.PARTS[i]
+    }
+    let w = at(Setting { scale: 2.0 }, opened("x", .Eyes))
+    for key in ["shape", "eyes", "treatment", "colour"] { assert has(w, tray().child(key)) }
+    assert !has(w, tray().child("tabs"))
+}
+
+test "the stage stays on the screen, and leaves room to choose" {
+    for s in [Setting { h: 800.0 }, Setting { h: 640.0 }, Setting { h: 800.0, scale: 2.0 }, Setting { w: 800.0, h: 360.0 }] {
+        let w = at(s, view("x"))
+        let .Some(a) = node(w, stage()) else { assert false; return }
+        let .Some(b) = node(w, studio().child("scroll")) else { assert false; return }
+        let r = w.slab.laid.target[a]
+        let page = w.slab.laid.target[b]
+        assert r.y + r.h <= s.h && page.y + page.h <= s.h + 0.01 && page.h >= s.h * 0.3
+        assert if s.w >= openhub.ui.tokens.WIDE { page.x >= r.x + r.w } else { page.y >= r.y + r.h }
+    }
+}
+
+test "the stage says that it is a preview, of which state, and whose look it is" {
+    let words = stage().child("body").child("words")
     let v = view("x")
-    put(mut v, "x", .Name { text: "Ada" })
     let w = at(Setting {}, v.clone())
-    assert text_at(w, island.child("stage").child("name")) == "Ada" && text_at(w, island.child("stage").child("about")) == "Weekly water report"
-    assert text_at(w, island.child("note")) == openhub.text.format.words(.English).persona_preview_note
-    let all = at(Setting {}, view(""))
-    assert !has(all, island.child("stage").child("name")) && text_at(all, island.child("stage").child("about")) == "Studio"
+    assert text_at(w, words.child("state")) == openhub.text.format.words(.English).session_needs_you
+    assert text_at(w, words.child("about")) == "Preview · Weekly water report"
+    put(mut v, "x", .Name { text: "Ada" })
+    assert text_at(at(Setting {}, move v), words.child("about")) == "Preview · Ada"
+    assert text_at(at(Setting {}, view("")), words.child("about")) == "Preview · Studio"
 }
 
 test "a colour that is hard to see is said, and stays as it was chosen" {
-    let faint = top().child("colour").child("island").child("body").child("faint")
+    let faint = tray().child("colour").child("faint")
     for light in [false, true] {
         for each in [(0x000000u32, !light), (0xFFFFFFu32, light), (0x777777u32, false)] {
             let (rgb, want) = each
-            let v = view("x")
+            let v = opened("x", .Colour)
             put(mut v, "x", .Color { rgb: .Some(rgb) })
             assert openhub.screen.persona.shown(v).color == .Some(rgb)
             assert has(at(Setting { light }, move v), faint) == want
@@ -180,7 +228,7 @@ test "a colour that is hard to see is said, and stays as it was chosen" {
 
 test "the fields are where the native editor looks for them" {
     for session in ["x", ""] {
-        let w = at(Setting {}, view(session))
+        let w = at(Setting {}, opened(session, .Colour))
         assert has(w, openhub.screen.fields.persona_name()) && has(w, openhub.screen.fields.persona_hex())
     }
 }

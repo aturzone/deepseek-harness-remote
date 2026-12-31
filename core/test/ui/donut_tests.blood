@@ -7,10 +7,6 @@ priv enum Msg { Choose { at: u64 }, Clear, Tilt { on: bool } }
 
 priv const WIDTH: f32 = 360.0
 priv const FRAME_NS: u64 = 16000000u64
-priv const KINDS: [openhub.ui.system.line.Kind; 6] = [
-    openhub.ui.system.line.Kind.Bold, openhub.ui.system.line.Kind.Broken, openhub.ui.system.line.Kind.Plain,
-    openhub.ui.system.line.Kind.Thin, openhub.ui.system.line.Kind.Dotted, openhub.ui.system.line.Kind.Faint,
-]
 
 @derive(Copy)
 priv struct Case {
@@ -34,7 +30,7 @@ priv fn looks() -> Vec<openhub.ui.look.Look> {
     [usual(), look(.Light, 1.0, false, false), look(.Dark, 1.0, true, false), look(.Light, 2.0, false, false), look(.Dark, 2.0, true, true)]
 }
 
-/// Even, dominant, tiny, one kind that fills nearly all of the circle in each texture, and a single group.
+/// Even, dominant, tiny, one group that fills nearly all of the circle, and a single group.
 priv fn mixes() -> Vec<[u64; 6]> {
     let out: Vec<[u64; 6]> = [[2, 1, 2, 4, 1, 3], [1, 0, 0, 3, 0, 4], [1, 1, 1, 1, 1, 1], [1, 0, 0, 0, 0, 400], [0, 0, 0, 5, 0, 0]]
     for i in 0u64..6u64 {
@@ -58,14 +54,17 @@ priv fn donut(c: Case) -> openhub.ui.components.donut.Donut {
     for i in 0u64..6u64 {
         sum += c.counts[i]
         let count = c.counts[i]
-        shares.push(openhub.ui.components.donut.Share { word: names[i].clone(), count, number: "$count", line: KINDS[i] })
+        shares.push(openhub.ui.components.donut.Share { word: names[i].clone(), count, number: "$count", percent: "12%" })
     }
-    openhub.ui.components.donut.Donut { total: "$sum", name: w.title_sessions.clone(), shares, chosen: c.chosen, depth: c.depth, tilt_word: "Depth" }
+    openhub.ui.components.donut.Donut {
+        title: w.hub_status.clone(), total: "$sum", name: w.title_sessions.clone(), shares, chosen: c.chosen, depth: c.depth
+        view_word: w.hub_view.clone(), deep_word: w.hub_deep.clone(), flat_word: w.hub_flat.clone()
+    }
 }
 
 priv fn draw(c: Case, mut v: ui.View<Msg>) {
     let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
-    openhub.ui.components.donut.draw(c.look, mut v, "it", donut(c), c.opened, |action| match action {
+    openhub.ui.components.donut.draw(c.look, mut v, "it", donut(c), v.vp().w - openhub.ui.tokens.SCREEN_MARGIN * 2.0, c.opened, |action| match action {
         .Choose { at } => Msg.Choose { at }
         .Clear => Msg.Clear
         .Tilt { on } => Msg.Tilt { on }
@@ -90,7 +89,10 @@ priv fn frame(c: Case) -> ui.Scene<Msg> {
 
 priv fn it() -> ui.Id { ui.key("root").child("it") }
 
-priv fn figure() -> ui.Id { it().child("stage").child("figure") }
+priv fn figure() -> ui.Id { it().child("figure") }
+
+/// The two sides of the switch in the head: 3D, and flat.
+priv fn side(i: u64) -> ui.Id { it().child("head").child("view").child("row").child("part$i") }
 
 priv fn line(i: u64) -> ui.Id { it().child("legend").child("line").index(i) }
 
@@ -110,10 +112,10 @@ priv fn sent(w: ui.Scene<Msg>, id: ui.Id) -> Option<Msg> {
     .None
 }
 
-priv fn strokes(w: ui.Scene<Msg>, name: str) -> u64 {
-    let .Some(i) = at(w, figure().child(name)) else { return 0 }
+priv fn tris(w: ui.Scene<Msg>) -> u64 {
+    let .Some(i) = at(w, figure().child("ring")) else { return 0 }
     let n: u64 = 0
-    for c in w.slab.v.decl.canvases { if c.node.to_u64() == i { n += (c.to - c.from).to_u64() } }
+    for t in w.slab.v.decl.tris { if t.node.to_u64() == i { n += 1 } }
     n
 }
 
@@ -144,143 +146,231 @@ test "a larger count has a larger part, equal ones are equal, and the smallest c
 }
 
 test "a small part is moved up but its number stays true" {
-    let w = frame(Case { look: usual(), counts: [1, 0, 0, 0, 0, 400] })
-    let d = donut(Case { look: usual(), counts: [1, 0, 0, 0, 0, 400] })
+    let c = Case { look: usual(), counts: [1, 0, 0, 0, 0, 400] }
+    let d = donut(c)
     assert d.total == "401" && d.shares[0].number == "1" && d.shares[5].number == "400"
     assert openhub.ui.components.donut.ends(d)[0] >= openhub.ui.tokens.DONUT_LEAST - 0.0001
     // Only groups that have something are listed.
+    let w = frame(c)
     assert at(w, line(1)) is .None && at(w, line(5)) is .Some(_)
 }
 
-test "the gap between two slices is as wide at the hole as outside" {
-    let d = openhub.ui.components.donut.lying(donut(Case { look: usual(), counts: [1, 1, 1, 1, 1, 1] }), 0.0)
-    let .Some(a) = d.slice(0.0, 0.3, 0.0) else { assert false; return }
-    let .Some(b) = d.slice(0.3, 0.6, 0.0) else { assert false; return }
-    for out in [0.0f32, 1.0] {
-        let (r1, t1) = a.spot(1.0, out)
-        let (r2, t2) = b.spot(0.0, out)
-        let (x1, y1) = d.at(r1, t1, 0.0, false)
-        let (x2, y2) = d.at(r2, t2, 0.0, false)
-        let apart = std.f32.sqrt((x1 - x2) * (x1 - x2) + (y1 - y2) * (y1 - y2))
-        assert (apart - d.gap - d.corner * 2.0).abs() < 0.05
-    }
-    // Without room for its corners there is no slice, and one that is alone has no ends.
-    assert d.slice(0.2, 0.21, 0.0) is .None
-    assert d.slice(0.0, 1.0, 0.0) is .Some(s) && s.closed
-}
+// --- Geometry
 
-test "a finger finds the slice that is drawn there, mirrored and tilted too" {
-    for rtl in [false, true] {
-        for turned in [0.0f32, 1.0] {
-            for counts in mixes() {
-                let shown = donut(Case { look: usual(), counts })
-                let d = openhub.ui.components.donut.lying(shown, turned)
-                let ends = openhub.ui.components.donut.ends(shown)
-                let slack = openhub.ui.tokens.SPACE_8
-                let from: f32 = 0.0
-                for i in 0u64..6u64 {
-                    if d.slice(from, ends[i], 0.0) is .Some(s) {
-                        for along in [0.0f32, 0.5, 1.0] {
-                            for out in [0.0f32, 0.5, 1.0] {
-                                let (reach, angle) = s.spot(along, out)
-                                let (x, y) = d.at(reach, angle, 0.0, rtl)
-                                assert d.hit(x, y, ends, slack, rtl) == openhub.ui.donut_shape.Hit.Slice { at: i }
-                            }
-                        }
-                    }
-                    from = ends[i]
+priv fn still(lift: f32) -> openhub.ui.donut_shape.Moves { openhub.ui.donut_shape.Moves { lift } }
+
+test "the outline of a slice stays inside its arcs, has air on both sides, and runs with the clock" {
+    for tip in [0.0f32, 0.4, 1.0] {
+        let r = openhub.ui.donut_shape.ring(tip, 1.0)
+        for (from, to) in [(0.0f32, 0.045f32), (0.1, 0.4), (0.2, 0.9), (0.0, 0.97)] {
+            let .Some(s) = r.slice(from, to, still(0.0)) else { assert false; return }
+            assert s.far.len() == s.near.len() && !s.closed
+            let a = from * openhub.ui.donut_shape.whole_turn() + r.turn
+            let b = to * openhub.ui.donut_shape.whole_turn() + r.turn
+            let ring = s.outline()
+            let area: f32 = 0.0
+            for i in 0..ring.len() {
+                let p = ring[i]
+                let q = ring[(i + 1) % ring.len()]
+                area += p.x * q.y - q.x * p.y
+                let reach = std.f32.sqrt(p.x * p.x + p.y * p.y)
+                assert reach <= r.outer + 0.01 && reach >= r.hole - 0.6
+                // How far it is from the two rays between which it lies. A slice that is more than half has both far away.
+                if to - from < 0.5 {
+                    let first = std.f32.cos(a) * p.x + std.f32.sin(a) * p.y
+                    let last = -(std.f32.cos(b) * p.x + std.f32.sin(b) * p.y)
+                    assert first >= openhub.ui.tokens.DONUT_GAP / 2.0 - 0.01 && last >= openhub.ui.tokens.DONUT_GAP / 2.0 - 0.01
                 }
-                assert d.hit(d.side / 2.0, d.middle(), ends, slack, rtl) == openhub.ui.donut_shape.Hit.Middle
-                assert d.hit(0.0, 0.0, ends, slack, rtl) == openhub.ui.donut_shape.Hit.Outside
             }
+            assert area > 0.0
         }
     }
-    // The first quarter is on the right, and on the left when mirrored. The side of the tilted disc counts as its slice.
-    let shown = donut(Case { look: usual(), counts: [1, 1, 1, 1, 0, 0] })
-    let ends = openhub.ui.components.donut.ends(shown)
-    let flat = openhub.ui.components.donut.lying(shown, 0.0)
-    assert flat.hit(118.0, 32.0, ends, 8.0, false) == openhub.ui.donut_shape.Hit.Slice { at: 0 }
-    assert flat.hit(118.0, 32.0, ends, 8.0, true) == openhub.ui.donut_shape.Hit.Slice { at: 3 }
-    let tilted = openhub.ui.components.donut.lying(shown, 1.0)
-    let (x, y) = tilted.at(tilted.outer, 2.5, -tilted.drop, false)
-    assert tilted.hit(x, y, ends, 0.5, false) == openhub.ui.donut_shape.Hit.Slice { at: 1 }
 }
 
-test "all of it is drawn in every look, mix, selection and moment, and stays in its square" {
+test "a slice grows out of nothing, and one that takes the whole ring closes it" {
+    for tip in [0.0f32, 1.0] {
+        let r = openhub.ui.donut_shape.ring(tip, 1.0)
+        assert r.slice(0.3, 0.3, still(0.0)) is .None && r.slice(0.4, 0.3, still(0.0)) is .None
+        // From one moment to the next no point jumps, at either end of the scale.
+        for (low, high) in [(0.0002f32, 0.03f32), (0.93, 0.9994)] {
+            let last: Option<ui.canvas.Pt> = .None
+            for k in 0u64..200u64 {
+                let share = low + (high - low) * k.to_f32() / 199.0
+                let .Some(s) = r.slice(0.0, share, still(0.0)) else { assert false; return }
+                for p in s.outline() { assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) }
+                if last is .Some(was) { assert was.dist(s.far[0]) < 2.0 }
+                last = .Some(s.far[0])
+            }
+        }
+        let .Some(whole) = r.slice(0.0, 1.0, still(0.0)) else { assert false; return }
+        assert whole.closed && whole.far[0].dist(whole.far[whole.far.len() - 1]) < 0.01
+    }
+}
+
+test "only what faces the user has a wall, and from above there is none" {
+    let deep = openhub.ui.donut_shape.ring(1.0, 1.0)
+    for (from, to) in [(0.0f32, 0.25f32), (0.3, 0.7), (0.0, 1.0), (0.5, 0.55)] {
+        let .Some(s) = deep.slice(from, to, still(0.0)) else { assert false; return }
+        let walls = s.walls()
+        assert walls.len() > 0
+        for run in walls {
+            assert run.line.len() > 1
+            for i in 1..run.line.len() { assert run.line[i].x < run.line[i - 1].x }
+        }
+        let .Some(low) = deep.slice(from, to, openhub.ui.donut_shape.Moves { rise: 0.0 }) else { assert false; return }
+        assert low.walls().len() == 0
+    }
+}
+
+test "a chosen slice comes out on the table, and at the back up as well; from above it swells" {
+    let deep = openhub.ui.donut_shape.ring(1.0, 1.0)
+    let .Some(back) = deep.slice(0.9, 1.1, still(1.0)) else { assert false; return }
+    let .Some(front) = deep.slice(0.4, 0.6, still(1.0)) else { assert false; return }
+    let .Some(right) = deep.slice(0.15, 0.35, still(1.0)) else { assert false; return }
+    assert near(back.up, openhub.ui.tokens.DONUT_UP) && back.y < deep.table
+    assert near(front.up, 0.0) && front.y > deep.table && near(right.x - deep.x, openhub.ui.tokens.DONUT_OUT)
+    let flat = openhub.ui.donut_shape.ring(0.0, 1.0)
+    let .Some(wide) = flat.slice(0.1, 0.4, still(1.0)) else { assert false; return }
+    let most: f32 = 0.0
+    for p in wide.far { most = std.num.max<f32>(most, std.f32.sqrt(p.x * p.x + p.y * p.y)) }
+    assert (most - flat.outer - openhub.ui.tokens.DONUT_SWELL).abs() < 0.05 && near(wide.x, flat.x) && near(wide.up, 0.0)
+}
+
+/// Every slice at rest in the order in which it is painted.
+priv fn drawn(ends: Vec<f32>, r: openhub.ui.donut_shape.Ring, chosen: Option<u64>) -> Vec<openhub.ui.donut_shape.Placed> {
+    let out: Vec<openhub.ui.donut_shape.Placed> = []
+    for up in [false, true] {
+        let from: f32 = 0.0
+        for i in 0..ends.len() {
+            let is_up = chosen == .Some(i)
+            let moves = openhub.ui.donut_shape.Moves { lift: if is_up { 1.0 } else { 0.0 }, rise: r.tip }
+            if is_up == up && r.slice(from, ends[i], moves) is .Some(slice) { out.push(openhub.ui.donut_shape.Placed { at: i, slice }) }
+            from = ends[i]
+        }
+    }
+    out
+}
+
+test "a finger finds the slice that is seen there, on its top and on its wall, in both views and mirrored" {
+    for rtl in [false, true] {
+        for tip in [0.0f32, 1.0] {
+          for scale in [1.0f32, 0.868] {
+            let r = openhub.ui.donut_shape.ring(tip, scale)
+            for counts in mixes() {
+                let ends = openhub.ui.components.donut.ends(donut(Case { look: usual(), counts }))
+                for pick in 0u64..7u64 {
+                    if pick < 6 && counts[pick] == 0 { continue }
+                    let all = drawn(ends, r, if pick < 6 { .Some(pick) } else { .None })
+                    for k in 0..all.len() {
+                        let s = all[k].slice.clone()
+                        let n = s.far.len() / 2
+                        let p = s.at(s.far[n].mid(s.near[n]), s.tall, rtl)
+                        assert s.covers(p.x, p.y, rtl)
+                        // The last one that is painted there is the one that is seen.
+                        let seen = all[k].at
+                        for other in all { if other.slice.covers(p.x, p.y, rtl) { seen = other.at } }
+                        assert r.hit(p.x, p.y, all, ends, rtl) == openhub.ui.donut_shape.Hit.Slice { at: seen }
+                        if pick < 6 && all[k].at == pick { assert seen == pick }
+                    }
+                    let (x, y) = (openhub.ui.tokens.DONUT_W / 2.0 * scale, openhub.ui.tokens.DONUT_H / 2.0 * scale)
+                    assert r.hit(x, y, all, ends, rtl) == openhub.ui.donut_shape.Hit.Middle
+                    assert r.hit(0.0, 0.0, all, ends, rtl) == openhub.ui.donut_shape.Hit.Outside
+                }
+            }
+          }
+        }
+    }
+    // The first quarter is on the right, and on the left when mirrored. A gap belongs to the slice beside it.
+    let ends = openhub.ui.components.donut.ends(donut(Case { look: usual(), counts: [1, 1, 1, 1, 0, 0] }))
+    let r = openhub.ui.donut_shape.ring(1.0, 1.0)
+    let all = drawn(ends, r, .None)
+    assert r.hit(240.0, 60.0, all, ends, false) == openhub.ui.donut_shape.Hit.Slice { at: 0 }
+    assert r.hit(240.0, 60.0, all, ends, true) == openhub.ui.donut_shape.Hit.Slice { at: 3 }
+    assert r.hit(152.5, 180.0, all, ends, false) == openhub.ui.donut_shape.Hit.Slice { at: 1 }
+    // The wall of a front slice, below the edge of its top.
+    let wall = all[1].slice.at(all[1].slice.far[all[1].slice.far.len() / 2], 4.0, false)
+    assert r.hit(wall.x, wall.y - 1.0, all, ends, false) == openhub.ui.donut_shape.Hit.Slice { at: 1 }
+}
+
+// --- Tones
+
+test "every step of ink can be seen on the island and told from the next one, and a wall is deeper than its top" {
+    for mode in [openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.Mode.Light] {
+        let p = openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        let rest = openhub.ui.tokens.slice_rest(p)
+        for step in 0u64..openhub.ui.tokens.SLICE_STEPS {
+            let ink = openhub.ui.tokens.slice_ink(p, step)
+            assert openhub.ui.tokens.contrast(ink.top, p.island) >= openhub.ui.tokens.SHAPE_CONTRAST
+            let own = openhub.ui.tokens.luminance(ink.top)
+            assert openhub.ui.tokens.luminance(ink.wall) < own && openhub.ui.tokens.luminance(ink.foot) < openhub.ui.tokens.luminance(ink.wall)
+            assert openhub.ui.tokens.luminance(ink.lit) >= own
+            // What is chosen stands out from what is not.
+            assert openhub.ui.tokens.contrast(ink.top, rest.top) > 1.5
+            if step > 0 { assert openhub.ui.tokens.contrast(ink.top, openhub.ui.tokens.slice_ink(p, step - 1).top) > 1.25 }
+        }
+    }
+}
+
+// --- What a frame declares
+
+test "all of it is drawn in every look, mix, selection and moment, and stays in its island" {
     for l in looks() {
         for counts in mixes() {
             for depth in [false, true] {
                 for pick in 0u64..7u64 {
                     if pick < 6 && counts[pick] == 0 { continue }
-                    let chosen: Option<u64> = if pick < 6 { .Some(pick) } else { .None }
-                    for opened in [0.0f32, 0.5, 1.0] {
-                        let w = frame(Case { look: l, counts, chosen, depth, opened })
-                        for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
-                        assert strokes(w, "sides") + strokes(w, "faces") + strokes(w, "front") > 0
-                        assert (strokes(w, "front") > 0) == (pick < 6 && opened == 1.0) || opened < 1.0
+                    let w = frame(Case { look: l, counts, chosen: if pick < 6 { .Some(pick) } else { .None }, depth })
+                    let n = tris(w)
+                    assert n > 300 && n < 4000
+                    let ring = place(w, figure())
+                    let island = place(w, it())
+                    for t in w.slab.v.decl.tris {
+                        for p in [t.tri.a, t.tri.b, t.tri.c] {
+                            let c = std.simd.f32x2.to_array(p)
+                            assert std.f32.is_finite(c[0]) && std.f32.is_finite(c[1])
+                            assert ring.x + c[0] >= island.x && ring.x + c[0] <= island.x + island.w
+                            assert ring.y + c[1] >= island.y && ring.y + c[1] <= island.y + island.h
+                        }
                     }
                 }
             }
         }
     }
-    let side = openhub.ui.tokens.DONUT
-    for turned in [0.0f32, 0.5, 1.0] {
-        let d = openhub.ui.components.donut.lying(donut(Case { look: usual(), counts: [1; 6] }), turned)
-        let reach = d.outer + openhub.ui.tokens.DONUT_FORWARD
-        for i in 0u64..24u64 {
-            let angle = openhub.ui.donut_shape.whole_turn() * i.to_f32() / 24.0
-            let (x, y) = d.at(reach, angle, openhub.ui.tokens.DONUT_RISE * turned, false)
-            let (_, low) = d.at(reach, angle, -d.drop, false)
-            assert x >= -0.01 && x <= side + 0.01 && y >= -0.01 && low <= side + 0.01
-        }
-    }
 }
 
-test "nothing is dropped while the disc turns and a slice comes forward" {
-    for counts in mixes() {
-        let pick: u64 = 0
-        while counts[pick] < 2 && pick < 5 { pick += 1 }
-        if counts[pick] == 0 { pick = 0 }
-        let w = open()
-        let _ = step(mut w, Case { look: usual(), counts }, 1)
-        w.invalidate()
-        for n in 2u64..60u64 {
-            let _ = step(mut w, Case { look: usual(), counts, chosen: .Some(pick), depth: true }, n)
-            for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
-        }
-        assert !w.wants_frame_now()
-    }
-}
-
-test "the lines of the legend are the way in without the drawing" {
+test "the keys of the legend and the switch are the way in without the drawing" {
     for l in looks() {
         let c = Case { look: l, counts: [2, 1, 2, 4, 1, 3], chosen: .Some(3) }
         let w = frame(c)
         let ring = place(w, figure())
-        let last: f32 = 0.0
         for i in 0u64..6u64 {
             let r = place(w, line(i))
-            assert r.h >= openhub.ui.tokens.TARGET && r.w >= openhub.ui.tokens.TARGET && r.y >= last
+            assert r.h >= openhub.ui.tokens.TARGET && r.w >= openhub.ui.tokens.TARGET && r.y >= ring.y + ring.h
             assert r.x >= 0.0 && r.x + r.w <= WIDTH
-            last = r.y + r.h - 0.01
             assert sent(w, line(i)) == .Some(Msg.Choose { at: i })
-            // Large text puts the legend below. Otherwise it stands after the donut in the direction of reading.
-            if l.sizes.is_large() { assert r.y >= ring.y + ring.h } else if l.rtl { assert r.x + r.w <= ring.x } else { assert r.x >= ring.x + ring.w }
-            let word = place(w, line(i).child("word"))
-            let number = place(w, line(i).child("number"))
-            if l.rtl { assert number.x + number.w <= word.x + 0.01 } else { assert word.x + word.w <= number.x + 0.01 }
+            for j in 0..i {
+                let o = place(w, line(j))
+                assert o.x + o.w <= r.x + 0.01 || r.x + r.w <= o.x + 0.01 || o.y + o.h <= r.y + 0.01
+            }
         }
-        let tilt = place(w, it().child("stage").child("tilt"))
-        assert tilt.w >= openhub.ui.tokens.TARGET && tilt.h >= openhub.ui.tokens.TARGET && tilt.y >= ring.y + ring.h
-        assert sent(w, it().child("stage").child("tilt")) == .Some(Msg.Tilt { on: true })
-        assert sent(frame(Case { depth: true, ..c }), it().child("stage").child("tilt")) == .Some(Msg.Tilt { on: false })
+        for i in 0u64..2u64 {
+            let r = place(w, side(i))
+            assert r.w >= openhub.ui.tokens.TARGET && r.h >= openhub.ui.tokens.TARGET && r.y + r.h <= ring.y
+            assert sent(w, side(i)) == .Some(Msg.Tilt { on: i == 0 })
+        }
+        assert (place(w, side(0)).x > place(w, side(1)).x) == l.rtl
     }
 }
 
-test "TalkBack hears which line is chosen and how the disc lies" {
-    let w = frame(Case { look: usual(), counts: [2, 1, 2, 4, 1, 3], chosen: .Some(3), depth: true })
-    assert flags(w, line(3)) & ui.SELECTED != 0u8 && flags(w, line(2)) & ui.SELECTED == 0u8
-    assert flags(w, line(2)) & ui.SELECTABLE != 0u8
+test "TalkBack hears which key is chosen and which view is on" {
+    for depth in [false, true] {
+        let w = frame(Case { look: usual(), counts: [2, 1, 2, 4, 1, 3], chosen: .Some(3), depth })
+        assert flags(w, line(3)) & ui.SELECTED != 0u8 && flags(w, line(2)) & ui.SELECTED == 0u8
+        assert flags(w, line(2)) & ui.SELECTABLE != 0u8
+        for i in 0u64..2u64 {
+            assert flags(w, side(i)) & ui.SELECTABLE != 0u8 && (flags(w, side(i)) & ui.SELECTED != 0u8) == (depth == (i == 0))
+        }
+    }
 }
 
 priv fn flags(w: ui.Scene<Msg>, id: ui.Id) -> u8 {
@@ -298,68 +388,204 @@ test "the middle lets go of a choice, and has nothing to do without one" {
     }
 }
 
-test "a choice moves the slices, settles, and then draws nothing" {
+// --- Movement
+
+/// Runs until it rests, and says how many frames were drawn.
+priv fn rest(mut w: ui.Scene<Msg>, c: Case) -> u64 {
+    w.invalidate()
+    let frames: u64 = 0
+    for _ in 0u64..200u64 {
+        let now = w.now_ns / FRAME_NS + 1
+        if step(mut w, c, now) != ui.engine.FrameKind.Idle { frames += 1 }
+    }
+    frames
+}
+
+test "a choice, the other view and new counts move the ring, all of it settles, and then nothing is drawn" {
     for l in looks() {
-        let c = Case { look: l, counts: [2, 1, 2, 4, 1, 3] }
+        let c = Case { look: l, counts: [2, 1, 2, 4, 1, 3], depth: true }
         let w = open()
         let _ = step(mut w, c, 1)
         assert step(mut w, c, 2) == ui.engine.FrameKind.Idle
-        for next in [Case { chosen: .Some(3), ..c }, Case { chosen: .Some(0), depth: true, ..c }, c] {
-            w.invalidate()
-            let frames: u64 = 0
-            for n in 1u64..90u64 {
-                let now = w.now_ns / FRAME_NS + 1
-                let _ = n
-                if step(mut w, next, now) != ui.engine.FrameKind.Idle { frames += 1 }
-            }
-            if l.reduced { assert frames == 1 } else { assert frames > 4 && frames < 70 }
+        for next in [
+            Case { chosen: .Some(3), ..c }, Case { chosen: .Some(0), ..c }, Case { chosen: .Some(0), depth: false, ..c }, c,
+            Case { counts: [2, 0, 2, 5, 1, 3], ..c }, Case { counts: [12, 1, 2, 4, 1, 3], ..c },
+        ] {
+            let frames = rest(mut w, next)
+            if l.reduced { assert frames == 1 } else { assert frames > 4 && frames < 180 }
             assert !w.wants_frame_now()
+            // At rest it is the same picture as one that never moved.
+            assert tris(w) == tris(frame(next))
         }
     }
 }
 
-test "slices arrive one after the other and all of them are there at the end" {
-    for count in 1u64..7u64 {
-        for order in 0..count {
-            assert openhub.ui.motion.cascade(0.0, order, count) == 0.0 && openhub.ui.motion.cascade(1.0, order, count) == 1.0
-            if order > 0 { assert openhub.ui.motion.cascade(0.3, order, count) <= openhub.ui.motion.cascade(0.3, order - 1, count) }
+/// The outermost points of the ring, as a rough measure of where it is.
+priv fn bounds(w: ui.Scene<Msg>) -> (f32, f32) {
+    let low: f32 = 10000.0
+    let wide: f32 = 0.0
+    for t in w.slab.v.decl.tris {
+        for p in [t.tri.a, t.tri.b, t.tri.c] {
+            let c = std.simd.f32x2.to_array(p)
+            low = std.num.min<f32>(low, c[1])
+            wide = std.num.max<f32>(wide, c[0])
         }
     }
-    assert openhub.ui.motion.cascade(0.4, 0, 6) > openhub.ui.motion.cascade(0.4, 2, 6)
+    (low, wide)
 }
+
+test "a chosen slice goes a little past its mark and comes back" {
+    let c = Case { look: usual(), counts: [1, 0, 1, 0, 1, 1], depth: true }
+    let w = open()
+    let _ = step(mut w, c, 1)
+    w.invalidate()
+    let most: f32 = 0.0
+    let next = Case { chosen: .Some(0), ..c }
+    for n in 2u64..120u64 {
+        let _ = step(mut w, next, n)
+        let (_, wide) = bounds(w)
+        most = std.num.max<f32>(most, wide)
+    }
+    let (_, end) = bounds(w)
+    assert most > end + 0.5 && most < end + openhub.ui.tokens.DONUT_OUT / 2.0
+}
+
+test "the slices arrive one after another, every word is there before them, and coming back shows none of it" {
+    let c = Case { look: usual(), counts: [2, 1, 2, 4, 1, 3], depth: true }
+    let w = open()
+    let _ = step(mut w, Case { opened: 0.0, ..c }, 1)
+    let done = frame(c)
+    for id in [line(0).child("said").child("word"), line(5).child("said").child("numbers").child("percent"), figure().child("seat").child("total")] {
+        assert at(w, id) is .Some(_) && place(w, id) == place(done, id)
+    }
+    // Nothing can be seen of the ring yet, and at the end nothing of it can be seen through.
+    assert solid(w) == 0
+    w.invalidate()
+    let last: u64 = 0
+    let steps: u64 = 0
+    for n in 2u64..150u64 {
+        let _ = step(mut w, c, n)
+        let now = solid(w)
+        if now > last { steps += 1 }
+        last = std.num.max<u64>(last, now)
+    }
+    assert steps >= 4 && !w.wants_frame_now() && solid(w) == solid(done)
+    // `opened` is 1 from the first frame when the user comes back.
+    let back = open()
+    let _ = step(mut back, c, 1)
+    assert solid(back) == solid(done) && step(mut back, c, 2) == ui.engine.FrameKind.Idle
+}
+
+/// How many triangles are opaque all over.
+priv fn solid(w: ui.Scene<Msg>) -> u64 {
+    let n: u64 = 0
+    for t in w.slab.v.decl.tris {
+        let a = std.simd.f16x4.to_array(t.tri.ink_a)
+        let b = std.simd.f16x4.to_array(t.tri.ink_b)
+        let c = std.simd.f16x4.to_array(t.tri.ink_c)
+        if a[3].to_f32() > 0.99 && b[3].to_f32() > 0.99 && c[3].to_f32() > 0.99 { n += 1 }
+    }
+    n
+}
+
+test "a phone that is narrower than usual gets a smaller plot, a wider one never a larger one" {
+    let l = looks()
+    l.push(look(.Light, 1.0, true, false))
+    for one in l {
+        for depth in [false, true] {
+            for pick in 0u64..7u64 {
+                let c = Case { look: one, counts: [2, 1, 2, 4, 1, 3], chosen: if pick < 6 { .Some(pick) } else { .None }, depth }
+                for wide in [280.0f32, 320.0, 360.0, 600.0] {
+                    let w = ui.Scene.open<Msg>(256, wide, 1000.0)
+                    let _ = step(mut w, c, 1)
+                    let plot = place(w, figure())
+                    let island = place(w, it())
+                    let most = std.num.min<f32>(island.w - openhub.ui.tokens.SPACE_16 * 2.0, openhub.ui.tokens.DONUT_W)
+                    assert near(plot.w, most) && (plot.h / plot.w - openhub.ui.tokens.DONUT_H / openhub.ui.tokens.DONUT_W).abs() < 0.001
+                    for t in w.slab.v.decl.tris {
+                        for p in [t.tri.a, t.tri.b, t.tri.c] {
+                            let q = std.simd.f32x2.to_array(p)
+                            assert plot.x + q[0] >= island.x && plot.x + q[0] <= island.x + island.w && plot.y + q[1] >= island.y
+                        }
+                    }
+                    for i in 0u64..6u64 {
+                        let r = place(w, line(i))
+                        assert r.x >= island.x && r.x + r.w <= island.x + island.w && r.h >= openhub.ui.tokens.TARGET
+                    }
+                    let last = place(w, side(if one.rtl { 0 } else { 1 }))
+                    assert last.x >= island.x && last.x + last.w <= island.x + island.w
+                }
+            }
+        }
+    }
+}
+
+test "the body that is kept from frame to frame is the one that a new frame would have, whatever changed" {
+    let a = Case { look: usual(), counts: [2, 1, 2, 4, 1, 3], depth: true }
+    let still = look(.Dark, 1.0, false, true)
+    let w = open()
+    let n: u64 = 1
+    let _ = step(mut w, a, n)
+    for next in [
+        a, Case { chosen: .Some(2), ..a }, Case { chosen: .Some(3), ..a }, a, Case { depth: false, ..a }, a,
+        Case { counts: [2, 1, 2, 4, 1, 4], ..a }, Case { counts: [0, 1, 2, 4, 1, 4], ..a }, Case { look: look(.Light, 1.0, false, false), ..a },
+        Case { look: look(.Dark, 1.0, true, false), ..a }, Case { look: still, opened: 0.0, ..a }, Case { look: still, ..a }, a,
+    ] {
+        let _ = rest(mut w, next)
+        assert same(w, frame(next))
+    }
+}
+
+priv fn same(a: ui.Scene<Msg>, b: ui.Scene<Msg>) -> bool {
+    let n = a.slab.v.decl.tris.len()
+    if n != b.slab.v.decl.tris.len() { return false }
+    for i in 0..n {
+        let s = a.slab.v.decl.tris[i].tri
+        let t = b.slab.v.decl.tris[i].tri
+        for (p, q) in [(s.a, t.a), (s.b, t.b), (s.c, t.c)] {
+            let x = std.simd.f32x2.to_array(p)
+            let y = std.simd.f32x2.to_array(q)
+            if (x[0] - y[0]).abs() > 0.05 || (x[1] - y[1]).abs() > 0.05 { return false }
+        }
+        for (p, q) in [(s.ink_a, t.ink_a), (s.ink_b, t.ink_b), (s.ink_c, t.ink_c)] {
+            let x = std.simd.f16x4.to_array(p)
+            let y = std.simd.f16x4.to_array(q)
+            for k in 0u64..4u64 { if (x[k].to_f32() - y[k].to_f32()).abs() > 0.01 { return false } }
+        }
+    }
+    true
+}
+
+// --- Words
 
 test "the words in the middle stay in the hole and touch no slice, whichever is chosen" {
-    // The stand-in letters of these tests are wider than Vazirmatn. A smaller size brings the Persian words into the hole.
-    let small = look(.Light, 0.85, true, false)
     for depth in [false, true] {
-        for l in [usual(), look(.Light, 1.0, false, false), small] {
+        for l in [usual(), look(.Light, 1.0, false, false), look(.Light, 0.85, true, false)] {
             for counts in [[2u64, 1, 2, 4, 1, 3], [1, 1, 1, 40, 1, 1], [100, 200, 300, 100, 100, 199], [1000, 2000, 0, 1500, 0, 1]] {
                 for pick in 0u64..7u64 {
                     if pick < 6 && counts[pick] == 0 { continue }
                     let c = Case { look: l, counts, chosen: if pick < 6 { .Some(pick) } else { .None }, depth }
                     let w = frame(c)
                     let square = place(w, figure())
-                    let d = openhub.ui.components.donut.lying(donut(c), if depth { 1.0 } else { 0.0 })
+                    let r = openhub.ui.donut_shape.ring(if depth { 1.0 } else { 0.0 }, 1.0)
                     let sum: u64 = 0
                     for n in counts { sum += n }
-                    let rise = if depth { openhub.ui.tokens.DONUT_RISE } else { 0.0 }
                     let kind = if sum > 999 { openhub.ui.typography.Style.Title } else { openhub.ui.typography.Style.Display }
                     for (id, style) in [
                         (figure().child("seat").child("total"), kind),
                         (figure().child("below").child("name"), openhub.ui.typography.Style.Note),
                     ] {
-                        let r = place(w, id)
-                        assert r.w > 0.0
+                        let box = place(w, id)
+                        assert box.w > 0.0
                         let half = l.sizes.cap(style) / 2.0
-                        // The edge of the hole, that of a raised slice, and the lower end of the side of the back slices.
-                        for up in [0.0f32, rise, -d.drop] {
-                            for x in [r.x, r.x + r.w] {
-                                for y in [r.y + r.h / 2.0 - half, r.y + r.h / 2.0 + half] {
-                                    let across = x - square.x - d.side / 2.0
-                                    let down = (y - square.y - d.middle() + up) / d.squash
-                                    // Each edge bounds only its own half: the raised one below, the side above.
-                                    if (up > 0.0 && down < 0.0) || (up < 0.0 && down > 0.0) { continue }
-                                    assert std.f32.sqrt(across * across + down * down) <= d.hole
+                        for x in [box.x, box.x + box.w] {
+                            for y in [box.y + box.h / 2.0 - half, box.y + box.h / 2.0 + half] {
+                                let across = x - square.x - r.x
+                                // Behind, the hole ends at the foot of the wall, and in front at the edge of the top.
+                                for up in [0.0f32, openhub.ui.tokens.DONUT_WALL * r.tip] {
+                                    let down = (y - square.y - r.table + up) / r.squash
+                                    if (up > 0.0 && down < 0.0) || (up == 0.0 && down > 0.0) { continue }
+                                    assert std.f32.sqrt(across * across + down * down) <= r.hole
                                 }
                             }
                         }
@@ -370,28 +596,62 @@ test "the words in the middle stay in the hole and touch no slice, whichever is 
     }
 }
 
-test "a word never lies on its sample, and under the donut the name is in the middle" {
+test "a word never lies on its sample, and the name is in the hole or under the ring" {
     for l in looks() {
         for pick in 0u64..7u64 {
             let w = frame(Case { look: l, counts: [2, 1, 2, 4, 1, 3], chosen: if pick < 6 { .Some(pick) } else { .None } })
             for i in 0u64..6u64 {
                 let sample = place(w, line(i).child("sample"))
-                let word = place(w, line(i).child("word"))
+                let word = place(w, if at(w, line(i).child("said")) is .Some(_) { line(i).child("said") } else { line(i).child("word") })
                 assert sample.w > 0.0 && word.w > 0.0
                 if l.rtl { assert word.x + word.w <= sample.x } else { assert sample.x + sample.w <= word.x }
             }
-            let below = it().child("stage").child("name")
-            // It is there or in the hole, never both and never neither.
+            let below = it().child("name")
             assert (at(w, below) is .Some(_)) == (at(w, figure().child("below")) is .None)
-            if l.sizes.is_large() { assert at(w, below) is .Some(_) }
             if at(w, below) is .Some(_) {
                 let ring = place(w, figure())
                 let name = place(w, below)
-                assert name.w > 0.0 && name.w < WIDTH / 1.5 && name.y >= ring.y + ring.h - 0.01
+                assert name.w > 0.0 && name.y >= ring.y + ring.h && name.y + name.h <= place(w, line(0)).y
                 assert near(name.x + name.w / 2.0, ring.x + ring.w / 2.0)
-                let tilt = place(w, it().child("stage").child("tilt"))
-                assert near(tilt.x + tilt.w / 2.0, ring.x + ring.w / 2.0)
             }
         }
     }
+}
+
+test "the number rolls wheel by wheel, in the digits of its language, and ends on what is chosen" {
+    assert openhub.ui.components.rolling.values("1,204") == [4u32, 0, 2, 1] && openhub.ui.components.rolling.values("۱٬۲۰۴") == [4u32, 0, 2, 1]
+    let total = figure().child("seat").child("total")
+    let c = Case { look: usual(), counts: [2, 1, 1, 4, 1, 3] }
+    let w = open()
+    let _ = step(mut w, c, 1)
+    let wide = place(w, total).w
+    assert says(w, total.child("wheel1").child("low")) == "1" && says(w, total.child("wheel0").child("low")) == "2"
+    let next = Case { chosen: .Some(3), ..c }
+    w.invalidate()
+    let both = false
+    for n in 2u64..90u64 {
+        let _ = step(mut w, next, n)
+        if at(w, total.child("wheel0").child("high")) is .Some(_) { both = true }
+    }
+    assert both && says(w, total.child("wheel0").child("low")) == "4" && at(w, total.child("wheel0").child("high")) is .None
+    // The wheel for the tens has closed.
+    assert place(w, total.child("wheel1")).w == 0.0 && near(place(w, total).w, wide / 2.0)
+}
+
+test "a wheel is as wide as its own digit, and goes evenly to the width of the next" {
+    // Persian digits differ in width: a narrow zero next to a wide three must not cut the three.
+    let narrow: f32 = 5.0
+    let broad: f32 = 9.0
+    assert near(openhub.ui.components.rolling.between(narrow, broad, 0.0), narrow)
+    assert near(openhub.ui.components.rolling.between(narrow, broad, 0.5), 7.0)
+    assert near(openhub.ui.components.rolling.between(narrow, broad, 1.0), broad)
+}
+
+priv fn says(w: ui.Scene<Msg>, face: ui.Id) -> str {
+    let .Some(i) = at(w, face.child("digit")) else { return "" }
+    let d = w.slab.v.decl
+    let from = d.text_at[i].to_u64()
+    let bytes: Vec<u8> = []
+    for k in from..from + d.text_len[i].to_u64() { bytes.push(d.bytes[k]) }
+    str.from_utf8(bytes) ?? ""
 }

@@ -1,5 +1,6 @@
-/// A choice that is made by looking: a figure in each tile and its word below it. The chosen tile has a thick edge and a
-/// strong word, so colour is not the only sign.
+/// A choice that is made by looking. `draw` is a tray of tiles, each with a figure and its word: something is chosen there. A
+/// `rail` is a line of figures without words, for looking at one after the other; its words are said to TalkBack. The chosen
+/// one has a ground, and an edge or a bar in ink, so colour is not the only sign.
 namespace openhub.ui.components.persona_choice
 
 pub struct Choice {
@@ -8,11 +9,11 @@ pub struct Choice {
     pub selected: bool
 }
 
-/// `across` tiles stand side by side; large text halves them.
+/// `across` tiles stand side by side with figures of `size`; large text takes two.
 pub fn draw<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choices: Vec<Choice>, across: u64, on_pick: |u64| -> Msg,
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choices: Vec<Choice>, across: u64, size: f32, on_pick: |u64| -> Msg,
 ) {
-    let across = if look.sizes.is_large() { (across + 1) / 2 } else { across }
+    let across = if look.sizes.is_large() { 2u64 } else { across }
     let gap = openhub.ui.tokens.SPACE_8
     let flow = openhub.ui.look.flow(look, mut v)
     let g = v.open_col(key, ui.Box { gap })
@@ -21,7 +22,7 @@ pub fn draw<Msg>(
         let line = v.open_row("line$at", ui.Box { gap, style: flow })
         for i in at..at + across {
             if i < choices.len() {
-                tile(look, mut v, "choice$i", choices[i], on_pick(i))
+                tile(look, mut v, "choice$i", choices[i], size, on_pick(i))
             } else {
                 // An empty seat, so that the tiles of the last line are as wide as the others.
                 v.spacer("empty$i", .Fill, .Hug)
@@ -33,26 +34,67 @@ pub fn draw<Msg>(
     v.end(move g)
 }
 
-priv fn tile<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choice: Choice, move msg: Msg) {
+priv fn tile<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choice: Choice, size: f32, move msg: Msg) {
     let c = look.colors
-    let rest = openhub.ui.system.surface.recess(look, openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_8)
-    let edge = if choice.selected { c.ink } else { c.line }
+    let ground = if choice.selected { c.raised } else { c.well }
+    let rest = openhub.ui.system.surface.flat(look, ground, openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_4)
     let style = v.style(ui.Style {
         border_w: if choice.selected { openhub.ui.tokens.STROKE } else { openhub.ui.tokens.HAIRLINE }
-        border: .Some(openhub.ui.look.paint(edge))
+        border: .Some(openhub.ui.look.paint(if choice.selected { c.ink } else { c.line }))
         pressed_bg: .Some(openhub.ui.look.paint(c.raised))
         pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_4, openhub.ui.tokens.SPACE_8)
         ..rest
     })
     let g = v.open_col(key, ui.Box { h: .Fill, min_h: openhub.ui.tokens.TARGET, gap: openhub.ui.tokens.SPACE_4, align: .Center, style })
     v.on_click(move msg)
     v.describe_label(choice.word)
     v.describe(if choice.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-    openhub.ui.components.character.draw(look, mut v, "figure", choice.figure, openhub.ui.tokens.MARK_MEDIUM, c.well)
+    openhub.ui.components.character.draw(look, mut v, "figure", choice.figure, size, ground)
     let kind = openhub.ui.typography.Style.Note
     let word = v.style(ui.Style {
         color: .Some(openhub.ui.look.paint(if choice.selected { c.ink } else { c.quiet })), font: look.font(kind), text_align: .Some(.Center)
     })
     v.text_box("word", choice.word, .Fill, .Hug, word)
+    v.end(move g)
+}
+
+/// `room` is the width it gets. Where not all seats fit into it, they stand in two lines. It lies on an island.
+pub fn rail<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choices: Vec<Choice>, room: f32, on_pick: |u64| -> Msg) {
+    let all = choices.len()
+    let across = if room >= openhub.ui.tokens.TARGET * all.to_f32() { all } else { (all + 1) / 2 }
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_col(key, ui.Box {})
+    let at: u64 = 0
+    while at < all {
+        let line = v.open_row("line$at", ui.Box { style: flow })
+        for i in at..at + across {
+            if i < all { seat(look, mut v, "choice$i", choices[i], on_pick(i)) } else { v.spacer("empty$i", .Fill, .Hug) }
+        }
+        v.end(move line)
+        at += across
+    }
+    v.end(move g)
+}
+
+priv fn seat<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, choice: Choice, move msg: Msg) {
+    let c = look.colors
+    let edge = openhub.ui.tokens.CLUSTER_GAP
+    let press = v.style(ui.Style { pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY), pad: ui.Insets { left: openhub.ui.tokens.HAIRLINE, right: openhub.ui.tokens.HAIRLINE, top: edge, bottom: openhub.ui.tokens.SEAT_BAR_H } })
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.STROKE, align: .Center, style: press })
+    v.on_click(move msg)
+    v.describe_label(choice.word)
+    v.describe(if choice.selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    let share = openhub.ui.system.moving.follow(look, mut v, "on", if choice.selected { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+    let ground = openhub.ui.tokens.mix(c.island, c.raised, share)
+    let high = openhub.ui.tokens.FIGURE_CHOICE
+    let face = v.style(openhub.ui.system.surface.solid(ground, openhub.ui.tokens.RADIUS_TILE))
+    let body = v.open_col("body", ui.Box { h: .Fixed { pt: high }, max_w: openhub.ui.tokens.TARGET, align: .Center, justify: .Center, style: face })
+    openhub.ui.components.character.draw(look, mut v, "figure", choice.figure, openhub.ui.tokens.FIGURE, ground)
+    v.end(move body)
+    let long = openhub.ui.tokens.SEAT_BAR_W * ui.clamp01(share)
+    let ink = v.style(openhub.ui.system.surface.solid(c.ink, openhub.ui.tokens.SEAT_BAR_H / 2.0))
+    v.rect("bar", ui.Box { w: .Fixed { pt: long }, h: .Fixed { pt: openhub.ui.tokens.SEAT_BAR_H }, style: ink })
+    v.decorative()
     v.end(move g)
 }

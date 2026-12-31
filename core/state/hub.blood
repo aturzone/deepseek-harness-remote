@@ -216,17 +216,25 @@ pub fn State.capabilities(s: State, source: str) -> openhub.model.capability.Cap
     entry.capabilities
 }
 
-/// What a handover needs to know, as it is now.
-pub fn State.handing(s: State) -> openhub.state.handoff.Around {
+/// What a handover needs to know, as it is now. `also` is a piece that is not chosen yet.
+pub fn State.handing(s: State, also: str = "") -> openhub.state.handoff.Around {
     let h = s.handoff
+    let wanted = h.picked.clone()
+    if also != "" { wanted.push(also.clone()) }
     let source = h.source.clone()
     openhub.state.handoff.Around {
         session: if s.session_of(source, h.session) is .Some(own) { own.title.clone() } else { "" }
         source: if s.sources.entry(source) is .Some(entry) { entry.name.clone() } else { "" }
-        pieces: openhub.state.handoff.pieces(s.sessions, s.workspace, source, h.session, h.phrases)
+        pieces: openhub.state.handoff.pieces(s.sessions, s.workspace, source, h.session, h.phrases, wanted)
         reach: if h.target is .Some(target) { s.reach(target, source, h.session) } else { .Never }
         open: !s.approvals.covered
     }
+}
+
+/// What a handover offers to go along: the newest `most` parts, and what is chosen.
+pub fn State.shelf(s: State, most: u64) -> openhub.state.handoff.Shelf {
+    let h = s.handoff
+    openhub.state.handoff.shelf(s.sessions, s.workspace, h.source, h.session, h.phrases, h.picked, most)
 }
 
 /// Whether `target` can be given a text of the session now.
@@ -660,7 +668,7 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
         }
     }
 
-    if changed && s.handoff.stage != openhub.state.handoff.Stage.Closed { let _ = s.handoff.refresh(s.handing(), steady) }
+    if changed && s.handoff.watches() { let _ = s.handoff.refresh(s.handing(), steady) }
 
     let out: Vec<Command> = []
     for ask in asks {
@@ -683,7 +691,7 @@ priv fn State.hand(
     mut s: State, move msg: openhub.state.handoff.Msg, mut asks: Vec<openhub.state.source.Ask>,
     mut links: Vec<openhub.state.handoff.Change>, now: i64, steady: i64,
 ) -> bool {
-    let around = s.handing()
+    let around = s.handing(if msg is .Pick { id } { id.clone() } else { "" })
     openhub.state.handoff.on(mut s.handoff, move msg, around, mut s.compose, mut asks, mut links, now, steady)
 }
 

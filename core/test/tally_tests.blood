@@ -80,16 +80,51 @@ priv fn put(mut s: openhub.state.hub.State, id: str, move state: openhub.model.s
     let _ = openhub.state.hub.on(mut s, .Fact { source: "b", fact: .IndexDelta { projects: [], sessions: [one.session.clone()], removed: [] } }, 1, 1)
 }
 
-test "the donut is flat until the user tilts it, and that is kept" {
+test "every percent is rounded half up on its own, so equal counts read the same" {
+    for n in [
+        openhub.state.tally.Counts { needs: 3, failed: 1, replies: 2, working: 4, away: 2, idle: 5 },
+        openhub.state.tally.Counts { needs: 1, failed: 1, replies: 1 }, openhub.state.tally.Counts { needs: 1, idle: 400 },
+        openhub.state.tally.Counts { needs: 1, failed: 1, replies: 1, working: 1, away: 1, idle: 1 }, openhub.state.tally.Counts { working: 7 },
+    ] {
+        let parts = n.percents()
+        for i in 0u64..6u64 {
+            // At most half a percent away, and up when it is exactly that.
+            let exact = n.of(openhub.state.tally.GROUPS[i]) * 200
+            assert parts[i] * 2 * n.total() <= exact + n.total() && (parts[i] * 2 + 1) * n.total() > exact
+            for j in 0u64..6u64 {
+                if n.of(openhub.state.tally.GROUPS[i]) == n.of(openhub.state.tally.GROUPS[j]) { assert parts[i] == parts[j] }
+            }
+        }
+    }
+    // One of eight is 12.5. The sum may miss 100.
+    let eighths = openhub.state.tally.Counts { needs: 2, failed: 1, replies: 1, working: 3, idle: 1 }.percents()
+    assert eighths[0] == 25 && eighths[1] == 13 && eighths[2] == 13 && eighths[3] == 38 && eighths[5] == 13
+    let thirds = openhub.state.tally.Counts { needs: 1, failed: 1, replies: 1 }.percents()
+    assert thirds[0] == 33 && thirds[1] == 33 && thirds[2] == 33
+    let none = openhub.state.tally.Counts {}
+    for part in none.percents() { assert part == 0 }
+    // One that is there never reads as nothing.
+    let en = openhub.text.format.words(.English)
+    let fa = openhub.text.format.words(.Persian)
+    assert openhub.text.format.part(.English, 1, 0, en) == "<1%" && openhub.text.format.part(.English, 0, 0, en) == "0%"
+    assert openhub.text.format.part(.Persian, 5, 29, fa) == "۲۹٪" && openhub.text.format.part(.Persian, 1, 0, fa) == "زیر ۱٪"
+}
+
+test "the donut is in 3D until the user lays it flat, and that is kept" {
     let s = openhub.state.settings.State {}
-    assert !s.depth && openhub.state.settings.on(mut s, .SetDepth { on: false }).len() == 0
-    let c = openhub.state.settings.on(mut s, .SetDepth { on: true })
-    assert s.depth && c.len() == 1 && c[0] == openhub.state.settings.Change.Depth { on: true }
-    let key = openhub.port.db.Value.Text { value: openhub.store.queries.META_DEPTH }
-    let kept = openhub.port.db.Rows { columns: 2, values: [key.clone(), openhub.port.db.Value.Text { value: openhub.state.settings.DEPTH_ON }] }
-    assert openhub.app.headless.restore_look(kept) is .Some(back) && back == s
+    assert s.depth && openhub.state.settings.on(mut s, .SetDepth { on: true }).len() == 0
+    let c = openhub.state.settings.on(mut s, .SetDepth { on: false })
+    assert !s.depth && c.len() == 1 && c[0] == openhub.state.settings.Change.Depth { on: false }
+    assert kept(openhub.state.settings.DEPTH_OFF) is .Some(back) && back == s
+    // What an older version kept for the tilted donut is 3D, and so is nothing at all.
+    assert kept(openhub.state.settings.DEPTH_ON) is .Some(old) && old.depth
+    assert openhub.app.headless.restore_look(openhub.port.db.Rows { columns: 2, values: [] }) is .Some(none) && none.depth
     // Something else in its place is damage, as for every other choice.
-    let odd = openhub.port.db.Rows { columns: 2, values: [key, openhub.port.db.Value.Text { value: "perhaps" }] }
-    assert openhub.app.headless.restore_look(odd) is .None
+    assert kept("perhaps") is .None
     assert openhub.store.queries.read_look().args.len() == 5
+}
+
+priv fn kept(value: str) -> Option<openhub.state.settings.State> {
+    let key = openhub.port.db.Value.Text { value: openhub.store.queries.META_DEPTH }
+    openhub.app.headless.restore_look(openhub.port.db.Rows { columns: 2, values: [key, openhub.port.db.Value.Text { value: value.clone() }] })
 }

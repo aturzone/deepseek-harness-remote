@@ -31,6 +31,8 @@ pub struct Piece {
     pub language: str = ""
     /// More belongs to it than this phone has. The text says so too.
     pub partial: bool = false
+    /// What the files were compared with, for the changes of a session. None for a diff that the agent showed.
+    pub against: Option<openhub.model.change.Against> = Option.None
 }
 
 /// Words of the message. `{session}` and `{source}` stand in the first one.
@@ -44,6 +46,9 @@ pub struct Phrases {
     pub step: str = ""
     pub other: str = ""
     pub changes: str = ""
+    pub changes_commit: str = ""
+    pub changes_branch: str = ""
+    pub changes_session: str = ""
     /// Below a step whose output is not on this phone.
     pub no_output: str = ""
     /// Below a patch that is only a beginning.
@@ -161,7 +166,14 @@ pub fn assemble(phrases: Phrases, session: str, source: str, note: str, pieces: 
             .Code => phrases.code.clone()
             .Step => phrases.step.clone()
             .Other => phrases.other.clone()
-            .Changes => phrases.changes.clone()
+            .Changes => match each.against {
+                .None => phrases.changes.clone()
+                .Some(against) => match against {
+                    .Commit => phrases.changes_commit.clone()
+                    .Branch => phrases.changes_branch.clone()
+                    .Session => phrases.changes_session.clone()
+                }
+            }
         })
         out.push("\n")
         out.push(fenced(each.text, each.language))
@@ -241,12 +253,13 @@ priv fn is_quote(c: u32) -> bool {
     c == 0x22 || c == 0x60 || c == 0xAB || c == 0xBB || (c >= 0x201C && c <= 0x201F) || c == 0x2039 || c == 0x203A
 }
 
-/// Controls, and marks that hide or turn text. The joiners are part of Persian words and of emoji.
+/// Controls, marks that hide or turn text, and signs without a shape. The joiners are part of Persian words and of emoji,
+/// and U+FE0F of emoji.
 pub fn is_hidden(c: u32) -> bool {
     if c == 9 || c == 10 { return false }
-    c < 32 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x180E || c == 0x200B
-        || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || c == 0xFEFF
-        || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF)
+    c < 32 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5
+        || (c >= 0x180B && c <= 0x180F) || c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F)
+        || c == 0x2800 || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0E) || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF)
 }
 
 /// Characters that nobody would see in the text.
@@ -270,43 +283,64 @@ pub struct Finding {
 }
 
 /// Lines with a common form of a secret, at most one finding for each. It is a help: it misses some, and is wrong at times.
-pub fn secrets(text: str) -> Vec<Finding> {
+/// The time it takes grows with the text and no faster, whatever the text is.
+pub fn secrets(text: str) -> Vec<Finding> { scan(text, false) }
+
+/// Whether there is one at all. It stops at the first.
+pub fn has_secret(text: str) -> bool { scan(text, true).len() > 0 }
+
+priv fn scan(text: str, once: bool) -> Vec<Finding> {
     let out: Vec<Finding> = []
+    let starts = prefixes()
+    let known = names()
     let n: u64 = 0
     for line in text.split("\n") {
         n += 1
-        if secret_in(line) is .Some(secret) { out.push(Finding { secret, line: n }) }
+        if line.len() < SHORTEST { continue }
+        if secret_in(line, starts, known) is .Some(secret) {
+            out.push(Finding { secret, line: n })
+            if once { return out }
+        }
     }
     out
 }
 
-priv fn secret_in(line: str) -> Option<Secret> {
+/// No line with a name, a sign and a value is shorter.
+priv const SHORTEST: u64 = 8
+/// Bytes of a value that are looked at. Without an end every name in a long line would read all that follows it.
+priv const VALUE: u64 = 200
+
+priv fn secret_in(line: str, starts: Vec<(str, u64)>, known: Vec<(str, Secret)>) -> Option<Secret> {
     if (line.contains("-----BEGIN ") && line.contains("PRIVATE KEY")) || line.contains("PuTTY-User-Key-File") { return .Some(Secret.Key) }
-    if has_token(line) { return .Some(Secret.Token) }
+    if has_token(line, starts) { return .Some(Secret.Token) }
     let low = lower(line)
-    if has_header(low) { return .Some(Secret.Header) }
+    if has_header(line, low) { return .Some(Secret.Header) }
     if is_setting(line) { return .Some(Secret.Setting) }
-    if has_password(line, low) { return .Some(Secret.Password) }
-    .None
+    named_value(line, low, known)
 }
 
 /// How tokens of well-known services begin, and how many characters follow at least.
 priv fn prefixes() -> Vec<(str, u64)> {
     [("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20), ("glpat-", 16), ("sk-", 20), ("sk_live_", 16)
      ("rk_live_", 16), ("sk_test_", 16), ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("xoxs-", 10), ("xapp-", 10), ("AKIA", 16), ("ASIA", 16)
-     ("AIza", 30), ("ya29.", 20), ("npm_", 30), ("hf_", 30), ("dop_v1_", 20)]
+     ("AIza", 30), ("ya29.", 20), ("npm_", 30), ("hf_", 30), ("dop_v1_", 20), ("GOCSPX-", 20), ("gsk_", 20), ("pypi-", 20), ("shpat_", 20)
+     ("hooks.slack.com/services/", 20)]
 }
 
-priv fn has_token(line: str) -> bool {
-    for each in prefixes() {
+priv fn has_token(line: str, starts: Vec<(str, u64)>) -> bool {
+    for each in starts {
         let (prefix, least) = each
+        // Names of packages begin like these too.
+        let ordinary = prefix == "sk-" || prefix == "pypi-"
         let from: u64 = 0
         while find(line, prefix, from) is .Some(at) {
             from = at + prefix.len()
             if at > 0 && is_word(line.byte(at - 1)) { continue }
             let (length, digits) = run(line, from)
             // Names of packages and files are words with dashes. A token has digits.
-            if length >= least && digits { return true }
+            if length >= least && digits && (!ordinary || has_made(line, from, from + length)) { return true }
+            // What begins later in the same run is shorter and has no more digits.
+            from += length
         }
     }
     // A signed token: two parts that begin with `{"` in base64.
@@ -314,21 +348,76 @@ priv fn has_token(line: str) -> bool {
     while find(line, "eyJ", from) is .Some(at) {
         from = at + 3
         let (first, _) = run(line, from)
-        let next = from + first
-        if first >= 10 && stands_at(line, ".eyJ", next) { return true }
+        from += first
+        if first >= 10 && stands_at(line, ".eyJ", from) { return true }
+    }
+    // Two long parts after two letters.
+    from = 0
+    while find(line, "SG.", from) is .Some(at) {
+        from = at + 3
+        if at > 0 && is_word(line.byte(at - 1)) { continue }
+        let (first, some) = run(line, from)
+        from += first
+        if first < 16 || !stands_at(line, ".", from) { continue }
+        let (second, more) = run(line, from + 1)
+        if second >= 16 && (some || more) { return true }
     }
     false
 }
 
-priv fn has_header(low: str) -> bool {
+/// Whether a part between dashes is long and has a digit, which no word of a name does.
+priv fn has_made(text: str, from: u64, to: u64) -> bool {
+    let length: u64 = 0
+    let digits = false
+    for i in from..to {
+        let c = text.byte(i)
+        if c == '-' {
+            length = 0
+            digits = false
+            continue
+        }
+        length += 1
+        if c >= '0' && c <= '9' { digits = true }
+        if length >= 8 && digits { return true }
+    }
+    false
+}
+
+priv fn has_header(line: str, low: str) -> bool {
     let from: u64 = 0
     while find(low, "bearer ", from) is .Some(at) {
         from = at + 7
         let (length, digits) = run(low, from)
         if length >= 12 && digits { return true }
+        from += length
     }
-    for name in ["authorization: basic ", "x-api-key: ", "set-cookie: ", "cookie: "] {
+    // As a header, and as a field of JSON or of code.
+    from = 0
+    while find(low, "authorization", from) is .Some(at) {
+        from = at + 13
+        while from < low.len() && is_between(low.byte(from)) { from += 1 }
+        if stands_at(low, "basic ", from) {
+            let (length, _) = run(line, from + 6)
+            // The word after it in a sentence has neither.
+            if length >= 8 && has_code(line, from + 6, from + 6 + length) { return true }
+        } else if stands_at(low, "token ", from) {
+            let (length, digits) = run(low, from + 6)
+            if length >= 12 && digits { return true }
+        }
+    }
+    for name in ["x-api-key: ", "set-cookie: ", "cookie: "] {
         if find(low, name, 0) is .Some(at) && is_value(value_at(low, at + name.len())) { return true }
+    }
+    false
+}
+
+/// What can stand between a name and its value.
+priv fn is_between(c: u8) -> bool { c == ' ' || c == ':' || c == '=' || c == '>' || c == '"' || c == 39u8 || c == ',' || c == ']' }
+
+priv fn has_code(text: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = text.byte(i)
+        if (c >= '0' && c <= '9') || (i > from && c >= 'A' && c <= 'Z') { return true }
     }
     false
 }
@@ -345,39 +434,99 @@ priv fn is_setting(line: str) -> bool {
         if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_' { return false }
     }
     let named = false
+    let key = false
+    // A key of a table or of a store, and not one of a door.
+    let column = false
+    // A password can be a number. After the other names, and after a limit, a number is only that.
+    let number = false
+    let limit = false
     let name = text[0..at].clone()
     for part in name.split("_") {
         if part == "PUBLIC" { return false }
-        for word in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "PASSWD", "PWD", "CREDENTIAL", "CREDENTIALS"] { if part == word { named = true } }
+        if part == "KEY" { key = true }
+        for word in ["PRIMARY", "FOREIGN", "PARTITION", "SORT", "UNIQUE", "CACHE"] { if part == word { column = true } }
+        for word in ["TOKEN", "SECRET", "PASSWORD", "PASS", "PASSWD", "CREDENTIAL", "CREDENTIALS"] { if part == word { named = true } }
+        for word in ["SECRET", "PASSWORD", "PASSWD"] { if part == word { number = true } }
+        if part == "PASS" && part.len() < name.len() { number = true }
+        for word in ["MAX", "MIN", "LIMIT", "COUNT", "LENGTH"] { if part == word { limit = true } }
     }
     let value = value_at(text, at + 1)
-    named && value.len() >= 6 && is_value(value)
+    if value.len() < 6 || !is_value(value) || (is_number(value) && (limit || !number)) { return false }
+    named || (key && !column)
+}
+
+priv fn is_number(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return false } }
+    value != ""
+}
+
+/// Names of secrets, in lower case, and what each one names.
+priv fn names() -> Vec<(str, Secret)> {
+    [("password", .Password), ("passwd", .Password), ("passphrase", .Password), ("pwd", .Password), ("رمز عبور", .Password)
+     ("رمز\u{200C}عبور", .Password), ("رمزعبور", .Password), ("رمز", .Password), ("گذرواژه", .Password), ("پسورد", .Password), ("کلمه عبور", .Password)
+     ("کلمه\u{200C}عبور", .Password), ("کلمهٔ عبور", .Password), ("کلمۀ عبور", .Password)
+     ("secret", .Password), ("api_key", .Token), ("apikey", .Token), ("api-key", .Token), ("access_key", .Token), ("access_token", .Token)
+     ("auth_token", .Token), ("token", .Token), ("private_key", .Key), ("private-key", .Key), ("privatekey", .Key)]
 }
 
 /// A name for a secret, a sign, and something that looks like a value and not like code. Also a password in an address.
-priv fn has_password(line: str, low: str) -> bool {
-    for name in ["password", "passwd", "passphrase", "pwd", "secret", "api_key", "apikey", "api-key", "access_key", "access_token", "auth_token"] {
+priv fn named_value(line: str, low: str, known: Vec<(str, Secret)>) -> Option<Secret> {
+    for each in known {
+        let (name, secret) = each
+        // Both are also ordinary words of code, so what follows has to look like one made by a machine.
+        let common = name == "token" || secret == Secret.Key
         let from: u64 = 0
         while find(low, name, from) is .Some(at) {
             from = at + name.len()
             let i = from
             if i < low.len() && (low.byte(i) == '"' || low.byte(i) == 39u8) { i += 1 }
+            // `=` with nothing before it, which is how settings are written.
             let tight = i < low.len() && low.byte(i) == '='
             while i < low.len() && low.byte(i) == ' ' { i += 1 }
-            if i >= low.len() || (low.byte(i) != '=' && low.byte(i) != ':') { continue }
-            i += 1
+            if i >= low.len() { continue }
+            if low.byte(i) != '=' && low.byte(i) != ':' {
+                // `--password hunter22` and `password hunter22` have no sign between them.
+                let option = at >= 2 && stands_at(low, "--", at - 2)
+                if i > from && low.byte(from) == ' ' && (option || secret == Secret.Password && name != "secret") && is_spoken(value_at(line, i)) {
+                    return .Some(secret)
+                }
+                continue
+            }
+            if stands_at(low, ":=", i) || stands_at(low, "=>", i) {
+                tight = false
+                i += 2
+            } else { i += 1 }
             if i < low.len() && (low.byte(i) == '=' || low.byte(i) == '>') { continue }
             while i < low.len() && low.byte(i) == ' ' { i += 1 }
             if i >= low.len() { continue }
             let quoted = low.byte(i) == '"' || low.byte(i) == 39u8
             let value = value_at(line, i)
             if value.len() < 4 || !is_value(value) { continue }
-            if quoted || tight || has_digit(value) { return true }
+            if common { if is_made(value) { return .Some(secret) } } else if quoted || tight || has_digit(value) { return .Some(secret) }
         }
     }
-    let .Some(at) = find(line, "://", 0) else { return false }
+    let from: u64 = 0
+    while find(line, "://", from) is .Some(at) {
+        from = at + 3
+        if has_login(line, from) { return .Some(Secret.Password) }
+    }
+    if find(low, "curl", 0) is .Some(at) {
+        for option in [" -u ", " --user "] {
+            from = at
+            while find(low, option, from) is .Some(place) {
+                from = place + option.len()
+                let login = value_at(line, from)
+                if is_value(login) && find(login, ":", 0) is .Some(colon) && is_value(login[colon + 1..login.len()]) { return .Some(Secret.Password) }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the address whose computer begins at `at` has a name and a password before it.
+priv fn has_login(line: str, at: u64) -> bool {
     let colon: Option<u64> = .None
-    for i in at + 3..line.len() {
+    for i in at..line.len() {
         let c = line.byte(i)
         if c == '/' || c == ' ' || c == '"' { return false }
         if c == ':' && colon is .None { colon = .Some(i) }
@@ -386,18 +535,37 @@ priv fn has_password(line: str, low: str) -> bool {
     false
 }
 
-/// From `at` to the end of the word, or of the quotation when one begins there.
+/// Long, with letters and digits, and without signs of code or of words.
+priv fn is_made(value: str) -> bool {
+    let (length, digits) = run(value, 0)
+    if length < 12 || !digits { return false }
+    for i in 0..value.len() { if (value.byte(i) >= 'a' && value.byte(i) <= 'z') || (value.byte(i) >= 'A' && value.byte(i) <= 'Z') { return true } }
+    false
+}
+
+/// A word after the name of a secret that is no part of a sentence. Names of algorithms have digits too.
+priv fn is_spoken(value: str) -> bool {
+    if value.len() < 6 || !has_digit(value) || !is_value(value) { return false }
+    let low = lower(value)
+    for start in ["sha", "base64", "argon", "bcrypt", "pbkdf", "utf"] { if low.starts_with(start) { return false } }
+    true
+}
+
+/// From `at` to the end of the word, or of the quotation when one begins there. Of a very long one the beginning.
 priv fn value_at(text: str, at: u64) -> str {
     if at >= text.len() { return "" }
     let first = text.byte(at)
     let quoted = first == '"' || first == 39u8
     let from = if quoted { at + 1 } else { at }
-    for i in from..text.len() {
+    let end = if text.len() - from > VALUE { from + VALUE } else { text.len() }
+    // Not in the middle of a character.
+    while end < text.len() && end > from && text.byte(end) >= 0x80u8 && text.byte(end) < 0xC0u8 { end -= 1 }
+    for i in from..end {
         let c = text.byte(i)
         if quoted && c == first { return text[from..i].clone() }
         if !quoted && (c == ' ' || c == ',' || c == ';' || c == '"' || c == 9u8 || c == 13u8) { return text[from..i].clone() }
     }
-    text[from..text.len()].clone()
+    text[from..end].clone()
 }
 
 /// Not a stand-in, a variable or a call.
@@ -405,14 +573,33 @@ priv fn is_value(value: str) -> bool {
     if value == "" || value.contains("(") || value.contains("...") || value.contains("…") { return false }
     let first = value.byte(0)
     if first == '$' || first == '<' || first == '{' || first == '%' || first == '*' || first == '[' { return false }
+    if is_path(value) { return false }
     let low = lower(value)
-    for word in ["none", "null", "true", "false", "undefined", "changeme", "redacted", "required", "optional", "string"] { if low == word { return false } }
+    for word in ["none", "null", "true", "false", "undefined", "changeme", "redacted", "required", "optional", "string", "password", "passwd", "pass", "secret", "token"] { if low == word { return false } }
     for start in ["your", "xxxx", "process.", "os.", "env.", "self.", "this.", "config."] { if low.starts_with(start) { return false } }
     true
 }
 
+/// A folder or a file, such as `PWD=/home/me/app`. A secret in base64 can begin with a slash too, so the first name has to
+/// be an ordinary word.
+priv fn is_path(value: str) -> bool {
+    if value.starts_with("~/") || value.starts_with("./") || value.starts_with("../") { return true }
+    if value.byte(0) != '/' { return false }
+    for i in 1..value.len() {
+        let c = value.byte(i)
+        if c == '/' { return i > 1 }
+        if !(c >= 'a' && c <= 'z') && !(i == 1 && c >= 'A' && c <= 'Z') { return false }
+    }
+    false
+}
+
+/// In either script of the app.
 priv fn has_digit(text: str) -> bool {
-    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { return true } }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { return true }
+        if c == 0xDBu8 && i + 1 < text.len() && text.byte(i + 1) >= 0xB0u8 && text.byte(i + 1) <= 0xB9u8 { return true }
+    }
     false
 }
 
@@ -440,9 +627,10 @@ priv fn stands_at(text: str, what: str, at: u64) -> bool {
 
 priv fn find(text: str, what: str, from: u64) -> Option<u64> {
     let size = what.len()
+    let first = what.byte(0)
     let i = from
     while i + size <= text.len() {
-        if stands_at(text, what, i) { return .Some(i) }
+        if text.byte(i) == first && stands_at(text, what, i) { return .Some(i) }
         i += 1
     }
     .None
@@ -463,32 +651,68 @@ priv fn lower(text: str) -> str {
 /// Lines of the message that are drawn together. Joined by line breaks, all of them are the message.
 @derive(Eq)
 pub struct Part {
-    /// Number of the first line, from 1.
+    /// Numbers of the first and the last line, from 1.
     pub line: u64
+    pub last: u64
     pub text: str
-    /// It looks like a secret, and stands alone.
+    /// Lines that look like a secret, with none between them that does not.
     pub found: bool = false
+    /// Its lines are read from right to left.
+    pub rtl: bool = false
 }
 
 priv const TOGETHER: u64 = 40
+/// Beyond that many parts, lines of both directions stay together, and one with a finding marks those beside it too. And
+/// that many parts at most follow, so that no text becomes thousands of boxes.
+priv const APART: u64 = 200
 
 pub fn parts(text: str, findings: Vec<Finding>) -> Vec<Part> {
     let out: Vec<Part> = []
     let held: Vec<str> = []
+    let marked = false
+    // Of the lines that are held. Unknown until a letter says it.
+    let way: Option<bool> = .None
     let first: u64 = 1
     let n: u64 = 0
-    for line in text.split("\n") {
+    // Findings come in the order of the lines.
+    let next: u64 = 0
+    let lines = text.split("\n")
+    let most = if lines.len() / APART > TOGETHER { lines.len() / APART + 1 } else { TOGETHER }
+    for line in lines {
         n += 1
-        let found = false
-        for each in findings { if each.line == n { found = true } }
-        if (found || held.len() == TOGETHER) && held.len() > 0 {
-            out.push(Part { line: first, text: std.text.join(held, "\n") })
+        let found = next < findings.len() && findings[next].line == n
+        if found { next += 1 }
+        let own = direction(line)
+        let turns = own is .Some(a) && way is .Some(b) && a != b
+        if held.len() > 0 && (held.len() >= most || ((turns || found != marked) && out.len() < APART)) {
+            out.push(Part { line: first, last: n - 1, text: std.text.join(held, "\n"), found: marked, rtl: way ?? false })
             held = []
+            way = .None
+            marked = false
         }
         if held.len() == 0 { first = n }
-        if found { out.push(Part { line: n, text: line.clone(), found }) } else { held.push(line.clone()) }
+        held.push(line.clone())
+        if found { marked = true }
+        if way is .None { way = own }
     }
-    if held.len() > 0 { out.push(Part { line: first, text: std.text.join(held, "\n") }) }
+    if held.len() > 0 { out.push(Part { line: first, last: n, text: std.text.join(held, "\n"), found: marked, rtl: way ?? false }) }
+    out
+}
+
+/// Whether the first letter is one that is written from right to left. None without a letter.
+priv fn direction(line: str) -> Option<bool> {
+    for c in line.chars() {
+        if (c >= 0x0590 && c <= 0x05FF) || (c >= 0x0620 && c <= 0x064A) || (c >= 0x066E && c <= 0x06D3) || (c >= 0x0750 && c <= 0x077F)
+            || (c >= 0x08A0 && c <= 0x08FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC) { return .Some(true) }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xC0 && c <= 0x058F) || (c >= 0x0900 && c <= 0x1FFF) || (c >= 0x3040 && c <= 0xD7FF) { return .Some(false) }
+    }
+    .None
+}
+
+/// The parts of `text` with codes in them, as they are drawn.
+pub fn shown(text: str, findings: Vec<Finding>) -> Vec<Part> {
+    let out = parts(text, findings)
+    if hidden(text) > 0 { for i in 0..out.len() { out[i].text = visible(out[i].text) } }
     out
 }
 

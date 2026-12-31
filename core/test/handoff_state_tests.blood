@@ -52,7 +52,7 @@ priv fn said(id: str, text: str) -> openhub.model.block.Block {
 }
 
 priv fn phrases() -> openhub.model.handoff.Phrases {
-    openhub.model.handoff.Phrases { origin: "Handed over from “{session}” on {source}.", unnamed: "no name", agent: "Agent:", changes: "Changes:", cut: "(cut)" }
+    openhub.model.handoff.Phrases { origin: "Handed over from “{session}” on {source}.", unnamed: "no name", agent: "Agent:", changes: "Changes:", cut: "(cut)", changes_commit: "Not committed:", changes_session: "Of the session:" }
 }
 
 /// Two sources. Session `x` of the first one is open, and has two texts.
@@ -313,17 +313,148 @@ test "links and an open text go with their source" {
     assert other.hub.handoff == openhub.state.handoff.State {}
 }
 
-test "changed files that were loaded are one part, and their beginning says so" {
+test "changed files that were loaded are one part for each comparison, and their beginning says so" {
     let r = rig()
     let file = openhub.model.change.FileChange { path: "a.txt", kind: .Changed, added: 1, removed: 0, patch: "@@\n+b", cut: true }
-    r.fact("a", .Changes { session: "x", against: .Commit, branch: .None, base: .None, files: [file] })
-    let pieces = r.hub.handing().pieces
-    assert pieces.len() == 3 && pieces[2].id == "changes:commit" && pieces[2].partial
+    r.fact("a", .Changes { session: "x", against: .Commit, branch: .None, base: .None, files: [file.clone()] })
+    r.fact("a", .Changes { session: "x", against: .Session, branch: .None, base: .None, files: [file] })
+    let shelf = r.hub.shelf(1)
+    assert shelf.pieces.len() == 3 && shelf.pieces[0].id == "changes:commit" && shelf.pieces[0].partial && shelf.pieces[1].against == .Some(.Session)
     r.hand(.Pick { id: "changes:commit" })
+    r.hand(.Pick { id: "changes:session" })
     r.hand(.Pick { id: "nothing" })
     r.hand(.Aim { target: there() })
     r.hand(.Look)
-    assert r.hub.handoff.text.ends_with("Changes:\n```diff\na.txt +1 -0\n@@\n+b\n(cut)\n```") && r.hub.handoff.picked.len() == 1
+    let diff = "\n```diff\na.txt +1 -0\n@@\n+b\n(cut)\n```"
+    // The one that reads it can tell them apart too.
+    assert r.hub.handoff.text.ends_with("Not committed:$diff\n\nOf the session:$diff") && r.hub.handoff.picked.len() == 2
+}
+
+test "the newest parts are offered, with what is chosen wherever it stands, and only what is chosen is copied" {
+    let r = rig()
+    let blocks: Vec<openhub.model.block.Block> = []
+    for i in 0..9 { blocks.push(said("$i", if i == 7 { " " } else { "Part $i" })) }
+    r.fact("a", .SessionSnapshot { session: "x", blocks, earlier: .None, running: false, queue: [] })
+    r.hand(.Pick { id: "block:1" })
+    let shelf = r.hub.shelf(2)
+    let ids: Vec<str> = []
+    for each in shelf.pieces { ids.push(each.id.clone()) }
+    assert ids == ["block:8", "block:6", "block:1"] && shelf.more
+    assert !r.hub.shelf(8).more && r.hub.shelf(8).pieces.len() == 8
+    let pieces = r.hub.handing().pieces
+    assert pieces.len() == 1 && pieces[0].id == "block:1"
+}
+
+test "a new session that turns up late does not take the text away from the place that was chosen since" {
+    for other in [openhub.state.handoff.Target.New { source: "b", folder: "/two" }, to("a", "w"), .New { source: "a", folder: "" }] {
+        let r = ready(.New { source: "b", folder: "/one" })
+        r.hand(.Send)
+        let first = r.client()
+        r.fact("b", .SourceState(.Stale(400)))
+        r.hand(.Change)
+        r.fact("b", .SourceState(.Live))
+        r.hand(.Aim { target: other.clone() })
+        r.hand(.Look)
+        assert r.stage() == openhub.state.handoff.Stage.Preview
+        for _ in 0..2 { r.fact("b", .Created { client_id: first.clone(), session: "late" }) }
+        assert r.hub.handoff.target == .Some(other.clone()) && r.stage() == openhub.state.handoff.Stage.Preview
+        // It is there without a text, and both sessions say so, once.
+        let links = r.hub.handoff.links_of("b", "late")
+        assert r.hub.handoff.links.len() == 1 && links.len() == 1 && links[0].outcome == openhub.model.handoff.Outcome.Empty
+        r.hand(.Send)
+        let sent = r.sent()
+        assert sent.len() == 2
+        match sent[1] {
+            .Prompt { session, .. } => assert other is .Session { session: wanted, .. } && session == wanted
+            .Create { folder, .. } => assert other is .New { source, folder: wanted } && folder == wanted && r.asks[r.asks.len() - 1].source == source
+            _ => assert false
+        }
+    }
+}
+
+test "a new session that turns up while nothing is chosen yet changes nothing on the page" {
+    let r = ready(.New { source: "b", folder: "/one" })
+    r.hand(.Send)
+    let first = r.client()
+    r.fact("b", .SourceState(.Stale(400)))
+    r.hand(.Change)
+    r.fact("b", .SourceState(.Live))
+    r.fact("b", .Created { client_id: first, session: "late" })
+    assert r.stage() == openhub.state.handoff.Stage.Writing && r.hub.handoff.target is .Some(.New { folder, .. }) && folder == "/one" && r.sent().len() == 1
+}
+
+test "what became of a new session is not said about another place" {
+    let r = ready(.New { source: "b", folder: "" })
+    r.hand(.Send)
+    let first = r.client()
+    r.fact("b", .Created { client_id: first, session: "fresh" })
+    r.end(.Failed(.Forbidden))
+    assert r.hub.handoff.made == "fresh"
+    r.hand(.Change)
+    r.hand(.Aim { target: there() })
+    r.hand(.Look)
+    r.hand(.Send)
+    r.end(.Failed(.Forbidden))
+    assert r.stage() == openhub.state.handoff.Stage.Refused && r.hub.handoff.made == ""
+}
+
+test "another way of delivery has to be looked at again" {
+    // It begins to work, and would get the text in the middle of a turn.
+    for sure in [false, true] {
+        let r = ready(there())
+        if sure {
+            r.hand(.Change)
+            r.hand(.Note { text: std.text.join(["pass", "word=hunter22"], "") })
+            r.hand(.Look)
+            r.hand(.Send)
+            assert r.stage() == openhub.state.handoff.Stage.Sure
+        }
+        r.fact("b", .CapabilityChanged(openhub.model.capability.Capabilities { steer: true }))
+        assert r.stage() == (if sure { openhub.state.handoff.Stage.Sure } else { .Preview })
+        r.fact("b", .IndexDelta { projects: [], sessions: [session("y", "Sun", .Working)], removed: [] })
+        assert r.stage() == openhub.state.handoff.Stage.Writing && r.hub.handoff.changed
+        r.hand(.Send)
+        r.hand(.SendAnyway)
+        assert r.sent().len() == 0
+        r.hand(.Look)
+        assert r.hub.handoff.mode == openhub.adapter.contract.Mode.Steer
+    }
+    // A turn that ends, and a source that queues instead.
+    let r = ready(to("a", "w"))
+    assert r.hub.handoff.mode == openhub.adapter.contract.Mode.Queue
+    r.fact("a", .CapabilityChanged(openhub.model.capability.Capabilities { steer: true }))
+    assert r.stage() == openhub.state.handoff.Stage.Writing
+    r.hand(.Look)
+    r.fact("a", .IndexDelta { projects: [], sessions: [session("w", "Snow", .Idle)], removed: [] })
+    assert r.stage() == openhub.state.handoff.Stage.Writing
+    r.hand(.Look)
+    r.hand(.Send)
+    assert r.sent().len() == 1 && r.sent()[0] is .Prompt { mode, .. } && mode == openhub.adapter.contract.Mode.Send
+}
+
+test "a source that is removed leaves no page without words" {
+    let done = ready(there())
+    done.hand(.Send)
+    done.end(.Done)
+    done.tell(.RemoveSource { source: "b" })
+    assert done.stage() == openhub.state.handoff.Stage.Closed
+    // The text may have arrived, and what was written is not lost.
+    let away = ready(there())
+    away.hand(.Send)
+    let client = away.client()
+    away.tell(.RemoveSource { source: "b" })
+    away.hand(.Ended { client, end: .Done })
+    assert away.stage() == openhub.state.handoff.Stage.Unknown && away.hub.handoff.target is .None && away.hub.handoff.note == "Check it"
+    away.hand(.Change)
+    assert away.stage() == openhub.state.handoff.Stage.Writing && away.hub.handoff.note == "Check it"
+}
+
+test "a secret that is typed is known before anything is shown or sent" {
+    let r = rig()
+    r.hand(.Note { text: std.text.join(["pass", "word=hunter22"], "") })
+    assert r.hub.handoff.secret_note && r.stage() == openhub.state.handoff.Stage.Writing
+    r.hand(.Note { text: "nothing" })
+    assert !r.hub.handoff.secret_note
 }
 
 test "the sample source starts a session once for one id" {

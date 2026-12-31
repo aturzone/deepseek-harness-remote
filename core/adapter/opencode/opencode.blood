@@ -543,7 +543,8 @@ priv fn State.drop_all(mut s: State, end: openhub.adapter.contract.End, mut out:
             _ => ()
         }
         out.needs.push(openhub.adapter.contract.Need.Stop { id: each.id })
-        s.lost(each.use, end, mut out)
+        // Why the connection ends says nothing about a prompt that is on its way.
+        s.lost(each.use, if each.use is .Prompt { .. } { unsure(end) } else { end }, mut out)
     }
     let batches = std.mem.take(mut s.batches)
     for batch in batches { s.finish(batch.call, end.clone(), mut out) }
@@ -574,6 +575,15 @@ priv fn State.drop_all(mut s: State, end: openhub.adapter.contract.End, mut out:
         s.talks[t].page = .None
         calls = std.mem.take(mut s.talks[t].calls)
         for call in calls { s.finish(call, end.clone(), mut out) }
+    }
+}
+
+/// The end of a prompt that may have reached the server already, whatever was said later or about something else. The app
+/// tells the user of every other failure that the text has not arrived.
+priv fn unsure(end: openhub.adapter.contract.End) -> openhub.adapter.contract.End {
+    match end {
+        .Done | .Cancelled | .Failed(.Unreachable) | .Failed(.Protocol { .. }) | .Failed(.Broken { .. }) => end.clone()
+        _ => failed(openhub.model.failure.Failure.Unreachable)
     }
 }
 
@@ -608,7 +618,8 @@ priv fn State.broke(mut s: State, move use: Use, why: openhub.model.wire.Why, mu
                     openhub.adapter.opencode.api.session(session, "/prompt"), body, mut out)
             } else {
                 s.forget(client)
-                s.finish(call, failed(failure), mut out)
+                // An answer that is no HTTP is still an answer to a prompt that was sent.
+                s.finish(call, if again || why == openhub.model.wire.Why.NotHttp { unsure(failed(failure)) } else { failed(failure) }, mut out)
             }
         }
         .Newest(session) => s.landed(session, .Some(failed(failure)), mut out)
@@ -655,7 +666,8 @@ priv fn State.answered(
     }
     // The credential does not work any more, whatever was asked.
     if refusal is .Some(.ExpiredSignIn) {
-        s.lost(use, failed(openhub.model.failure.Failure.ExpiredSignIn), mut out)
+        let end = failed(openhub.model.failure.Failure.ExpiredSignIn)
+        s.lost(use, if use is .Prompt { again: true, .. } { unsure(end) } else { end }, mut out)
         s.offline(openhub.model.failure.Failure.ExpiredSignIn, mut out)
         return
     }
@@ -877,8 +889,15 @@ priv fn State.answered(
                 if info.parent == session && s.info_at(info.id) is .None { s.know(info, mut out) }
             }
         }
-        .Prompt { call, client, .. } => {
-            if good { end = openhub.adapter.contract.End.Done } else { s.forget(client) }
+        .Prompt { call, client, again, .. } => {
+            if good { end = openhub.adapter.contract.End.Done } else {
+                s.forget(client)
+                // The first sending may have arrived, whatever is said about the second.
+                if again { end = unsure(end) } else if status >= 500 && (end is .Failed(.Refused { .. }) || end is .Failed(.SwitchedOff { .. })) {
+                    // A fault while it was carried out, though the server has words for it.
+                    end = failed(openhub.model.failure.Failure.Broken(status.to_u64()))
+                }
+            }
             s.finish(call, end, mut out)
         }
         .Reply { call, request } => {

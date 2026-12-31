@@ -1,0 +1,129 @@
+/// Bodies with volume: triangles whose corners each have a tone of their own (D-119). The toolkit paints them in the order
+/// in which they were added, and blends in linear light. That is enough for a round body, its light and its shadow.
+///
+/// A ring is a closed line of points, in either direction. Nothing here knows a colour or a size; both come from the caller.
+namespace openhub.ui.mesh
+
+pub struct Mesh {
+    pub tris: Vec<ui.engine.TriInst> = []
+    /// Everything is drawn from left to right. With a width it is mirrored inside it.
+    pub mirror: Option<f32> = Option.None
+}
+
+pub fn Mesh.tri(mut m: Mesh, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color) {
+    // What cannot be seen costs nothing.
+    if !(ink_a.a + ink_b.a + ink_c.a > 0.0) { return }
+    if m.mirror is .Some(w) {
+        m.tris.push(ui.engine.tri_inst(w - a.x, a.y, w - b.x, b.y, w - c.x, c.y, ink_a, ink_b, ink_c, 1.0, ui.engine.NO_CLIP, 0))
+        return
+    }
+    m.tris.push(ui.engine.tri_inst(a.x, a.y, b.x, b.y, c.x, c.y, ink_a, ink_b, ink_c, 1.0, ui.engine.NO_CLIP, 0))
+}
+
+/// `a`, `b`, `c`, `d` go around it.
+pub fn Mesh.quad(
+    mut m: Mesh, a: ui.canvas.Pt, b: ui.canvas.Pt, c: ui.canvas.Pt, d: ui.canvas.Pt,
+    ink_a: ui.Color, ink_b: ui.Color, ink_c: ui.Color, ink_d: ui.Color,
+) {
+    m.tri(a, b, c, ink_a, ink_b, ink_c)
+    m.tri(a, c, d, ink_a, ink_c, ink_d)
+}
+
+/// The tones of a ring, one for each point.
+pub fn flat(ring: Vec<ui.canvas.Pt>, ink: ui.Color) -> Vec<ui.Color> {
+    let out: Vec<ui.Color> = []
+    for _ in ring { out.push(ink) }
+    out
+}
+
+pub fn clear(ink: ui.Color) -> ui.Color { ui.Color { a: 0.0, ..ink } }
+
+/// Between two loops with the same number of points.
+pub fn Mesh.band(mut m: Mesh, a: Vec<ui.canvas.Pt>, b: Vec<ui.canvas.Pt>, inks_a: Vec<ui.Color>, inks_b: Vec<ui.Color>) {
+    let n = a.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        m.quad(a[i], a[j], b[j], b[i], inks_a[i], inks_a[j], inks_b[j], inks_b[i])
+    }
+}
+
+/// Between a loop and one inside it with half as many points: point `i` of `b` belongs to point `2 i` of `a`.
+pub fn Mesh.taper(mut m: Mesh, a: Vec<ui.canvas.Pt>, b: Vec<ui.canvas.Pt>, inks_a: Vec<ui.Color>, inks_b: Vec<ui.Color>) {
+    let n = a.len()
+    let k = b.len()
+    for i in 0..k {
+        let j = (i + 1) % k
+        let p = i * 2
+        let q = (p + 2) % n
+        m.tri(a[p], a[p + 1], b[i], inks_a[p], inks_a[p + 1], inks_b[i])
+        m.tri(a[p + 1], b[j], b[i], inks_a[p + 1], inks_b[j], inks_b[i])
+        m.tri(a[p + 1], a[q], b[j], inks_a[p + 1], inks_a[q], inks_b[j])
+    }
+}
+
+/// A strip `wide` along the inside of a ring, from `near` its line, smooth on both sides. Where its ink is clear it costs nothing.
+pub fn Mesh.strip(mut m: Mesh, ring: Vec<ui.canvas.Pt>, ways: Vec<ui.canvas.Pt>, near: f32, wide: f32, inks: Vec<ui.Color>, feather: f32) {
+    let gone: Vec<ui.Color> = []
+    for each in inks { gone.push(clear(each)) }
+    let a = moved(ring, ways, -near)
+    let b = moved(ring, ways, -near - feather)
+    let c = moved(ring, ways, -near - wide)
+    let d = moved(ring, ways, -near - wide - feather)
+    m.band(a, b, gone, inks)
+    m.band(b, c, inks, inks)
+    m.band(c, d, inks, gone)
+}
+
+/// Everything inside a ring that can be seen whole from `middle`.
+pub fn Mesh.fan(mut m: Mesh, middle: ui.canvas.Pt, ink: ui.Color, ring: Vec<ui.canvas.Pt>, inks: Vec<ui.Color>) {
+    let n = ring.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        m.tri(middle, ring[i], ring[j], ink, inks[i], inks[j])
+    }
+}
+
+/// Which way is out, for each point of a ring, one long. Points that lie on each other have the way of their neighbours.
+pub fn ways(ring: Vec<ui.canvas.Pt>) -> Vec<ui.canvas.Pt> {
+    let n = ring.len()
+    let area: f32 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        area += ring[i].x * ring[j].y - ring[j].x * ring[i].y
+    }
+    let side: f32 = if area >= 0.0 { 1.0 } else { -1.0 }
+    let out: Vec<ui.canvas.Pt> = []
+    for i in 0..n {
+        let from = ring[(i + n - 1) % n]
+        let to = ring[(i + 1) % n]
+        let x = (to.y - from.y) * side
+        let y = (from.x - to.x) * side
+        let long = std.f32.sqrt(x * x + y * y)
+        out.push(if long > 0.0 { ui.canvas.Pt.new(x / long, y / long) } else { ui.canvas.Pt.new(0.0, 0.0) })
+    }
+    out
+}
+
+/// The ring `by` further out; less than 0 is further in.
+pub fn moved(ring: Vec<ui.canvas.Pt>, ways: Vec<ui.canvas.Pt>, by: f32) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = []
+    for i in 0..ring.len() { out.push(ui.canvas.Pt.new(ring[i].x + ways[i].x * by, ring[i].y + ways[i].y * by)) }
+    out
+}
+
+/// The smooth edge of a body that is filled up to `moved(ring, ways, -feather / 2)`: from there it fades out over `feather`.
+pub fn Mesh.edge(mut m: Mesh, ring: Vec<ui.canvas.Pt>, ways: Vec<ui.canvas.Pt>, inks: Vec<ui.Color>, feather: f32) {
+    let away: Vec<ui.Color> = []
+    for ink in inks { away.push(clear(ink)) }
+    m.band(moved(ring, ways, -feather / 2.0), moved(ring, ways, feather / 2.0), inks, away)
+}
+
+/// A whole body with a smooth edge, in the tone of each point and that of its middle.
+pub fn Mesh.body(mut m: Mesh, ring: Vec<ui.canvas.Pt>, inks: Vec<ui.Color>, middle: ui.canvas.Pt, ink: ui.Color, feather: f32) {
+    let out = ways(ring)
+    m.fan(middle, ink, moved(ring, out, -feather / 2.0), inks)
+    m.edge(ring, out, inks, feather)
+}
+
+/// Paints it on the open container, above its ground and below everything inside.
+pub fn Mesh.paint<Msg>(m: Mesh, mut v: ui.View<Msg>) { for each in m.tris { v.tri(each) } }

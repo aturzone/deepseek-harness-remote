@@ -646,7 +646,8 @@ priv fn State.drop_all(mut s: State, end: openhub.adapter.contract.End, mut out:
             continue
         }
         out.needs.push(openhub.adapter.contract.Need.Stop { id: each.id })
-        s.lost(each.use, end, mut out)
+        // Why the connection ends says nothing about a prompt that is on its way.
+        s.lost(each.use, if each.use is .Prompt { .. } { unsure(end) } else { end }, mut out)
     }
     let streams = std.mem.take(mut s.streams)
     for each in streams {
@@ -693,6 +694,15 @@ priv fn State.drop_all(mut s: State, end: openhub.adapter.contract.End, mut out:
         s.talks[t].loading = true
         let calls = std.mem.take(mut s.talks[t].calls)
         for call in calls { s.finish(call, end.clone(), mut out) }
+    }
+}
+
+/// The end of a prompt that may have reached the server already, whatever was said later or about something else. The app
+/// tells the user of every other failure that the text has not arrived.
+priv fn unsure(end: openhub.adapter.contract.End) -> openhub.adapter.contract.End {
+    match end {
+        .Done | .Cancelled | .Failed(.Unreachable) | .Failed(.Protocol { .. }) | .Failed(.Broken { .. }) => end.clone()
+        _ => failed(openhub.model.failure.Failure.Unreachable)
     }
 }
 
@@ -743,7 +753,8 @@ priv fn State.broke(mut s: State, move use: Use, why: openhub.model.wire.Why, mu
                 s.post(Use.Prompt { call, client, method: method.clone(), args: args.clone(), again: true }, method, args, mut out)
             } else {
                 s.forget(client)
-                s.finish(call, failed(failure), mut out)
+                // An answer that is no HTTP is still an answer to a prompt that was sent.
+                s.finish(call, if again || why == openhub.model.wire.Why.NotHttp { unsure(failed(failure)) } else { failed(failure) }, mut out)
             }
         }
         .Upload { client, .. } => s.not_sent(client, failed(failure), mut out)
@@ -802,7 +813,8 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
     }
     // The credential does not work any more, whatever was asked.
     if refusal is .Some(.ExpiredSignIn) {
-        s.lost(use, failed(openhub.model.failure.Failure.ExpiredSignIn), mut out)
+        let end = failed(openhub.model.failure.Failure.ExpiredSignIn)
+        s.lost(use, if use is .Prompt { again: true, .. } { unsure(end) } else { end }, mut out)
         s.offline(openhub.model.failure.Failure.ExpiredSignIn, mut out)
         return
     }
@@ -877,8 +889,13 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
             let receipt = if good { openhub.adapter.dsh.read.text(std.json.Cursor.new(value), "receiptId") } else { "" }
             if receipt == "" { s.not_sent(client, end, mut out) } else { s.uploaded(client, at, receipt, mut out) }
         }
-        .Prompt { call, client, .. } => {
-            if good { end = openhub.adapter.contract.End.Done } else { s.forget(client) }
+        .Prompt { call, client, again, .. } => {
+            if good { end = openhub.adapter.contract.End.Done } else {
+                s.forget(client)
+                // The first sending may have arrived, whatever is said about the second. A server that breaks off, or stands
+                // before another one that it cannot reach, does not know either.
+                if again || status >= 500 || std.text.ascii_lower_str(code) == "gateway/unavailable" { end = unsure(end) }
+            }
             s.finish(call, end, mut out)
         }
         .Reply { call, request } => {

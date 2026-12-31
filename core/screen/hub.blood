@@ -9,7 +9,7 @@ pub enum Msg {
     DismissProblem
     OpenSession { source: str, session: str }
     Card { msg: openhub.screen.request_card.Msg }
-    /// The donut: a group is chosen or let go, or the disc is tilted.
+    /// The donut: a group is chosen or let go, or the ring is turned over.
     Tally { msg: openhub.state.tally.Msg }
     Tilt { on: bool }
 }
@@ -21,6 +21,8 @@ pub struct View {
     pub can_connect: bool
     pub recovered: bool
     pub save_failed: bool
+    /// What the edges of the phone take of its width.
+    pub side: f32 = 0.0
 }
 
 pub fn draw(
@@ -28,8 +30,8 @@ pub fn draw(
     lang: openhub.text.format.Language, now: i64,
 ) {
     let opened = openhub.screen.common.opening(look, mut v, .Hub)
-    // The slices arrive when the user comes to the Hub and when the first sessions do, not when a count changes.
-    let some = view.hub.sessions.sessions.len() > 1
+    // The slices arrive when the user comes to the Hub and when the donut first appears, not when a count changes.
+    let some = view.hub.counts().tells()
     let counted = openhub.ui.system.moving.follow(
         look, mut v, "counted", if some { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Enter,
     )
@@ -57,7 +59,8 @@ pub fn draw(
     }
     if !nothing {
         let rest = openhub.ui.system.layout.column_open(look, mut v, "rest")
-        summary(look, mut v, view, words, lang, std.num.min<f32>(opened, counted))
+        let room = openhub.ui.system.layout.room(mut v, view.side, wide && (asks || apart))
+        summary(look, mut v, view, words, lang, room, std.num.min<f32>(opened, counted))
         sessions(look, mut v, view, words, lang, now, opened)
         if !apart { sources(look, mut v, view, words, lang, now, opened) }
         v.end(move rest)
@@ -142,7 +145,8 @@ priv fn header(
         v.end(move seat)
     }
     // "Nothing needs you" is said only when every source can be heard; otherwise it might not be true (I-10).
-    let calm = waiting(view) == 0 && all_live(view)
+    // A session may wait for the user before its request is known here.
+    let calm = waiting(view) == 0 && all_live(view) && openhub.state.tally.count(view.hub.sessions, view.hub.sources).needs == 0
     openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
         title: words.app_name.clone()
         note: if calm { words.hub_calm.clone() } else { "" }
@@ -246,38 +250,41 @@ priv fn request_cards(
 /// What the sessions are doing, as shares of all of them. Only where that says more than the rows do.
 priv fn summary(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
-    lang: openhub.text.format.Language, opened: f32,
+    lang: openhub.text.format.Language, room: f32, opened: f32,
 ) {
     let counts = view.hub.counts()
     if !counts.tells() { return }
     let shares: Vec<openhub.ui.components.donut.Share> = []
     let chosen: Option<u64> = .None
+    let percents = counts.percents()
     for group in openhub.state.tally.GROUPS {
         if view.hub.tally.chosen == .Some(group) { chosen = .Some(shares.len()) }
-        let (word, line) = group_look(group, words)
         let count = counts.of(group)
-        shares.push(openhub.ui.components.donut.Share { word, count, number: openhub.text.format.number(lang, count), line })
+        shares.push(openhub.ui.components.donut.Share {
+            word: group_word(group, words), count, number: openhub.text.format.number(lang, count)
+            percent: openhub.text.format.part(lang, count, percents[shares.len()], words)
+        })
     }
     let donut = openhub.ui.components.donut.Donut {
-        total: openhub.text.format.number(lang, counts.total()), name: words.title_sessions.clone(), shares, chosen
-        depth: view.hub.settings.depth, tilt_word: if view.hub.settings.depth { words.hub_flat.clone() } else { words.hub_depth.clone() }
+        title: words.hub_status.clone(), total: openhub.text.format.number(lang, counts.total()), name: words.title_sessions.clone()
+        shares, chosen, depth: view.hub.settings.depth
+        view_word: words.hub_view.clone(), deep_word: words.hub_deep.clone(), flat_word: words.hub_flat.clone()
     }
-    openhub.ui.components.donut.draw(look, mut v, "summary", donut, opened, |action| match action {
+    openhub.ui.components.donut.draw(look, mut v, "summary", donut, room, opened, |action| match action {
         .Choose { at } => Msg.Tally { msg: openhub.state.tally.Msg.Choose { group: openhub.state.tally.GROUPS[at] } }
         .Clear => Msg.Tally { msg: openhub.state.tally.Msg.Clear }
         .Tilt { on } => Msg.Tilt { on }
     })
 }
 
-/// The strongest form belongs to what needs the user.
-priv fn group_look(group: openhub.state.tally.Group, words: openhub.text.format.Words) -> (str, openhub.ui.system.line.Kind) {
+priv fn group_word(group: openhub.state.tally.Group, words: openhub.text.format.Words) -> str {
     match group {
-        .Needs => (words.session_needs_you.clone(), openhub.ui.system.line.Kind.Bold)
-        .Failed => (words.session_failed.clone(), openhub.ui.system.line.Kind.Broken)
-        .Replies => (words.session_new_reply.clone(), openhub.ui.system.line.Kind.Plain)
-        .Working => (words.session_working.clone(), openhub.ui.system.line.Kind.Thin)
-        .Away => (words.session_away.clone(), openhub.ui.system.line.Kind.Dotted)
-        .Idle => (words.session_idle.clone(), openhub.ui.system.line.Kind.Faint)
+        .Needs => words.session_needs_you.clone()
+        .Failed => words.session_failed.clone()
+        .Replies => words.session_new_reply.clone()
+        .Working => words.session_working.clone()
+        .Away => words.session_away.clone()
+        .Idle => words.session_idle.clone()
     }
 }
 

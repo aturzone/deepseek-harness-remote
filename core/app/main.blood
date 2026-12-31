@@ -93,6 +93,8 @@ pub struct Model {
     priv with_files: bool = true
     priv against: openhub.model.change.Against = openhub.model.change.Against.Commit
     priv unfolded: Vec<str> = []
+    /// The line of an exact text that the user wants to see. Nothing while it is 0.
+    priv wanted_line: u64 = 0
     priv pages: u64 = 1
     /// The source a new session is for, once the user or the screen has chosen it.
     priv start_source: str = ""
@@ -566,9 +568,12 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         }
         .Ask { what } => s.asked = what
         .Persona { act } => s.on_persona(act, source, session)
+        .ShowLine { line } => s.wanted_line = line
         .Handoff { msg } => {
             let before = s.app.hub.handoff.stage
             s.hand(msg.clone())
+            // What was chosen takes the place of the list.
+            if msg is .Aim { .. } { s.unfolded.retain { key => !openhub.screen.handoff.is_list(key) } }
             // The press that sends is answered at once.
             if s.app.hub.handoff.in_flight() && s.app.hub.handoff.stage != before { s.emit(openhub.port.system.haptic(true)) }
         }
@@ -814,6 +819,7 @@ priv fn Model.on_persona(mut s: Model, act: openhub.screen.persona.Act, source: 
         }
         .Show { pose } => s.paint.shown = pose
         .Hold { gaze } => s.paint.held = gaze
+        .Open { part } => s.paint.part = part
         .Default => {
             s.paint.hsv = .None
             s.paint.drag = .None
@@ -1639,7 +1645,7 @@ priv fn Model.prepare_editor(mut s: Model, target: FieldTarget) {
         .Note => {
             match s.app.route.current() {
                 .Details { .. } => title = words.details_name.clone()
-                .Persona { .. } => title = words.persona_name.clone()
+                .Persona { .. } => title = words.persona_name_hint.clone()
                 .Run { .. } => title = words.run_text.clone()
                 .New { .. } => title = words.new_name.clone()
                 .Find { .. } => { title = words.find_hint.clone(); action = ui.android.ReturnKey.Search }
@@ -2202,7 +2208,7 @@ pub fn Model.is_secret(s: Model) -> bool {
         }
         // The picture can hold the code of the computer.
         .Scan => true
-        .Handoff { .. } => s.app.hub.handoff.findings.len() > 0
+        .Handoff { .. } => s.app.hub.handoff.findings.len() > 0 || s.app.hub.handoff.secret_note
         _ => false
     }
 }
@@ -2236,6 +2242,8 @@ struct ViewState {
     landing: bool = false
     /// Requests of the session on the screen that wait for an answer.
     asked: u64 = 0
+    /// The page of a handover that was drawn last: writing, the exact text, or the end.
+    page: u64 = 0
 }
 
 struct ScrolledAt { screen: openhub.app.route.Screen, y: f32 }
@@ -2245,8 +2253,8 @@ struct ScrolledAt { screen: openhub.app.route.Screen, y: f32 }
 /// brings the page there: nobody has to look for a question. Runs before a frame is drawn, and asks for none.
 priv fn ViewState.keep_place(mut s: ViewState) {
     if !s.model.app.ready() { return }
-    let id = ui.key("screen").child("route").child("scroll")
     let screen = s.model.app.route.current()
+    let id = scroll_id(screen)
     let waits = s.model.waiting_on(screen)
     let is_new = !(s.at is .Some(old) && old == screen)
     if is_new {
@@ -2263,7 +2271,7 @@ priv fn ViewState.keep_place(mut s: ViewState) {
         }
         if s.at is .Some(old) && below.contains(old) {
             kept.retain { each => each.screen != old }
-            kept.push(ScrolledAt { screen: old.clone(), y: s.surface.inner.window.eph.scroll_of(id) })
+            kept.push(ScrolledAt { screen: old.clone(), y: s.surface.inner.window.eph.scroll_of(scroll_id(old)) })
         }
         if s.at is .Some(_) { s.scroll_to(id, to) }
         s.places = kept
@@ -2275,12 +2283,31 @@ priv fn ViewState.keep_place(mut s: ViewState) {
         s.scroll_to(id, 0.0)
     }
     s.asked = waits
+    s.keep_page(id, is_new)
     if !s.landing { return }
     let .Session { source, session } = screen else { return }
     if waits > 0 { s.landing = false } else if s.model.app.hub.sessions.transcript(source, session) is .Some(talk) && talk.loaded {
         s.landing = false
         s.scroll_to(id, openhub.ui.tokens.PAGE_END)
     }
+}
+
+/// The pages of a handover are one screen. Each one starts at its top, so that nobody comes to Send without having passed
+/// where the text goes and what was found in it. A warning leads to its line.
+priv fn ViewState.keep_page(mut s: ViewState, id: ui.Id, is_new: bool) {
+    let line = s.model.wanted_line
+    s.model.wanted_line = 0
+    if !(s.model.app.route.current() is .Handoff { .. }) { return }
+    let page = openhub.screen.handoff.page_of(s.model.app.hub.handoff.stage)
+    if page != s.page && !is_new { s.scroll_to(id, 0.0) }
+    s.page = page
+    if line > 0 && s.node_area(openhub.screen.handoff.line_id(line)) is .Some((r, area)) {
+        s.scroll_to(id, s.surface.inner.window.eph.scroll_of(id) + r.y - area.y - openhub.ui.tokens.SPACE_32)
+    }
+}
+
+priv fn scroll_id(screen: openhub.app.route.Screen) -> ui.Id {
+    if screen is .Persona { .. } { openhub.screen.fields.persona_scroll() } else { ui.key("screen").child("route").child("scroll") }
 }
 
 priv fn ViewState.scroll_to(mut s: ViewState, id: ui.Id, y: f32) {
@@ -2522,6 +2549,7 @@ pub fn reader(handle: u64, mut out: [u8]) -> u64 {
 
 priv fn draw_hub_route(mut sv: ui.View<openhub.screen.hub.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
     let view = openhub.screen.hub.View {
+        side: s.insets.left + s.insets.right
         hub: s.app.hub.clone()
         marks: source_marks(s, "")
         lives: question_lives(s)
@@ -2686,7 +2714,8 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         side: s.insets.left + s.insets.right
         lives: form_lives(s)
         paint: openhub.screen.persona.Paint {
-            shown: s.paint.shown, held: s.paint.held, hsv: s.paint.hsv, drag: s.paint.drag, hex: s.live_of(s.hex_slot.clone(), "")
+            shown: s.paint.shown, held: s.paint.held, part: s.paint.part, typing: s.keyboard
+            hsv: s.paint.hsv, drag: s.paint.drag, hex: s.live_of(s.hex_slot.clone(), "")
         }
     }
     match screen {

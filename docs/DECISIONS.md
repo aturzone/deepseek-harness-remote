@@ -1350,6 +1350,7 @@ Verification of D-70 to D-76: see `reports/ui-ux/REPORT.md` beside this reposito
 ### D-84 Limits of scanning
 
 2026-12-31. No making of codes, no scanning from a saved picture, no other camera than the one at the back (or a plugged-in one), no zoom. The light is offered only when the camera has one and is off at first. None of this has been run on a phone yet: the camera, the question of the system, the orientation of the preview and the light need the owner's phone.
+
 ### D-90 What parity with OpenBot includes, and what waits
 
 2026-12-31, owner's answer; changes the proposal of the same number. Parity means that the ten daily tasks of [OPENBOT-PARITY](plans/OPENBOT-PARITY.md) §5 work on a phone.
@@ -1398,18 +1399,20 @@ They are worked out in [DECISION-PROPOSALS](research/openbot/DECISION-PROPOSALS.
 
 ### D-108 A family of characters
 
-2026-12-31, on the owner's order. It changes "One figure for all" and "No name" of D-73; the rest of D-73 and all of D-74 stay. The idea of simple bodies whose eyes follow something is from "Eye Tracker" by Bencho (MIT). Only the idea was used: bodies, eyes, poses, geometry and code are our own.
+2026-12-31, on the owner's order. It changes "One figure for all" and "No name" of D-73; the rest of D-73 and all of D-74 stay. **Revised the same day:** the owner rejected the first figures (white shapes drawn with lines, crossed eyes, a desk) as cheap, and they were thrown away. Simple moulded bodies whose eyes sit on a ball and follow something are the art direction of "Eye Tracker" by Bencho (MIT). Bodies, light, materials, eyes, poses and code are our own and are Blood.
 
 | Topic | Decision | Reason |
 | --- | --- | --- |
-| The family | Six bodies (cube, pill, hexagon, dome, drop, tile), four kinds of eyes, three surfaces (solid, soft, outline) | Sessions can be told apart at the size of a row |
-| State | Said by pose, eyes and desk, and by the word beside it. Body, eyes, surface, colour and name never say it | I-10, DESIGN §3.3 |
-| What it claims | Nothing about the agent. No mood, no thoughts. A source that cannot be heard always gives "Away" | I-10 |
+| The family | Six bodies (cube, pill, hexagon, dome, drop, tile), four kinds of eyes, three materials: solid (matte), soft (gel with a gleam), outline (a round wire with a pane) | Sessions can be told apart at the size of a row |
+| Volume | Every body is a lit mesh (D-119), in a row too | Owner |
+| Eyes | Both lie on one ball. Each point of an eye is turned with the ball, so the far eye gets narrower and stays on the body. Closed eyes are drawn of their own | A pair of flat dots that slides looks like a sticker |
+| State | Told by pose, gaze and one thing beside the body: a slate at work, a dock in the queue, a raised hand when it needs you, a page with a new reply, a broken corner when it failed, a hollow when nobody can be heard. The word stands beside it | I-10, DESIGN §3.3. No crossed eyes and no faces: a session has no mood |
+| What it claims | Nothing about the agent. No thoughts. A source that cannot be heard always gives "Away" | I-10 |
 | Where the eyes look | Down at the work, up while waiting, at the user when it needs them. In the preview they follow the finger | Something happens only for a reason |
-| Movement | Only what D-74 allows. The eyes have no loop of their own and do not blink | I-12 |
+| Movement | Only the line on the slate runs without an end, for one figure on a page (D-74). Pose, gaze and shape go over by springs that may pass their mark once, and end within a second | I-12 |
 | Untouched | Hub mark, launcher icon, marks of harnesses | They say whose, not what |
 
-A figure has at most 39 strokes and triangles in a row, and 48 from 64 dp on. The time of a frame with many of them was **not measured**.
+A figure in a row has at most 448 triangles, one from 64 dp on at most 2,534. On the build host, twelve figures in a row took 0.26 ms in a frame, a large one 0.08 ms, in one run by hand. On a phone this was **not measured**.
 
 ### D-109 The colour of a character
 
@@ -1418,8 +1421,9 @@ A figure has at most 39 strokes and triangles in a row, and 48 from 64 dp on. Th
 | Topic | Decision | Reason |
 | --- | --- | --- |
 | Default | `#FFFFFF` in both modes | Owner |
-| Choice | Any sRGB colour, with the picker of the accent. It is never refused or altered | The rule of I-16 |
-| Contrast | Eyes are derived. A body below 3:1 on what is behind it gets a neutral line around it, and the screen says the ratio | White on a white island would be invisible |
+| Choice | Six ready colours, and any sRGB colour with the picker of the accent. It is never refused or altered | The rule of I-16 |
+| Light and shade | Worked out from the chosen colour. A light one is shaded, a dark one gets light on its edges | One rule for every colour |
+| Contrast | Eyes are derived. A body below 3:1 on what is behind it gets a thin edge of its own hue, lighter or darker, and the screen says the ratio | White on a white island would be invisible |
 | Meaning | None. It never says a state, a harness or a source | I-10, I-16 |
 | Accent | Independent of it. Changing one does not change the other | One is for the app, one for a figure |
 
@@ -1438,37 +1442,40 @@ A figure has at most 39 strokes and triangles in a row, and 48 from 64 dp on. Th
 
 ### D-111 The donut of the Hub
 
-2026-12-31, on the owner's order. It replaces the square ring of D-71. The idea of soft slices, a flat and a deep view, and slices that come forward is from "Budget Donut" by Bencho (MIT). Only the idea was used: the geometry, the fillings, the movement and the code are our own.
+2026-12-31, on the owner's order. It replaces the square ring of D-71. **Revised the same day:** the owner rejected the first donut (a small flat ring told apart by textures) as cheap, and it was thrown away. The art direction, a chunky ring that can lie on a table, slices that are picked up, and a legend with numbers, follows "Budget Donut" by Bencho (MIT). Geometry, shading, movement and code are our own and are Blood (I-1 to I-3).
 
 | Topic | Decision | Reason |
 | --- | --- | --- |
 | Groups | Needs you, failed, new reply, working, offline, quiet, always in this order | Every session is in exactly one, so the numbers add up |
 | Offline | A session that was working or queued when its source was last heard counts as offline, not as working | I-10 |
-| Told apart by | Ink, edge and texture; never by a colour | I-16, DESIGN §3.3 |
-| Tiny slices | Drawn as at least 6% of the circle. The order and the printed numbers stay exact | Below that nobody can see or press them |
-| Choosing | A press on a slice or on its line in the legend. Again, or on the middle, lets go. It filters nothing | The rows below keep their order |
-| Depth | A button tilts the disc; kept on the phone as `hub.depth` in `meta`. Flat is the default | One taste, no state. No schema change |
+| Form | Plot 304 x 204, ring 130 in radius in 3D and 92 when flat, hole 68%, air of 5 between slices, soft corners, walls of 24. On a page with less room all of it shrinks together | Owner; the first one was too small and thin to be read as a body |
+| Told apart by | Six steps of ink, the air between slices, swatch, word and number. No textures, never a colour | Textures looked like printing. The user's colour says no state (I-16) |
+| 3D and flat | A switch with both words in the head of the island. 3D is the default. Kept as `hub.depth` in `meta`, no change of schema | Owner |
+| Tiny slices | Drawn as at least 4.5% of the ring. The order and the printed numbers stay exact | Below that nobody can see or press them |
+| Percentages | Each is rounded by itself, so equal counts say equal percentages. The sum may be 99 or 101 | 13, 13 and 12 for three equal counts looks like a mistake |
+| Choosing | A press on a slice, on its wall or on its line in the legend. Again, or on the middle, lets go. The slice comes out, the others go dim, and the number rolls to its count. It filters nothing | The rows below keep their order |
+| Legend | Swatch, word, count and percentage; three columns, two on a narrow page, one with large text. It is the way for TalkBack | The ring itself cannot be read aloud |
 | When | From five sessions on, and only when they differ, as before | Otherwise the rows have said it |
 
-A legend line is 48 dp high, so six groups take about 336 dp. Whether that is too much, and whether a scroll that starts on the donut feels right, was **not seen on a phone**.
+It takes fewer than 4,000 triangles, while it arrives and at rest; a test holds that. At rest it is not built again: its body is kept with a stamp of everything it depends on. One run by hand on the build host gave 0.1 to 0.2 ms for it in a frame. On a phone the time of a frame, and whether a scroll that starts on the ring feels right, were **not measured**.
 
 ### D-112 "Send to another agent" as built
 
-2026-12-31. Carries out D-101 with the commands `Prompt` and `Create` that every adapter has. No adapter and no screen knows the other harness.
+2026-12-31, revised after an audit the same day. Carries out D-101 with the commands `Prompt` and `Create` that every adapter has. No adapter and no screen knows the other harness.
 
 | Topic | Decision | Reason |
 | --- | --- | --- |
 | Way in | Options of a session, "Between sessions". Absent when no session and no source could take a text now | I-10: no button that leads nowhere |
 | What can go | A text, and parts that this phone has loaded: messages, code, steps with their output, tables, task lists, and changed files after "Changes" was opened. Not pictures and files | They are bytes and need a way of their own |
-| Where to | A session of any connected source, or a new one where the source can start one. A session at work says whether it reads the text now or later | The words follow the capabilities |
-| Exact text | The whole message is shown, with its line of origin, and that text is sent. If a chosen part or the target changes meanwhile, the user goes back and looks again | I-8 in spirit: no difference between seen and sent |
-| One press | It sends once. A text that may hold a secret asks a second time, names the kind and the line, never the value | It is a help and misses some; the screen says so |
-| Never by itself | No outbox, no draft on disk, no second try. After a lost connection the end is "not known", and the user looks there first | D-46 |
+| Where to | A session of any connected source, or a new one where the source can start one. A session at work says whether it reads the text now or later. The target shows its source and folder, and its age where two would look alike. A new session that arrives late never changes the target | The words follow the capabilities |
+| Exact text | The whole message is shown, with its line of origin, and that text is sent. If a chosen part, the target or the way of delivery (now, or after the present work) changes meanwhile, the user goes back and looks again | I-8 in spirit: no difference between seen and sent |
+| One press | It sends once. A text that may hold a secret asks a second time and names the kind and the line; a press on it goes to that line | It is a help and misses some; the screen says so |
+| Never by itself | No outbox, no draft on disk, no second try. If the text may have arrived, also after a first try that broke off, the end is "not known" and never "not sent". The user looks there first. Removing the source meanwhile gives "not known" too | D-46 |
 | Size | At most 65,536 bytes, refused and never cut | No source states a limit |
 | Foreign text | Each part is fenced so that nothing in it ends the fence. Names in the line of origin are one line without hidden signs. Hidden signs in the text are shown as codes | A session title or an answer may be written by somebody else |
-| Links | Both sessions show the other one. Table `links`, schema 8: where, when and how it ended, never the text. Kept as "not known" until the source has answered | One way back, also after a restart |
+| Links | Both sessions show the other one. Table `links`, schema 8: where, when and how it ended, never the text. Kept as "not known" until the source has answered. The latest 500 are kept | One way back, also after a restart |
 
-A suspected secret also sets `FLAG_SECURE` for that screen. **Not run** against two real servers, and not on a phone.
+A suspected secret sets `FLAG_SECURE` for that screen, already while it is typed. Tried on a phone between two sessions of one server; **not run** between two servers.
 
 ### D-113 OpenTunnel is an optional path, not a lock
 
@@ -1543,6 +1550,22 @@ An open question for the design gate: how `openhubd` makes outgoing TLS connecti
 | macOS, a run of 24 h, a real agent, a phone | **Not tried** |
 
 Nothing calls for the fallback to Rust. The design gate stays closed until the missing rows, the outgoing TLS connections and the open questions of [OGP-V1](plans/OGP-V1.md) are settled and the owner approves.
+
+### D-119 Bodies with light: a mesh of our own
+
+2026-12-31. The owner wants bodies that look modelled, not lines and flat shapes. The toolkit has no gradient on a path, no 3D and no smoothing of triangles, but it paints triangles whose corners each have a tone. `core/ui/mesh.blood` builds bodies from them.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Who may use it | The donut (D-111) and the characters (D-108). Islands, tiles, buttons and icons stay flat | DESIGN §2 rule 2 stays the rule. Volume means "a thing", and there are only two |
+| Light | One light for all, from above and the leading side. It turns with the direction of the text and does not move with a body | Two lights on one page look wrong |
+| Tones | Worked out from the user's colour or from ink. No picture and no texture file | I-11, I-16 |
+| Edges | A band of 0.5 dp that fades out, the token `FEATHER` | The toolkit does not smooth triangles |
+| Dark mode | A thing gets a small pool of light under it, because a shadow cannot be seen on a dark island | It would float |
+| Cost | A mesh is built only when something about it changes, and kept otherwise. **While it moves, it allocates**: an exception to PERFORMANCE §5, for these two bodies only | The toolkit takes a list of triangles for each frame |
+| Without 3D | No engine, no shader of our own, no vendored change, no Java or C | I-3 to I-5, I-13, I-14 |
+
+The time of a frame on a phone was **not measured**. If P-5 is missed because of it, the number of points is reduced first.
 
 ## 3. Open items for the owner
 

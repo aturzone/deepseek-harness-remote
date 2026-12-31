@@ -22,7 +22,7 @@ Plain            Notched                 Cluster              Nested
 ```
 
 1. Corners are squircles (continuous curvature), not circular arcs.
-2. Islands are flat: no shadow, gradient or blur. A hairline in `line` appears only where a surface could not be seen without it: around an island in light mode, and around whatever is let into an island in both modes (a command, a field, a notice, a trough). An island in dark mode has none.
+2. Islands are flat: no shadow, gradient or blur. Only two things that lie on them have volume, the donut and the characters (D-119). A hairline in `line` appears only where a surface could not be seen without it: around an island in light mode, and around whatever is let into an island in both modes (a command, a field, a notice, a trough). An island in dark mode has none.
 3. At most one notch per island, at the trailing bottom corner, holding its one main action. It mirrors in RTL.
 4. Corners are concentric: inner radius = outer radius − gap.
 5. One nesting level. No more than two consecutive islands of equal size when a screen is composed; list rows share one island.
@@ -74,7 +74,7 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 | Width | 480 for one column, a list or a form; 980 for two columns with their bar and composer |
 | Target | 48 minimum; 56 for Allow, Deny and Send |
 | Stroke | 2 for icons on a 24 grid; 1 for a hairline |
-| Donut | 148 square, hole 96 wide; slices with corners of 4 and gaps of 4. Tilted: 80% high with a side of 8 |
+| Donut | Plot 304 x 204; ring 130 in radius and 60% high in 3D, 92 when flat; hole 68%; corners 10 and 8; air 5; walls 24. Smaller only where the page is narrower |
 
 ### 3.1 The user's colour
 
@@ -111,7 +111,7 @@ The tile is the one motif: something is docked, on its way, or asks for a place.
 | Failed | Outline with a cross | Bold; as a pill, outlined | Outline |
 
 - Fill is the strongest form and belongs to what needs the user. The main action has the same strength with the default accent, but it always has a verb or an arrow and sits where actions sit.
-- Groups of a chart differ by ink, edge and texture, as on a printed map: full, barred, grey, railed, dotted, faint. The legend shows a piece of the same filling. The numbers are always written.
+- Groups of a chart differ by six steps of ink, from the strongest to the quietest, and by the air between them. No step stands alone: the legend has the same tone as a swatch, with word, count and percentage.
 - A field with a wrong value has a strong line around it, and the words below say why.
 - **Waiting for something.** An action that cannot be used yet is an empty seat: `well`, a hairline and its word in `quiet`. It is never a faded copy of the filled button, because on a dark screen that is a large grey slab, brighter than what the user should do first. When it can be used, ink fills it.
 - **What is asked.** The filled tile of a request carries what it is about: a prompt for a command, a question mark for a question.
@@ -172,19 +172,19 @@ The mark of the product stands on a page once at most, and only where the produc
 
 ### 6.2 The character
 
-Somebody at a desk, made of a body, two eyes and a line. It stands for the work of a session and not for a harness (I-6); the mark beside it says whose it is. The geometry is in `core/ui/figure.blood`, what is drawn in `core/ui/components/character.blood`.
+A small modelled body with two eyes, in the light of one lamp. It stands for the work of a session and not for a harness (I-6); the mark beside it says whose it is. The shapes and poses are in `core/ui/figure.blood`, light and materials in `core/ui/matter.blood`, what is drawn in `core/ui/components/character.blood`.
 
-**What the source says** is told by the pose, the eyes and the desk, for every body in the same way.
+**What the source says** is told by the pose, the gaze and one thing, for every body in the same way.
 
 | The source says | It does | Moves |
 | --- | --- | --- |
-| Working | Leans over the desk and looks down, and a line is written | The line, in 1.6 s, for one figure on a page |
-| Queued | Looks up; three dots wait on the desk | No |
+| Working | Leans over a slate and looks down, and a line is written on it | The line, in 1.6 s, for one figure on a page |
+| Queued | Sits in a dock and looks up | No |
 | Needs you | Has risen, looks at the user and holds up a hand | No |
-| New reply | Smiles with its eyes over a full line | No |
-| Failed | Tilted, with crossed eyes, over a broken line | No |
-| Quiet | Sits low, with closed eyes | No |
-| Nobody can be heard | A broken outline without eyes and desk | No |
+| New reply | Stands beside a page with lines and looks at it | No |
+| Failed | Tipped over, with dull eyes; a corner has broken off and lies beside it | No |
+| Quiet | Sits low and wide, with closed eyes | No |
+| Nobody can be heard | Only its hollow is there, without eyes | No |
 
 **How it looks** says nothing. It is a face to recognise (D-108 to D-110).
 
@@ -192,17 +192,17 @@ Somebody at a desk, made of a body, two eyes and a line. It stands for the work 
 | --- | --- | --- |
 | Body | Cube, pill, hexagon, dome, drop, tile | From the id of the session |
 | Eyes | Dots, slanted, squares, lenses | From the id of the session |
-| Surface | Solid, soft, outline | Solid |
+| Surface | Solid: matte. Soft: gel, lit from within, with a gleam. Outline: a round wire with a pane | Solid |
 | Colour | Any | White |
 | Name | Up to 24 characters | None |
 
-- **Colour never says a state.** Desk and hand are in `ink`. Below 3:1 a neutral line stands around the body.
-- **Size.** In a row the body is flat. From 64 dp on it has a side away from the light and a glint.
-- **Eyes stay inside the body** in every pose, with a margin. Tests check it.
+- **Colour never says a state.** Slate, dock and page are neutral. Below 3:1 the body gets a thin edge of its own hue.
+- **Size.** From 64 dp on there are fine rings of shade, a floor with light and shadow, and light in the eyes. In a row there are fewer, the eyes are larger and the things simpler.
+- **Eyes stay on the body** in every pose, because they turn with a ball inside it. Tests check it.
 - **Only what is known.** A session of a source that cannot be heard is never shown at work (I-10). A character has no mood and no words of its own.
 - **Where.** At the end of a session row on the Hub, above its word; before the note in the title bar of a session; on the page of a source, one for each session in which something goes on, five at most, with the numbers in words; and on the screen Appearance. Nowhere else.
-- The hand and the direction of writing mirror in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
-- **Appearance.** The preview shows each state when it is pressed and says that it is not what happens now. The eyes of the large figure follow the finger, and go back when it is lifted.
+- Light, things and the direction of writing mirror in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
+- **Appearance** is a studio. The figure stands on its stage and stays in place while the choices scroll below. A row shows the seven states in the chosen look; a press shows one, and the page says that it is not what happens now. The eyes follow the finger and go back when it is lifted. Shape, Eyes, Surface and Colour are four tabs with real figures as choices. With large text or an open keyboard the stage becomes a strip.
 
 ## 7. Motion
 
@@ -213,15 +213,17 @@ Somebody at a desk, made of a body, two eyes and a line. It stands for the work 
 | Press | 90 ms | Scale to 0.97 |
 | Tile, chip or button change | 180 ms | Quartic ease-out |
 | Island to screen | 280 ms | Grows from its place; follows the Back gesture and can be reversed |
-| Dock or undock | 320 ms | Small overshoot; a chosen slice of the donut has the same, and nothing else has one. A main tile waits at 84% of its size and docks when it gets something to do |
+| Dock or undock | 320 ms | Small overshoot. Besides docking only the slices of the donut (D-111) and the characters (D-108) have one. A main tile waits at 84% of its size and docks when it gets something to do |
 | Sheet | 220 ms in, 160 ms out | Follows the finger |
-| Screen opens | 420 ms | Its islands rise 16 dp, its sections dock one after the other from 94% size, the slices of the donut arrive on their grey beds one after the other |
+| Screen opens | 420 ms | Its islands rise 16 dp, its sections dock one after the other from 94% size, the slices of the donut fall into place one after the other |
 | Figure change | 400 ms | The slices of the donut grow and shrink in place |
-| Slice of the donut chosen | 320 ms | Comes forward with the overshoot of docking |
-| Donut tilted | 420 ms | The disc leans back and gets a side |
+| Slice of the donut chosen | 350 ms | Is picked up: out of the ring and up, a little past its mark. The one before goes back at the same time, the others go dim |
+| Donut from flat to 3D and back | 990 ms | The ring leans back and turns once, then the slices rise one after the other. Back: they sink, then it stands up. The ring itself never overshoots |
+| Number in the donut | 400 ms | Each digit slides out and the new one in |
+| Character changes its pose, gaze or body | Under 1 s | Goes over from one to the other, with a small overshoot |
 | Reduced motion | None | Everything goes straight to its end. Only the darkness behind a sheet still fades, in 120 ms |
 
-- Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking bounces (D-40).
+- Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking, the slices of the donut and the characters bounce (D-40, D-111, D-108).
 - Press dims the control to 85%. Blood 0.0.25 has no pressed scale, so 0.97 is not implemented.
 - What moves, and which name to use for it, is listed in [core/ui/system/README.md](../core/ui/system/README.md).
 - The tile is what moves: it docks in a notch, grows into the seat of a finished step, slides under a chosen segment, and carries the mark of a session from its row to the title bar.
@@ -251,7 +253,7 @@ The command, its source and its folder share one well, because all three are wha
 
 **Colour picker.** The preview is the app itself: the Hub mark, a link, a chosen row and a main button. A slider is a row of seats, and its thumb a tile in the chosen colour; the value stands beside its name.
 
-**Donut.** How a real count is made up, never progress. The middle says the total, or the number and word of the slice that is chosen; that slice comes forward and the others step back. The legend is the way for TalkBack, 48 dp a line. A small button below tilts the disc or lays it down. With large text the legend goes under the disc, and a name that does not fit the hole stands below it (D-111).
+**Donut.** How a real count is made up, never progress. A ring of thick slices that lies on the island like a thing on a table, with walls, light from above and a shadow at its foot; the switch in the head lays it flat (D-111). The middle has the total, or the number and word of the slice that is chosen. The legend is the way for TalkBack, 48 dp a line. With large text it has one column, and a name that does not fit the hole stands below the ring. With reduced motion every change is at its end at once.
 
 **Skeleton.** It has the anatomy of what will come, a list or a conversation, and stands still.
 
@@ -316,7 +318,7 @@ Hub                                  Session
 | --- | --- |
 | First run | The mark, what is missing, one sentence, and the way in, docked. No tutorial |
 | Hub | Requests, sessions, sources. A row has the tile of its source, its title, and at its end the figure with its word. New session is docked in the sessions; without a source that can start one, Connect is docked in the sources |
-| Appearance | The preview with its states, then body, eyes, surface, colour and name, each in one island, and "Use default" at the end (§6.2) |
+| Appearance | The figure on its stage, which stays; the row of states; four tabs for shape, eyes, surface and colour; the name; "Use default" at the end (§6.2) |
 | Scan | A camera picture in one island, one sentence, and one way back to typing (D-81). The frame stands around the picture and nothing lies on it or moves. A code that was read is shown as an address and waits for a press |
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at its end, or at its top when a request waits there; a request that arrives brings the page to the top. Steps are grouped; errors and requests never fold. The title bar says what the agent does, with its figure |

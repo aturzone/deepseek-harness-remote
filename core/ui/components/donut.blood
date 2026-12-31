@@ -1,9 +1,9 @@
-/// How a real count is made up: a donut with one slice for each group, the total in its middle, and a legend that says
-/// every number in words. The slices differ in ink, edge and texture, not in colour (`system/line`).
+/// How a real count is made up: a thick ring of soft slices, one for each group, the total in its middle, and a legend that
+/// says every number in words. The slices differ in how much ink they have, never in a hue (I-16).
 ///
-/// A slice, or its line in the legend, can be chosen: it comes forward, the others step back, and the middle says its
-/// number and its word. The disc lies flat or is tilted with a side, which is drawn from greys and geometry only. What
-/// is chosen and how it lies are up to the caller.
+/// The ring lies on the table with walls under it, or is seen from above; the switch in the head turns it over. A slice, or
+/// its key in the legend, can be chosen: it is picked up, the others step back to one neutral, and the number in the middle
+/// rolls to its own. What is chosen and how it lies are up to the caller.
 ///
 /// It shows what is there now. It never shows progress, because no source reports any (I-10).
 namespace openhub.ui.components.donut
@@ -11,26 +11,26 @@ namespace openhub.ui.components.donut
 pub struct Share {
     pub word: str
     pub count: u64
-    /// The count as the language writes it.
+    /// The count, and its part of the whole, as the language writes them.
     pub number: str
-    /// Every group of one donut has its own.
-    pub line: openhub.ui.system.line.Kind
+    pub percent: str
 }
 
 pub struct Donut {
+    pub title: str
     /// The sum of the counts as text, and what is counted.
     pub total: str
     pub name: str
-    /// A group without a count is not listed. The order must not change while the donut is shown.
+    /// A group without a count is not listed. The order must not change while the donut is shown: it gives each its ink.
     pub shares: Vec<Share>
     /// The place in `shares`.
     pub chosen: Option<u64> = Option.None
-    pub depth: bool = false
-    /// What a press on the button below does: tilt the disc, or lay it down. TalkBack reads it.
-    pub tilt_word: str
-    /// How large the hole is, as a radius, and how thick the tilted disc looks.
-    pub hole: f32 = openhub.ui.tokens.DONUT_HOLE
-    pub thick: f32 = openhub.ui.tokens.DONUT_DEPTH
+    /// It lies on the table.
+    pub depth: bool = true
+    /// The name of the switch, for TalkBack, and its two sides.
+    pub view_word: str
+    pub deep_word: str
+    pub flat_word: str
 }
 
 @derive(Copy, Eq)
@@ -41,36 +41,40 @@ pub enum Action {
     Tilt { on: bool }
 }
 
-/// `opened` lets the slices arrive one after the other; at 1 all of it stands still. Their beds and every word are there
-/// from the first frame, so nothing that is said waits for a movement.
-pub fn draw<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, d: Donut, opened: f32, on_action: |Action| -> Msg,
+/// `opened` goes from 0 to 1 when the donut comes to the screen. Then its slices fall into the ring one after another. Every
+/// word and number is there from the first frame, so nothing that is said waits for a movement. `room` is how wide the island
+/// can be. Where that is less than the plot takes, the ring and all that belongs to it get smaller together.
+pub fn draw<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, d: Donut, room: f32, opened: f32, on_action: |Action| -> Msg,
 ) {
-    let style = v.style(openhub.ui.system.moving.entering(look, openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_16),
-    ))
-    let large = look.sizes.is_large()
-    let gap = openhub.ui.tokens.SPACE_12
-    let box = ui.Box { gap, align: .Center, max_w: openhub.ui.tokens.ISLAND_MAX_W, style }
-    let g = if large { v.open_col(key, box) } else { v.open_row(key, box) }
-    let turned = openhub.ui.system.moving.follow(look, mut v, "turned", if d.depth { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Enter)
-    let stage = v.open_col("stage", ui.Box { w: if large { ui.Sizing.Fill } else { ui.Sizing.Hug }, align: .Center })
-    figure(look, mut v, d, opened, turned, on_action)
-    tilt(look, mut v, d, turned, on_action(Action.Tilt { on: !d.depth }))
-    v.end(move stage)
-    let legend = v.open_col("legend", ui.Box {})
-    let i: u64 = 0
-    let order: u64 = 0
-    let kinds = listed(d)
-    for share in d.shares {
-        if share.count > 0 {
-            line(look, mut v, i, share, d.chosen == .Some(i), openhub.ui.motion.cascade(opened, order, kinds), on_action(Action.Choose { at: i }))
-            order += 1
-        }
-        i += 1
-    }
-    v.end(move legend)
+    let side = openhub.ui.tokens.SPACE_16
+    let island = openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, side)
+    // The switch looks lower than it is, so the head brings a part of the space above it.
+    let pad = ui.Insets { left: side, right: side, bottom: side, top: openhub.ui.tokens.SPACE_8 }
+    let style = v.style(openhub.ui.system.moving.entering(look, ui.Style { pad, ..island }))
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_8, align: .Center, max_w: openhub.ui.tokens.ISLAND_MAX_W, style })
+    head(look, mut v, d, on_action)
+    let scale = openhub.ui.donut_shape.scale(room - side * 2.0)
+    figure(look, mut v, d, scale, opened, on_action)
+    legend(look, mut v, d, scale, on_action)
     v.end(move g)
 }
+
+priv fn head<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, on_action: |Action| -> Msg) {
+    // As far from the edge as the words of the keys below.
+    let pad = ui.Insets { left: openhub.ui.tokens.SPACE_8 }
+    let g = v.open_row("head", ui.Box { gap: openhub.ui.tokens.SPACE_12, align: .Center, pad })
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+    v.text_box("title", d.title, .Fill, .Hug, style)
+    v.describe_heading()
+    let labels: Vec<str> = [d.deep_word.clone(), d.flat_word.clone()]
+    openhub.ui.components.chip.switcher(
+        look, mut v, "view", d.view_word, labels, if d.depth { 0 } else { 1 }, |at| on_action(Action.Tilt { on: at == 0 }),
+    )
+    v.end(move g)
+}
+
+// --- The legend
 
 priv fn listed(d: Donut) -> u64 {
     let n: u64 = 0
@@ -78,92 +82,117 @@ priv fn listed(d: Donut) -> u64 {
     n
 }
 
-priv fn line<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, at: u64, share: Share, chosen: bool, shown: f32, move msg: Msg,
-) {
-    let kind = openhub.ui.typography.Style.Label
-    let on = openhub.ui.system.moving.follow(look, mut v, "line$at", if chosen { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+/// How many keys stand side by side: as many as there is room for with the words and numbers they have.
+priv fn columns<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, scale: f32) -> u64 {
+    if look.sizes.is_large() { return 1 }
+    let need: f32 = 0.0
+    let note = look.font(openhub.ui.typography.Style.Note)
+    let label = look.font(openhub.ui.typography.Style.Label)
+    for share in d.shares {
+        if share.count == 0 { continue }
+        let numbers = v.measure_text(share.number, label) + openhub.ui.tokens.SPACE_6 + v.measure_text(share.percent, note)
+        need = std.num.max<f32>(need, std.num.max<f32>(numbers, v.measure_text(share.word, note)))
+    }
+    need += openhub.ui.tokens.SPACE_8 * 3.0 + openhub.ui.tokens.SWATCH
+    let kinds = listed(d)
+    let room = openhub.ui.tokens.DONUT_W * scale
+    // Four stand better as two and two.
+    if kinds != 4 && kinds != 2 && need * 3.0 + openhub.ui.tokens.SPACE_4 * 2.0 <= room { return 3 }
+    if need * 2.0 + openhub.ui.tokens.SPACE_4 <= room { 2 } else { 1 }
+}
+
+priv fn legend<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, scale: f32, on_action: |Action| -> Msg) {
+    let n = columns(look, mut v, d, scale)
+    let tracks: Vec<ui.GridTrack> = []
+    for _ in 0..n { tracks.push(ui.GridTrack.Fr { n: 1.0 }) }
+    // The parts end on one line when the keys stand below each other.
+    let wide: f32 = 0.0
+    let note = look.font(openhub.ui.typography.Style.Note)
+    for share in d.shares { if share.count > 0 { wide = std.num.max<f32>(wide, v.measure_text(share.percent, note)) } }
+    // A new row pushes the page down slowly, and one that goes lets it come back.
+    let gap = openhub.ui.tokens.SPACE_4
+    let rows = openhub.ui.system.moving.follow(look, mut v, "rows", ((listed(d) + n - 1) / n).to_f32(), openhub.ui.motion.Moment.Open)
+    let h: ui.Sizing = if n == 1 { .Hug } else { .Fixed { pt: rows * (key_height(look) + gap) - gap } }
+    let clip = v.style(ui.Style { clip_children: true })
+    let g = v.open_grid("legend", ui.Box { h, gap, style: clip }, tracks)
+    for i in 0..d.shares.len() {
+        if d.shares[i].count > 0 { entry(look, mut v, i, d, n == 1, wide, on_action(Action.Choose { at: i })) }
+    }
+    v.end(move g)
+}
+
+/// A key with its word above its numbers.
+priv fn key_height(look: openhub.ui.look.Look) -> f32 {
+    let lines = look.sizes.line(openhub.ui.typography.Style.Note) + look.sizes.line(openhub.ui.typography.Style.Label)
+    std.num.max<f32>(lines + openhub.ui.tokens.SPACE_4 * 2.0, openhub.ui.tokens.TARGET)
+}
+
+/// One group: its ink, its word, its number and its part. In a single column all of it stands on one line.
+priv fn entry<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, at: u64, d: Donut, long: bool, wide: f32, move msg: Msg) {
+    let share = d.shares[at].clone()
+    let chosen = d.chosen == .Some(at)
+    let on = openhub.ui.system.moving.follow(look, mut v, "key$at", if chosen { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change)
+    let away = openhub.ui.system.moving.follow(
+        look, mut v, "away$at", if d.chosen is .Some(_) && !chosen { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Open,
+    )
+    let inset = openhub.ui.tokens.SPACE_8
     let ground = v.style(ui.Style {
         direction: look.direction()
         bg: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(look.colors.island, look.colors.raised, on)))
         pressed_bg: .Some(openhub.ui.look.paint(look.colors.raised))
         radius: openhub.ui.tokens.RADIUS_CONTROL
         squircle: true
-        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_8, openhub.ui.system.surface.pad_to(look, kind, openhub.ui.tokens.TARGET))
+        pad: ui.Insets.xy(inset, openhub.ui.tokens.SPACE_4)
     })
-    let g = v.open_row_at("line", at, ui.Box { gap: openhub.ui.tokens.SPACE_8, align: .Center, style: ground })
+    let h: ui.Sizing = if long { .Hug } else { .Fixed { pt: key_height(look) } }
+    let g = v.open_row_at("line", at, ui.Box { h, gap: inset, align: .Center, min_h: openhub.ui.tokens.TARGET, style: ground })
     v.on_click(move msg)
-    v.describe_label(said(share.word, share.number))
+    v.describe_label(lines([share.word.clone(), share.number.clone(), share.percent.clone()]))
     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-    openhub.ui.system.line.sample(look, mut v, "sample", share.line, shown)
-    let strong = chosen || share.line == openhub.ui.system.line.Kind.Bold
-    let word = openhub.ui.look.text(look, mut v, kind, if strong { look.colors.ink } else { look.colors.quiet })
-    v.text_box("word", share.word, .Fill, .Hug, word)
+    let own = openhub.ui.tokens.slice_ink(look.colors, at).top
+    let rest = openhub.ui.tokens.slice_rest(look.colors).top
+    let side = openhub.ui.tokens.SWATCH
+    let swatch = v.style(openhub.ui.system.surface.solid(openhub.ui.tokens.mix(own, rest, away), side / 3.0))
+    v.rect("sample", ui.Box { style: swatch, ..ui.Box.fixed(side, side) })
     v.decorative()
-    let number = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
-    v.text("number", share.number, number)
-    v.decorative()
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    let strong = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+    if long {
+        let word = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink)
+        v.text_box("word", share.word, .Fill, .Hug, word)
+        v.decorative()
+        v.text("number", share.number, strong)
+        v.decorative()
+        let column = v.open_col("column", ui.Box { w: .Fixed { pt: wide }, align: .End })
+        v.text("percent", share.percent, quiet)
+        v.decorative()
+        v.end(move column)
+    } else {
+        let said = v.open_col("said", ui.Box {})
+        v.text("word", share.word, quiet)
+        v.decorative()
+        let numbers = v.open_row("numbers", ui.Box { gap: openhub.ui.tokens.SPACE_6, align: .Center })
+        v.text("number", share.number, strong)
+        v.decorative()
+        v.text("percent", share.percent, quiet)
+        v.decorative()
+        v.end(move numbers)
+        v.end(move said)
+    }
     v.end(move g)
 }
 
-priv fn said(first: str, second: str) -> str {
-    let out = first.clone()
-    out.push("\n")
-    out.push(second)
+/// What TalkBack reads, one after the other.
+priv fn lines(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        if out != "" { out.push("\n") }
+        out.push(part)
+    }
     out
 }
 
-/// The button that tilts the disc or lays it down. Its sign is the disc as it lies now.
-priv fn tilt<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, turned: f32, move msg: Msg) {
-    let side = openhub.ui.tokens.TARGET
-    let ground = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        pressed_bg: .Some(openhub.ui.look.paint(look.colors.raised))
-        radius: openhub.ui.tokens.RADIUS_CONTROL
-        squircle: true
-    })
-    let g = v.open_col("tilt", ui.Box { align: .Center, justify: .Center, style: ground, ..ui.Box.fixed(side, side) })
-    v.on_click(move msg)
-    v.describe_label(d.tilt_word)
-    let size = openhub.ui.tokens.ICON_GRID
-    let pen = openhub.ui.tokens.STROKE
-    let base = openhub.ui.donut_shape.Disc { side: size, outer: size / 2.0 - pen, hole: size / 6.0, corner: pen / 2.0, gap: 0.0 }
-    let disc = base.tilted(turned, openhub.ui.tokens.DONUT_SQUASH / 1.3, size / 5.0)
-    let ink = openhub.ui.look.paint(look.colors.ink)
-    let quiet = openhub.ui.look.paint(look.colors.quiet)
-    v.canvas_static("sign", ui.Size.new(size, size)) { mut c =>
-        let whole = openhub.ui.donut_shape.whole_turn()
-        if disc.drop > 0.0 {
-            curve(mut c, disc, disc.outer, whole / 4.0, whole * 0.75, -disc.drop, false, ui.canvas.StrokeStyle { width: pen, ink: quiet, caps: ui.CAP_ROUND })
-        }
-        let style = ui.canvas.StrokeStyle { width: pen, ink, caps: ui.CAP_ROUND }
-        curve(mut c, disc, disc.outer, 0.0, whole, 0.0, false, style)
-        curve(mut c, disc, disc.hole, 0.0, whole, 0.0, false, style)
-    }
-    v.decorative()
-    v.end(move g)
-}
-
-// --- The disc
-
-/// One slice as it is drawn now.
-@derive(Copy)
-priv struct Piece {
-    slice: openhub.ui.donut_shape.Slice
-    line: openhub.ui.system.line.Kind
-    /// How far it stands above the disc.
-    up: f32 = 0.0
-}
-
-/// The disc as it lies at `turned`.
-pub fn lying(d: Donut, turned: f32) -> openhub.ui.donut_shape.Disc {
-    let side = openhub.ui.tokens.DONUT
-    openhub.ui.donut_shape.Disc {
-        // A chosen slice needs the rest of the square.
-        side, outer: side / 2.0 - openhub.ui.tokens.DONUT_FORWARD, hole: d.hole
-        corner: openhub.ui.tokens.DONUT_CORNER, gap: openhub.ui.tokens.DONUT_GAP
-    }.tilted(turned, openhub.ui.tokens.DONUT_SQUASH, d.thick)
-}
+// --- The ring
 
 /// Where each slice ends, as a share of the circle.
 pub fn ends(d: Donut) -> Vec<f32> {
@@ -178,104 +207,165 @@ pub fn ends(d: Donut) -> Vec<f32> {
     out
 }
 
-priv fn figure<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, opened: f32, turned: f32, on_action: |Action| -> Msg,
-) {
-    let side = openhub.ui.tokens.DONUT
-    let disc = lying(d, turned)
-    let goals = ends(d)
-    let kinds = listed(d)
-    let any = openhub.ui.system.moving.follow(look, mut v, "any", if d.chosen is .Some(_) { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Open)
-    let beds: Vec<Piece> = []
-    let faces: Vec<Piece> = []
-    let front: Vec<Piece> = []
-    let from: f32 = 0.0
-    let order: u64 = 0
-    for i in 0..d.shares.len() {
-        let share = d.shares[i].clone()
-        let is_chosen = d.chosen == .Some(i)
-        let whole = openhub.ui.system.moving.follow(look, mut v, "share$i", goals[i], openhub.ui.motion.Moment.Figure)
-        let out = openhub.ui.system.moving.follow(look, mut v, "out$i", if is_chosen { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Dock)
-        let to = std.num.max<f32>(whole, from)
-        let grown = openhub.ui.tokens.DONUT_FORWARD * out - openhub.ui.tokens.DONUT_BACK * std.num.max<f32>(any - out, 0.0)
-        let up = openhub.ui.tokens.DONUT_RISE * turned * std.num.max<f32>(out, 0.0)
-        let arrived = openhub.ui.motion.cascade(opened, order, kinds)
-        if arrived < 1.0 && disc.slice(from, to, grown) is .Some(slice) {
-            beds.push(Piece { slice, line: share.line })
-        }
-        if disc.slice(from, from + (to - from) * arrived, grown) is .Some(slice) {
-            let piece = Piece { slice, line: share.line, up }
-            if is_chosen { front.push(piece) } else { faces.push(piece) }
-        }
-        if share.count > 0 { order += 1 }
-        from = to
-    }
+/// One slice as it is drawn now.
+priv struct Piece {
+    at: u64
+    slice: openhub.ui.donut_shape.Slice
+    ink: openhub.ui.tokens.SliceInk
+    seen: f32
+    lift: f32
+}
 
-    let g = v.open_stack("figure", ui.Box.fixed(side, side))
-    if d.chosen is .Some(_) { v.on_click(on_action(Action.Clear)) }
-    let (number, word) = middle(d)
-    v.describe_label(said(number, word))
-    let rtl = look.rtl
+/// All that moves in the ring, on its way to where it belongs.
+priv struct Now {
+    tip: f32
+    moves: Vec<openhub.ui.donut_shape.Moves>
+    /// Where each slice ends, and how far it has stepped back for the chosen one.
+    ends: Vec<f32> = []
+    away: Vec<f32> = []
+}
+
+/// The slices as they are drawn. One that has no width yet is left out.
+priv fn pieces(look: openhub.ui.look.Look, ring: openhub.ui.donut_shape.Ring, state: Now) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from: f32 = 0.0
+    for i in 0..state.ends.len() {
+        let moves = state.moves[i]
+        if ring.slice(from, state.ends[i], moves) is .Some(slice) {
+            let part = ui.clamp01(1.0 - moves.drop)
+            let ink = blend(openhub.ui.tokens.slice_ink(look.colors, i), openhub.ui.tokens.slice_rest(look.colors), state.away[i])
+            out.push(Piece { at: i, slice, ink, seen: part * part, lift: moves.lift })
+        }
+        from = state.ends[i]
+    }
+    out
+}
+
+/// Everything that the body of the ring is made of. While this is the same, the body of the last frame is used again. At
+/// rest it is, because then every spring gives the same number each time.
+priv fn stamp(look: openhub.ui.look.Look, ring: openhub.ui.donut_shape.Ring, state: Now, chosen: Option<u64>) -> u64 {
+    let c = look.colors
+    let out = ui.Stamp.stamp((look.rtl, c.mode == openhub.ui.tokens.Mode.Dark, c.island, c.ink))
+    out = ui.stamp_mix(out, ui.Stamp.stamp((ring.tip, ring.scale, chosen)))
+    for i in 0..state.ends.len() {
+        let m = state.moves[i]
+        out = ui.stamp_mix(out, ui.Stamp.stamp((state.ends[i], state.away[i])))
+        out = ui.stamp_mix(out, ui.Stamp.stamp((m.lift, m.drop, m.rise)))
+    }
+    out
+}
+
+/// Nothing here has a clock. The first slice starts when the donut comes to the screen or is turned over, and each of the
+/// others when the one before it is far enough. At rest every one of these numbers is at its end, and none asks for a frame.
+priv fn now<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, opened: f32) -> Now {
+    let n = d.shares.len()
+    let rises: Vec<f32> = []
+    let tip: f32 = 0.0
+    if d.depth {
+        tip = openhub.ui.system.moving.follow(look, mut v, "tip", 1.0, openhub.ui.motion.Moment.Tilt)
+        let may = tip > openhub.ui.motion.RISE_AT
+        for i in 0..n {
+            let own = openhub.ui.system.moving.follow(look, mut v, "rise$i", if may { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Rise)
+            rises.push(own)
+            if d.shares[i].count > 0 { may = may && own > openhub.ui.motion.NEXT_RISE }
+        }
+    } else {
+        let may = true
+        let first = true
+        let stands = true
+        for i in 0..n {
+            let own = openhub.ui.system.moving.follow(look, mut v, "rise$i", if may { 0.0 } else { 1.0 }, openhub.ui.motion.Moment.Sink)
+            rises.push(own)
+            if d.shares[i].count == 0 { continue }
+            if first { stands = own < 1.0 - openhub.ui.motion.STAND_AT }
+            first = false
+            may = may && own < 1.0 - openhub.ui.motion.NEXT_SINK
+        }
+        tip = openhub.ui.system.moving.follow(look, mut v, "tip", if stands { 0.0 } else { 1.0 }, openhub.ui.motion.Moment.Tilt)
+    }
+    let moves: Vec<openhub.ui.donut_shape.Moves> = []
+    let falls = opened > 0.0
+    for i in 0..n {
+        let drop = openhub.ui.system.moving.follow(look, mut v, "drop$i", if falls { 0.0 } else { 1.0 }, openhub.ui.motion.Moment.Drop)
+        let lift = openhub.ui.system.moving.follow(look, mut v, "lift$i", if d.chosen == .Some(i) { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Lift)
+        moves.push(openhub.ui.donut_shape.Moves { lift, drop, rise: rises[i] })
+        if d.shares[i].count > 0 { falls = falls && drop < 1.0 - openhub.ui.motion.NEXT_DROP }
+    }
+    Now { tip, moves }
+}
+
+priv fn figure<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, scale: f32, opened: f32, on_action: |Action| -> Msg,
+) {
+    let plot = ui.Box.fixed(openhub.ui.tokens.DONUT_W * scale, openhub.ui.tokens.DONUT_H * scale)
+    let g = v.open_stack("figure", plot)
+    let goals = ends(d)
+    let state = now(look, mut v, d, opened)
+    let ring = openhub.ui.donut_shape.ring(state.tip, scale)
+    let sum: f32 = 0.0
+    for i in 0..d.shares.len() {
+        let own = goals[i] - (if i > 0 { goals[i - 1] } else { 0.0 })
+        sum += openhub.ui.system.moving.follow(look, mut v, "share$i", own, openhub.ui.motion.Moment.Figure)
+        let away = openhub.ui.system.moving.follow(
+            look, mut v, "back$i", if d.chosen is .Some(at) && at != i { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Open,
+        )
+        state.ends.push(sum)
+        state.away.push(away)
+    }
+    let chosen = d.chosen
     let held = d.chosen is .Some(_)
-    let still = lying(d, if d.depth { 1.0 } else { 0.0 })
+    if held { v.on_click(on_action(Action.Clear)) }
+    let (number, word) = middle(d)
+    v.describe_label(lines([number.clone(), word.clone()]))
+    if v.begin_memo("ring", stamp(look, ring, state, chosen)) is .Some(kept) {
+        let body = v.open_stack("ring", plot)
+        v.decorative()
+        let all = pieces(look, ring, state)
+        build(look, all, stacked(all, chosen), state.tip).paint(mut v)
+        v.end(move body)
+        v.end_memo(move kept)
+    }
+    let inside = words(look, mut v, d, number, word, scale)
     v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
         // A finger that moves on wants something else.
         let slack = openhub.ui.tokens.SPACE_8
         if !(ev.kind is .End) || ev.dx.abs() > slack || ev.dy.abs() > slack { return .None }
-        match still.hit(ev.x - ev.rect.x, ev.y - ev.rect.y, goals, slack, rtl) {
+        let drawn: Vec<openhub.ui.donut_shape.Placed> = []
+        let all = pieces(look, ring, state)
+        for i in stacked(all, chosen) { drawn.push(openhub.ui.donut_shape.Placed { at: all[i].at, slice: all[i].slice.clone() }) }
+        match ring.hit(ev.x - ev.rect.x, ev.y - ev.rect.y, drawn, goals, look.rtl) {
             .Slice { at } => .Some(on_action(Action.Choose { at }))
             .Middle => if held { .Some(on_action(Action.Clear)) } else { .None }
             .Outside => .None
         }
     })
-    // What lies behind comes first: the sides, the faces, and the slice that stands out above them.
-    v.canvas_static("sides", ui.Size.new(side, side)) { mut c =>
-        for piece in beds { face(mut c, look, disc, piece, true) }
-        if disc.drop > 0.0 {
-            for piece in faces { walls(mut c, look, disc, piece, 0.0, disc.drop) }
-            for piece in front { walls(mut c, look, disc, piece, 0.0, disc.drop) }
-        }
-    }
-    v.decorative()
-    v.canvas_static("faces", ui.Size.new(side, side)) { mut c =>
-        for piece in faces { face(mut c, look, disc, piece, false) }
-    }
-    v.decorative()
-    v.canvas_static("front", ui.Size.new(side, side)) { mut c =>
-        for piece in front {
-            if piece.up > 0.0 { walls(mut c, look, disc, piece, piece.up, piece.up) }
-            face(mut c, look, disc, piece, false)
-        }
-    }
-    v.decorative()
-    // The number with its name close under it. A line of text is much higher than its letters, so the two do not stand in
-    // a column: each is in the middle of the hole, pushed away by the height of the other and a gap. In the tilted
-    // disc they stand in what can be seen of it: between the side of the back slices and the edge of a raised front one.
-    let inside = fits(look, mut v, d)
-    let kind = number_style(look, d)
-    let lifted = openhub.ui.tokens.DONUT_RISE * turned
-    let small = openhub.ui.typography.Style.Note
-    let gap = openhub.ui.tokens.SPACE_6
-    let low = if inside { look.sizes.cap(small) + gap } else { 0.0 }
-    let seat = v.open_col("seat", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { bottom: low + lifted } })
-    let style = openhub.ui.look.text(look, mut v, kind, look.colors.ink)
-    v.text("total", number, style)
-    v.decorative()
-    v.end(move seat)
-    if inside {
-        let below = v.open_col("below", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: std.num.max<f32>(look.sizes.cap(kind) + gap - lifted, 0.0) } })
-        let quiet = openhub.ui.look.text(look, mut v, small, look.colors.quiet)
-        v.text("name", word, quiet)
-        v.decorative()
-        v.end(move below)
-    }
     v.end(move g)
     if !inside {
-        // Words that are too long for the hole stand under the donut, all of them, so that nothing jumps.
-        let quiet = v.style(ui.Style { color: .Some(openhub.ui.look.paint(look.colors.quiet)), font: look.font(small), text_align: .Some(.Center) })
-        v.text_box("name", word, .Hug, .Hug, quiet)
+        // Words that are too long for the hole stand under the ring, whichever is chosen, so that nothing jumps.
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text("name", word, quiet)
         v.decorative()
     }
+}
+
+priv fn blend(a: openhub.ui.tokens.SliceInk, b: openhub.ui.tokens.SliceInk, share: f32) -> openhub.ui.tokens.SliceInk {
+    openhub.ui.tokens.SliceInk {
+        top: openhub.ui.tokens.mix(a.top, b.top, share), lit: openhub.ui.tokens.mix(a.lit, b.lit, share)
+        wall: openhub.ui.tokens.mix(a.wall, b.wall, share), foot: openhub.ui.tokens.mix(a.foot, b.foot, share)
+    }
+}
+
+/// Whether a slice is off the table. One that is nearly home goes back to its own place in the order.
+priv fn is_up(p: Piece) -> bool { p.lift > openhub.ui.motion.HOME }
+
+/// The order in which they are painted. The ones that are off the table come last: those still on their way back, then the
+/// chosen one.
+priv fn stacked(pieces: Vec<Piece>, chosen: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..pieces.len() { if !is_up(pieces[i]) { out.push(i) } }
+    for i in 0..pieces.len() { if is_up(pieces[i]) && chosen != .Some(pieces[i].at) { out.push(i) } }
+    for i in 0..pieces.len() { if is_up(pieces[i]) && chosen == .Some(pieces[i].at) { out.push(i) } }
+    out
 }
 
 /// What the middle says.
@@ -284,145 +374,246 @@ priv fn middle(d: Donut) -> (str, str) {
     (d.total.clone(), d.name.clone())
 }
 
-// More than three digits, and large text, take a smaller size.
-priv fn number_style(look: openhub.ui.look.Look, d: Donut) -> openhub.ui.typography.Style {
-    let sum: u64 = 0
-    for share in d.shares { sum += share.count }
-    if look.sizes.is_large() || sum > 999 { openhub.ui.typography.Style.Title } else { openhub.ui.typography.Style.Display }
+/// The number, and its name close under it when every name that can stand there fits. The two are in the middle of the plot
+/// together. A line of text is much higher than its letters, so each is pushed away from there by what the other one takes.
+priv fn words<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, number: str, word: str, scale: f32) -> bool {
+    let kind = if look.sizes.is_large() || openhub.ui.components.rolling.values(d.total).len() > 3 {
+        openhub.ui.typography.Style.Title
+    } else { openhub.ui.typography.Style.Display }
+    let small = openhub.ui.typography.Style.Note
+    let gap = openhub.ui.tokens.SPACE_8
+    let inside = fits(look, mut v, d, kind, scale)
+    let low = if inside { look.sizes.cap(small) + gap } else { 0.0 }
+    let seat = v.open_col("seat", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { bottom: low } })
+    openhub.ui.components.rolling.draw(look, mut v, "total", number, d.total, kind, look.colors.ink)
+    v.end(move seat)
+    if inside {
+        let below = v.open_col("below", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: look.sizes.cap(kind) + gap } })
+        let quiet = openhub.ui.look.text(look, mut v, small, look.colors.quiet)
+        v.text("name", word, quiet)
+        v.decorative()
+        v.end(move below)
+    }
+    inside
 }
 
-// Whether every word that the middle can say has room there, also in the tilted disc.
-priv fn fits<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut) -> bool {
-    if look.sizes.is_large() { return false }
+/// Whether every word that the middle can say has room in the hole, in both views. What is chosen moves away from it.
+priv fn fits<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, d: Donut, kind: openhub.ui.typography.Style, scale: f32) -> bool {
     let small = openhub.ui.typography.Style.Note
-    let tall = look.sizes.cap(number_style(look, d)) + look.sizes.cap(small) + openhub.ui.tokens.SPACE_6
-    let low = (tall + d.thick + openhub.ui.tokens.DONUT_RISE) / 2.0 / openhub.ui.tokens.DONUT_SQUASH
-    if low >= d.hole { return false }
-    let room = std.f32.sqrt(d.hole * d.hole - low * low) * 2.0
+    let half = (look.sizes.cap(kind) + look.sizes.cap(small) + openhub.ui.tokens.SPACE_8) / 2.0 / scale
+    let flat = openhub.ui.donut_shape.ring(0.0, scale)
+    let deep = openhub.ui.donut_shape.ring(1.0, scale)
+    // On the table the hole is seen between the foot of the far wall and the top of the near one.
+    let down = (half + openhub.ui.tokens.DONUT_WALL / 2.0) / deep.squash
+    if half >= flat.hole || down >= deep.hole { return false }
+    let room = std.num.min<f32>(std.f32.sqrt(flat.hole * flat.hole - half * half), std.f32.sqrt(deep.hole * deep.hole - down * down)) * 2.0 * scale
     let font = look.font(small)
     if v.measure_text(d.name, font) > room { return false }
     for share in d.shares { if v.measure_text(share.word, font) > room { return false } }
     true
 }
 
-// --- Drawing
+// --- Painting
 
-// An arc of the disc. The circle of the flat disc is a true one; tilted it is an ellipse of short curves.
-priv fn curve(
-    mut c: ui.canvas.Ctx, d: openhub.ui.donut_shape.Disc, reach: f32, from: f32, to: f32, up: f32, rtl: bool,
-    style: ui.canvas.StrokeStyle,
-) {
-    if to <= from || reach <= 0.0 { return }
-    if d.squash >= 1.0 {
-        let quarter = openhub.ui.shape.quarter_turn()
-        let middle = ui.canvas.Pt.new(d.side / 2.0, d.middle() - up)
-        if rtl { c.arc(middle, reach, -to - quarter, -from - quarter, style) } else { c.arc(middle, reach, from - quarter, to - quarter, style) }
-        return
-    }
-    let most = openhub.ui.shape.quarter_turn() / 3.0
-    let parts = std.f32.ceil((to - from) / most).to_u64()
-    let step = (to - from) / parts.to_f32()
-    // The parts overlap a little, so that no seam shows between them.
-    let lap = openhub.ui.tokens.HAIRLINE / reach
-    for i in 0..parts {
-        let a = from + step * i.to_f32()
-        let own = if i + 1 < parts { step + lap } else { step }
-        let far = reach / std.f32.cos(own / 2.0)
-        c.quad_bezier(spot(d, reach, a, up, rtl), spot(d, far, a + own / 2.0, up, rtl), spot(d, reach, a + own, up, rtl), style)
-    }
-}
-
-priv fn spot(d: openhub.ui.donut_shape.Disc, reach: f32, angle: f32, up: f32, rtl: bool) -> ui.canvas.Pt {
-    let (x, y) = d.at(reach, angle, up, rtl)
-    ui.canvas.Pt.new(x, y)
-}
-
-// The whole slice in one ink, `rim` smaller all round. A round pen goes along its edge, and a wide one fills the rest.
-priv fn form(
-    mut c: ui.canvas.Ctx, d: openhub.ui.donut_shape.Disc, s: openhub.ui.donut_shape.Slice, ink: u32, rim: f32, up: f32, rtl: bool,
-) {
-    let wide = (d.corner - rim) * 2.0
-    let pen = ui.canvas.StrokeStyle { width: wide, ink: openhub.ui.look.paint(ink), caps: ui.CAP_ROUND }
-    curve(mut c, d, s.outer, s.outer_from, s.outer_to, up, rtl, pen)
-    curve(mut c, d, s.inner, s.inner_from, s.inner_to, up, rtl, pen)
-    if !s.closed {
-        for end in [0.0f32, 1.0] { across(mut c, d, s, end, up, rtl, pen) }
-    }
-    let rest = s.outer - s.inner - wide
-    if rest > 0.0 {
-        let (reach, from) = s.spot(0.0, 0.5)
-        let (_, to) = s.spot(1.0, 0.5)
-        curve(mut c, d, reach, from, to, up, rtl, ui.canvas.StrokeStyle { width: rest + openhub.ui.tokens.STROKE, caps: 0, ..pen })
-    }
-}
-
-// A line from the hole outwards.
-priv fn across(
-    mut c: ui.canvas.Ctx, d: openhub.ui.donut_shape.Disc, s: openhub.ui.donut_shape.Slice, along: f32, up: f32, rtl: bool,
-    style: ui.canvas.StrokeStyle,
-) {
-    let (low, a) = s.spot(along, 0.0)
-    let (high, b) = s.spot(along, 1.0)
-    c.line(spot(d, low, a, up, rtl), spot(d, high, b, up, rtl), style)
-}
-
-priv fn face(mut c: ui.canvas.Ctx, look: openhub.ui.look.Look, d: openhub.ui.donut_shape.Disc, p: Piece, bed: bool) {
-    let f = p.line.filling(look)
+/// The whole ring as one body, from the back to the front: the shadow on the table, the walls of what lies there from far to
+/// near, its tops, and then every slice that is picked up, each with its own walls.
+priv fn build(look: openhub.ui.look.Look, pieces: Vec<Piece>, order: Vec<u64>, tip: f32) -> openhub.ui.mesh.Mesh {
+    let m = openhub.ui.mesh.Mesh {}
     let rtl = look.rtl
-    if bed {
-        form(mut c, d, p.slice, look.colors.raised, 0.0, p.up, rtl)
-        return
-    }
-    form(mut c, d, p.slice, f.edge, 0.0, p.up, rtl)
-    if f.rim > 0.0 { form(mut c, d, p.slice, f.body, f.rim, p.up, rtl) }
-    let ink = openhub.ui.look.paint(f.mark)
-    let thin = ui.canvas.StrokeStyle { width: openhub.ui.tokens.TEXTURE_LINE, ink }
-    match f.texture {
-        .None => ()
-        .Bars => {
-            let n = steps(p.slice, openhub.ui.tokens.TEXTURE_STEP)
-            for i in 1..n { across(mut c, d, p.slice, i.to_f32() / n.to_f32(), p.up, rtl, thin) }
-        }
-        .Rails => for out in [0.2f32, 0.8] {
-            let (reach, from) = p.slice.spot(0.0, out)
-            let (_, to) = p.slice.spot(1.0, out)
-            curve(mut c, d, reach, from, to, p.up, rtl, ui.canvas.StrokeStyle { caps: ui.CAP_ROUND, ..thin })
-        }
-        .Dots => {
-            let n = steps(p.slice, openhub.ui.tokens.TEXTURE_DOT_STEP)
-            for i in 0..n + 1 {
-                // Two rows, each between the dots of the other.
-                let (reach, angle) = p.slice.spot(i.to_f32() / n.to_f32(), if i % 2 == 0 { 0.9 } else { 0.1 })
-                let at = spot(d, reach, angle, p.up, rtl)
-                c.line(at, at.translate(0.01, 0.0), ui.canvas.StrokeStyle { width: openhub.ui.tokens.TEXTURE_DOT, ink, caps: ui.CAP_ROUND })
+    if tip > 0.0 { for i in order { shadow(mut m, look, pieces[i], tip) } }
+    let runs: Vec<openhub.ui.donut_shape.Run> = []
+    let owner: Vec<u64> = []
+    let far: Vec<u64> = []
+    for i in order {
+        if is_up(pieces[i]) { continue }
+        for run in pieces[i].slice.walls() {
+            // Into its place among the others, the farthest first.
+            let to = far.len()
+            far.push(to)
+            while to > 0 && runs[far[to - 1]].near > run.near {
+                far[to] = far[to - 1]
+                to -= 1
             }
+            far[to] = runs.len()
+            runs.push(openhub.ui.donut_shape.Run { line: run.line.clone(), near: run.near })
+            owner.push(i)
         }
     }
-}
-
-priv fn steps(s: openhub.ui.donut_shape.Slice, wide: f32) -> u64 {
-    std.num.max<f32>(std.f32.round(s.length() / wide), 1.0).to_u64()
-}
-
-// What shows below a slice that starts `up` above the disc, over the height `high`: the same form lower down, and upright
-// lines from one to the other where the edge looks at the user. Elsewhere the face covers it.
-priv fn walls(
-    mut c: ui.canvas.Ctx, look: openhub.ui.look.Look, d: openhub.ui.donut_shape.Disc, p: Piece, up: f32, high: f32,
-) {
-    let rtl = look.rtl
-    let s = p.slice
-    let ink = p.line.filling(look).side
-    form(mut c, d, s, ink, 0.0, up - high, rtl)
-    let pen = ui.canvas.StrokeStyle { width: d.corner * 2.0, ink: openhub.ui.look.paint(ink), caps: ui.CAP_ROUND }
-    for out in [0.0f32, 1.0] {
-        let (reach, from) = s.spot(0.0, out)
-        let (_, to) = s.spot(1.0, out)
-        let n = std.num.max<f32>(std.f32.ceil((to - from) * reach / (d.corner * 1.5)), 1.0).to_u64()
-        for i in 0..n + 1 {
-            let angle = from + (to - from) * i.to_f32() / n.to_f32()
-            let ahead = -std.f32.cos(angle) * (if out > 0.0 { 1.0 } else { -1.0 })
-            if i > 0 && i < n && ahead < -0.2 { continue }
-            c.line(spot(d, reach, angle, up, rtl), spot(d, reach, angle, up - high, rtl), pen)
-        }
+    for k in far { wall(mut m, pieces[owner[k]], runs[k], rtl) }
+    for i in order { if !is_up(pieces[i]) { top(mut m, pieces[i], rtl) } }
+    for i in order {
+        if !is_up(pieces[i]) { continue }
+        for run in pieces[i].slice.walls() { wall(mut m, pieces[i], run, rtl) }
+        top(mut m, pieces[i], rtl)
     }
+    m
+}
+
+priv fn paint(rgb: u32, seen: f32) -> ui.Color { ui.Color { a: seen, ..openhub.ui.look.paint(rgb) } }
+
+/// Between two lines with the same number of points and with ends.
+priv fn strip(mut m: openhub.ui.mesh.Mesh, a: Vec<ui.canvas.Pt>, b: Vec<ui.canvas.Pt>, ink_a: Vec<ui.Color>, ink_b: Vec<ui.Color>) {
+    for i in 1..a.len() { m.quad(a[i - 1], a[i], b[i], b[i - 1], ink_a[i - 1], ink_a[i], ink_b[i], ink_b[i - 1]) }
+}
+
+/// A line of the outline from above, `high` above the foot of the slice.
+priv fn laid(s: openhub.ui.donut_shape.Slice, line: Vec<ui.canvas.Pt>, high: f32, rtl: bool) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = []
+    for p in line { out.push(s.at(p, high, rtl)) }
+    out
+}
+
+/// The parts of a closed line that belong to the far and to the near side, both in the direction of the clock.
+priv fn halves(loop_: Vec<ui.canvas.Pt>) -> (Vec<ui.canvas.Pt>, Vec<ui.canvas.Pt>) {
+    let n = loop_.len() / 2
+    let far: Vec<ui.canvas.Pt> = []
+    let near: Vec<ui.canvas.Pt> = []
+    for i in 0..n { far.push(loop_[i]); near.push(loop_[n * 2 - 1 - i]) }
+    (far, near)
+}
+
+/// How much light an edge takes that looks this way. The light comes from behind, from the side where a line of text starts.
+priv fn glow(way: ui.canvas.Pt, rtl: bool) -> f32 {
+    let across = if rtl { -way.x } else { way.x }
+    ui.clamp01(0.22 - way.y * 0.78 - across * 0.36)
+}
+
+/// The tone of a top at a point from above. It gets a little deeper towards the user, in one ramp across the whole ring.
+priv fn shaded(p: Piece, at: ui.canvas.Pt) -> ui.Color {
+    let near = ui.clamp01(at.y / openhub.ui.tokens.DONUT_DEEP / 2.0 + 0.5)
+    paint(openhub.ui.tokens.mix(p.ink.top, p.ink.wall, near * 0.2), p.seen)
+}
+
+/// The top, with a narrow light along the edge. That is what makes it look cast and not cut out of paper.
+priv fn top(mut m: openhub.ui.mesh.Mesh, p: Piece, rtl: bool) {
+    let s = p.slice.clone()
+    if s.closed { whole_top(mut m, p, rtl); return }
+    let feather = openhub.ui.tokens.FEATHER
+    let ring = s.outline()
+    let round = openhub.ui.mesh.ways(ring)
+    let edge = laid(s, ring, s.tall, rtl)
+    let out = openhub.ui.mesh.ways(edge)
+    let inner = laid(s, openhub.ui.mesh.moved(ring, round, -openhub.ui.tokens.DONUT_BEVEL), s.tall, rtl)
+    let light: Vec<ui.Color> = []
+    for w in out { light.push(paint(openhub.ui.tokens.mix(p.ink.top, p.ink.lit, glow(w, rtl)), p.seen)) }
+    let whole: Vec<ui.Color> = []
+    for q in ring { whole.push(shaded(p, q)) }
+    let n = s.far.len()
+    let far_inks: Vec<ui.Color> = []
+    let near_inks: Vec<ui.Color> = []
+    for i in 0..n { far_inks.push(whole[i]); near_inks.push(whole[n * 2 - 1 - i]) }
+    let (far, near) = halves(inner)
+    strip(mut m, far, near, far_inks, near_inks)
+    m.band(openhub.ui.mesh.moved(edge, out, -feather / 2.0), inner, light, whole)
+    m.edge(edge, out, light, feather)
+}
+
+/// The top of a ring that is one slice: two edges without ends, and no seam where it starts.
+priv fn whole_top(mut m: openhub.ui.mesh.Mesh, p: Piece, rtl: bool) {
+    let s = p.slice.clone()
+    let feather = openhub.ui.tokens.FEATHER
+    let inner: Vec<Vec<ui.canvas.Pt>> = []
+    let inks: Vec<Vec<ui.Color>> = []
+    for hole in [false, true] {
+        // The first point is there again at the end.
+        let ring = if hole { s.near.clone() } else { s.far.clone() }
+        ring.truncate(ring.len() - 1)
+        let side: f32 = if hole { -1.0 } else { 1.0 }
+        let edge = laid(s, ring, s.tall, rtl)
+        let out: Vec<ui.canvas.Pt> = []
+        for w in openhub.ui.mesh.ways(edge) { out.push(ui.canvas.Pt.new(w.x * side, w.y * side)) }
+        let light: Vec<ui.Color> = []
+        for w in out { light.push(paint(openhub.ui.tokens.mix(p.ink.top, p.ink.lit, glow(w, rtl)), p.seen)) }
+        let line = laid(s, openhub.ui.mesh.moved(ring, openhub.ui.mesh.ways(ring), -openhub.ui.tokens.DONUT_BEVEL * side), s.tall, rtl)
+        let flat: Vec<ui.Color> = []
+        for q in ring { flat.push(shaded(p, q)) }
+        m.band(openhub.ui.mesh.moved(edge, out, -feather / 2.0), line, light, flat)
+        m.edge(edge, out, light, feather)
+        inner.push(line)
+        inks.push(flat)
+    }
+    m.band(inner[0], inner[1], inks[0], inks[1])
+}
+
+/// How much each point of a wall faces the user, evened out along the wall. A round corner turns within a few points and an
+/// arc over its whole length. Without this the eye finds a line where one becomes the other.
+priv fn facing(line: Vec<ui.canvas.Pt>) -> Vec<f32> {
+    let n = line.len()
+    let own: Vec<f32> = []
+    let along: Vec<f32> = []
+    for i in 0..n {
+        let a = line[if i > 0 { i - 1 } else { 0 }]
+        let b = line[if i + 1 < n { i + 1 } else { n - 1 }]
+        own.push(ui.clamp01((a.x - b.x) / std.num.max<f32>(a.dist(b), 0.001)))
+        along.push(if i > 0 { along[i - 1] + a.dist(line[i]) } else { 0.0 })
+    }
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let sum: f32 = 0.0
+        for k in 0u64..9u64 { sum += between(along, own, along[i] + openhub.ui.tokens.DONUT_SOFT * (k.to_f32() / 4.0 - 1.0)) }
+        out.push(sum / 9.0)
+    }
+    out
+}
+
+/// The value at a place of a line that has one at each of its points.
+priv fn between(along: Vec<f32>, values: Vec<f32>, at: f32) -> f32 {
+    let last = along.len() - 1
+    if at <= 0.0 { return values[0] }
+    if at >= along[last] { return values[last] }
+    let i: u64 = 1
+    while along[i] < at { i += 1 }
+    let part = (at - along[i - 1]) / std.num.max<f32>(along[i] - along[i - 1], 0.001)
+    values[i - 1] + (values[i] - values[i - 1]) * part
+}
+
+/// One wall, a little lighter where it faces the user than where it turns away, and darker towards the table.
+priv fn wall(mut m: openhub.ui.mesh.Mesh, p: Piece, run: openhub.ui.donut_shape.Run, rtl: bool) {
+    let s = p.slice.clone()
+    let feather = openhub.ui.tokens.FEATHER
+    let n = run.line.len()
+    let ring: Vec<ui.canvas.Pt> = []
+    let foot = laid(s, run.line, 0.0, rtl)
+    let inks: Vec<ui.Color> = []
+    let low: Vec<ui.Color> = []
+    let soft = facing(run.line)
+    for i in 0..n {
+        let faces = soft[i]
+        // It reaches a little under the top, so that no seam shows between them, but not where the top itself ends.
+        ring.push(s.at(run.line[i], s.tall + feather * 1.5 * ui.clamp01(faces * 2.0), rtl))
+        inks.push(paint(openhub.ui.tokens.mix(p.ink.foot, p.ink.wall, 0.45 + 0.55 * faces), p.seen))
+        low.push(paint(openhub.ui.tokens.mix(p.ink.foot, p.ink.wall, 0.35 * faces), p.seen))
+    }
+    for i in 0..n { ring.push(foot[n - 1 - i]); inks.push(low[n - 1 - i]) }
+    let out = openhub.ui.mesh.ways(ring)
+    let (upper, lower) = halves(openhub.ui.mesh.moved(ring, out, -feather / 2.0))
+    let upper_inks: Vec<ui.Color> = []
+    for i in 0..n { upper_inks.push(inks[i]) }
+    strip(mut m, upper, lower, upper_inks, low)
+    m.edge(ring, out, inks, feather)
+}
+
+/// The soft shadow on the table at the foot of a slice. It lies a little towards the user, because the light is behind.
+priv fn shadow(mut m: openhub.ui.mesh.Mesh, look: openhub.ui.look.Look, p: Piece, tip: f32) {
+    let up = p.slice.up
+    let s = openhub.ui.donut_shape.Slice { up: -openhub.ui.tokens.DONUT_BEVEL, ..p.slice.clone() }
+    let wide = openhub.ui.tokens.DONUT_SHADOW
+    let ring = s.outline()
+    let out = openhub.ui.mesh.ways(ring)
+    let dark = openhub.ui.tokens.slice_shadow(look.colors.mode) * p.seen * tip * ui.clamp01(p.slice.tall / openhub.ui.tokens.DONUT_WALL)
+    let black = openhub.ui.tokens.SCRIM
+    let strong = openhub.ui.mesh.flat(ring, paint(black, dark))
+    let weak = openhub.ui.mesh.flat(ring, paint(black, dark * 0.3))
+    let none = openhub.ui.mesh.flat(ring, paint(black, 0.0))
+    // It starts under the slice, so that no light shows between the two.
+    let edge = laid(s, openhub.ui.mesh.moved(ring, out, -wide * 0.4), 0.0, look.rtl)
+    let half = laid(s, openhub.ui.mesh.moved(ring, out, wide * 0.4), 0.0, look.rtl)
+    let end = laid(s, openhub.ui.mesh.moved(ring, out, wide), 0.0, look.rtl)
+    if up > 0.0 {
+        // What is off the table shows the table under it.
+        let (far, near) = halves(edge)
+        strip(mut m, far, near, strong, strong)
+    }
+    m.band(edge, half, strong, weak)
+    m.band(half, end, weak, none)
 }

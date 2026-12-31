@@ -590,11 +590,19 @@ test "only open requests count as needing the user, and answered cards stay" {
     assert text_at(two, title) == "2 requests need you" && asks(two)
     let one = hub_at(hub_stages(closed, open), 360.0, 780.0)
     assert text_at(one, title) == "1 request needs you" && asks(one)
-    let none = hub_at(hub_stages(closed, closed), 360.0, 780.0)
+    let done = hub_stages(closed, closed)
+    for i in 0..done.view.hub.sessions.sessions.len() {
+        done.view.hub.sessions.sessions[i].session.state = openhub.model.session.State.Idle
+    }
+    let none = hub_at(done, 360.0, 780.0)
     let calm = ui.key("screen").child("route").child("head").child("titles").child("note")
     assert node(none, title) is .None && text_at(none, calm) == openhub.text.format.words(.English).hub_calm
     assert !asks(none)
     assert node(none, hub_card(0)) is .Some(_) && node(none, hub_card(1)) is .Some(_)
+
+    // A session that waits for the user speaks against it too, also before its request is known here.
+    let told = hub_at(hub_stages(closed, closed), 360.0, 780.0)
+    assert node(told, title) is .None && node(told, calm) is .None
 
     // A source that cannot be heard might have a request, so the Hub does not say that nothing waits.
     let unheard = hub_stages(closed, closed)
@@ -1044,12 +1052,55 @@ priv fn hub_summed(l: openhub.ui.look.Look, lang: openhub.text.format.Language, 
     c
 }
 
+test "the slices fall into the ring when the donut first appears, and not when a count changes later" {
+    let c = hub_summed(dark(), .English, .Live)
+    let few = hub_summed(dark(), .English, .Live)
+    few.view.hub.sessions.sessions.truncate(4)
+    let w = ui.Scene.open<openhub.screen.hub.Msg>(256, 360.0, 1600.0)
+    let now: u64 = 0
+    let _ = hub_run(mut w, few, mut now, 2)
+    assert node(w, ring_id()) is .None
+    w.invalidate()
+    let _ = hub_run(mut w, c, mut now, 2)
+    let early = opaque(w)
+    let _ = hub_run(mut w, c, mut now, 150)
+    let whole = opaque(w)
+    assert early == 0 && whole > 300
+    // Another session goes quiet. The slices move along the ring, and none of them leaves it.
+    c.view.hub.sessions.sessions[1].session.state = .Idle
+    w.invalidate()
+    for _ in 0u64..60u64 {
+        let _ = hub_run(mut w, c, mut now, 1)
+        assert opaque(w) > whole / 2
+    }
+}
+
+priv fn hub_run(mut w: ui.Scene<openhub.screen.hub.Msg>, c: HubCase, mut now: u64, frames: u64) {
+    let shell = ui.FakeShell {}
+    for _ in 0..frames {
+        now += 16000000
+        let state = c.clone()
+        w.input_with(mut state, ui.Input.Tick { now_ns: now }, draw_hub, |mut _s, move _m, move cmds| { cmds })
+        let _ = w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_hub)
+    }
+}
+
+priv fn ring_id() -> ui.Id { deck().child("rest").child("summary").child("figure") }
+
+/// How many triangles of the ring hide what is behind them.
+priv fn opaque(w: ui.Scene<openhub.screen.hub.Msg>) -> u64 {
+    let .Some(ring) = node(w, ring_id().child("ring")) else { return 0 }
+    let n: u64 = 0
+    for t in w.slab.v.decl.tris { if t.node.to_u64() == ring && std.simd.f16x4.to_array(t.tri.ink_a)[3].to_f32() > 0.99 { n += 1 } }
+    n
+}
+
 test "the donut counts only what is known, and fits every width" {
     let summary = deck().child("rest").child("summary")
     let line = summary.child("legend").child("line")
     for l in [dark(), light(), fa(), large(), reduced()] {
         let lang: openhub.text.format.Language = if l.rtl { .Persian } else { .English }
-        for (wide, high) in [(360.0f32, 1600.0f32), (800.0, 1000.0), (840.0, 390.0)] {
+        for (wide, high) in [(320.0f32, 1600.0f32), (360.0, 1600.0), (800.0, 1000.0), (840.0, 390.0)] {
             let live = hub_at(hub_summed(l, lang, .Live), wide, high)
             assert node(live, line.index(3)) is .Some(_) && node(live, line.index(4)) is .None
             assert sound(live, wide)
@@ -1058,12 +1109,12 @@ test "the donut counts only what is known, and fits every width" {
             assert node(lost, line.index(3)) is .None && node(lost, line.index(4)) is .Some(_)
             assert sound(lost, wide)
         }
-        // The button says what a press will do.
-        let tilt = summary.child("stage").child("tilt")
+        // The switch has a name, and both views have theirs.
+        let view = summary.child("head").child("view")
         let c = hub_summed(l, lang, .Live)
-        assert label(hub_at(c, 360.0, 1600.0), tilt) == c.words.hub_depth
-        c.view.hub.settings.depth = true
-        assert label(hub_at(c, 360.0, 1600.0), tilt) == c.words.hub_flat && c.words.hub_flat != c.words.hub_depth
+        assert c.view.hub.settings.depth && label(hub_at(c, 360.0, 1600.0), view) == c.words.hub_view
+        assert text_at(hub_at(c, 360.0, 1600.0), view.child("row").child("part0")) == c.words.hub_deep
+        assert text_at(hub_at(c, 360.0, 1600.0), view.child("row").child("part1")) == c.words.hub_flat
         let few = hub_summed(l, lang, .Live)
         few.view.hub.sessions.sessions.truncate(4)
         assert node(hub_at(few, 360.0, 1600.0), summary) is .None

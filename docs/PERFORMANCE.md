@@ -56,7 +56,7 @@ Scrolling, streaming and animation may not allocate beyond this:
 | --- | --- |
 | Scrolling | Rows entering the window; layout reused by key and revision |
 | Streaming | Appending to one block buffer that grows geometrically; re-layout of its last paragraph only |
-| Animation | Nothing |
+| Animation | Nothing. Exception: the triangles of the donut and of a character while it moves (D-119) |
 | Bridge | Frames from a fixed pool |
 
 - Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`.

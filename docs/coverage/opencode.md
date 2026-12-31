@@ -74,7 +74,7 @@ Inventory for D-24. Read from `packages/protocol/openapi.json` of the fork at `f
 | C-43 | `/compact`, `/context/usage`, `/context/raw` | Live: compact, how full. Probed: what fills it | Yes | phone |
 | C-44 | `/api/info`, `/api/experimental/config`, `/api/location/reload` | Live: version. Probed: shell and agent model set and taken back, reload | Yes. Two named settings; the rest is never read | phone |
 | C-45 | – | Not done | No | open, M4 and M8 |
-| C-46 | `/api/experimental/push/*` | Off (D-52): no HTTPS address to deliver to | No | blocked by Q-4 |
+| C-46 | `/api/experimental/push/*` | Off (D-52): no HTTPS address to deliver to | No | waits for the UnifiedPush receiver in M4 (D-114) |
 | C-48 | Several addresses | Live: one address. Tests: moving to another one | Address entry | phone; tunnel state open, M4 |
 | C-49 | `/auth/connect/{code}`, `/api/pair` | Live: pairing code and password. Probed: a link for another device | Yes | phone; list of devices open, M5 |
 | C-51 | Unknown message parts | Tests: shown as `Unknown` with their name | Yes | phone |
@@ -388,7 +388,7 @@ C-14, C-27, C-28, C-30 and C-31 belong to the gateway, C-37, C-47 and C-50 to th
 
 | Operation | State | Note |
 | --- | --- | --- |
-| `GET /x/push` | blocked | All nine wait for an HTTPS address (Q-4). The exact interface is in ADAPTERS §5.4 |
+| `GET /x/push` | blocked | All nine wait for the UnifiedPush receiver in M4 (D-114). The exact interface is in ADAPTERS §5.4 |
 | `PUT /x/push/device/{deviceID}` | blocked | `400` without an `https` address |
 | `DELETE /x/push/device/{deviceID}` | blocked |  |
 | `PATCH /x/push/device/{deviceID}` | blocked |  |
@@ -421,7 +421,7 @@ C-14, C-27, C-28, C-30 and C-31 belong to the gateway, C-37, C-47 and C-50 to th
 - At most four full outputs stay in memory. Another one is read again.
 - "Run now" says only whether the server took it. The session that comes of it appears in the list like any other.
 - A saved session is the server's own export with everything in it. Above 16 MiB the app says that it is too large. Above 25 MiB the answer is not read to its end, and the screen says that the source could not do it.
-- No alert reaches a closed app. The server wants an HTTPS address that takes its sealed message. That needs a UnifiedPush distributor of the owner (Q-4), a push receiver and the permission to notify; none of them is in the app.
+- No alert reaches a closed app. The server wants an HTTPS address that takes its sealed message. That needs a UnifiedPush distributor of the owner (planned for M4, D-114), a push receiver and the permission to notify; none of them is in the app.
 - Paths under `/api/experimental/` may change without notice.
 - An `http` address other than the phone itself gets no key, no header and no variable (D-51). For keys the server needs an `https` address or an SSH forward to the phone.
 - An MCP server that was added is gone when the server starts again. `/api/experimental/mcp` changes what runs, not the configuration.

@@ -133,6 +133,18 @@ priv fn says<M>(w: ui.Scene<M>, text: str) -> bool {
     false
 }
 
+/// All the words inside of a line.
+priv fn words_in<M>(w: ui.Scene<M>, id: ui.Id) -> str {
+    let .Some(i) = node(w, id) else { return "" }
+    let area = w.slab.laid.target[i]
+    let out: Vec<str> = []
+    for k in 0..w.slab.v.decl.len() {
+        let r = w.slab.laid.target[k]
+        if k != i && r.y >= area.y && r.y + r.h <= area.y + area.h && r.w > 0.0 && text_of(w, k) != "" { out.push(text_of(w, k)) }
+    }
+    std.text.join(out, "|")
+}
+
 priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
     let least = openhub.ui.tokens.TARGET - 0.01
     for i in 0..w.slab.laid.target.len() {
@@ -146,6 +158,8 @@ priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
 priv fn page() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck").child("main") }
 
 priv fn docked() -> ui.Id { page().child("go").child("island").child("bottom").child("corner").child("notch").child("seat").child("tile").child("press") }
+
+priv fn end_action() -> ui.Id { page().child("ended").child("bottom").child("corner").child("notch").child("seat").child("tile").child("press") }
 
 test "every step fits and can be pressed, in each look and on each size" {
     let sizes: Vec<(f32, f32)> = [(360.0, 780.0), (800.0, 360.0), (1280.0, 800.0)]
@@ -166,23 +180,40 @@ test "every step fits and can be pressed, in each look and on each size" {
 
 test "what goes with it is chosen, newest first, and earlier parts are one press away" {
     let w = shown(view(after(.Writing, .English)))
+    // Where it goes and what to say come before it, and the way on after it.
+    let tops: Vec<f32> = []
+    for key in ["to", "hand", "parts", "go"] { tops.push(w.slab.laid.target[node(w, page().child(key)) ?? 0u64].y) }
+    assert tops[0] < tops[1] && tops[1] < tops[2] && tops[2] < tops[3]
     let island = page().child("parts").child("island")
     assert has(w, openhub.screen.fields.handoff_text())
     assert sent(w, island.child("block:10")) is .Some(.Handoff { msg: .Pick { id } }) && id == "block:10"
     // Several can go, so the sign is the seat with a tick and not the round one of a single choice.
     assert has(w, island.child("block:10").child("check").child("face"))
-    assert has(w, island.child("block:3")) && !has(w, island.child("block:2"))
+    assert has(w, island.child("block:7")) && !has(w, island.child("block:6"))
     assert sent(w, page().child("parts").child("more")) is .Some(.MoreText)
     let more = view(after(.Writing, .English))
-    more.pages = 2
+    more.pages = 3
     let all = shown(move more)
     assert has(all, island.child("block:0")) && !has(all, page().child("parts").child("more"))
-    // The files that changed are not read yet, and the way to them is said.
-    assert has(w, page().child("changes_hint"))
+    // The files that changed are not read yet, and a press leads to them.
+    assert sent(w, island.child("changes")) is .Some(.Go { to: .Changes })
+    let h = after(.Writing, .English)
+    for against in [openhub.model.change.Against.Commit, .Session] {
+        let file = openhub.model.change.FileChange { path: "a.txt", kind: .Changed, added: 1, removed: 0, patch: "@@\n+b" }
+        tell(mut h, .Fact { source: "s1", fact: .Changes { session: "x", against, branch: .None, base: .None, files: [file] } }, 1)
+    }
+    // Two comparisons are two lines that can be told apart.
+    let both = shown(view(h))
+    assert !has(both, island.child("changes"))
+    let first = words_in(both, island.child("changes:commit"))
+    let second = words_in(both, island.child("changes:session"))
+    assert first.contains("Uncommitted") && !second.contains("Uncommitted") && first != second
 }
 
 test "only what can take a text is offered, and the rest says why" {
-    let w = shown(view(after(.Writing, .English)))
+    let open = view(after(.Writing, .English))
+    open.unfolded = ["hand_places"]
+    let w = shown(move open)
     let island = page().child("to").child("island")
     assert sent(w, island.child("session.s2.y")) is .Some(.Handoff { msg: .Aim { .. } })
     assert sent(w, island.child("new.s1")) is .Some(.Handoff { msg: .Aim { .. } }) && has(w, island.child("new.s2"))
@@ -192,15 +223,68 @@ test "only what can take a text is offered, and the rest says why" {
     // Where a new session starts can be chosen when there is a choice.
     let h = after(.Writing, .English)
     hand(mut h, .Aim { target: .New { source: "s2", folder: "/one" } }, 1000)
-    let new = shown(view(h))
-    assert sent(new, page().child("folder").child("island").child("row1")) is .Some(.Handoff { msg: .Aim { target: .New { folder, .. } } }) && folder == "/two"
-    assert !has(w, page().child("folder"))
+    let closed = shown(view(h))
+    assert words_in(closed, island.child("folder")).contains("/one") && sent(closed, island.child("folder")) is .Some(.Unfold { key }) && key == "hand_folders"
+    let list = view(h)
+    list.unfolded = ["hand_folders"]
+    let new = shown(move list)
+    assert sent(new, island.child("row1")) is .Some(.Handoff { msg: .Aim { target: .New { folder, .. } } }) && folder == "/two"
+    // Once something is chosen it stands alone, and a press brings the list back.
+    let chosen = shown(view(after(.Writing, .English)))
+    assert !has(chosen, island.child("folder")) && !has(chosen, island.child("session.s2.y")) && words_in(chosen, island.child("chosen")).contains("Sun")
+    assert sent(chosen, island.child("chosen")) is .Some(.Unfold { key }) && key == "hand_places"
+}
+
+test "sessions with one name are told apart by their folder, and otherwise by their age" {
+    let h = hub()
+    let a = session("p", "Fix it", .Idle)
+    a.folder = "/home/one"
+    let b = session("q", "Fix it", .Idle)
+    b.folder = "/home/two"
+    let c = session("r", "Fix it", .Idle)
+    c.folder = "/home/two"
+    c.last_activity = .Some(-7200000)
+    tell(mut h, .Fact { source: "s2", fact: .IndexSnapshot { projects: [], sessions: [a, b, c] } }, 1)
+    hand(mut h, .Open { source: "s1", session: "x", phrases: openhub.screen.handoff.phrases(openhub.text.format.words(.English)) }, 1000)
+    let w = shown(view(h))
+    let island = page().child("to").child("island")
+    let said: Vec<str> = []
+    for id in ["p", "q", "r"] { said.push(words_in(w, island.child("session.s2.$id"))) }
+    assert said[0].contains("/home/one") && said[1].contains("/home/two") && said[2].contains("/home/two")
+    assert said[0] != said[1] && said[1] != said[2]
+    // The page with the exact text says the folder too, above the text and beside Send.
+    hand(mut h, .Note { text: "Check" }, 1000)
+    hand(mut h, .Aim { target: .Session { source: "s2", session: "q" } }, 1000)
+    hand(mut h, .Look, 1000)
+    // Its age too, because another one has the same name and folder: in the list, once chosen, and beside the exact text.
+    let age = openhub.text.format.age(.English, view(h).now - 1)
+    let review = shown(view(h))
+    assert said[1].contains(age) && !said[0].contains(age) && words_in(review, island.child("chosen")).contains(age)
+    let back = h.clone()
+    hand(mut back, .Change, 1000)
+    assert words_in(shown(view(back)), island.child("chosen")).contains(age)
+    assert words_in(review, island.child("chosen")).contains("/home/two") && text_at(review, page().child("go").child("island").child("body").child("place")).contains("/home/two")
+}
+
+test "the page with the exact text says when it is read there" {
+    let h = after(.Writing, .English)
+    hand(mut h, .Aim { target: .New { source: "s2", folder: "/two" } }, 1000)
+    hand(mut h, .Look, 1000)
+    let island = page().child("to").child("island")
+    let new = words_in(shown(view(h)), island.child("chosen"))
+    assert new.contains("Laptop") && new.contains("/two")
+    tell(mut h, .Fact { source: "s1", fact: .CapabilityChanged(openhub.model.capability.Capabilities { steer: true, create: true }) }, 1)
+    hand(mut h, .Change, 1000)
+    hand(mut h, .Aim { target: .Session { source: "s1", session: "w" } }, 1000)
+    hand(mut h, .Look, 1000)
+    let steered = words_in(shown(view(h)), island.child("chosen"))
+    assert h.handoff.mode == openhub.adapter.contract.Mode.Steer && steered.contains(openhub.text.format.words(.English).hand_steers)
 }
 
 test "a text that is too large says its size and what to take out" {
     let w = shown(view(after(.Large, .English)))
-    let said = text_at(w, page().child("go").child("island").child("body").child("size"))
-    assert said.contains("is the most") && said.contains("Part 10 of the answer")
+    let said = text_at(w, page().child("go").child("island").child("body").child("line"))
+    assert said.contains("too large") && !said.contains("{") && said.contains("Part 10 of the answer")
     assert sent(w, docked()) is .None
     let fine = shown(view(after(.Writing, .English)))
     assert sent(fine, docked()) is .Some(.Handoff { msg: .Look })
@@ -210,7 +294,7 @@ test "a text that is too large says its size and what to take out" {
 priv fn read(w: ui.Scene<openhub.screen.manage.Msg>) -> str {
     let out: Vec<str> = []
     let i: u64 = 0
-    while node(w, page().child("whole").child("part$i")) is .Some(at) {
+    while node(w, page().child("text").child("whole").child("part$i")) is .Some(at) {
         out.push(text_of(w, at))
         i += 1
     }
@@ -223,7 +307,7 @@ test "all of the text is on the screen, exactly, and Send comes after it" {
         let w = shown(view(h))
         assert h.handoff.text != "" && read(w) == h.handoff.text && h.handoff.text.contains("Check this") && h.handoff.text.contains("Part 10")
         assert sent(w, docked()) is .Some(.Handoff { msg: .Send })
-        let text = node(w, page().child("whole")) ?? 0u64
+        let text = node(w, page().child("text").child("whole")) ?? 0u64
         let press = node(w, docked()) ?? 0u64
         assert w.slab.laid.target[press].y > w.slab.laid.target[text].y + w.slab.laid.target[text].h
         assert !has(w, page().child("found")) && !has(w, page().child("hidden"))
@@ -233,21 +317,37 @@ test "all of the text is on the screen, exactly, and Send comes after it" {
 test "a warning names the kind and the line, and never the value" {
     let h = after(.Secret, .English)
     let w = shown(view(h))
-    let said = text_at(w, page().child("found").child("text"))
-    assert has(w, page().child("found")) && has(w, page().child("found_note"))
-    let warned = false
+    let row = page().child("found").child("island").child("row0")
+    let said = words_in(w, row)
+    assert said.contains("password") && said.contains("Line 3") && has(w, page().child("found").child("note"))
+    // A press leads to the line, which has its number above it.
+    assert sent(w, row) is .Some(.ShowLine { line: 3 }) && has(w, openhub.screen.handoff.line_id(3))
     let times: u64 = 0
     for i in 0..w.slab.v.decl.len() {
         let text = text_of(w, i)
-        if text == "Looks like a password: line 3" { warned = true }
         if text.contains(hidden_value()) { times += 1 }
     }
     // Only in the text itself.
-    assert warned && times == 1 && !said.contains(hidden_value()) && read(w) == h.handoff.text
+    assert times == 1 && !said.contains(hidden_value()) && read(w) == h.handoff.text
     let sure = shown(view(after(.Sure, .English)))
     let answers = page().child("sure").child("answers")
     assert sent(sure, answers.child("first")) is .Some(.Handoff { msg: .Change }) && sent(sure, answers.child("second")) is .Some(.Handoff { msg: .SendAnyway })
     assert !has(sure, docked()) && read(sure) == h.handoff.text
+}
+
+test "neighbouring lines with a warning are one part with their numbers, and a warning leads to it" {
+    let h = after(.Writing, .English)
+    let own: Vec<str> = []
+    // The first and the last are of another kind.
+    for i in 0..4 { own.push(std.text.join(if i == 0 { ["DB_PASS", "=hunter22"] } else { ["pass", "word=hunter2$i"] }, "")) }
+    hand(mut h, .Note { text: std.text.join(own, "\n") }, 1000)
+    hand(mut h, .Look, 1000)
+    let w = shown(view(h))
+    let found = page().child("found").child("island")
+    let line = openhub.screen.handoff.line_id(3)
+    assert text_at(w, line) == "Lines 3–6" && !has(w, openhub.screen.handoff.line_id(4)) && read(w) == h.handoff.text
+    assert words_in(w, found.child("row0")).contains("Line 3") && words_in(w, found.child("row1")).contains("Lines 4–6")
+    for key in ["row0", "row1"] { assert sent(w, found.child(key)) is .Some(.ShowLine { line: 3 }) }
 }
 
 test "a character that cannot be seen is shown as a code and announced" {
@@ -260,19 +360,27 @@ test "a character that cannot be seen is shown as a code and announced" {
 
 test "nothing can be pressed twice while it is on its way" {
     let w = shown(view(after(.Sending, .English)))
-    assert has(w, docked()) && sent(w, docked()) is .None && sent(w, page().child("edit")) is .None
+    assert has(w, docked()) && sent(w, docked()) is .None && !has(w, page().child("edit"))
 }
 
 test "each end says what is known, and offers what is left to do" {
+    let words = openhub.text.format.words(.English)
+    let why = page().child("ended").child("body").child("why")
     let done = shown(view(after(.Sent, .English)))
-    assert sent(done, page().child("open")) is .Some(.OpenOther { source, session }) && source == "s2" && session == "y" && !has(done, page().child("edit"))
+    assert sent(done, end_action()) is .Some(.OpenOther { source, session }) && source == "s2" && session == "y" && !has(done, page().child("edit")) && !has(done, why)
     let refused = shown(view(after(.Refused, .English)))
-    assert has(refused, page().child("why")) && sent(refused, page().child("edit")) is .Some(.Handoff { msg: .Change }) && !has(refused, page().child("open"))
+    assert has(refused, why) && sent(refused, end_action()) is .Some(.Handoff { msg: .Change }) && !has(refused, page().child("open")) && says(refused, words.hand_refused)
     // A session that was started without its text can be opened, and the text is still here.
     let empty = shown(view(after(.Empty, .English)))
-    assert has(empty, page().child("why")) && has(empty, page().child("edit")) && sent(empty, page().child("open")) is .Some(.OpenOther { session, .. }) && session == "fresh"
+    assert has(empty, why) && sent(empty, end_action()) is .Some(.Handoff { msg: .Change }) && sent(empty, page().child("open")) is .Some(.OpenOther { session, .. }) && session == "fresh"
+    assert says(empty, words.hand_made)
     let unknown = shown(view(after(.Unknown, .English)))
-    assert !has(unknown, page().child("why")) && has(unknown, page().child("open")) && has(unknown, page().child("edit"))
+    assert has(unknown, why) && sent(unknown, end_action()) is .Some(.OpenOther { .. }) && sent(unknown, page().child("edit")) is .Some(.Handoff { msg: .Change })
+    // Its source was removed meanwhile, so there is nothing to open.
+    let h = after(.Sending, .English)
+    tell(mut h, .RemoveSource { source: "s2" }, 4000)
+    let gone = shown(view(h))
+    assert text_at(gone, why) == words.hand_unknown_gone && sent(gone, end_action()) is .Some(.Handoff { msg: .Change }) && !has(gone, page().child("open"))
 }
 
 test "the options of both sessions lead to the other one" {

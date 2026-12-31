@@ -85,11 +85,53 @@ test "common forms of secrets are found, with their kind and line" {
     for line in passwords { assert kind_of(line) == .Some(.Password) }
 }
 
+test "names that programs give to secrets are found in every way of writing them" {
+    let made = "a8f3c2d19b7e4410"
+    let word = "hunter22"
+    let tokens: Vec<str> = [
+        "\"token\": \"$made\"", "token: $made", "authToken: \"$made\"", "\"accessToken\":\"$made\"", "refresh_token=$made", "db_token=$made"
+        "tool --token $made", std.text.join(["GOC", "SPX-${made}aabbccdd"], "")
+    ]
+    for line in tokens { assert kind_of(line) == .Some(.Token) }
+    for line in ["private_key = \"$made\"", "\"privateKey\": \"$made\""] { assert kind_of(line) == .Some(.Key) }
+    assert kind_of("Authorization: Token $made") == .Some(.Header)
+    let passwords: Vec<str> = [
+        "رمز عبور: $word", "گذرواژه: ۱۲۳۴۵۶", "machine x login me password $word", "mysql -u root --password $word", "http://a.b https://u:$word@h.x"
+        "DB_PWD=$word"
+    ]
+    for line in passwords { assert kind_of(line) == .Some(.Password) }
+    // Base64 can begin with a slash and is no folder.
+    assert kind_of("AWS_SECRET=/Xk29aQe81/zz0") == .Some(.Setting)
+}
+
+test "secrets are found as JSON, code, Persian words, commands and addresses" {
+    let word = "hunter22"
+    let made = "a8f3c2d19b7e4410"
+    for line in ["\"Authorization\": \"Basic dXNlcjpwYXNz\"", "headers['Authorization'] = 'Token $made'"] { assert kind_of(line) == .Some(.Header) }
+    let passwords: Vec<str> = [
+        "password := \"$word\"", "'password'=>'$word'", "password=>'$word'", "رمز\u{200C}عبور: $word", "رمزعبور: $word", "پسورد: $word", "کلمه عبور: $word"
+        "رمز: ۱۲۳۴۵۶۷۸", "password=48291734", "curl -u admin:$word https://a.b", "curl https://a.b --user \"admin:$word\""
+    ]
+    for line in passwords { assert kind_of(line) == .Some(.Password) }
+    assert kind_of("DB_PASSWORD=48291734") == .Some(.Setting) && kind_of("DB_PASS=48291734") == .Some(.Setting)
+    let tokens: Vec<str> = [std.text.join(["S", "G.${made}abcdef.${made}${made}abcdefghijk"], ""), std.text.join(["https://hooks.slack", ".com/services/T01ABCDEF/B01ABCDEF/$made"], "")
+        std.text.join(["s", "k-proj-${made}$made"], "")]
+    for line in tokens { assert kind_of(line) == .Some(.Token) }
+    // The value goes on after what is looked at, and is not cut inside of a character.
+    let long = ""
+    for _ in 0..300 { long.push("é") }
+    assert kind_of("password=x$long") == .Some(.Password)
+}
+
 test "ordinary text and code are no secrets" {
     let plain: Vec<str> = [
         "The password must be changed.", "password: str", "let password = read_password()", "if password == other {", "password=$$PASSWORD"
         "password: \"\"", "API_KEY=<your key>", "API_KEY=your-key-here", "PUBLIC_KEY=abcdefgh", "MONKEY=banana12", "use bearer authentication here"
         "task-list-with-a-very-long-name-2024-and-more", "sk-learn-is-a-package-with-dashes", "https://example.org:8080/a@b", "-----BEGIN CERTIFICATE-----"
+        "PWD=/home/me/app", "OLDPWD=/home/me", "PRIMARY_KEY=user_id", "SSH_KEY=~/.ssh/id_rsa1", "TOKEN_KEY=/run/secrets/key1", "secretary: Anna99", "max_tokens: 4096"
+        "token: next_page", "tokens: 128000 of 200000", "cd pwd=/tmp/x", "The password of user2024 was changed", "hash the password sha256", "input_token: 4096"
+        "MAX_TOKEN=100000", "PASS=100000", "MAX_PASS=100000", "CACHE_KEY=user_12345", "password=password", "sk-learn-extension-package-version-2", "curl -u admin:$$PASS https://a.b"
+        "curl -u admin https://a.b:8080", "Authorization: Basic authentication is used here", "password => other", "رمز: آن را عوض کن"
         "secret: none", "+12 -3 lines", "commit 3f2a9c1e8b7d6f5a4c3b2a1908f7e6d5c4b3a291"
     ]
     for line in plain { assert kind_of(line) is .None }
@@ -97,6 +139,8 @@ test "ordinary text and code are no secrets" {
 
 test "characters that nobody sees are counted, the joiner is not" {
     assert openhub.model.handoff.hidden("a\tb\nمی\u{200C}شود") == 0 && openhub.model.handoff.hidden("a\u{202E}b\u{0}c\r") == 3
+    // A blank of Braille and the selectors of a form have no shape either. The one of emoji is part of them.
+    assert openhub.model.handoff.hidden("a\u{2800}b\u{FE01}c\u{180B}d") == 3 && openhub.model.handoff.hidden("\u{2764}\u{FE0F}") == 0
 }
 
 test "the parts on the screen are the whole message, and a line with a finding stands alone" {
@@ -106,11 +150,32 @@ test "the parts on the screen are the whole message, and a line with a finding s
     let all: Vec<str> = []
     for each in parts {
         all.push(each.text.clone())
-        assert each.found == (each.line == 50)
+        assert each.found == (each.line == 50) && each.last >= each.line
         if each.found { assert each.text == "line 49" }
     }
     assert parts.len() > 3 && std.text.join(all, "\n") == text
     assert openhub.model.handoff.visible("a\u{202E}b\n") == "a⟨U+202E⟩b\n" && openhub.model.handoff.visible(text) == text
+}
+
+test "neighbours with a finding are one marked part, and no text becomes thousands of parts" {
+    let some: Vec<openhub.model.handoff.Finding> = []
+    for i in 4u64..8u64 { some.push(openhub.model.handoff.Finding { secret: .Password, line: i }) }
+    let few = openhub.model.handoff.parts("1\n2\n3\n4\n5\n6\n7\n8\n9", some)
+    assert few.len() == 3 && few[1].found && few[1].line == 4 && few[1].last == 7 && few[1].text == "4\n5\n6\n7" && !few[2].found
+}
+
+test "code keeps its direction beside Persian, and nothing is lost between the parts" {
+    let text = "این متن\n\n```sh\nls -l\n```\nپایان\u{200B}"
+    let parts = openhub.model.handoff.parts(text, [])
+    assert parts.len() == 3 && parts[0].rtl && !parts[1].rtl && parts[2].rtl && parts[1].text == "```sh\nls -l\n```" && parts[1].line == 3
+    let all: Vec<str> = []
+    for each in parts { all.push(each.text.clone()) }
+    assert std.text.join(all, "\n") == text
+    assert openhub.model.handoff.shown(text, [])[2].text == "پایان⟨U+200B⟩"
+    // Lines that change their direction each time do not become a box each.
+    let long = ""
+    for _ in 0..3000 { long.push("a\nب\n") }
+    assert openhub.model.handoff.parts(long, []).len() < 400
 }
 
 test "the check for secrets reads text in every script" {

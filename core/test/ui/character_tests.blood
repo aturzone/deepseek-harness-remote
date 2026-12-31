@@ -79,13 +79,10 @@ priv fn lines(w: ui.Scene<Msg>) -> Vec<[f32; 4]> {
     out
 }
 
-/// All that a state draws, without a colour: every stroke with its width, and every triangle.
+/// All that a state draws, without a colour: every stroke and every triangle.
 priv fn form(w: ui.Scene<Msg>) -> Vec<f32> {
     let out: Vec<f32> = []
-    for s in w.slab.v.decl.strokes {
-        for n in std.simd.f32x4.to_array(s.ctrl) { out.push(n) }
-        for n in std.simd.f32x4.to_array(s.end_w) { out.push(n) }
-    }
+    for each in lines(w) { for n in each { out.push(n) } }
     for t in w.slab.v.decl.tris {
         for n in std.simd.f32x2.to_array(t.tri.a) { out.push(n) }
         for n in std.simd.f32x2.to_array(t.tri.b) { out.push(n) }
@@ -94,13 +91,13 @@ priv fn form(w: ui.Scene<Msg>) -> Vec<f32> {
     out
 }
 
-// What one figure costs. A row must stay cheap; a large one has more to show, and there is one of it.
-priv fn cost(size: f32) -> u64 { if size >= openhub.ui.tokens.MARK_LARGE { 48 } else { 39 } }
+// What one figure may cost, in triangles: the dearest look in the dearest state. A row must stay cheap; there is one hero.
+priv fn cost(size: f32) -> u64 { if size >= openhub.ui.tokens.MARK_LARGE { 2560 } else if size > openhub.ui.tokens.FIGURE { 900 } else { 450 } }
 
 test "every state of every character has a form of its own, and costs little" {
-    // A colour that needs a contour in dark and one that needs none.
+    // A colour that needs an edge in dark and one that needs none.
     for color in [0x202020u32, 0xFFFFFFu32] {
-        for size in [24.0f32, 28.0f32, 64.0f32, 96.0f32] {
+        for size in [24.0f32, 28.0f32, 44.0f32, 188.0f32] {
             for shape in openhub.model.persona.SHAPES {
                 for eyes in openhub.model.persona.EYES {
                     for treatment in openhub.model.persona.TREATMENTS {
@@ -110,7 +107,7 @@ test "every state of every character has a form of its own, and costs little" {
                             let w = frame(c)
                             let d = w.slab.v.decl
                             for rec in d.canvases { assert rec.dropped == 0 }
-                            assert d.strokes.len() + d.tris.len() <= cost(size)
+                            assert d.tris.len() <= cost(size) && d.strokes.len() <= 1
                             let now = form(w)
                             for other in seen { assert other != now }
                             seen.push(now)
@@ -120,6 +117,32 @@ test "every state of every character has a form of its own, and costs little" {
             }
         }
     }
+    // The usual one in a list.
+    for pose in POSES { assert frame(Case { look: looks()[0], pose }).slab.v.decl.tris.len() <= 280 }
+}
+
+test "nothing of a figure leaves its square by more than its light on the floor" {
+    for l in looks() {
+        for size in [28.0f32, 188.0f32] {
+            for shape in openhub.model.persona.SHAPES {
+                for pose in POSES {
+                    for t in frame(Case { look: l, pose, shape, size }).slab.v.decl.tris {
+                        for p in [std.simd.f32x2.to_array(t.tri.a), std.simd.f32x2.to_array(t.tri.b), std.simd.f32x2.to_array(t.tri.c)] {
+                            assert p[0] > -0.15 * size && p[0] < 1.15 * size && p[1] > -1.0 && p[1] < 1.04 * size
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a point is brought inside a body on the way to its middle" {
+    let f = openhub.ui.figure.form(.Drop, 72)
+    let out = openhub.ui.components.character.inside(ui.canvas.Pt.new(140.0, 58.0), f.middle, f.ring, 2.0)
+    assert out.x < 91.0 && out.x > 80.0 && (out.y - 58.0).abs() < 0.01
+    let kept = ui.canvas.Pt.new(60.0, 60.0)
+    assert openhub.ui.components.character.inside(kept, f.middle, f.ring, 2.0) == kept
 }
 
 test "the figure has its place and its label in every look" {
@@ -129,14 +152,16 @@ test "the figure has its place and its label in every look" {
                 let w = frame(Case { look: l, pose, shape })
                 let .Some(i) = at(w, it()) else { assert false; return }
                 assert w.slab.laid.target[i].w == 28.0 && w.slab.laid.target[i].h == 28.0
-                assert !w.slab.v.decl.strokes.is_empty()
+                assert !w.slab.v.decl.tris.is_empty()
+                // The one line that is written.
+                assert w.slab.v.decl.strokes.is_empty() == (pose != WORKS)
             }
         }
     }
 }
 
 test "the form of a state does not depend on the colour that the user chose" {
-    // All of these can be told from what is behind them, so none of them needs a contour.
+    // All of these can be told from what is behind them, so none of them needs an edge.
     for pose in POSES {
         for treatment in openhub.model.persona.TREATMENTS {
             let first = form(frame(Case { look: looks()[0], pose, treatment, color: .Some(0xFFFFFFu32) }))
@@ -149,7 +174,7 @@ test "the form of a state does not depend on the colour that the user chose" {
 
 test "eyes that are held follow, and go back when they are let go" {
     let still = Case { look: looks()[0], pose: .Needs, moving: false }
-    let held = Case { held: .Some(openhub.ui.figure.Gaze { x: 1.0, y: 0.0 }), ..still }
+    let held = Case { held: .Some(openhub.ui.figure.Gaze { x: 0.5, y: -0.3 }), ..still }
     let w = frame(still)
     let first = form(w)
     for step in [(held, false), (still, true)] {
@@ -194,50 +219,76 @@ test "every change of a state ends within a second, and then nothing is drawn" {
                 let c = Case { look: l, pose: to, moving: false }
                 let last: u64 = 0
                 for n in 2u64..90u64 { if tick(mut w, c, n) != ui.engine.FrameKind.Idle { last = n } }
-                assert last < 65 && !w.wants_frame_now() && lines(w) == lines(frame(c))
+                assert last < 65 && !w.wants_frame_now() && form(w) == form(frame(c))
             }
         }
     }
 }
 
-test "the hand and the writing follow the direction of the app" {
-    let ltr = looks()[0]
-    let rtl = looks()[2]
-    let hand = lines(frame(Case { look: ltr, pose: .Needs }))
-    let other = lines(frame(Case { look: rtl, pose: .Needs }))
-    let last = hand.len() - 1
-    assert hand[last][0] > 14.0 && other[last][0] < 14.0
-    let written = lines(frame(Case { look: ltr, pose: WORKS }))
-    let mirrored = lines(frame(Case { look: rtl, pose: WORKS }))
-    let last = written.len() - 1
-    // It starts on the leading side.
-    assert written[last][0] < written[last][2] && mirrored[last][0] > mirrored[last][2]
+test "another look moves once, ends within a second, and is then exactly that look" {
+    for l in [looks()[0], looks()[3]] {
+        for shape in openhub.model.persona.SHAPES {
+            let c = Case { look: l, pose: .Failed, moving: false }
+            let w = frame(c)
+            w.invalidate()
+            let to = Case { shape, eyes: .Lens, treatment: .Soft, ..c }
+            let last: u64 = 0
+            for n in 2u64..90u64 { if tick(mut w, to, n) != ui.engine.FrameKind.Idle { last = n } }
+            assert last < 65 && !w.wants_frame_now() && form(w) == form(frame(to))
+        }
+    }
 }
 
-test "every colour can be seen on every ground, with a contour where it needs one" {
+test "a figure is mirrored as a whole with the direction of the app" {
+    let ltr = looks()[0]
+    let rtl = looks()[2]
+    for pose in POSES {
+        let a = frame(Case { look: ltr, pose })
+        let b = frame(Case { look: rtl, pose })
+        let n = a.slab.v.decl.tris.len()
+        assert b.slab.v.decl.tris.len() == n
+        for i in 0..n {
+            let p = std.simd.f32x2.to_array(a.slab.v.decl.tris[i].tri.a)
+            let q = std.simd.f32x2.to_array(b.slab.v.decl.tris[i].tri.a)
+            assert (p[0] + q[0] - 28.0).abs() < 0.01 && p[1] == q[1]
+        }
+    }
+    let written = lines(frame(Case { look: ltr, pose: WORKS }))
+    let mirrored = lines(frame(Case { look: rtl, pose: WORKS }))
+    // It starts on the leading side.
+    assert written[0][0] < written[0][2] && mirrored[0][0] > mirrored[0][2]
+}
+
+test "every colour can be seen on every ground, with an edge where it needs one" {
+    let least = openhub.ui.tokens.SHAPE_CONTRAST
     for l in looks() {
         let c = l.colors
         for behind in [c.island, c.ground, c.raised, c.well] {
             for color in colors() {
-                let ink = openhub.ui.tokens.persona_ink(c, color, behind)
+                let ink = openhub.ui.tokens.persona_ink(color, behind)
                 // The colour itself is never changed.
                 assert ink.body == color
-                let edge = ink.contour ?? color
-                assert openhub.ui.tokens.contrast(edge, behind) >= openhub.ui.tokens.SHAPE_CONTRAST
-                assert (ink.contour is .Some(_)) == (openhub.ui.tokens.contrast(color, behind) < openhub.ui.tokens.SHAPE_CONTRAST)
-                assert openhub.ui.tokens.contrast(ink.eyes, color) >= openhub.ui.tokens.SHAPE_CONTRAST
-                assert openhub.ui.tokens.contrast(ink.soft_eyes, ink.soft) >= openhub.ui.tokens.SHAPE_CONTRAST
+                assert openhub.ui.tokens.contrast(ink.edge ?? color, behind) >= least
+                assert (ink.edge is .Some(_)) == (openhub.ui.tokens.contrast(color, behind) < least)
+                assert openhub.ui.tokens.contrast(ink.eyes, color) >= least && openhub.ui.tokens.contrast(ink.open_eyes, behind) >= least
             }
         }
     }
     // The default needs one in light and none in dark.
-    let light = looks()[1].colors
-    let dark = looks()[0].colors
-    assert openhub.ui.tokens.persona_ink(light, openhub.ui.tokens.PERSONA, light.island).contour is .Some(_)
-    // Soft is a surface of its own, also where the colour is that of the island.
-    let white = openhub.ui.tokens.persona_ink(light, openhub.ui.tokens.PERSONA, light.island)
-    assert white.soft != white.body && openhub.ui.tokens.contrast(white.soft, light.island) > 1.2
-    assert openhub.ui.tokens.persona_ink(dark, openhub.ui.tokens.PERSONA, dark.island).contour is .None
+    assert openhub.ui.tokens.persona_ink(openhub.ui.tokens.PERSONA, looks()[1].colors.island).edge is .Some(_)
+    assert openhub.ui.tokens.persona_ink(openhub.ui.tokens.PERSONA, looks()[0].colors.island).edge is .None
+}
+
+test "the lit side of a body is lighter than the other, in every colour and on both grounds" {
+    for l in looks() {
+        for color in colors() {
+            let m = openhub.ui.matter.of(openhub.ui.tokens.persona_ink(color, l.colors.island), l.colors.island)
+            let lit = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, -0.6, -0.7, 0.1))
+            let front = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, 0.0, 0.0, 0.5))
+            let away = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, 0.7, 0.6, 0.9))
+            assert lit >= front && front >= away && lit > away
+        }
+    }
 }
 
 // Steps through all of sRGB.
