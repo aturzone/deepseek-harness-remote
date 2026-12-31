@@ -67,3 +67,46 @@ test "a conversation starts at its end, and a request brings its beginning" {
         assert openhub.app.close(p.handle)
     }
 }
+
+priv fn press_widget(mut p: Phone, place: str) needs { Host } {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(place)
+    external(mut p, openhub.port.frame.WIDGET_OPEN, 0u64, bytes)
+    let _ = run(mut p, SETTLED)
+}
+
+test "a pressed widget leaves nothing behind that was typed for a sign-in" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Connect)
+        tell(p, .Connect { msg: .Edit { text: "10.0.0.2:4096" } })
+        tell(p, .Connect { msg: .Field { id: "password", value: "TEST-ONLY" } })
+        assert look(p, |s| s.model.app.hub.connect.fields.len()) == .Some(1u64)
+        press_widget(mut p, openhub.model.place.HUB)
+        assert now_at(p) is .Hub && look(p, |s| s.model.app.hub.connect.fields.len()) == .Some(0u64)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a pressed widget leads to its session with the Hub below, and an unknown one to the Hub" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, .Details { source: "s1", session: "x" })
+        press_widget(mut p, openhub.model.place.session("s1", "x"))
+        let there: openhub.app.route.Screen = .Session { source: "s1", session: "x" }
+        assert now_at(p) == there
+        // The same again moves nothing.
+        press_widget(mut p, openhub.model.place.session("s1", "x"))
+        assert look(p, |s| s.model.app.route.screens().len()) == .Some(2u64)
+        press_widget(mut p, openhub.model.place.session("s1", "gone"))
+        assert now_at(p) is .Hub && look(p, |s| s.model.app.route.can_back()) == .Some(false)
+        open_screen(mut p, .Settings)
+        press_widget(mut p, "openhub://open?source=s1&session=x&allow=1")
+        assert now_at(p) is .Settings
+        press_widget(mut p, openhub.model.place.HUB)
+        assert now_at(p) is .Hub && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}

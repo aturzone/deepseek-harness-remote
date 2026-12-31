@@ -28,6 +28,8 @@ Budgets are release gates (I-12). **Every number is a target unless a decision r
 | P-12 | Link mode battery, 3 sources, 8 h screen off | ≤ 2% | M3 |
 | P-13 | Widget repaint | ≤ 100 ms, no GPU context | M3 |
 
+P-13 is at risk: a headless run from a killed app took 129 ms at the median before measuring and painting (D-37, D-131). It has not been measured with them.
+
 P-12 is the least certain number and may need a decision after the first measurement.
 
 ## 3. Start

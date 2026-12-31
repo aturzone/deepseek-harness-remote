@@ -71,6 +71,8 @@ priv enum Job {
     Scan
     /// The settings of the phone on their way to the screen.
     Settings
+    /// Saving what a widget shows.
+    Surface
     Net { source: str, id: u64 }
     Random { source: str, id: u64 }
 }
@@ -138,6 +140,18 @@ pub struct Made {
     pub pixels: openhub.port.file.Pixels
 }
 
+/// Everything that a widget draws, as it was saved last.
+@derive(Eq)
+priv struct Drawn {
+    summary: openhub.surface.summary.Summary
+    appearance: openhub.state.settings.Appearance
+    language: openhub.state.settings.Language
+    light: Option<u32>
+    dark: Option<u32>
+    /// The appearance of the phone, where the widget follows it.
+    night: bool
+}
+
 /// The sealed body of a transcript.
 @derive(std.Json)
 priv struct Saved {
@@ -154,6 +168,11 @@ pub struct Runner {
     pub rejected: u64 = 0
     /// Pictures that the surface has not taken yet.
     pub made: Vec<Made> = []
+    /// The place of a widget that the user has pressed, until the screens go there.
+    pub opened: Option<openhub.model.place.Place> = Option.None
+    priv drawn: Option<Drawn> = Option.None
+    /// `hub.revision` when it was saved or compared last.
+    priv looked: u64 = 0
     priv frames: openhub.port.frame.Joiner = openhub.port.frame.Joiner.new()
     priv calls: openhub.port.frame.Calls = openhub.port.frame.Calls.starting_at(0)
     priv waiting: Vec<Waiting> = []
@@ -234,8 +253,19 @@ priv fn Runner.store(mut r: Runner, statements: Vec<openhub.port.db.Statement>, 
 
 /// One frame of the bridge. A change that the user can see raises `app.revision`.
 pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Vec<u8>, now: Clock) {
+    r.take_in(mut app, bytes, now)
+    r.show_late(app, now)
+}
+
+priv fn Runner.take_in(mut r: Runner, mut app: openhub.app.headless.App, bytes: Vec<u8>, now: Clock) {
     let .Some(message) = r.frames.accept(bytes) else { return }
     if message.id == 0 {
+        if message.op == openhub.port.frame.WIDGET_OPEN && !message.damaged {
+            let text = openhub.port.widget.opened(message.payload) ?? ""
+            r.opened = openhub.model.place.read(text)
+            if r.opened is .None { r.rejected += 1 }
+            return
+        }
         r.system(mut app, message, now)
         return
     }
@@ -266,6 +296,10 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
         }
         .Cache | .Forget => {
             if end is .Fail(_) { r.save_failed = true }
+        }
+        .Surface => {
+            // Nothing of the user is lost with it. The next time the app is left tries again.
+            if end is .Fail(_) { r.drawn = .None } else { r.emit(openhub.port.widget.changed()) }
         }
         .Keep(source) => {
             if end is .Fail(_) {
@@ -432,7 +466,12 @@ priv fn Runner.system(mut r: Runner, mut app: openhub.app.headless.App, message:
         }
         .Covered(covered) => {
             // The phone may end a covered app at any time.
-            if covered { r.save_now(mut app, now) }
+            if covered {
+                let again = app.hub.approvals.covered
+                r.save_now(mut app, now)
+                // While the sources can still be heard: from here on they may let go.
+                if !again { r.show_surface(app, true, now) }
+            }
             let _ = r.dispatch(mut app, openhub.state.hub.Msg.Covered { covered }, now)
             // Nobody looks at a covered app, so the adapters may let go of their connections (I-12).
             for source in r.sources() {
@@ -476,6 +515,8 @@ pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: op
     let before = app.hub.revision
     r.apply(mut app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, now)
     r.hold_camera(app)
+    // What the user has removed is not left on the home screen.
+    if msg is .RemoveSource { .. } { r.show_surface(app, false, now) }
     app.hub.revision != before
 }
 
@@ -643,6 +684,44 @@ pub fn Runner.wake(mut r: Runner, mut app: openhub.app.headless.App, source: str
     r.running[i].due = .None
     let reply = openhub.adapter.registry.Runtime.wake(mut r.running[i].runtime, now.wall)
     r.take_reply(mut app, source, move reply, now)
+    r.show_late(app, now)
+}
+
+// --- What a widget shows
+
+/// Saves what a widget shows, when it is not what was saved last. The widgets hear of it once it is in the database.
+///
+/// The app calls this when it is left, because nobody can see a widget while the app is in front of it: so it needs no
+/// timer (I-12). `leaving`: the time alone is worth saving, because the app will not look again for a while.
+priv fn Runner.show_surface(mut r: Runner, app: openhub.app.headless.App, leaving: bool, now: Clock) {
+    if !app.ready() { return }
+    r.looked = app.hub.revision
+    let settings = app.hub.settings
+    let summary = openhub.surface.summary.collect(app.hub, now.wall)
+    // Without a live source the time is that of the last contact, and it does not move.
+    let moves = leaving && summary.is_heard()
+    let next = Drawn {
+        summary, appearance: settings.appearance, language: settings.language, light: settings.light, dark: settings.dark
+        night: settings.appearance == openhub.state.settings.Appearance.System && app.system_dark
+    }
+    if !moves && r.drawn is .Some(old) && old.is_like(next) { return }
+    let value = openhub.port.db.Value.Text { value: openhub.surface.summary.encode(next.summary) }
+    r.drawn = .Some(next)
+    r.store([openhub.store.queries.write_meta(openhub.store.queries.META_ATTENTION, value)], Job.Surface)
+}
+
+/// What still arrives in the short time in which a covered app keeps its connections, such as the end of an answer that
+/// the user gave just before. Once a source has been let go nothing is saved: a widget must not call it lost for that.
+priv fn Runner.show_late(mut r: Runner, app: openhub.app.headless.App, now: Clock) {
+    if !app.hub.approvals.covered || app.hub.revision == r.looked { return }
+    let .Some(drawn) = r.drawn else { return }
+    for each in drawn.summary.sources { if each.live && !app.hub.sources.is_live(each.id) { return } }
+    r.show_surface(app, false, now)
+}
+
+priv fn Drawn.is_like(a: Drawn, b: Drawn) -> bool {
+    a.summary.same(b.summary) && a.appearance == b.appearance && a.language == b.language && a.light == b.light
+        && a.dark == b.dark && a.night == b.night
 }
 
 priv fn Runner.take_reply(mut r: Runner, mut app: openhub.app.headless.App, source: str, move reply: openhub.adapter.contract.Reply, now: Clock) {

@@ -1052,3 +1052,132 @@ test "links of the last time come back, and a damaged one is left out" {
     assert p.app.hub.handoff.links.len() == 1 && links.len() == 1 && links[0].from_session == "ses_b" && links[0].at == 5
     assert links[0].outcome == openhub.model.handoff.Outcome.Sent
 }
+
+// --- What a widget shows (D-131)
+
+priv fn Phone.cover(mut p: Phone, on: bool) { p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [if on { 1u8 } else { 0u8 }]) }
+
+/// Only the source of the test. The samples are always live, so their time always moves.
+priv fn Phone.without_samples(mut p: Phone) {
+    let samples: Vec<str> = []
+    for each in p.app.hub.sources.entries { if each.sample { samples.push(each.id.clone()) } }
+    for source in samples { let _ = p.hub(openhub.state.hub.Msg.RemoveSource { source: source.clone() }) }
+    while p.next_surface() is .Some(sent) { p.done(sent.id, []) }
+    while p.next(openhub.port.frame.WIDGET_CHANGED) is .Some(_) {}
+}
+
+/// The next saving of what a widget shows. Other savings are answered and passed over.
+priv fn Phone.next_surface(mut p: Phone) -> Option<Sent> {
+    while p.next(openhub.port.frame.DB_TX) is .Some(sent) {
+        if has(sent.payload, "surface.attention") { return .Some(sent) }
+        p.done(sent.id, [])
+    }
+    .None
+}
+
+test "what a widget shows is saved when the app is left and it changed, and Java hears of it only then" {
+    let p = known()
+    p.without_samples()
+    let _ = p.hub(openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetLanguage { language: openhub.state.settings.Language.Persian } })
+    assert p.next_surface() is .None
+    p.cover(true)
+    let .Some(save) = p.next_surface() else { assert false; return }
+    assert has(save.payload, "Studio") && !has(save.payload, HOME) && !has(save.payload, WORD)
+    assert p.next(openhub.port.frame.WIDGET_CHANGED) is .None
+    p.done(save.id, [])
+    assert p.next(openhub.port.frame.WIDGET_CHANGED) is .Some(told) && told.id == 0 && told.payload.len() == 0
+    // The same again is not saved, also not when something changed that no widget shows.
+    p.cover(true)
+    p.cover(false)
+    let _ = p.hub(openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetDepth { on: false } })
+    p.cover(true)
+    assert p.next_surface() is .None
+    // What the user sets is.
+    p.cover(false)
+    let _ = p.hub(openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetLanguage { language: openhub.state.settings.Language.English } })
+    p.cover(true)
+    assert p.next_surface() is .Some(_)
+}
+
+test "leaving the app saves the last that was heard, and not that its sources were let go" {
+    let p = live()
+    p.without_samples()
+    p.cover(true)
+    let .Some(first) = p.next_surface() else { assert false; return }
+    p.done(first.id, [])
+    p.cover(false)
+    assert p.next(openhub.port.frame.WIDGET_CHANGED) is .Some(_)
+    p.now.wall += 600000
+    p.cover(true)
+    let .Some(last) = p.next_surface() else { assert false; return }
+    // Nothing but the time is new.
+    assert has(last.payload, "\"at\":${p.now.wall}") && has(last.payload, "\"live\":true")
+    p.done(last.id, [])
+    assert p.next(openhub.port.frame.WIDGET_CHANGED) is .Some(_)
+    // Whatever becomes of the connection now, the widget keeps what was true.
+    let timers = std.mem.take(mut p.runner.timers)
+    for each in timers {
+        p.now = openhub.app.runner.Clock { wall: p.now.wall + each.wait, mono: p.now.mono + each.wait }
+        let now = p.now
+        openhub.app.runner.Runner.wake(mut p.runner, mut p.app, each.source, each.generation, now)
+    }
+    assert p.source("s7") is .Some(entry) && entry.state is .Stale { .. }
+    assert p.next_surface() is .None
+}
+
+test "an overdue rest makes the connection anew, and the widget does not take the old one for live" {
+    let p = live()
+    p.without_samples()
+    p.cover(true)
+    // The phone sleeps, and no timer rings.
+    p.now = openhub.app.runner.Clock { wall: p.now.wall + 7200000, mono: p.now.mono + 7200000 }
+    p.cover(false)
+    assert p.source("s7") is .Some(entry) && !(entry.state is .Live)
+    p.cover(true)
+    let last: Option<Sent> = .None
+    while p.next_surface() is .Some(sent) { last = .Some(sent) }
+    assert last is .Some(sent) && has(sent.payload, "\"live\":false")
+}
+
+test "what changes just after the app was left still reaches the widget" {
+    let p = live()
+    p.without_samples()
+    p.cover(true)
+    let .Some(first) = p.next_surface() else { assert false; return }
+    p.done(first.id, [])
+    let s = openhub.model.session.Session { id: "ses_a", project: .None, title: "Late news", state: .Failed, last_activity: .Some(9) }
+    let _ = p.hub(openhub.state.hub.Msg.Fact { source: "s7", fact: .IndexSnapshot { projects: [], sessions: [s] } })
+    // Any message makes the runner look.
+    p.reply(openhub.port.frame.SYSTEM_COVERED, 0, [1u8])
+    assert p.next_surface() is .Some(late) && has(late.payload, "Late news")
+}
+
+test "a source that is removed leaves the widget at once" {
+    let p = known()
+    p.without_samples()
+    let _ = p.hub(openhub.state.hub.Msg.RemoveSource { source: "s7" })
+    let .Some(next) = p.next_surface() else { assert false; return }
+    assert !has(next.payload, "Studio")
+    // What could not be saved is tried again, even when it is the same.
+    p.fail(next.id, openhub.port.frame.FAIL_FULL)
+    assert p.next(openhub.port.frame.WIDGET_CHANGED) is .None
+    p.cover(true)
+    assert p.next_surface() is .Some(_)
+}
+
+test "nothing is saved for a widget before everything was read" {
+    let p = booting()
+    p.cover(true)
+    assert p.next_surface() is .None
+}
+
+test "a pressed place is taken when it is one, and refused otherwise" {
+    let p = known()
+    let bytes: Vec<u8> = []
+    bytes.push_bytes("openhub://open?source=s7&session=ses_a")
+    p.reply(openhub.port.frame.WIDGET_OPEN, 0, bytes)
+    assert p.runner.opened == .Some(openhub.model.place.Place.Session { source: "s7", session: "ses_a" })
+    let before = p.runner.rejected
+    p.reply(openhub.port.frame.WIDGET_OPEN, 0, [255u8, 1u8])
+    assert p.runner.opened is .None && p.runner.rejected == before + 1
+}

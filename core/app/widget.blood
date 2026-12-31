@@ -1,0 +1,154 @@
+/// Paints a widget without the app: one run from WIDGET_SHOW to WIDGET_PAINT (D-131). It reads what the app saved, has the
+/// words measured in the real fonts, and hands over finished lists. It keeps nothing, changes nothing in the database, and
+/// needs no surface, so the same code draws the widget whether the app is open or not.
+///
+/// When something fails, it ends without a picture and the launcher keeps the one it has: an old one says its time.
+namespace openhub.app.widget
+
+/// A layout needs three rounds of measuring at most; more would mean that it never settles.
+priv const ROUNDS: u64 = 8
+
+@derive(Copy, Eq)
+priv enum Stage { Waiting, HasMeta, Reading, Measuring, Ended }
+
+pub struct Run {
+    pub outbox: Vec<Vec<u8>> = []
+    priv stage: Stage = Stage.Waiting
+    priv frames: openhub.port.frame.Joiner = openhub.port.frame.Joiner.new()
+    priv calls: openhub.port.frame.Calls = openhub.port.frame.Calls.starting_at(0)
+    priv show: Option<openhub.port.widget.Show> = Option.None
+    priv settings: openhub.state.settings.State = openhub.state.settings.State {}
+    priv summary: Option<openhub.surface.summary.Summary> = Option.None
+    priv ruler: openhub.surface.ruler.Ruler = openhub.surface.ruler.start()
+    priv rounds: u64 = 0
+}
+
+/// `now_ns` only keeps the numbers of requests apart from those of the app.
+pub fn start(now_ns: u64) -> Run { Run { calls: openhub.port.frame.Calls.starting_at(now_ns) } }
+
+pub fn Run.is_ended(r: Run) -> bool { r.stage == Stage.Ended }
+
+/// `now` in Unix milliseconds.
+pub fn Run.accept(mut r: Run, bytes: [u8], now: i64) {
+    let .Some(message) = r.frames.accept(bytes) else { return }
+    if message.id == 0 {
+        if message.op != openhub.port.frame.WIDGET_SHOW || message.damaged || r.stage != Stage.Waiting { return }
+        let .Some(show) = openhub.port.widget.read_show(message.payload) else { r.finish([]); return }
+        r.show = .Some(show)
+        r.stage = Stage.HasMeta
+        r.ask(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.migrate.has_meta()))
+        return
+    }
+    let .Some(end) = r.calls.end(message) else { return }
+    let .Done(payload) = end else { r.finish([]); return }
+    match r.stage {
+        .HasMeta => {
+            let .Some(rows) = openhub.port.db.rows(payload) else { r.finish([]); return }
+            let .Some(count) = openhub.store.migrate.number(rows) else { r.finish([]); return }
+            // The app has never run. It is dark then, and nothing is known (D-31).
+            if count == 0 { r.lay_out(now); return }
+            r.stage = Stage.Reading
+            r.ask(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.read_surface()))
+        }
+        .Reading => {
+            let .Some(rows) = openhub.port.db.rows(payload) else { r.finish([]); return }
+            let .Some(settings) = openhub.app.headless.restore_look(rows) else { r.finish([]); return }
+            r.settings = settings
+            r.summary = read_summary(rows)
+            r.lay_out(now)
+        }
+        .Measuring => {
+            let .Some(answers) = openhub.port.widget.measured(payload, r.ruler.missing.len()) else { r.finish([]); return }
+            let got: Vec<openhub.surface.ruler.Got> = []
+            for each in answers {
+                got.push(openhub.surface.ruler.Got {
+                    wide: openhub.port.widget.dp(each.width), kept: each.kept.to_u64()
+                    ascent: openhub.port.widget.dp(each.ascent), descent: openhub.port.widget.dp(each.descent)
+                })
+            }
+            if !r.ruler.learn(got) { r.finish([]); return }
+            r.lay_out(now)
+        }
+        _ => ()
+    }
+}
+
+priv fn read_summary(rows: openhub.port.db.Rows) -> Option<openhub.surface.summary.Summary> {
+    let i: u64 = 0
+    while i + 1 < rows.values.len() {
+        if rows.values[i] is .Text(key) && key == openhub.store.queries.META_ATTENTION && rows.values[i + 1] is .Text(value) {
+            let .Some(summary) = openhub.surface.summary.decode(value) else { return .None }
+            let adapters: Vec<str> = []
+            for each in openhub.adapter.registry.descriptors() { adapters.push(each.id.clone()) }
+            return .Some(summary.only(adapters))
+        }
+        i += 2
+    }
+    .None
+}
+
+priv fn Run.ask(mut r: Run, op: u32, payload: Vec<u8>) {
+    let id = r.calls.begin()
+    let .Some(frames) = openhub.port.frame.encode(op, id, payload) else { r.finish([]); return }
+    for frame in frames { r.outbox.push(frame.clone()) }
+}
+
+priv fn Run.finish(mut r: Run, pictures: Vec<openhub.port.widget.Picture>) {
+    if r.stage == Stage.Ended { return }
+    r.stage = Stage.Ended
+    let frames = openhub.port.frame.encode(openhub.port.frame.WIDGET_PAINT, 0u64, openhub.port.widget.paint(pictures)) ?? []
+    // An event is one frame. What does not fit in it is not painted, and Java still hears of the end.
+    if frames.len() != 1 { frames = openhub.port.frame.encode(openhub.port.frame.WIDGET_PAINT, 0u64, openhub.port.widget.paint([])) ?? [] }
+    for frame in frames { r.outbox.push(frame.clone()) }
+}
+
+/// The appearances to paint. System can hold both where the launcher switches between them by itself.
+priv fn Run.shown(r: Run, dark: bool, both: bool) -> Vec<(openhub.port.widget.Shown, bool)> {
+    match r.settings.appearance {
+        .Dark => [(openhub.port.widget.Shown.Always, true)]
+        .Light => [(openhub.port.widget.Shown.Always, false)]
+        .System => if both {
+            [(openhub.port.widget.Shown.InLight, false), (openhub.port.widget.Shown.InDark, true)]
+        } else { [(openhub.port.widget.Shown.Always, dark)] }
+    }
+}
+
+priv fn Run.lay_out(mut r: Run, now: i64) {
+    let .Some(show) = r.show else { r.finish([]); return }
+    let language = match r.settings.language {
+        .English => openhub.text.format.Language.English
+        .Persian => openhub.text.format.Language.Persian
+    }
+    let pictures: Vec<openhub.port.widget.Picture> = []
+    let whole = true
+    for (shown, dark) in r.shown(show.dark, show.both) {
+        let mode = if dark { openhub.ui.tokens.Mode.Dark } else { openhub.ui.tokens.Mode.Light }
+        let own = if dark { r.settings.dark } else { r.settings.light }
+        let colors = openhub.ui.tokens.palette(mode, own ?? openhub.ui.tokens.default_accent(mode))
+        for place in 0..show.sizes.len() {
+            let look = openhub.surface.attention.Look {
+                wide: show.sizes[place].width, high: show.sizes[place].height, colors, language
+                font_scale: show.font_scale, zone: show.zone, now
+            }
+            let list = openhub.surface.attention.draw(r.summary, look, mut r.ruler)
+            if r.ruler.missing.len() > 0 { continue }
+            if openhub.surface.displaylist.encode(list) is .Some(bytes) {
+                pictures.push(openhub.port.widget.Picture { place, shown, list: bytes.clone() })
+            } else { whole = false }
+        }
+    }
+    let missing = r.ruler.missing.len()
+    if missing == 0 { r.finish(if whole { pictures } else { [] }); return }
+    if r.rounds == ROUNDS || missing > openhub.port.widget.MOST_ASKED { r.finish([]); return }
+    r.rounds += 1
+    r.stage = Stage.Measuring
+    let asks: Vec<openhub.port.widget.Ask> = []
+    for want in r.ruler.missing {
+        asks.push(openhub.port.widget.Ask {
+            font: openhub.ui.typography.font_file(want.weight), size: openhub.port.widget.units(want.high), text: want.words.clone()
+            tail: want.tail.clone()
+            room: if want.room < openhub.surface.ruler.anything() { openhub.port.widget.units(want.room) } else { openhub.port.widget.ANY_ROOM }
+        })
+    }
+    r.ask(openhub.port.frame.WIDGET_MEASURE, openhub.port.widget.measure(asks))
+}

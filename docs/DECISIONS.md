@@ -1779,6 +1779,36 @@ In a Persian paragraph a link now breaks only behind "/" or "?", which differs a
 
 **Not proven.** Nothing ran on a phone. That the marks have no width and draw nothing in Vazirmatn and the system monospace is inferred from their Unicode class. TalkBack was tested only as the label that is handed over.
 
+### D-131 The Attention widget: one way to paint, measured by the phone
+
+**Decision.** 2027-01-01, lead of wave 5, for #171. A widget is always painted by a headless run of Blood, whether the app is open or not. The app saves what the widget may know; the run reads it, has its words measured by Java in the real fonts, and hands over display lists, which Java rasterises. Built and tested on the host. **It has not run on a phone.** Payloads: ARCHITECTURE §5.7.
+
+| Question | Choice | Why |
+| --- | --- | --- |
+| Who paints while the app is open | The same headless run | One picture and one path to test. The view and the run share only the database |
+| Where the facts come from | One row of `meta`, `surface.attention`, written by the app: names of sources, titles and states of at most 12 sessions, counts, times | Reading `sessions` would make a second set of rules for what needs the user. It holds no command, address or secret (I-9) |
+| When it is saved | When the app is left, before its sources are let go; again when something still arrives in the seconds after; and at once when a source is removed | Nobody sees a widget behind the app, so no timer is needed (I-12). After the pause sources look lost, and that would be said of a connection that was fine |
+| Real text widths | `widget.measure`: Blood lays out, writes down each text whose width it does not know, asks Java for all of them at once, and lays out again until none is missing | Without a window Blood uses a fixed guess (D-37). Java measures with the paint it draws with. A table of widths in Blood would be a second copy of Vazirmatn, and wrong where letters join |
+| Time | The time at which it was true, never "5 minutes ago" | A picture cannot grow older |
+| "Nothing needs you" | Only when every source was live and the facts are at most 30 minutes old at the time of painting; else "Not up to date" | I-10, as on the Hub |
+| System mode | Two pictures, from Android 12. Before that the picture of the phone's appearance at the last painting | RemoteViews can switch between two images only since API 31 |
+| Press | Every place holds `openhub://open` or the same with a source and a session. Blood reads it strictly and only goes there | I-8. Any app can start the activity, so the text is a wish and not an order |
+| Something fails | No picture is sent, and the launcher keeps the one it has | The old one says its time |
+| The receiver | Not exported. The system sends its broadcasts | Smaller than what SECURITY §10 allowed |
+| A release over a sample build | The run leaves out sources whose adapter it does not have | Made-up facts must not outlive the samples (D-26) |
+
+**Limits.**
+
+- While the app is closed nothing new is heard, so the widget does not change until M3 brings the link and the refresh job. "Nothing needs you" then stays with its time, also after 30 minutes, because nothing paints it again.
+- It shows titles of sessions on the home screen. A setting that hides them belongs with the app lock (M3).
+- The font scale is a factor. Android 14 grows large letters less; that curve is not used, so large letters are at most larger than elsewhere.
+- From Android 16 on, as far as we know, the user can also put home screen widgets on the lock screen unless the widget refuses it. The attribute that refuses is not in the pinned SDK 35, so titles could be read there (**[U]**). It is set with the next SDK.
+- Another time zone, and before Android 12 another appearance in System mode, reach the widget at its next painting.
+- **P-13 is at risk.** S-2 took 129 ms at the median from a killed app, before any measuring or painting (D-37). The budget stays; it is a gate of M3.
+- Two threads of Blood, that of the view and that of the widget, are only covered by the clean batch of S-2; S-3 owns the question.
+
+**Upstream need.** Blood without a window should measure text with the platform's fonts (`text_metrics` with handle 0). Then `widget.measure` can go.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
@@ -1803,7 +1833,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Acceptance phone | Model, codename and Android version are as the owner gave them; not read from the device in this pass. |
 | ACP and native streams | Codex App Server over stdio JSONL, Claude Code stream JSON and several ACP launch commands are **[V]** second-hand from OpenBot's README. ACP method names and exact approval content are **[U]** until the M5 design gate. |
 | Blood threads, clearing secrets from memory | **[U]**; threads are the M0 spike S-3, secrets clearing is in SECURITY §4. Blood accessibility nodes are verified at spike level by S-5/D-36 through the native `BloodView` path; human TalkBack speech, double-tap and focus-after-change checks remain open. |
-| Blood on Android: headless run | Verified at spike level by S-2 (D-37). Text measured with the real font, thread safety beside a view and a start by broadcast remain **[U]**. |
+| Blood on Android: headless run | Verified at spike level by S-2 (D-37). The widget measures its text through Java (D-131), proven on the host only. Thread safety beside a view and a start by broadcast remain **[U]**. |
 | Blood on Android: notch rendering | Unproven; the M0 spike S-1 decides (ROADMAP §3). |
 | Blood on Android: frame pacing | Measured 2026-12-30 and failed (D-33). The GPU sets the pace; that the cause is the long shader for boxes is **[I]** (D-127). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |

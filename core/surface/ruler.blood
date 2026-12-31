@@ -1,0 +1,84 @@
+/// How wide words are in the real fonts, for a layout that runs without the toolkit (D-131).
+///
+/// Blood without a window knows no font: its own widths are a fixed guess (D-37). So a layout asks this ruler. What the
+/// ruler does not know yet it writes down, and answers with nothing; the app has it measured by the phone and runs the
+/// layout again, until nothing is missing. A layout that was missing something is never shown.
+namespace openhub.surface.ruler
+
+/// More than any width that is asked for.
+pub fn anything() -> f32 { openhub.surface.displaylist.LARGEST.to_f32() }
+
+@derive(Eq)
+pub struct Want {
+    pub weight: openhub.ui.typography.Weight
+    /// In dp.
+    pub high: f32
+    pub words: str
+    /// What stands behind the words when they are cut.
+    pub tail: str = ""
+    pub room: f32 = anything()
+}
+
+/// In dp, and the characters that fit.
+@derive(Copy, Eq)
+pub struct Got {
+    pub wide: f32
+    pub kept: u64
+    pub ascent: f32
+    pub descent: f32
+}
+
+@derive(Eq)
+priv struct Known { want: Want, got: Got }
+
+@derive(Eq)
+pub struct Ruler {
+    priv known: Vec<Known> = []
+    pub missing: Vec<Want> = []
+}
+
+/// One line of text as it will be drawn.
+@derive(Eq)
+pub struct Line {
+    pub words: str
+    pub weight: openhub.ui.typography.Weight
+    pub high: f32
+    pub wide: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+}
+
+pub fn start() -> Ruler { Ruler {} }
+
+/// The answers to what was missing, in the same order. False when their number is another one.
+pub fn Ruler.learn(mut r: Ruler, answers: Vec<Got>) -> bool {
+    if answers.len() != r.missing.len() { return false }
+    let asked = std.mem.take(mut r.missing)
+    for i in 0..asked.len() { r.known.push(Known { want: asked[i].clone(), got: answers[i] }) }
+    true
+}
+
+/// The words on one line, cut at their end where `room` ends.
+pub fn Ruler.line(mut r: Ruler, words: str, weight: openhub.ui.typography.Weight, high: f32, room: f32 = anything()) -> Line {
+    let out = Line { words: words.clone(), weight, high }
+    if words == "" { return out }
+    let cut = room < anything()
+    let want = Want { weight, high, words: words.clone(), tail: if cut { openhub.text.format.CUT.clone() } else { "" }, room }
+    for each in r.known {
+        if each.want != want { continue }
+        out.wide = each.got.wide
+        out.ascent = each.got.ascent
+        out.descent = each.got.descent
+        let size: u64 = 0
+        let seen: u64 = 0
+        for c in words.chars() {
+            if seen == each.got.kept { break }
+            size += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+            seen += 1
+        }
+        if size < words.len() { out.words = "${words[0..size]}${openhub.text.format.CUT}" }
+        return out
+    }
+    if !r.missing.contains(want) { r.missing.push(want) }
+    out
+}

@@ -1,0 +1,175 @@
+/// What the Attention widget may know: a small picture of the state, saved by the app and read by a run without it
+/// (D-131). It holds names, titles and states, which the database has in the same form, and never what an agent asks,
+/// an address or a secret (I-9).
+namespace openhub.surface.summary
+
+/// More rows than any widget shows.
+pub const ROWS: u64 = 12
+priv const TITLE: u64 = 120
+priv const NAME: u64 = 60
+/// No source has as many. More is damage.
+priv const MOST_NEEDS: u64 = 1000000
+/// Raised when an older picture can no longer be read as it was meant.
+priv const VERSION: u64 = 1
+
+@derive(Eq, std.Json)
+pub struct Source {
+    pub id: str
+    pub name: str
+    pub adapter: str
+    pub sample: bool
+    pub live: bool
+    /// Unix milliseconds of the last contact.
+    pub heard: Option<i64>
+    /// How many of its requests and sessions wait for the user.
+    pub needs: u64
+}
+
+@derive(Eq, std.Json)
+pub struct Row {
+    pub source: str
+    /// Empty for a request of a session that this phone does not know.
+    pub session: str
+    pub title: str
+    pub state: openhub.model.session.State
+}
+
+@derive(Eq, std.Json)
+pub struct Summary {
+    pub version: u64 = VERSION
+    /// Unix milliseconds at which it was true.
+    pub at: i64
+    pub sources: Vec<Source> = []
+    /// In the order of the Hub. Quiet sessions are left out.
+    pub rows: Vec<Row> = []
+}
+
+pub fn encode(s: Summary) -> str { std.json.encode(s) }
+
+pub fn decode(text: str) -> Option<Summary> {
+    let s = std.json.decode<Summary>(text) catch { std.json.Bad { .. } => return .None }
+    if s.version != VERSION || !is_time(s.at) { return .None }
+    for each in s.sources {
+        if each.needs > MOST_NEEDS { return .None }
+        if each.heard is .Some(at) && !is_time(at) { return .None }
+    }
+    .Some(s)
+}
+
+/// Between 1970 and the year 9999, so that a damaged number cannot break a sum.
+priv fn is_time(at: i64) -> bool { at >= 0 && at < 253402300800000 }
+
+/// The same facts, whenever they were seen.
+pub fn Summary.same(a: Summary, b: Summary) -> bool { a.version == b.version && a.sources == b.sources && a.rows == b.rows }
+
+pub fn Summary.is_heard(s: Summary) -> bool {
+    for each in s.sources { if each.live { return true } }
+    false
+}
+
+pub fn Summary.source(s: Summary, id: str) -> Option<u64> {
+    for i in 0..s.sources.len() { if s.sources[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Without the sources of adapters that this build does not have. A release that follows a sample build must not show
+/// what the samples left behind.
+pub fn Summary.only(s: Summary, adapters: Vec<str>) -> Summary {
+    let out = Summary { at: s.at }
+    for each in s.sources { if adapters.contains(each.adapter) { out.sources.push(each.clone()) } }
+    for row in s.rows { if out.source(row.source) is .Some(_) { out.rows.push(row.clone()) } }
+    out
+}
+
+/// Where a row stands. The order is that of `openhub.state.session.State.ordered`.
+priv struct Stand {
+    rank: u64
+    at: Option<i64>
+    source: str
+    session: str
+}
+
+priv fn Stand.before(a: Stand, b: Stand) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    if a.at != b.at {
+        let .Some(mine) = a.at else { return false }
+        let .Some(other) = b.at else { return true }
+        return mine > other
+    }
+    if a.source != b.source { return a.source < b.source }
+    a.session < b.session
+}
+
+/// Looks at each session once and copies only what stays.
+pub fn collect(hub: openhub.state.hub.State, now: i64) -> Summary {
+    let out = Summary { at: now }
+    for entry in hub.sources.entries {
+        out.sources.push(Source {
+            id: entry.id.clone(), name: clean(entry.name, NAME), adapter: entry.adapter.clone(), sample: entry.sample
+            live: entry.state is .Live, heard: entry.last_contact, needs: 0
+        })
+    }
+    let stands: Vec<Stand> = []
+    // Open requests by session, so that a session counts once for each of them, or once when none is known yet.
+    let asked: Vec<(str, str)> = []
+    for entry in hub.approvals.entries {
+        if entry.stage != openhub.model.approval_gate.Stage.Open { continue }
+        let .Some(at) = out.source(entry.source) else { continue }
+        out.sources[at].needs += 1
+        let key = (entry.source.clone(), entry.request.session.clone())
+        if asked.contains(key) { continue }
+        asked.push(key)
+        if hub.sessions.find_session(entry.source, entry.request.session) is .Some(_) { continue }
+        let stand = Stand { rank: 0, at: entry.request.opened, source: entry.source.clone(), session: "" }
+        put(mut out.rows, mut stands, stand, Row {
+            source: entry.source.clone(), session: "", title: "", state: openhub.model.session.State.NeedsYou
+        })
+    }
+    for entry in hub.sessions.sessions {
+        let has_request = asked.len() > 0 && asked.contains((entry.source.clone(), entry.session.id.clone()))
+        let waits = has_request || entry.session.state is .NeedsYou
+        if !waits && entry.session.state is .Idle { continue }
+        let .Some(at) = out.source(entry.source) else { continue }
+        if waits && !has_request { out.sources[at].needs += 1 }
+        let stand = Stand {
+            rank: if waits { 0u64 } else { entry.session.state.rank() }
+            at: entry.session.last_activity, source: entry.source.clone(), session: entry.session.id.clone()
+        }
+        if stands.len() == ROWS && !stand.before(stands[ROWS - 1]) { continue }
+        put(mut out.rows, mut stands, stand, Row {
+            source: entry.source.clone(), session: entry.session.id.clone(), title: clean(entry.session.title, TITLE)
+            state: if waits { openhub.model.session.State.NeedsYou } else { entry.session.state.clone() }
+        })
+    }
+    out
+}
+
+priv fn put(mut rows: Vec<Row>, mut stands: Vec<Stand>, stand: Stand, row: Row) {
+    let at = stands.len()
+    while at > 0 && stand.before(stands[at - 1]) { at -= 1 }
+    if at >= ROWS { return }
+    stands.insert(at, stand.clone()) catch { NotFound {} => return }
+    rows.insert(at, row.clone()) catch { NotFound {} => return }
+    if stands.len() > ROWS {
+        let _ = stands.pop() catch { NotFound {} => return }
+        let _ = rows.pop() catch { NotFound {} => return }
+    }
+}
+
+/// One line of at most `most` characters. Marks that turn the direction of what follows are left out, and joiners stay,
+/// because Persian is written with them.
+pub fn clean(text: str, most: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if c == 0x061Cu32 || (c >= 0x200Eu32 && c <= 0x200Fu32) || (c >= 0x202Au32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32) { continue }
+        if c <= 32 || (c >= 127 && c <= 160) || c == 0x2028u32 || c == 0x2029u32 { gap = true; continue }
+        if count >= most { out.push(openhub.text.format.CUT); return out }
+        if gap && count > 0 { out.push(" "); count += 1 }
+        gap = false
+        out.push_scalar(c)
+        count += 1
+    }
+    out
+}

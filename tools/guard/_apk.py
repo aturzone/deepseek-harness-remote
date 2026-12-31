@@ -9,6 +9,7 @@ Checks what really ships, vendored code included:
   - no class outside ir.aturzone.openhub, except org.bloodlang.ui: the Android view of the pinned Blood,
     compiled from vendor/blood;
   - permissions, exported components and version equal to the reviewed manifest and tools/toolchain.toml;
+  - the Attention widget: its receiver, not exported, its class and its resources (D-131);
   - a file named *-release.apk holds no trace of the demo adapter (D-26). B3 must show that this check
     fails on an APK that has the adapter, because a stripped library may not keep the names it looks for.
 """
@@ -25,6 +26,8 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("Lir/aturzone/openhub/", "Lorg/bloodlang/ui/")
 WEB_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".wasm")
+WIDGET = "ir.aturzone.openhub.surface.WidgetHost"
+WIDGET_FILES = ("res/xml/widget_attention.xml", "res/layout/widget.xml", "res/layout/widget_hit.xml", "res/layout/widget_initial.xml")
 DEMO = (b"openhub.adapter.demo", b"openhub_adapter_demo", b"core/adapter/demo", b"fixtures/demo")
 
 
@@ -121,9 +124,12 @@ def inspect(apk, release, version, permissions, exported):
         dex_files = [name for name in names if name.endswith(".dex")]
         if dex_files != ["classes.dex"]:
             problems.append(f"expected only classes.dex, found {dex_files}")
+        problems += [f"D-131 the widget lacks {name}" for name in WIDGET_FILES if name not in names]
         for name in dex_files:
             strings, classes = read_dex(archive.read(name))
             problems += [f"I-1 {name} names {s}" for s in strings if "android/webkit" in s or "android.webkit" in s]
+            if f"L{WIDGET.replace('.', '/')};" not in classes:
+                problems.append(f"D-131 {name} lacks {WIDGET}")
             problems += [f"I-13 {name} defines {c}" for c in classes if not c.startswith(PACKAGES)]
         if release:
             for name in names:
@@ -144,6 +150,9 @@ def inspect(apk, release, version, permissions, exported):
         full_component(a.get("name")) for tag, a in elements
         if tag in ("activity", "activity-alias", "service", "receiver", "provider") and a.get("exported") is True
     }
+    hosts = [a for tag, a in elements if tag == "receiver" and full_component(a.get("name")) == WIDGET]
+    if len(hosts) != 1 or hosts[0].get("exported") is not False:
+        problems.append("D-131 the manifest needs one receiver for the widget, with exported=false")
     found_version = next((a.get("versionName") for tag, a in elements if tag == "manifest"), None)
     for what, found, wanted in (
         ("permissions", found_permissions, permissions), ("exported components", found_exported, exported),
@@ -202,15 +211,15 @@ def make_manifest(elements, utf8):
 def self_test():
     hub = "ir.aturzone.openhub.HubActivity"
     base = [("manifest", {"versionName": "0.0.15"}), ("activity", {"name": hub, "exported": True}),
-            ("service", {"name": "ir.aturzone.openhub.A", "exported": False})]
-    own = ["Lir/aturzone/openhub/HubActivity;", "Lorg/bloodlang/ui/BloodView;"]
+            ("service", {"name": "ir.aturzone.openhub.A", "exported": False}), ("receiver", {"name": WIDGET, "exported": False})]
+    own = ["Lir/aturzone/openhub/HubActivity;", "Lorg/bloodlang/ui/BloodView;", f"L{WIDGET.replace('.', '/')};"]
 
-    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False):
+    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False, widget=WIDGET_FILES):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as out:
             out.writestr("AndroidManifest.xml", make_manifest(elements, utf8))
             out.writestr("classes.dex", make_dex(classes, strings))
-            for name, data in (extra or {}).items():
+            for name, data in {**dict.fromkeys(widget, b"0"), **(extra or {})}.items():
                 out.writestr(name, data)
         problems = inspect(archive, release, "0.0.15", set(), {hub})
         good = any(wanted in p for p in problems) if wanted else not problems
@@ -227,6 +236,10 @@ def self_test():
         *run("second dex", "only classes.dex", extra={"classes2.dex": make_dex(own)}),
         *run("permission", "permissions differ", elements=[*base, ("uses-permission", {"name": "android.permission.INTERNET"})]),
         *run("exported service", "exported components differ", elements=[*base, ("service", {"name": "x.B", "exported": True})]),
+        *run("no widget class", "D-131", classes=own[:2]),
+        *run("no widget resource", "D-131", widget=WIDGET_FILES[1:]),
+        *run("no widget receiver", "D-131", elements=base[:-1]),
+        *run("exported widget", "D-131", elements=[*base[:-1], ("receiver", {"name": WIDGET, "exported": True})]),
         *run("version", "versionName", elements=[("manifest", {"versionName": "0.1.0"}), *base[1:]]),
         *run("demo in release", "D-26", extra=demo, release=True),
     ]

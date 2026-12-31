@@ -1,0 +1,206 @@
+/// Outlines of the shapes that are painted without the toolkit, such as those of a widget (D-131). Plain numbers in dp,
+/// drawn from left to right; `Path.placed` moves them to their place and mirrors them.
+///
+/// The proportions are those of the same shapes in the app: `ui/shape` for the mark, `ui/icon` for the signs.
+namespace openhub.ui.outline
+
+@derive(Copy, Eq)
+pub enum Verb {
+    Move { x: f32, y: f32 }
+    Line { x: f32, y: f32 }
+    /// Two control points, then the end.
+    Curve { ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32 }
+    Close
+}
+
+@derive(Eq)
+pub struct Path {
+    pub verbs: Vec<Verb> = []
+}
+
+/// How far the control points of a quarter circle are from its ends, as a share of the radius.
+priv fn round_share() -> f32 { 0.55228475 }
+
+/// A squircle starts to bend this much earlier than a circle of the same radius, and is a little fuller in the corner.
+priv fn early_share() -> f32 { 1.5 }
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.verbs.push(Verb.Move { x, y }) }
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.verbs.push(Verb.Line { x, y }) }
+
+pub fn Path.curve_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    p.verbs.push(Verb.Curve { ax, ay, bx, by, x, y })
+}
+
+pub fn Path.close(mut p: Path) { p.verbs.push(Verb.Close) }
+
+/// The path moved by `x` and `y`. With `mirror` it is turned over inside a page of that width afterwards.
+pub fn Path.placed(p: Path, x: f32, y: f32, mirror: Option<f32> = Option.None) -> Path {
+    let out = Path {}
+    for verb in p.verbs {
+        out.verbs.push(match verb {
+            .Move { x: px, y: py } => Verb.Move { x: side(px + x, mirror), y: py + y }
+            .Line { x: px, y: py } => Verb.Line { x: side(px + x, mirror), y: py + y }
+            .Curve { ax, ay, bx, by, x: px, y: py } => Verb.Curve {
+                ax: side(ax + x, mirror), ay: ay + y, bx: side(bx + x, mirror), by: by + y, x: side(px + x, mirror), y: py + y
+            }
+            .Close => Verb.Close
+        })
+    }
+    out
+}
+
+priv fn side(x: f32, mirror: Option<f32>) -> f32 { if mirror is .Some(width) { width - x } else { x } }
+
+/// A box with the corners of the design: a squircle, not a circle (DESIGN §2).
+pub fn squircle(wide: f32, high: f32, corner: f32) -> Path {
+    let half = std.num.min<f32>(wide, high) / 2.0
+    let r = std.num.max<f32>(std.num.min<f32>(corner, half), 0.0)
+    let reach = std.num.min<f32>(r * early_share(), half)
+    // The middle of the corner stays where it is, however much room there is for the reach.
+    let hold = std.num.max<f32>((r * 2.25 - reach) / 3.0, 0.0)
+    corners(wide, high, reach, hold)
+}
+
+/// A box with quarter circles, for the parts of the mark (D-126).
+pub fn rounded(wide: f32, high: f32, corner: f32) -> Path {
+    let r = std.num.max<f32>(std.num.min<f32>(corner, std.num.min<f32>(wide, high) / 2.0), 0.0)
+    corners(wide, high, r, r * (1.0 - round_share()))
+}
+
+/// `reach` is how far from the corner it starts to bend, `hold` how far the control points are from the corner.
+priv fn corners(wide: f32, high: f32, reach: f32, hold: f32) -> Path {
+    let p = Path {}
+    p.move_to(reach, 0.0)
+    p.line_to(wide - reach, 0.0)
+    p.curve_to(wide - hold, 0.0, wide, hold, wide, reach)
+    p.line_to(wide, high - reach)
+    p.curve_to(wide, high - hold, wide - hold, high, wide - reach, high)
+    p.line_to(reach, high)
+    p.curve_to(hold, high, 0.0, high - hold, 0.0, high - reach)
+    p.line_to(0.0, reach)
+    p.curve_to(0.0, hold, hold, 0.0, reach, 0.0)
+    p.close()
+    p
+}
+
+/// The body of the mark: a square from which the seat of the tile is missing. `inset` draws it that much further inside,
+/// for a line that must not leave the mark.
+pub fn mark_body(shape: openhub.ui.shape.MarkShape, inset: f32 = 0.0) -> Path {
+    let low = inset
+    let high = shape.body.wide - inset
+    let outer = shape.body.corner - inset
+    let small = shape.shoulder - inset
+    let edge = shape.notch.x - inset
+    let inner = shape.notch.corner + inset
+    let p = Path {}
+    p.move_to(low + outer, low)
+    p.line_to(high - outer, low)
+    p.bend(high, low, high, low + outer)
+    p.line_to(high, edge - small)
+    p.bend(high, edge, high - small, edge)
+    p.line_to(edge + inner, edge)
+    p.bend(edge, edge, edge, edge + inner)
+    p.line_to(edge, high - small)
+    p.bend(edge, high, edge - small, high)
+    p.line_to(low + outer, high)
+    p.bend(low, high, low, high - outer)
+    p.line_to(low, low + outer)
+    p.bend(low, low, low + outer, low)
+    p.close()
+    p
+}
+
+/// A quarter circle to `x`, `y` round the corner that the two sides would make.
+priv fn Path.bend(mut p: Path, corner_x: f32, corner_y: f32, x: f32, y: f32) {
+    let (from_x, from_y) = p.last()
+    let k = round_share()
+    p.curve_to(
+        from_x + (corner_x - from_x) * k, from_y + (corner_y - from_y) * k,
+        x + (corner_x - x) * k, y + (corner_y - y) * k, x, y,
+    )
+}
+
+priv fn Path.last(p: Path) -> (f32, f32) {
+    if p.verbs.len() == 0 { return (0.0, 0.0) }
+    match p.verbs[p.verbs.len() - 1] {
+        .Move { x, y } | .Line { x, y } => (x, y)
+        .Curve { x, y, .. } => (x, y)
+        .Close => (0.0, 0.0)
+    }
+}
+
+/// The tile of the mark in its seat, turned as its state wants it, and with the window that opens when someone waits.
+/// The window is a hole: the painter fills by the even-odd rule.
+pub fn mark_tile(shape: openhub.ui.shape.MarkShape, inset: f32 = 0.0) -> Path {
+    let t = shape.tile
+    let wide = t.wide - inset * 2.0
+    let p = rounded(wide, wide, t.corner - inset)
+    let half = wide / 2.0
+    if shape.turn != 0.0 { p = p.turned(half, half, shape.turn) }
+    if shape.window > 0.0 {
+        let hole = rounded(shape.window, shape.window, shape.window / 3.0)
+        for verb in hole.placed(half - shape.window / 2.0, half - shape.window / 2.0).verbs { p.verbs.push(verb) }
+    }
+    p.placed(t.x + inset, t.y + inset)
+}
+
+priv fn Path.turned(p: Path, middle_x: f32, middle_y: f32, angle: f32) -> Path {
+    let turn = Turn { x: middle_x, y: middle_y, s: std.f32.sin(angle), c: std.f32.cos(angle) }
+    let out = Path {}
+    for verb in p.verbs {
+        match verb {
+            .Move { x, y } => { let (ex, ey) = turn.of(x, y); out.move_to(ex, ey) }
+            .Line { x, y } => { let (ex, ey) = turn.of(x, y); out.line_to(ex, ey) }
+            .Curve { ax, ay, bx, by, x, y } => {
+                let (cx, cy) = turn.of(ax, ay)
+                let (dx, dy) = turn.of(bx, by)
+                let (ex, ey) = turn.of(x, y)
+                out.curve_to(cx, cy, dx, dy, ex, ey)
+            }
+            .Close => out.close()
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Turn { x: f32, y: f32, s: f32, c: f32 }
+
+priv fn Turn.of(t: Turn, x: f32, y: f32) -> (f32, f32) {
+    let dx = x - t.x
+    let dy = y - t.y
+    (t.x + dx * t.c - dy * t.s, t.y + dx * t.s + dy * t.c)
+}
+
+/// What stands in the tile of a state (`ui/system/tile`).
+@derive(Copy, Eq)
+pub enum Sign { Alert, Cross, Tick }
+
+/// The sign as a line in a square of `side`.
+pub fn sign(kind: Sign, side: f32) -> Path {
+    let unit = side / openhub.ui.tokens.ICON_GRID
+    let p = Path {}
+    match kind {
+        .Alert => {
+            p.lines(unit, [(12.0, 4.0), (21.0, 19.0), (3.0, 19.0)])
+            p.close()
+            p.lines(unit, [(12.0, 10.0), (12.0, 13.0)])
+            // A dot: a line too short to see, of which the round ends are left.
+            p.lines(unit, [(12.0, 16.0), (12.0, 16.01)])
+        }
+        .Cross => {
+            p.lines(unit, [(6.0, 6.0), (18.0, 18.0)])
+            p.lines(unit, [(18.0, 6.0), (6.0, 18.0)])
+        }
+        .Tick => p.lines(unit, [(5.0, 12.5), (10.0, 17.5), (19.0, 7.0)])
+    }
+    p
+}
+
+priv fn Path.lines(mut p: Path, unit: f32, points: [(f32, f32)]) {
+    for i in 0..points.len() {
+        let (x, y) = points[i]
+        if i == 0 { p.move_to(x * unit, y * unit) } else { p.line_to(x * unit, y * unit) }
+    }
+}

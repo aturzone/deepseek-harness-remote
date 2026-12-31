@@ -1,0 +1,658 @@
+/// The Attention widget without a phone: its shapes, its display list, what it says, and one whole run in which this file
+/// plays Java. The letters here have a made-up width of half their size. Real widths come from the phone.
+namespace openhub.test.surface
+
+priv const NOW: i64 = 1800000000000
+
+// --- Helpers
+
+priv fn width_of(want: openhub.surface.ruler.Want) -> openhub.surface.ruler.Got {
+    let one = want.high / 2.0
+    let count: u64 = 0
+    for _ in want.words.chars() { count += 1 }
+    let ascent = want.high
+    let descent = want.high * 0.4
+    let all = one * count.to_f32()
+    if all <= want.room { return openhub.surface.ruler.Got { wide: all, kept: count, ascent, descent } }
+    let kept: u64 = 0
+    while one * (kept + 2).to_f32() <= want.room { kept += 1 }
+    openhub.surface.ruler.Got { wide: one * (kept + 1).to_f32(), kept, ascent, descent }
+}
+
+priv struct Drawing {
+    list: openhub.surface.displaylist.List
+    rounds: u64
+}
+
+priv fn draw(summary: Option<openhub.surface.summary.Summary>, look: openhub.surface.attention.Look) -> Drawing {
+    let ruler = openhub.surface.ruler.start()
+    let rounds: u64 = 0
+    loop {
+        let list = openhub.surface.attention.draw(summary, look, mut ruler)
+        if ruler.missing.len() == 0 { return Drawing { list, rounds } }
+        rounds += 1
+        assert rounds < 8
+        let got: Vec<openhub.surface.ruler.Got> = []
+        for want in ruler.missing { got.push(width_of(want)) }
+        assert ruler.learn(got)
+    }
+}
+
+priv fn look(wide: f32, high: f32, language: openhub.text.format.Language, light: bool, scale: f32) -> openhub.surface.attention.Look {
+    let mode = if light { openhub.ui.tokens.Mode.Light } else { openhub.ui.tokens.Mode.Dark }
+    openhub.surface.attention.Look {
+        wide, high, colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode)), language, font_scale: scale, zone: 0, now: NOW
+    }
+}
+
+priv fn usual() -> openhub.surface.attention.Look { look(330.0, 220.0, .English, false, 1.0) }
+
+priv fn source(id: str, live: bool, needs: u64) -> openhub.surface.summary.Source {
+    openhub.surface.summary.Source {
+        id: id.clone(), name: "Studio $id", adapter: "opencode", sample: false, live, heard: .Some(NOW - 60000), needs
+    }
+}
+
+priv fn row(source: str, session: str, title: str, move state: openhub.model.session.State) -> openhub.surface.summary.Row {
+    openhub.surface.summary.Row { source: source.clone(), session: session.clone(), title: title.clone(), state }
+}
+
+priv fn busy() -> openhub.surface.summary.Summary {
+    openhub.surface.summary.Summary {
+        at: NOW, sources: [source("s1", true, 2)]
+        rows: [row("s1", "a", "Fix the build", .NeedsYou), row("s1", "b", "Write docs", .Working), row("s1", "c", "Old try", .Failed)]
+    }
+}
+
+priv fn words(list: openhub.surface.displaylist.List) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in list.ops { if op is .Text { words, .. } { out.push(words.clone()) } }
+    out
+}
+
+priv fn says(list: openhub.surface.displaylist.List, what: str) -> bool { words(list).contains(what) }
+
+priv fn uses(list: openhub.surface.displaylist.List, rgb: u32) -> bool {
+    let wanted = openhub.surface.displaylist.solid(rgb)
+    for op in list.ops {
+        let color = match op { .Fill { color, .. } => color, .Stroke { color, .. } => color, .Text { color, .. } => color }
+        if color == wanted { return true }
+    }
+    false
+}
+
+/// Everything lies inside the picture, and the places that can be pressed are large enough and only name places.
+priv fn check_whole(drawing: Drawing, look: openhub.surface.attention.Look) {
+    let list = drawing.list.clone()
+    let .Some(bytes) = openhub.surface.displaylist.encode(list) else { assert false; return }
+    assert openhub.surface.displaylist.decode(bytes) is .Some(_)
+    let slack = 0.6
+    for op in list.ops {
+        match op {
+            .Text { x, y, words, high, .. } => {
+                let count: u64 = 0
+                for _ in words.chars() { count += 1 }
+                assert x >= -slack && x + count.to_f32() * high / 2.0 <= look.wide + slack
+                assert y >= 0.0 && y <= look.high
+            }
+            .Fill { path, .. } | .Stroke { path, .. } => {
+                for verb in path.verbs {
+                    if verb is .Move { x, y } { assert x >= -slack && x <= look.wide + slack && y >= -slack && y <= look.high + slack }
+                    if verb is .Line { x, y } { assert x >= -slack && x <= look.wide + slack && y >= -slack && y <= look.high + slack }
+                    if verb is .Curve { x, y, .. } { assert x >= -slack && x <= look.wide + slack && y >= -slack && y <= look.high + slack }
+                }
+            }
+        }
+    }
+    assert list.hits.len() > 0 && list.hits[0].wide == look.wide && list.hits[0].high == look.high
+    assert list.hits[0].target == openhub.model.place.HUB
+    for i in 0..list.hits.len() {
+        assert openhub.model.place.read(list.hits[i].target) is .Some(_) && list.hits[i].label != ""
+        assert i == 0 || list.hits[i].high >= openhub.ui.tokens.TARGET
+    }
+}
+
+// --- Places
+
+test "a place is read back, and nothing else is one" {
+    let ids = ["s1800000000000", "ses_a b/ü&=%?#", "نشست ۱", "a.b-c_d~e"]
+    for id in ids {
+        let text = openhub.model.place.session("s1", id)
+        assert openhub.model.place.read(text) == .Some(openhub.model.place.Place.Session { source: "s1", session: id.clone() })
+    }
+    assert openhub.model.place.read("openhub://open") == .Some(openhub.model.place.Place.Hub)
+    let bad = [
+        "", "openhub://", "openhub://open/", "openhub://open?", "openhub://open?source=s1", "openhub://open?source=&session=a"
+        "openhub://open?session=a&source=s1", "openhub://open?source=s1&session=a&allow=1", "openhub://open?source=s1&session=%0A"
+        "openhub://open?source=s1&session=%41", "openhub://open?source=s1&session=%4", "openhub://open?source=s1&session=%"
+        "openhub://open?source=s1&session=%FF", "openhub://open?source=s1&session=a b", "openhub://open?source=s1&session=%2f"
+        "openhub://allow?source=s1&session=a", "https://open?source=s1&session=a", "OPENHUB://open", "openhub://openx"
+    ]
+    for each in bad { assert openhub.model.place.read(each) is .None }
+}
+
+test "an id that is too long leads to the Hub" {
+    let long = "x".repeat(600)
+    assert openhub.model.place.session("s1", long) == openhub.model.place.HUB
+    assert openhub.model.place.session("", "a") == openhub.model.place.HUB
+    assert openhub.model.place.read("openhub://open?source=s1&session=$long") is .None
+}
+
+// --- Shapes
+
+test "the outlines stay in their box and mirror into it" {
+    let half = openhub.ui.outline.squircle(100.0, 40.0, 28.0)
+    // The radius is more than half of the height, so it is cut to that.
+    assert half.verbs[0] == openhub.ui.outline.Verb.Move { x: 20.0, y: 0.0 }
+    assert half.verbs[half.verbs.len() - 1] == openhub.ui.outline.Verb.Close
+    let there = half.placed(3.0, 4.0, .Some(200.0))
+    assert there.verbs[0] == openhub.ui.outline.Verb.Move { x: 177.0, y: 4.0 }
+    // Mirrored, it is drawn the other way round and closes where it began.
+    assert there.verbs.len() == half.verbs.len()
+}
+
+priv fn count(state: openhub.ui.shape.MarkState) -> u64 { openhub.ui.outline.mark_tile(openhub.ui.shape.mark(state, 40.0)).verbs.len() }
+
+test "the mark opens a window for someone who waits and turns for work" {
+    assert count(.Docked) == 10 && count(.Detached) == 20 && count(.Travelling) == 10
+    let turned = openhub.ui.outline.mark_tile(openhub.ui.shape.mark(.Travelling, 40.0))
+    let docked = openhub.ui.outline.mark_tile(openhub.ui.shape.mark(.Docked, 40.0))
+    assert turned != docked
+}
+
+// --- The display list
+
+priv fn busy_bytes() -> Vec<u8> { openhub.surface.displaylist.encode(draw(.Some(busy()), usual()).list) ?? [] }
+
+/// One of everything, small enough to damage each byte of it.
+priv fn small_bytes() -> Vec<u8> {
+    let list = openhub.surface.displaylist.List { wide: 100.0, high: 50.0 }
+    let path = openhub.ui.outline.Path {}
+    path.move_to(-1.0, 2.0)
+    path.line_to(3.0, 4.0)
+    path.curve_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    path.close()
+    list.fill(1u32, path.clone())
+    list.stroke(2u32, 1.5, path)
+    list.ops.push(openhub.surface.displaylist.Op.Text { font: "fonts/A.ttf", high: 15.0, color: 3, x: 2.0, y: 9.0, words: "شa" })
+    list.hits.push(openhub.surface.displaylist.Hit { x: 0.0, y: 0.0, wide: 100.0, high: 50.0, label: "Open", target: "openhub://open" })
+    openhub.surface.displaylist.encode(list) ?? []
+}
+
+test "a display list has one form, and survives there and back" {
+    let bytes = busy_bytes()
+    assert bytes.len() > 500 && bytes.len() < 20000
+    let .Some(list) = openhub.surface.displaylist.decode(bytes) else { assert false; return }
+    assert openhub.surface.displaylist.encode(list) == .Some(bytes.clone())
+    assert busy_bytes() == bytes
+}
+
+test "a display list that was cut is none" {
+    let bytes = small_bytes()
+    for size in 0..bytes.len() { assert openhub.surface.displaylist.decode(bytes[0..size]) is .None }
+    let more = bytes.clone()
+    more.push(0u8)
+    assert openhub.surface.displaylist.decode(more) is .None
+}
+
+test "a damaged display list is read or refused, and never a trap" {
+    let bytes = small_bytes()
+    let refused: u64 = 0
+    for i in 0..bytes.len() {
+        for value in [0u8, 255u8, bytes[i] ^ 128u8] {
+            let bad = bytes.clone()
+            bad[i] = value
+            if openhub.surface.displaylist.decode(bad) is .Some(list) {
+                // What is taken keeps every limit, so it can be written again.
+                assert openhub.surface.displaylist.encode(list) is .Some(_)
+            } else { refused += 1 }
+        }
+    }
+    assert bytes.len() > 100 && refused > 50
+}
+
+test "what breaks a limit is not written" {
+    let plain = openhub.surface.displaylist.List { wide: 100.0, high: 50.0 }
+    assert openhub.surface.displaylist.encode(plain) is .Some(_)
+    assert openhub.surface.displaylist.encode(openhub.surface.displaylist.List { wide: 0.0, high: 50.0 }) is .None
+    assert openhub.surface.displaylist.encode(openhub.surface.displaylist.List { wide: 5000.0, high: 50.0 }) is .None
+    let nan = 0.0 / 0.0
+    assert openhub.surface.displaylist.encode(openhub.surface.displaylist.List { wide: nan, high: 50.0 }) is .None
+    let empty = plain.clone()
+    empty.fill(0u32, openhub.ui.outline.Path {})
+    assert openhub.surface.displaylist.encode(empty) is .None
+    let lost = plain.clone()
+    let path = openhub.ui.outline.Path {}
+    path.move_to(nan, 0.0)
+    lost.fill(0u32, path)
+    assert openhub.surface.displaylist.encode(lost) is .None
+    let many = plain.clone()
+    for _ in 0..openhub.surface.displaylist.MOST_OPS + 1 { many.fill(0u32, openhub.ui.outline.squircle(10.0, 10.0, 2.0)) }
+    assert openhub.surface.displaylist.encode(many) is .None
+    let outside = plain.clone()
+    outside.hits.push(openhub.surface.displaylist.Hit { x: 90.0, y: 0.0, wide: 20.0, high: 10.0, label: "a", target: "b" })
+    assert openhub.surface.displaylist.encode(outside) is .None
+    let long = plain.clone()
+    long.hits.push(openhub.surface.displaylist.Hit { x: 0.0, y: 0.0, wide: 20.0, high: 10.0, label: "a".repeat(3000), target: "b" })
+    assert openhub.surface.displaylist.encode(long) is .None
+}
+
+// --- The ruler
+
+test "a cut line ends in the mark for it, by whole characters" {
+    let ruler = openhub.surface.ruler.start()
+    let _ = ruler.line("گفتگوی بلند", .Medium, 10.0, 30.0)
+    let _ = ruler.line("گفتگوی بلند", .Medium, 10.0, 30.0)
+    assert ruler.missing.len() == 1 && ruler.missing[0].tail == "…"
+    assert !ruler.learn([])
+    assert ruler.learn([openhub.surface.ruler.Got { wide: 29.0, kept: 3, ascent: 9.0, descent: 3.0 }])
+    let line = ruler.line("گفتگوی بلند", .Medium, 10.0, 30.0)
+    assert line.words == "گفت…" && line.wide == 29.0 && ruler.missing.len() == 0
+    // Another size is another question.
+    let _ = ruler.line("گفتگوی بلند", .Medium, 11.0, 30.0)
+    assert ruler.missing.len() == 1
+}
+
+// --- What is said
+
+test "someone who waits comes first, with a count and a word for each row" {
+    let drawing = draw(.Some(busy()), usual())
+    check_whole(drawing, usual())
+    let list = drawing.list.clone()
+    assert drawing.rounds <= 4
+    assert says(list, "2 requests need you") && says(list, "Fix the build") && says(list, "Needs you")
+    assert says(list, "As of 15 January, 08:00")
+    assert list.hits.len() >= 3
+    assert list.hits[1].target == "openhub://open?source=s1&session=a"
+    assert list.hits[1].label == "Fix the build, Needs you, Studio s1"
+    assert list.hits[0].label == "OpenHub, 2 requests need you, As of 15 January, 08:00"
+}
+
+test "calm is said only when every source is heard and the time is fresh" {
+    let s = busy()
+    s.sources[0].needs = 0
+    s.rows = []
+    assert says(draw(.Some(s.clone()), usual()).list, "Nothing needs you")
+    let part = s.clone()
+    part.sources.push(source("s2", false, 0))
+    let list = draw(.Some(part), usual()).list
+    assert !says(list, "Nothing needs you") && says(list, "Not up to date")
+    assert list.hits[0].label.contains("1 source not connected")
+    let old = s.clone()
+    old.at = NOW - 3600000
+    let late = draw(.Some(old), usual()).list
+    assert !says(late, "Nothing needs you") && says(late, "Not up to date") && says(late, "As of 15 January, 07:00")
+    // A clock that was set back says as little.
+    s.at = NOW + 7200000
+    assert says(draw(.Some(s.clone()), usual()).list, "Not up to date")
+}
+
+test "without a live source the last contact is shown, and nothing is said to work" {
+    let s = busy()
+    s.sources[0].live = false
+    let list = draw(.Some(s.clone()), usual()).list
+    assert says(list, "2 requests need you") && says(list, "Last heard 15 January, 07:59")
+    assert says(list, "Offline") && !says(list, "Working")
+    s.sources[0].heard = .None
+    assert says(draw(.Some(s.clone()), usual()).list, "Not connected")
+}
+
+test "no source and no saved state each say so" {
+    let none = draw(.Some(openhub.surface.summary.Summary { at: NOW }), usual())
+    check_whole(none, usual())
+    assert words(none.list) == ["No sources yet"]
+    let unknown = draw(.None, usual())
+    check_whole(unknown, usual())
+    assert says(unknown.list, "OpenHub") && unknown.list.hits.len() == 1 && !says(unknown.list, "No sources yet")
+}
+
+test "sample data has its badge in every size, language and state" {
+    for language in [openhub.text.format.Language.English, openhub.text.format.Language.Persian] {
+        let badge = openhub.text.format.words(language).sample_data.clone()
+        let sizes: [(f32, f32); 4] = [(180.0, 110.0), (250.0, 110.0), (330.0, 150.0), (560.0, 220.0)]
+        for (wide, high) in sizes {
+            for scale in [1.0f32, 1.3f32, 2.0f32] {
+                let l = look(wide, high, language, false, scale)
+                let s = busy()
+                assert !says(draw(.Some(s.clone()), l).list, badge)
+                s.sources[0].sample = true
+                let list = draw(.Some(s.clone()), l).list
+                assert says(list, badge) && list.hits[0].label.contains(badge)
+                s.rows = []
+                s.sources[0].needs = 0
+                assert says(draw(.Some(s.clone()), l).list, badge)
+            }
+        }
+    }
+}
+
+test "every size, language, mode and font scale stays inside its picture" {
+    for language in [openhub.text.format.Language.English, openhub.text.format.Language.Persian] {
+        let sizes: [(f32, f32); 6] = [(1.0, 1.0), (110.0, 40.0), (180.0, 110.0), (320.0, 150.0), (560.0, 110.0), (360.0, 400.0)]
+        for (wide, high) in sizes {
+            for scale in [0.85f32, 1.0f32, 2.0f32] {
+                let l = look(wide, high, language, scale == 2.0, scale)
+                let s = busy()
+                s.rows[0].title = "A title that is much too long for one line of a widget on any phone"
+                let drawing = draw(.Some(s.clone()), l)
+                if wide > 100.0 && high > 100.0 { check_whole(drawing, l) } else {
+                    assert openhub.surface.displaylist.encode(drawing.list) is .Some(_)
+                }
+            }
+        }
+    }
+}
+
+test "larger letters mean fewer rows, and never a row that is cut" {
+    let small = draw(.Some(busy()), look(330.0, 220.0, .English, false, 1.0)).list.hits.len()
+    let large = draw(.Some(busy()), look(330.0, 220.0, .English, false, 2.0)).list.hits.len()
+    assert small == 4 && large < small && large >= 2
+}
+
+test "Persian is mirrored and written with its own words and digits" {
+    let l = look(330.0, 220.0, .Persian, false, 1.0)
+    let drawing = draw(.Some(busy()), l)
+    check_whole(drawing, l)
+    let list = drawing.list.clone()
+    assert says(list, "۲ درخواست منتظر شماست") && says(list, "منتظر شما") && says(list, "تا ۲۵ دی، ۰۸:۰۰")
+    let left = draw(.Some(busy()), usual()).list
+    // The first filled shape after the ground is the mark: on the left in English, on the right in Persian.
+    let .Fill { path: en, .. } = left.ops[1] else { assert false; return }
+    let .Fill { path: fa, .. } = list.ops[1] else { assert false; return }
+    assert en.placed(0.0, 0.0, .Some(330.0)) == fa
+}
+
+test "the user's colour is the tile of the mark in its own mode, and no state has it" {
+    let own = 0xE5484Du32
+    let calm = busy()
+    calm.sources[0].needs = 0
+    calm.rows = []
+    for light in [false, true] {
+        let l = look(330.0, 150.0, .English, light, 1.0)
+        assert !uses(draw(.Some(calm.clone()), l).list, own)
+        l.colors = openhub.ui.tokens.palette(l.colors.mode, own)
+        assert uses(draw(.Some(calm.clone()), l).list, own)
+        assert !uses(draw(.Some(busy()), l).list, own)
+    }
+    let dark = draw(.Some(calm.clone()), look(330.0, 150.0, .English, false, 1.0)).list
+    let light = draw(.Some(calm.clone()), look(330.0, 150.0, .English, true, 1.0)).list
+    assert uses(dark, openhub.ui.tokens.default_palette().island) && dark != light
+}
+
+// --- The summary
+
+priv fn session(id: str, move state: openhub.model.session.State, at: i64) -> openhub.model.session.Session {
+    openhub.model.session.Session { id: id.clone(), project: .None, title: "Title $id", state, last_activity: .Some(at) }
+}
+
+priv fn asks(id: str, session: str) -> openhub.model.request.Request {
+    openhub.model.request.Request {
+        id: id.clone(), session: session.clone(), opened: .Some(NOW)
+        kind: .Approval { action: "rm -rf TEST-ONLY-secret", folder: .Some("/home/TEST-ONLY"), scopes: [], complete: true, output: .None }
+    }
+}
+
+priv fn hub(move sessions: Vec<openhub.model.session.Session>, move requests: Vec<openhub.model.request.Request>) -> openhub.state.hub.State {
+    let hub = openhub.state.hub.State {}
+    let info = openhub.model.source.Source { id: "s1", name: "Studio", adapter: "opencode" }
+    let _ = hub.sources.add(info, openhub.model.capability.Capabilities {})
+    let _ = openhub.state.hub.on(mut hub, .Fact { source: "s1", fact: .SourceState { state: .Live } }, NOW, 1)
+    let _ = openhub.state.hub.on(mut hub, .Fact { source: "s1", fact: .IndexSnapshot { projects: [], sessions } }, NOW, 1)
+    let _ = openhub.state.hub.on(mut hub, .Fact { source: "s1", fact: .RequestsSnapshot { requests } }, NOW, 1)
+    hub
+}
+
+test "the rows are the first of the order of the Hub" {
+    let sessions: Vec<openhub.model.session.Session> = []
+    let states = [openhub.model.session.State.Idle, .Failed, .NewReply, .Working, .Queued { count: 2 }, .NeedsYou]
+    for i in 0u64..60u64 { sessions.push(session("x$i", states[i % 6].clone(), (i * 37 % 50).to_i64())) }
+    let h = hub(sessions, [])
+    let s = openhub.surface.summary.collect(h, NOW)
+    let wanted = h.sessions.ordered()
+    assert s.rows.len() == openhub.surface.summary.ROWS
+    for i in 0..s.rows.len() { assert s.rows[i].session == wanted[i].session.id && s.rows[i].state == wanted[i].session.state }
+    assert s.sources[0].needs == 10
+}
+
+test "a request counts once with its session, and one without a known session leads to the Hub" {
+    let s = openhub.surface.summary.collect(hub([session("a", .Working, 5), session("b", .NeedsYou, 4), session("c", .Idle, 9)], [asks("r1", "a"), asks("r2", "a"), asks("r3", "gone")]), NOW)
+    assert s.sources[0].needs == 4
+    assert s.rows.len() == 3
+    for each in s.rows { assert each.state is .NeedsYou }
+    let list = draw(.Some(s.clone()), usual()).list
+    assert says(list, "4 requests need you")
+    let hub_rows: u64 = 0
+    for i in 1..list.hits.len() { if list.hits[i].target == openhub.model.place.HUB { hub_rows += 1 } }
+    assert hub_rows == 1
+}
+
+test "a summary never holds what is asked, and is read back as it was" {
+    let s = openhub.surface.summary.collect(hub([session("a", .Working, 5)], [asks("r1", "a")]), NOW)
+    let text = openhub.surface.summary.encode(s)
+    assert !text.contains("TEST-ONLY") && !text.contains("rm -rf")
+    assert openhub.surface.summary.decode(text) == .Some(s)
+    assert openhub.surface.summary.decode("") is .None && openhub.surface.summary.decode("{}") is .None
+    // Numbers that would break a sum.
+    for bad in ["\"at\":-9223372036854775807", "\"at\":9223372036854775807"] {
+        assert openhub.surface.summary.decode(text.replace("\"at\":$NOW", bad)) is .None
+    }
+    assert openhub.surface.summary.decode(text.replace("\"needs\":1", "\"needs\":18446744073709551615")) is .None
+    assert openhub.surface.summary.decode(text.replace("\"version\":1", "\"version\":2")) is .None
+}
+
+test "a title is one line without marks that turn it round, and keeps its joiners" {
+    assert openhub.surface.summary.clean("  a\n\tb \u{202E}c\u{200F} ", 20) == "a b c"
+    assert openhub.surface.summary.clean("می\u{200C}شود", 20) == "می\u{200C}شود"
+    assert openhub.surface.summary.clean("abcdef", 3) == "abc…" && openhub.surface.summary.clean("abc", 3) == "abc"
+}
+
+test "what an adapter that is gone has left is not shown" {
+    let s = busy()
+    s.sources.push(openhub.surface.summary.Source { id: "d", name: "Sample", adapter: "demo", sample: true, live: true, heard: .None, needs: 5 })
+    s.rows.push(row("d", "x", "Made up", .NeedsYou))
+    let kept = s.only(["opencode"])
+    assert kept.sources.len() == 1 && kept.rows.len() == 3 && kept.sources[0].needs == 2
+}
+
+// --- A whole run
+
+priv struct Sent { op: u32, id: u64, payload: Vec<u8> }
+
+priv struct Phone { run: openhub.app.widget.Run }
+
+priv fn Phone.next(mut p: Phone) -> Sent {
+    let bytes = p.run.outbox.remove(0) catch { NotFound {} => return Sent { op: 0, id: 0, payload: [] } }
+    let .Some(frame) = openhub.port.frame.decode(bytes) else { return Sent { op: 0, id: 0, payload: [] } }
+    Sent { op: frame.op, id: frame.id, payload: frame.payload.clone() }
+}
+
+priv fn Phone.give(mut p: Phone, op: u32, id: u64, payload: Vec<u8>) {
+    for frame in openhub.port.frame.encode(op, id, payload) ?? [] { p.run.accept(frame, NOW) }
+}
+
+priv fn Phone.fail(mut p: Phone, id: u64) {
+    let payload: Vec<u8> = []
+    payload.push_u16_le(openhub.port.frame.FAIL_CORRUPT.to_u16())
+    p.give(openhub.port.frame.SYSTEM_FAIL, id, payload)
+}
+
+/// Text rows, or one number.
+priv fn rows(values: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(2u16)
+    out.push_u32_le((values.len() / 2).to_u32())
+    for value in values {
+        out.push(2u8)
+        out.push_u32_le(value.len().to_u32())
+        out.push_bytes(value)
+    }
+    out
+}
+
+priv fn one(number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(1u16)
+    out.push_u32_le(1u32)
+    out.push(1u8)
+    out.push_u64_le(number)
+    out
+}
+
+priv fn show(dark: bool, both: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((if dark { 1u8 } else { 0u8 }) + (if both { 2u8 } else { 0u8 }))
+    out.push_u32_le(1440u32)
+    out.push_u32_le(64u32)
+    out.push(2u8)
+    for side in [320u32, 150u32, 560u32, 110u32] { out.push_u32_le(side * 64u32) }
+    out
+}
+
+/// Measures as Java does, until the end. Returns the pictures: place, for which appearance, and the list.
+priv fn Phone.finish(mut p: Phone) -> Vec<(u8, u8, openhub.surface.displaylist.List)> {
+    for _ in 0u64..12u64 {
+        let sent = p.next()
+        if sent.op == openhub.port.frame.WIDGET_PAINT {
+            assert sent.id == 0 && p.run.is_ended()
+            return pictures(sent.payload)
+        }
+        assert sent.op == openhub.port.frame.WIDGET_MEASURE
+        p.give(openhub.port.frame.SYSTEM_DONE, sent.id, measure(sent.payload))
+    }
+    assert false
+    []
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> str {
+    let size = (r.u32_le() ?? 0u32).to_u64()
+    std.text.from_utf8_slice(r.take(size) ?? []) catch { std.Malformed { .. } => "" }
+}
+
+priv fn measure(payload: Vec<u8>) -> Vec<u8> {
+    let r = std.bytes.Reader.new(payload)
+    let count = r.u16_le() ?? 0u16
+    let out: Vec<u8> = []
+    out.push_u16_le(count)
+    for _ in 0u64..count.to_u64() {
+        let font = take_text(mut r)
+        assert font.starts_with("fonts/")
+        let high = openhub.port.widget.dp(r.u32_le() ?? 0u32)
+        let words = take_text(mut r)
+        let tail = take_text(mut r)
+        let room = r.u32_le() ?? 0u32
+        let limit = if room == openhub.port.widget.ANY_ROOM { openhub.surface.ruler.anything() } else { openhub.port.widget.dp(room) }
+        let got = width_of(openhub.surface.ruler.Want { weight: .Medium, high, words, tail, room: limit })
+        out.push_u32_le(openhub.port.widget.units(got.wide))
+        out.push_u32_le(got.kept.to_u32())
+        out.push_u32_le(openhub.port.widget.units(got.ascent))
+        out.push_u32_le(openhub.port.widget.units(got.descent))
+    }
+    assert r.remaining() == 0
+    out
+}
+
+priv fn pictures(payload: Vec<u8>) -> Vec<(u8, u8, openhub.surface.displaylist.List)> {
+    let r = std.bytes.Reader.new(payload)
+    let out: Vec<(u8, u8, openhub.surface.displaylist.List)> = []
+    for _ in 0u64..(r.u8() ?? 0u8).to_u64() {
+        let place = r.u8() ?? 9u8
+        let shown = r.u8() ?? 9u8
+        let size = (r.u32_le() ?? 0u32).to_u64()
+        let .Some(list) = openhub.surface.displaylist.decode(r.take(size) ?? []) else { assert false; continue }
+        out.push((place, shown, list))
+    }
+    assert r.remaining() == 0
+    out
+}
+
+/// A run with these settings, up to the first question about words.
+priv fn running(dark: bool, both: bool, saved: Vec<str>) -> Phone {
+    let p = Phone { run: openhub.app.widget.start(5) }
+    p.give(openhub.port.frame.WIDGET_SHOW, 0, show(dark, both))
+    let sent = p.next()
+    assert sent.op == openhub.port.frame.DB_QUERY
+    p.give(openhub.port.frame.SYSTEM_DONE, sent.id, one(1))
+    sent = p.next()
+    assert sent.op == openhub.port.frame.DB_QUERY
+    p.give(openhub.port.frame.SYSTEM_DONE, sent.id, rows(saved))
+    p
+}
+
+test "a run reads, measures and paints every size, and does nothing afterwards" {
+    let p = running(false, true, ["language", "fa", "surface.attention", openhub.surface.summary.encode(busy())])
+    let made = p.finish()
+    // Dark is the default, and it does not follow the phone.
+    assert made.len() == 2
+    for i in 0..made.len() {
+        let (place, shown, list) = made[i]
+        assert place.to_u64() == i && shown == 0u8 && says(list, "۲ درخواست منتظر شماست")
+        assert uses(list, openhub.ui.tokens.default_palette().island)
+    }
+    p.give(openhub.port.frame.WIDGET_SHOW, 0, show(true, true))
+    assert p.run.outbox.len() == 0
+}
+
+test "System paints both appearances where the launcher can hold them, and else that of the phone" {
+    let saved: Vec<str> = ["accent.dark", "#3D6BE5", "accent.light", "#E5484D", "appearance", "system", "surface.attention", openhub.surface.summary.encode(openhub.surface.summary.Summary { at: NOW, sources: [source("s1", true, 0)] })]
+    let p = running(true, true, saved.clone())
+    let made = p.finish()
+    assert made.len() == 4
+    for each in made {
+        let (_, shown, list) = each
+        assert shown == 1u8 && uses(list, 0xE5484Du32) || shown == 2u8 && uses(list, 0x3D6BE5u32)
+    }
+    let alone = running(false, false, saved)
+    let single = alone.finish()
+    assert single.len() == 2
+    let (_, shown, list) = single[0]
+    assert shown == 0u8 && uses(list, 0xE5484Du32)
+}
+
+test "before the first start of the app the widget is dark and claims nothing" {
+    let p = Phone { run: openhub.app.widget.start(5) }
+    p.give(openhub.port.frame.WIDGET_SHOW, 0, show(false, false))
+    let sent = p.next()
+    p.give(openhub.port.frame.SYSTEM_DONE, sent.id, one(0))
+    let made = p.finish()
+    assert made.len() == 2
+    let (_, _, list) = made[0]
+    assert says(list, "OpenHub") && !says(list, "No sources yet") && uses(list, openhub.ui.tokens.default_palette().island)
+    // The same when the app has saved nothing yet, or something that is not understood.
+    let empty: Vec<str> = ["language", "en"]
+    let damaged: Vec<str> = ["surface.attention", "damaged"]
+    for saved in [empty, damaged] {
+        let other = running(false, false, saved)
+        let again = other.finish()
+        let (_, _, same) = again[0]
+        assert same == list
+    }
+}
+
+test "a failure at any step ends the run without a picture" {
+    for step in 0u64..3u64 {
+        let p = Phone { run: openhub.app.widget.start(5) }
+        p.give(openhub.port.frame.WIDGET_SHOW, 0, show(true, false))
+        let sent = p.next()
+        if step > 0 {
+            p.give(openhub.port.frame.SYSTEM_DONE, sent.id, one(1))
+            sent = p.next()
+        }
+        if step > 1 {
+            p.give(openhub.port.frame.SYSTEM_DONE, sent.id, rows([]))
+            sent = p.next()
+            assert sent.op == openhub.port.frame.WIDGET_MEASURE
+        }
+        p.fail(sent.id)
+        assert p.finish().len() == 0
+    }
+    let odd = Phone { run: openhub.app.widget.start(5) }
+    odd.give(openhub.port.frame.WIDGET_SHOW, 0, [1u8])
+    assert odd.finish().len() == 0
+    // Settings that are damaged: the app has to look at them first.
+    let red = running(true, false, ["accent.dark", "red"])
+    assert red.finish().len() == 0
+    let wrong = running(true, false, [])
+    let sent = wrong.next()
+    wrong.give(openhub.port.frame.SYSTEM_DONE, sent.id, [0u8, 0u8])
+    assert wrong.finish().len() == 0
+}

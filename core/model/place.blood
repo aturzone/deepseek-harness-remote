@@ -1,0 +1,78 @@
+/// A place in the app as a text, for what lives outside it, such as a widget (ARCHITECTURE §11):
+///
+///     openhub://open                              the Hub
+///     openhub://open?source=<id>&session=<id>     a conversation; both ids are those of this phone
+///
+/// It can only name a place. It never carries an answer, a command or an address of a server.
+namespace openhub.model.place
+
+pub const HUB: str = "openhub://open"
+/// Longer than any place that this app writes with ids of a sane length.
+pub const LONGEST: u64 = 2048
+priv const LONGEST_ID: u64 = 512
+
+@derive(Eq)
+pub enum Place {
+    Hub
+    Session { source: str, session: str }
+}
+
+/// The text of a conversation, or of the Hub when it has no id or one that is too long.
+pub fn session(source: str, session: str) -> str {
+    let text = "$HUB?source=${escape(source)}&session=${escape(session)}"
+    if read(text) is .Some(.Session { .. }) { text } else { HUB.clone() }
+}
+
+/// None for everything that is not exactly one of the two forms. The text can come from any other app.
+pub fn read(text: str) -> Option<Place> {
+    if text == HUB { return .Some(Place.Hub) }
+    if text.len() > LONGEST || !text.starts_with("$HUB?") { return .None }
+    let query = text[HUB.len() + 1..text.len()].clone()
+    let parts = query.split("&")
+    if parts.len() != 2 || !parts[0].starts_with("source=") || !parts[1].starts_with("session=") { return .None }
+    let .Some(source) = unescape(parts[0]["source=".len()..parts[0].len()]) else { return .None }
+    let .Some(session) = unescape(parts[1]["session=".len()..parts[1].len()]) else { return .None }
+    .Some(Place.Session { source, session })
+}
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+priv fn escape(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if is_plain(c) { out.push(c); continue }
+        out.push('%')
+        out.push(digits.byte((c / 16).to_u64()))
+        out.push(digits.byte((c % 16).to_u64()))
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// None for an empty id, a control character, or anything that `escape` would have written in another way.
+priv fn unescape(text: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if is_plain(c) { out.push(c); i += 1; continue }
+        if c != '%' || i + 2 >= text.len() { return .None }
+        let .Some(high) = digit(text.byte(i + 1)) else { return .None }
+        let .Some(low) = digit(text.byte(i + 2)) else { return .None }
+        let value = high * 16 + low
+        if value < 32 || value == 127 || is_plain(value) { return .None }
+        out.push(value)
+        i += 3
+    }
+    if out.len() == 0 || out.len() > LONGEST_ID { return .None }
+    try { .Some(std.text.from_utf8_slice(out)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}

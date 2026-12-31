@@ -1,0 +1,265 @@
+/// What a painter without the toolkit draws: filled and stroked shapes, lines of text, and places that can be pressed
+/// (D-10, D-131). It carries every design value with it, so that the painter needs none.
+///
+/// Version 1, little endian. Lengths are 64ths of a dp, colours 0xAARRGGBB, a text its size as u32 and UTF-8.
+///
+///     u16 version, u32 width, u32 height
+///     u8  fonts:  text                                   a file of the app; empty is the monospace face of the phone
+///     u16 ops:    u8 1 fill    u32 colour, path          by the even-odd rule
+///                 u8 2 stroke  u32 colour, u32 width, path   with round ends and joins
+///                 u8 3 text    u8 font, u32 size, u32 colour, i32 left, i32 baseline, text
+///     u8  hits:   i32 left, top, width, height, text label, text target
+///     path:       u16 verbs: u8 1 move x y, 2 line x y, 3 curve ax ay bx by x y, 4 close; i32 each
+///
+/// surface/DisplayList.java reads the same. Equal lists have equal bytes.
+namespace openhub.surface.displaylist
+
+pub const VERSION: u16 = 1
+priv const UNIT: u32 = 64
+/// Limits that both sides keep. A list that breaks one is not made and not read.
+pub const MOST_OPS: u64 = 512
+pub const MOST_VERBS: u64 = 1024
+pub const MOST_TEXT: u64 = 2048
+pub const MOST_HITS: u64 = 16
+pub const MOST_FONTS: u64 = 8
+/// In dp.
+pub const LARGEST: u32 = 4096
+
+@derive(Eq)
+pub enum Op {
+    Fill { color: u32, path: openhub.ui.outline.Path }
+    Stroke { color: u32, thick: f32, path: openhub.ui.outline.Path }
+    /// One line. `x` is its left end in both directions, `y` its baseline.
+    Text { font: str, high: f32, color: u32, x: f32, y: f32, words: str }
+}
+
+/// A place that can be pressed. The first one is the whole picture, and the later ones lie on it.
+@derive(Eq)
+pub struct Hit {
+    pub x: f32
+    pub y: f32
+    pub wide: f32
+    pub high: f32
+    /// What TalkBack reads.
+    pub label: str
+    /// Where in the app it leads (`openhub.model.place`). Nothing else can be said here, so no press can do more.
+    pub target: str
+}
+
+@derive(Eq)
+pub struct List {
+    pub wide: f32
+    pub high: f32
+    pub ops: Vec<Op> = []
+    pub hits: Vec<Hit> = []
+}
+
+/// An opaque colour out of 0xRRGGBB.
+pub fn solid(rgb: u32) -> u32 { rgb | (0xFFu32 << 24u32) }
+
+pub fn List.fill(mut l: List, rgb: u32, move path: openhub.ui.outline.Path) { l.ops.push(Op.Fill { color: solid(rgb), path }) }
+
+pub fn List.stroke(mut l: List, rgb: u32, thick: f32, move path: openhub.ui.outline.Path) {
+    l.ops.push(Op.Stroke { color: solid(rgb), thick, path })
+}
+
+// --- Writing
+
+/// None when a limit is broken or a number is none.
+pub fn encode(list: List) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let fonts: Vec<str> = []
+    for op in list.ops {
+        if op is .Text { font, .. } && !fonts.contains(font) { fonts.push(font.clone()) }
+    }
+    if !is_side(list.wide) || !is_side(list.high) || fonts.len() > MOST_FONTS || list.ops.len() > MOST_OPS || list.hits.len() > MOST_HITS {
+        return .None
+    }
+    out.push_u16_le(VERSION)
+    out.push_u32_le(length(list.wide))
+    out.push_u32_le(length(list.high))
+    out.push(fonts.len().to_u8())
+    for font in fonts { if !push_text(mut out, font) { return .None } }
+    out.push_u16_le(list.ops.len().to_u16())
+    for op in list.ops {
+        match op {
+            .Fill { color, path } => {
+                out.push(1u8)
+                out.push_u32_le(color)
+                if !push_path(mut out, path) { return .None }
+            }
+            .Stroke { color, thick, path } => {
+                if !is_side(thick) { return .None }
+                out.push(2u8)
+                out.push_u32_le(color)
+                out.push_u32_le(length(thick))
+                if !push_path(mut out, path) { return .None }
+            }
+            .Text { font, high, color, x, y, words } => {
+                if !is_side(high) { return .None }
+                out.push(3u8)
+                for i in 0..fonts.len() { if fonts[i] == font { out.push(i.to_u8()) } }
+                out.push_u32_le(length(high))
+                out.push_u32_le(color)
+                if !push_spot(mut out, x) || !push_spot(mut out, y) || !push_text(mut out, words) { return .None }
+            }
+        }
+    }
+    out.push(list.hits.len().to_u8())
+    for hit in list.hits {
+        if !is_inside(hit, list) { return .None }
+        for spot in [hit.x, hit.y, hit.wide, hit.high] { if !push_spot(mut out, spot) { return .None } }
+        if !push_text(mut out, hit.label) || !push_text(mut out, hit.target) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn is_side(dp: f32) -> bool { std.f32.is_finite(dp) && dp <= LARGEST.to_f32() && length(dp) > 0 }
+
+/// Checked in the units that are written, because Java checks those.
+priv fn is_inside(hit: Hit, list: List) -> bool {
+    let most = LARGEST.to_f32()
+    is_side(hit.wide) && is_side(hit.high) && std.f32.is_finite(hit.x) && std.f32.is_finite(hit.y) && hit.x >= 0.0 && hit.y >= 0.0
+        && hit.x <= most && hit.y <= most && length(hit.x) + length(hit.wide) <= length(list.wide)
+        && length(hit.y) + length(hit.high) <= length(list.high)
+}
+
+priv fn length(dp: f32) -> u32 { if dp > 0.0 { (dp * UNIT.to_f32() + 0.5).to_u32() } else { 0u32 } }
+
+priv fn push_spot(mut out: Vec<u8>, dp: f32) -> bool {
+    let most = LARGEST.to_f32() * 2.0
+    if !std.f32.is_finite(dp) || dp > most || dp < -most { return false }
+    let whole = if dp < 0.0 { 0i32 - (0.5 - dp * UNIT.to_f32()).to_i32() } else { (dp * UNIT.to_f32() + 0.5).to_i32() }
+    out.push_u32_le(whole.to_u32())
+    true
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) -> bool {
+    if text.len() > MOST_TEXT { return false }
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+    true
+}
+
+priv fn push_path(mut out: Vec<u8>, path: openhub.ui.outline.Path) -> bool {
+    let n = path.verbs.len()
+    if n == 0 || n > MOST_VERBS || !(path.verbs[0] is .Move { .. }) { return false }
+    out.push_u16_le(n.to_u16())
+    for verb in path.verbs {
+        match verb {
+            .Move { x, y } => {
+                out.push(1u8)
+                if !push_spot(mut out, x) || !push_spot(mut out, y) { return false }
+            }
+            .Line { x, y } => {
+                out.push(2u8)
+                if !push_spot(mut out, x) || !push_spot(mut out, y) { return false }
+            }
+            .Curve { ax, ay, bx, by, x, y } => {
+                out.push(3u8)
+                for spot in [ax, ay, bx, by, x, y] { if !push_spot(mut out, spot) { return false } }
+            }
+            .Close => out.push(4u8)
+        }
+    }
+    true
+}
+
+// --- Reading
+
+/// None for anything that breaks a rule. Java is the reader in the app; this one proves what was written.
+pub fn decode(bytes: [u8]) -> Option<List> {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u16_le() != .Some(VERSION) { return .None }
+    let .Some(wide) = r.u32_le() else { return .None }
+    let .Some(high) = r.u32_le() else { return .None }
+    if !is_length(wide) || !is_length(high) { return .None }
+    let list = List { wide: dp(wide), high: dp(high) }
+    let .Some(font_count) = r.u8() else { return .None }
+    if font_count.to_u64() > MOST_FONTS { return .None }
+    let fonts: Vec<str> = []
+    for _ in 0u64..font_count.to_u64() {
+        let .Some(font) = take_text(mut r) else { return .None }
+        fonts.push(font)
+    }
+    let .Some(op_count) = r.u16_le() else { return .None }
+    if op_count.to_u64() > MOST_OPS { return .None }
+    for _ in 0u64..op_count.to_u64() {
+        let .Some(kind) = r.u8() else { return .None }
+        if kind == 1 {
+            let .Some(color) = r.u32_le() else { return .None }
+            let .Some(path) = take_path(mut r) else { return .None }
+            list.ops.push(Op.Fill { color, path })
+        } else if kind == 2 {
+            let .Some(color) = r.u32_le() else { return .None }
+            let .Some(thick) = r.u32_le() else { return .None }
+            let .Some(path) = take_path(mut r) else { return .None }
+            if !is_length(thick) { return .None }
+            list.ops.push(Op.Stroke { color, thick: dp(thick), path })
+        } else if kind == 3 {
+            let .Some(font) = r.u8() else { return .None }
+            let .Some(size) = r.u32_le() else { return .None }
+            let .Some(color) = r.u32_le() else { return .None }
+            let .Some(x) = take_spot(mut r) else { return .None }
+            let .Some(y) = take_spot(mut r) else { return .None }
+            let .Some(words) = take_text(mut r) else { return .None }
+            if font.to_u64() >= fonts.len() || !is_length(size) { return .None }
+            list.ops.push(Op.Text { font: fonts[font.to_u64()].clone(), high: dp(size), color, x, y, words })
+        } else { return .None }
+    }
+    let .Some(hit_count) = r.u8() else { return .None }
+    if hit_count.to_u64() > MOST_HITS { return .None }
+    for _ in 0u64..hit_count.to_u64() {
+        let .Some(x) = take_spot(mut r) else { return .None }
+        let .Some(y) = take_spot(mut r) else { return .None }
+        let .Some(w) = take_spot(mut r) else { return .None }
+        let .Some(h) = take_spot(mut r) else { return .None }
+        let .Some(label) = take_text(mut r) else { return .None }
+        let .Some(target) = take_text(mut r) else { return .None }
+        let hit = Hit { x, y, wide: w, high: h, label, target }
+        if !is_inside(hit, list) { return .None }
+        list.hits.push(move hit)
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(list)
+}
+
+priv fn is_length(units: u32) -> bool { units > 0 && units <= LARGEST * UNIT }
+
+priv fn dp(units: u32) -> f32 { units.to_f32() / UNIT.to_f32() }
+
+priv fn take_spot(mut r: std.bytes.Reader) -> Option<f32> {
+    let .Some(raw) = r.u32_le() else { return .None }
+    let most = (LARGEST * UNIT * 2u32).to_i64()
+    let value: i64 = if raw >> 31u32 == 1u32 { raw.to_i64() - 4294967296i64 } else { raw.to_i64() }
+    if value > most || value < -most { return .None }
+    .Some(value.to_f32() / UNIT.to_f32())
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let .Some(size) = r.u32_le() else { return .None }
+    if size.to_u64() > MOST_TEXT { return .None }
+    let .Some(bytes) = r.take(size.to_u64()) else { return .None }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn take_path(mut r: std.bytes.Reader) -> Option<openhub.ui.outline.Path> {
+    let .Some(count) = r.u16_le() else { return .None }
+    if count == 0 || count.to_u64() > MOST_VERBS { return .None }
+    let path = openhub.ui.outline.Path {}
+    for i in 0u64..count.to_u64() {
+        let .Some(kind) = r.u8() else { return .None }
+        if i == 0 && kind != 1 { return .None }
+        if kind == 4 { path.close(); continue }
+        let need: u64 = if kind == 1 || kind == 2 { 2 } else if kind == 3 { 6 } else { return .None }
+        let p: [f32; 6] = [0.0; 6]
+        for at in 0..need {
+            let .Some(spot) = take_spot(mut r) else { return .None }
+            p[at] = spot
+        }
+        if kind == 1 { path.move_to(p[0], p[1]) } else if kind == 2 { path.line_to(p[0], p[1]) } else {
+            path.curve_to(p[0], p[1], p[2], p[3], p[4], p[5])
+        }
+    }
+    .Some(path)
+}

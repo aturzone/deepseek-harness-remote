@@ -1,0 +1,351 @@
+/// The Attention widget (DESIGN §9): who needs the user, and what else goes on. It only opens the app (I-8).
+///
+/// It is a picture and cannot grow older by itself, so it says at what time it was true and never how long ago that is.
+namespace openhub.surface.attention
+
+/// Everything but the facts.
+pub struct Look {
+    pub wide: f32
+    pub high: f32
+    pub colors: openhub.ui.tokens.Palette
+    pub language: openhub.text.format.Language
+    pub font_scale: f32
+    /// Minutes east of UTC.
+    pub zone: i64
+    /// Unix milliseconds.
+    pub now: i64
+}
+
+/// Facts older than this are not said to be true now.
+priv fn is_old(at: i64, now: i64) -> bool {
+    let half_an_hour: i64 = 1800000
+    now - at > half_an_hour || at - now > half_an_hour
+}
+
+@derive(Copy, Eq)
+priv enum Case { Unknown, Empty, Needs, Calm, Old }
+
+priv struct Said {
+    case: Case
+    mark: openhub.ui.shape.MarkState
+    headline: str
+    note: str
+    sample: str
+    /// The facts of a source that is live are true now.
+    fresh: bool
+}
+
+/// None: the app has not saved anything yet, or in a form that is not known here.
+priv fn say(summary: Option<openhub.surface.summary.Summary>, look: Look) -> Said {
+    let w = openhub.text.format.words(look.language)
+    let offline = openhub.ui.shape.MarkState.Offline
+    let .Some(s) = summary else {
+        return Said { case: .Unknown, mark: offline, headline: w.app_name.clone(), note: w.widget_unknown.clone(), sample: "", fresh: false }
+    }
+    if s.sources.len() == 0 {
+        return Said { case: .Empty, mark: offline, headline: w.hub_no_sources.clone(), note: "", sample: "", fresh: false }
+    }
+    let needs: u64 = 0
+    let live: u64 = 0
+    let sample = ""
+    let heard: Option<i64> = .None
+    for each in s.sources {
+        needs += each.needs
+        if each.live { live += 1 }
+        if each.sample { sample = w.sample_data.clone() }
+        if each.heard is .Some(at) && (heard is .None || heard is .Some(old) && old < at) { heard = .Some(at) }
+    }
+    let apart = s.sources.len() - live
+    let fresh = live > 0 && !is_old(s.at, look.now)
+    let note = if live > 0 {
+        openhub.text.format.fill(w.widget_as_of, "{when}", openhub.text.format.moment(look.language, s.at, look.zone))
+    } else if heard is .Some(at) {
+        openhub.text.format.fill(w.widget_heard, "{when}", openhub.text.format.moment(look.language, at, look.zone))
+    } else { w.source_idle.clone() }
+    if live > 0 && apart > 0 {
+        note = "$note${w.steps_comma}${openhub.text.format.count(look.language, apart, w.widget_apart_one, w.widget_apart_many)}"
+    }
+    if needs > 0 {
+        let headline = openhub.text.format.count(look.language, needs, w.requests_one, w.requests_many)
+        return Said { case: .Needs, mark: .Detached, headline, note, sample, fresh }
+    }
+    // As on the Hub: "Nothing needs you" is said only when every source could be heard (I-10).
+    if apart > 0 || !fresh { return Said { case: .Old, mark: offline, headline: w.widget_old.clone(), note, sample, fresh } }
+    let working = false
+    for row in s.rows { if row.state is .Working || row.state is .Queued { .. } { working = true } }
+    Said { case: .Calm, mark: if working { .Travelling } else { .Docked }, headline: w.hub_calm.clone(), note, sample, fresh }
+}
+
+/// The words beside the mark, with their places from the top of the head.
+priv struct Head {
+    headline: openhub.surface.ruler.Line
+    note: openhub.surface.ruler.Line
+    pill: openhub.surface.ruler.Line
+    headline_high: f32
+    note_high: f32
+    pill_high: f32
+    /// On which line the sample badge stands: beside the headline, beside the note, or below both.
+    pill_line: u64
+    high: f32
+}
+
+/// Draws the widget. When `ruler.missing` has anything afterwards, the list is not finished: measure and draw again.
+pub fn draw(
+    summary: Option<openhub.surface.summary.Summary>, look: Look, mut ruler: openhub.surface.ruler.Ruler,
+) -> openhub.surface.displaylist.List {
+    let c = look.colors
+    let sizes = openhub.ui.typography.Sizes.scaled(|sp: f32| -> f32 { sp * look.font_scale })
+    let said = say(summary, look)
+    let list = openhub.surface.displaylist.List { wide: look.wide, high: look.high }
+    list.fill(c.island, openhub.ui.outline.squircle(look.wide, look.high, openhub.ui.tokens.RADIUS_ISLAND))
+    if c.mode == openhub.ui.tokens.Mode.Light {
+        let hair = openhub.ui.tokens.HAIRLINE
+        let edge = openhub.ui.outline.squircle(look.wide - hair, look.high - hair, openhub.ui.tokens.RADIUS_ISLAND - hair / 2.0)
+        list.stroke(c.line, hair, edge.placed(hair / 2.0, hair / 2.0))
+    }
+    let low = look.high < openhub.ui.tokens.TARGET * 3.0
+    let edge = if low { openhub.ui.tokens.SPACE_12 } else { openhub.ui.tokens.SPACE_16 }
+    let inner = std.num.max<f32>(look.wide - edge * 2.0, 1.0)
+    let tall = std.num.max<f32>(look.high - edge * 2.0, 1.0)
+    let seat = openhub.ui.tokens.MARK_MEDIUM
+    let has_mark = inner >= openhub.ui.tokens.TARGET * 4.0 && tall >= seat
+    let start = if has_mark { edge + seat + openhub.ui.tokens.SPACE_12 } else { edge }
+    let room = std.num.max<f32>(look.wide - edge - start, 1.0)
+
+    let rows: Vec<openhub.surface.summary.Row> = if summary is .Some(s) { s.rows.clone() } else { [] }
+    let head = head_of(said, sizes, 1.0, room, rows.len() > 0, mut ruler)
+    // A small widget with large letters: they get smaller together, because none of the words may be missing.
+    if head.high > tall { head = head_of(said, sizes, tall / head.high, room, rows.len() > 0, mut ruler) }
+    let head_high = std.num.max<f32>(head.high, if has_mark { seat } else { 0.0 })
+
+    // Rows, as many as fit whole.
+    let row_least = std.num.max<f32>(
+        openhub.ui.tokens.TARGET, sizes.line(openhub.ui.typography.Style.Label) + sizes.line(openhub.ui.typography.Style.Note),
+    )
+    let top = edge + head_high + openhub.ui.tokens.SPACE_8
+    let rest = look.high - top - openhub.ui.tokens.SPACE_8
+    let count: u64 = 0
+    while count < rows.len() && count + 1 < openhub.surface.displaylist.MOST_HITS && (count + 1).to_f32() * row_least <= rest { count += 1 }
+    let row_high = if count == 0 { 0.0 } else { std.num.min<f32>(rest / count.to_f32(), row_least + openhub.ui.tokens.SPACE_12) }
+    // What is left over goes above and below in equal parts.
+    let spare = std.num.max<f32>((look.high - top - row_high * count.to_f32() - edge) / 2.0, 0.0)
+    let head_top = if count == 0 { (look.high - head_high) / 2.0 } else { edge + spare }
+
+    if has_mark { mark(mut list, look, said.mark, edge, head_top + (head_high - seat) / 2.0, seat) }
+    draw_head(mut list, look, head, start, look.wide - edge, head_top + (head_high - head.high) / 2.0)
+    let app = if said.case == Case.Unknown { "" } else { openhub.text.format.words(look.language).app_name.clone() }
+    let label = join(look, [app, said.headline.clone(), said.note.clone(), said.sample.clone()])
+    list.hits.push(openhub.surface.displaylist.Hit {
+        x: 0.0, y: 0.0, wide: look.wide, high: look.high, label, target: openhub.model.place.HUB.clone()
+    })
+    if count == 0 { return list }
+    if summary is .Some(s) {
+        for i in 0..count {
+            row(mut list, look, sizes, s, rows[i], said.fresh, edge, top + spare + row_high * i.to_f32(), row_high, mut ruler)
+        }
+    }
+    list
+}
+
+/// `share` makes every letter smaller by the same part.
+priv fn head_of(
+    said: Said, sizes: openhub.ui.typography.Sizes, share: f32, room: f32, has_rows: bool, mut ruler: openhub.surface.ruler.Ruler,
+) -> Head {
+    let style = if has_rows { openhub.ui.typography.Style.Heading } else { openhub.ui.typography.Style.Title }
+    let note = openhub.ui.typography.Style.Note
+    let first = fit(mut ruler, said.headline, style, sizes.of(style) * share, room)
+    let second = fit(mut ruler, said.note, note, sizes.of(note) * share, room)
+    let badge_room = std.num.max<f32>(room - openhub.ui.tokens.SPACE_8 * 2.0, 1.0)
+    let badge = fit(mut ruler, said.sample, note, sizes.of(note) * share, badge_room)
+    let first_high = line_high(style, first.high)
+    let second_high = if said.note == "" { 0.0 } else { line_high(note, second.high) }
+    let badge_high = if said.sample == "" { 0.0 } else { line_high(note, badge.high) }
+    let badge_wide = badge.wide + openhub.ui.tokens.SPACE_8 * 3.0
+    let at: u64 = if first.wide + badge_wide <= room { 0 } else if second.wide + badge_wide <= room { 1 } else { 2 }
+    let high = first_high + second_high + if at == 2 { badge_high } else { 0.0 }
+    Head { headline: first, note: second, pill: badge, headline_high: first_high, note_high: second_high, pill_high: badge_high, pill_line: at, high }
+}
+
+priv fn line_high(style: openhub.ui.typography.Style, high: f32) -> f32 {
+    let own = openhub.ui.typography.spec(style)
+    own.line * high / own.size
+}
+
+/// Words that are too wide get smaller first, down to three quarters of what they are without the font scale of the
+/// phone, and are cut only then.
+priv fn fit(
+    mut ruler: openhub.surface.ruler.Ruler, words: str, style: openhub.ui.typography.Style, high: f32, room: f32,
+) -> openhub.surface.ruler.Line {
+    let own = openhub.ui.typography.spec(style)
+    let line = ruler.line(words, own.weight, high)
+    if line.wide <= room { return line }
+    let least = std.num.min<f32>(own.size * 0.75, high)
+    // A little less than needed, because widths do not follow the size exactly.
+    let small = std.num.max<f32>(high * room / line.wide * 0.98, least)
+    if small < high {
+        line = ruler.line(words, own.weight, small)
+        if line.wide <= room { return line }
+    }
+    ruler.line(words, own.weight, small, room)
+}
+
+priv fn draw_head(mut list: openhub.surface.displaylist.List, look: Look, head: Head, start: f32, end: f32, top: f32) {
+    let c = look.colors
+    text(mut list, look, head.headline, start, top, head.headline_high, c.ink)
+    text(mut list, look, head.note, start, top + head.headline_high, head.note_high, c.quiet)
+    if head.pill.words == "" { return }
+    let inset = openhub.ui.tokens.SPACE_8
+    let wide = head.pill.wide + inset * 2.0
+    let x = if head.pill_line == 2 { start } else { end - wide }
+    let line_top = if head.pill_line == 0 { top } else if head.pill_line == 1 { top + head.headline_high } else { top + head.headline_high + head.note_high }
+    let line = if head.pill_line == 0 { head.headline_high } else { head.pill_high }
+    let y = line_top + (line - head.pill_high) / 2.0
+    list.fill(c.raised, openhub.ui.outline.squircle(wide, head.pill_high, openhub.ui.tokens.RADIUS_SMALL).placed(x, y, side(look)))
+    text(mut list, look, head.pill, x + inset, y, head.pill_high, c.on_raised)
+}
+
+priv fn row(
+    mut list: openhub.surface.displaylist.List, look: Look, sizes: openhub.ui.typography.Sizes, s: openhub.surface.summary.Summary,
+    each: openhub.surface.summary.Row, fresh: bool, edge: f32, top: f32, high: f32, mut ruler: openhub.surface.ruler.Ruler,
+) {
+    let c = look.colors
+    let w = openhub.text.format.words(look.language)
+    let label = openhub.ui.typography.Style.Label
+    let note = openhub.ui.typography.Style.Note
+    let source = s.source(each.source)
+    let name = if source is .Some(i) { s.sources[i].name.clone() } else { "" }
+    let live = if source is .Some(i) { s.sources[i].live && fresh } else { false }
+    let tile_side = openhub.ui.tokens.STEP_TILE
+    let tile_x = edge + (openhub.ui.tokens.MARK_MEDIUM - tile_side) / 2.0
+    let start = edge + openhub.ui.tokens.MARK_MEDIUM + openhub.ui.tokens.SPACE_12
+    let end = look.wide - edge
+    let room = std.num.max<f32>(end - start, 1.0)
+
+    let hair = openhub.ui.outline.Path {}
+    hair.move_to(start, top)
+    hair.line_to(end, top)
+    list.stroke(c.line, openhub.ui.tokens.HAIRLINE, hair.placed(0.0, 0.0, side(look)))
+
+    let moving = each.state is .Working || each.state is .Queued { .. }
+    // Nobody can say that it still works when its source cannot be heard.
+    let away = moving && !live
+    let signal: Option<openhub.ui.tokens.Signal> = if away { .None } else { .Some(signal_of(each.state)) }
+    tile(mut list, look, signal, tile_x, top + (high - tile_side) / 2.0, tile_side)
+
+    let word = if away { w.session_away.clone() } else { state_word(each.state, look.language, w) }
+    let title = if each.title == "" { name.clone() } else { each.title.clone() }
+    let strong = each.state is .NeedsYou || each.state is .Failed
+    let first_high = sizes.line(label)
+    let second_high = sizes.line(note)
+    let y = top + (high - first_high - second_high) / 2.0
+    text(mut list, look, ruler.line(title, openhub.ui.typography.Weight.Medium, sizes.of(label), room), start, y, first_high, c.ink)
+    let weight = if strong { openhub.ui.typography.Weight.Bold } else { openhub.ui.typography.Weight.Medium }
+    let said = ruler.line(word, weight, sizes.of(note), room)
+    text(mut list, look, said, start, y + first_high, second_high, if strong { c.ink } else { c.quiet })
+    // The source stands at the other end of the same line, where there is room for a part of its name.
+    let left_over = room - said.wide - openhub.ui.tokens.SPACE_12
+    if name != "" && title != name && left_over >= openhub.ui.tokens.TARGET {
+        let from = ruler.line(name, openhub.ui.typography.Weight.Medium, sizes.of(note), left_over)
+        text(mut list, look, from, end - from.wide, y + first_high, second_high, c.quiet)
+    }
+    let target = if each.session == "" { openhub.model.place.HUB.clone() } else { openhub.model.place.session(each.source, each.session) }
+    list.hits.push(openhub.surface.displaylist.Hit {
+        x: 0.0, y: top, wide: look.wide, high: std.num.min<f32>(high, look.high - top)
+        label: join(look, [title.clone(), word.clone(), if title == name { "" } else { name.clone() }]), target
+    })
+}
+
+priv fn signal_of(state: openhub.model.session.State) -> openhub.ui.tokens.Signal {
+    match state {
+        .NeedsYou => .Needs
+        .Failed => .Failed
+        .Working | .Queued { .. } | .NewReply => .Live
+        .Idle => .Quiet
+    }
+}
+
+priv fn state_word(state: openhub.model.session.State, language: openhub.text.format.Language, w: openhub.text.format.Words) -> str {
+    match state {
+        .NeedsYou => w.session_needs_you.clone()
+        .Working => w.session_working.clone()
+        .Queued { count } => openhub.text.format.count(language, count, w.session_queued_one, w.session_queued_many)
+        .NewReply => w.session_new_reply.clone()
+        .Failed => w.session_failed.clone()
+        .Idle => w.session_idle.clone()
+    }
+}
+
+priv fn join(look: Look, parts: Vec<str>) -> str {
+    let comma = openhub.text.format.words(look.language).steps_comma.clone()
+    let out: str = ""
+    for part in parts {
+        if part == "" { continue }
+        if out != "" { out.push(comma) }
+        out.push(part)
+    }
+    out
+}
+
+priv fn is_rtl(look: Look) -> bool { look.language == openhub.text.format.Language.Persian }
+
+priv fn side(look: Look) -> Option<f32> { if is_rtl(look) { .Some(look.wide) } else { .None } }
+
+/// `x` is where the words begin in the direction of the interface; `top` and `high` are the line they stand in.
+priv fn text(
+    mut list: openhub.surface.displaylist.List, look: Look, line: openhub.surface.ruler.Line, x: f32, top: f32, high: f32, color: u32,
+) {
+    if line.words == "" { return }
+    list.ops.push(openhub.surface.displaylist.Op.Text {
+        font: openhub.ui.typography.font_file(line.weight), high: line.high, color: openhub.surface.displaylist.solid(color)
+        x: if is_rtl(look) { look.wide - x - line.wide } else { x }
+        y: top + (high - line.ascent - line.descent) / 2.0 + line.ascent, words: line.words.clone()
+    })
+}
+
+/// The mark of the app, as `ui/components/hub_mark` draws it at rest.
+priv fn mark(mut list: openhub.surface.displaylist.List, look: Look, state: openhub.ui.shape.MarkState, x: f32, y: f32, size: f32) {
+    let c = look.colors
+    let shape = openhub.ui.shape.mark(state, size)
+    if state == openhub.ui.shape.MarkState.Offline {
+        let half = shape.line / 2.0
+        list.stroke(c.quiet, shape.line, openhub.ui.outline.mark_body(shape, half).placed(x, y, side(look)))
+        list.stroke(c.quiet, shape.line, openhub.ui.outline.mark_tile(shape, half).placed(x, y, side(look)))
+        return
+    }
+    let asks = state == openhub.ui.shape.MarkState.Detached
+    list.fill(if asks { c.ink } else { c.quiet }, openhub.ui.outline.mark_body(shape).placed(x, y, side(look)))
+    list.fill(if asks { c.ink } else { c.accent }, openhub.ui.outline.mark_tile(shape).placed(x, y, side(look)))
+}
+
+/// The tile of a state, as `ui/system/tile` draws it at rest. Without a signal the seat is empty.
+priv fn tile(
+    mut list: openhub.surface.displaylist.List, look: Look, signal: Option<openhub.ui.tokens.Signal>, x: f32, y: f32, size: f32,
+) {
+    let c = look.colors
+    let corner = openhub.ui.tokens.RADIUS_SMALL
+    if signal == .Some(openhub.ui.tokens.Signal.Failed) {
+        let thick = openhub.ui.tokens.STROKE
+        let rim = openhub.ui.outline.squircle(size - thick, size - thick, corner - thick / 2.0)
+        list.stroke(c.ink, thick, rim.placed(x + thick / 2.0, y + thick / 2.0, side(look)))
+    } else {
+        let seat = if signal == .Some(openhub.ui.tokens.Signal.Needs) { c.ink } else { c.raised }
+        list.fill(seat, openhub.ui.outline.squircle(size, size, corner).placed(x, y, side(look)))
+    }
+    let .Some(kind) = signal else { return }
+    if kind == openhub.ui.tokens.Signal.Live {
+        let cube = openhub.ui.tokens.CUBE
+        let inset = openhub.ui.tokens.SPACE_4
+        list.fill(c.ink, openhub.ui.outline.squircle(cube, cube, cube / 3.0).placed(x + inset, y + size - cube - inset, side(look)))
+        return
+    }
+    let (drawn, ink) = match kind {
+        .Needs => (openhub.ui.outline.Sign.Alert, c.ground)
+        .Failed => (openhub.ui.outline.Sign.Cross, c.ink)
+        .Quiet => (openhub.ui.outline.Sign.Tick, c.quiet)
+        _ => (openhub.ui.outline.Sign.Tick, c.on_raised)
+    }
+    let wide = openhub.ui.tokens.SPACE_16
+    let inset = (size - wide) / 2.0
+    let thick = openhub.ui.tokens.STROKE * wide / openhub.ui.tokens.ICON_GRID
+    list.stroke(ink, thick, openhub.ui.outline.sign(drawn, wide).placed(x + inset, y + inset, side(look)))
+}

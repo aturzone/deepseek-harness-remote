@@ -58,7 +58,8 @@ core/
   screen/     hub, connect, sessions, session, new, settings, lock, share,
               source and tools (M4), terminal (M5), files and automations (M6),
               remote and voice (M7), channel (M8)
-  surface/    displaylist, attention, hub, new (launcher widgets), notice
+  surface/    displaylist, ruler (real text widths), summary (what a widget may know), attention;
+              hub and new (launcher widgets, M3), notice
   text/       en, fa, format (digits, dates, plurals), markdown
   test/       reducer, decode, store, layout and golden tests
 android/app/src/main/
@@ -66,13 +67,13 @@ android/app/src/main/
   java/ir/aturzone/openhub/
     HubActivity.java, Network.java
     bridge/   Bridge.java, Router.java, Requests.java, Joiner.java, Message.java, Frame.java,
-              Ops.java, Failures.java
+              Ops.java, Failures.java, Headless.java (Blood without a view)
     net/      Http.java, Wire.java, WebSocket.java, Sse.java, Window.java, NetCodec.java, NetPolicy.java
     store/    Db.java, DbCodec.java
     vault/    Vault.java, VaultCodec.java
     files/    Picker.java, PickCodec.java
     service/  HubLinkService.java, RefreshWorker.java, PushReceiver.java
-    surface/  Notifier.java, WidgetPainter.java, WidgetHost.java
+    surface/  Notifier.java, WidgetPainter.java, WidgetHost.java, WidgetCodec.java, DisplayList.java, Fit.java
     media/    AudioIn.java, AudioOut.java, Camera.java, ScanCodec.java, PreviewFit.java, Luma.java,
               QrReader.java, QrMatrix.java, QrRepair.java, QrText.java
   c/          bridge.c, bridge.h
@@ -117,7 +118,7 @@ One versioned frame format in both directions:
 | db | `db.exec`, `db.query`, `db.tx`, `db.migrate`, `db.discard` |
 | vault | `vault.seal`, `vault.open`, `vault.forget`, `vault.random` (§5.4); `vault.agree` with push |
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
-| surface | `widget.paint`, `widget.size` |
+| surface | `widget.show`, `widget.measure`, `widget.paint`, `widget.changed`, `widget.open` (§5.7) |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
 | media | `audio.start/chunk/stop`, `audio.play`, `audio.say` (M4), `camera.scan`, `camera.state`, `camera.text`, `camera.place`, `camera.torch` (§5.6) |
 | file | `file.pick`, `file.decode`, `file.part`, `file.save` (§5.5) |
@@ -283,6 +284,23 @@ The bytes follow the request in `file.part`, because one body holds 4 MiB. More 
 
 `state/scan.wants_camera` alone decides whether a scan is open; the runner starts or cancels it after each message. After each frame `core/app/main.blood` tells the place of `fields.scan_picture`, and only when it has changed.
 
+### 5.7 Payloads of the WIDGET ops
+
+`core/port/widget.blood` and `surface/WidgetCodec.java` (D-131). Lengths are u32 in 64ths of a dp. `widget.changed` and `widget.open` belong to the bridge of the app; the others to a headless run, which has frames, requests and limits of its own of the same form.
+
+| Op | Direction | Payload |
+| --- | --- | --- |
+| `widget.show` | Event to the run; starts it | u8 flags: 1 the phone is dark, 2 two pictures are possible. Minutes east of UTC + 1,440, u32. Font scale in 64ths, u32. u8 count of sizes, 1 to 4; width and height of each |
+| `widget.measure` | Request to Java | u16 count, at most 256. Of each: font file (empty: the monospace face), size, text, tail, room (`0xFFFFFFFF`: no limit) |
+| its `done` | Answer | u16 count. Of each: width, characters kept, ascent, descent. When the text is wider than its room, the longest beginning that fits with the tail |
+| `widget.paint` | Event to Java; ends the run | u8 count. Of each picture: u8 place in the sizes, u8 shown (0 always, 1 while the phone is light, 2 dark), u32 length and display list. No picture: keep the old one. One frame, so at most 256 KiB |
+| `widget.changed` | Event from the app | Empty. What the widgets read has been saved |
+| `widget.open` | Event to the app | The place that was pressed, UTF-8 (§11) |
+
+The display list has a version of its own and is described in `core/surface/displaylist.blood`: fonts, filled and stroked paths, lines of text, and places that can be pressed, each with a label for TalkBack and a target. Both sides refuse a list that breaks a limit.
+
+A run is `WIDGET_SHOW` → read `meta` → lay out and measure, in one to four rounds → `WIDGET_PAINT`. `core/app/widget.blood` holds it, and `bridge/Headless.java` drives it on the thread `widget`, for at most 8 s.
+
 ## 6. Threads
 
 | Thread | Work | Must not |
@@ -293,6 +311,7 @@ The bytes follow the request in `file.part`, because one body holds 4 MiB. More 
 | `net-<n>` | Sockets and TLS | Interpret bodies |
 | `db` | All SQLite, one writer | Network |
 | `files` | Reading one chosen file, then it ends | Keep a copy |
+| `widget` | A headless run of Blood and the painting of its lists; it ends when nothing waits | Touch the state of the app |
 | `asr` | Speech recognition | Run without an active recording |
 
 `hub-core` publishes immutable snapshots with revision counters; `hub-ui` reads the newest one. Whether the pinned Blood version supports this split is **[U]** and is an M0 spike. The fallback is one Blood thread with decoding cut into slices of at most 2 ms.
@@ -322,7 +341,7 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 
 | Table | Content | Sealed |
 | --- | --- | --- |
-| `meta` | Schema version, settings, including the appearance mode (dark when not set, D-31) and the user's accent for light and dark when set (D-30) | – |
+| `meta` | Schema version, settings, including the appearance mode (dark when not set, D-31) and the user's accent for light and dark when set (D-30), and what the Attention widget shows, `surface.attention` (D-131) | – |
 | `sources` | Name, adapter id, capabilities, alert mode, last contact | Credential column |
 | `addresses` | Candidate URLs per source, last good one, encrypted-transport flag | – |
 | `projects`, `sessions` | Neutral rows: title, state, unread, last activity | – |
@@ -353,9 +372,9 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 
 - None of the three is built yet. Link comes first and push is an option (D-114). A notification opens the app and never answers a request (D-115).
 - The push wire format and its limits are in [ADAPTERS.md](ADAPTERS.md) §5.4.
-- Headless Blood (`core/app/headless.blood`) uses the same reducers without a surface. Spike S-2 verified this path from a service, without a GPU context (D-37); text measurement with the real font is still open. Rules must not move silently into Java.
+- Headless Blood (`core/app/headless.blood`) uses the same reducers without a surface. Spike S-2 verified this path from a service, without a GPU context (D-37); a widget has its text measured by Java (D-131). Rules must not move silently into Java.
 - Generic text for a push that cannot be opened is prepared by Blood in advance and stored, so Java still invents no wording.
-- Widgets: Blood produces a display list, `WidgetPainter` rasterises it, RemoteViews hosts the bitmap and tap regions (D-10). Every widget shows the time of its data and only opens the app.
+- Widgets: Blood produces a display list, `WidgetPainter` rasterises it, RemoteViews hosts the bitmap and tap regions (D-10). Every widget shows the time of its data and only opens the app. The app saves the facts when it is left; a headless run paints them (D-131). Nothing paints on a clock (`updatePeriodMillis` is 0).
 
 ## 10. Voice
 
@@ -373,7 +392,7 @@ Session ─► its tools      Same screens, filtered to the session
 Hub ─► Settings           At most three levels from Hub to a session
 ```
 
-- `openhub://open?source=<id>&session=<id>&request=<id>` carries local ids only: no address, title or token. An unknown id opens Hub with a notice.
+- `openhub://open?source=<id>&session=<id>&request=<id>` carries local ids only: no address, title or token. An unknown id opens Hub with a notice. Today `core/model/place.blood` reads two forms, `openhub://open` and the one with a source and a session, and refuses every other text; an unknown session opens the Hub, still without the notice (D-131).
 - Pairing links and QR codes are parsed by adapters. The registry asks each adapter whether it recognises the text; two matches ask the user.
 
 ## 12. Failure behaviour

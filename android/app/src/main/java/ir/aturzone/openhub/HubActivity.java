@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PersistableBundle;
@@ -26,6 +27,7 @@ import ir.aturzone.openhub.files.Saver;
 import ir.aturzone.openhub.media.Camera;
 import ir.aturzone.openhub.net.Http;
 import ir.aturzone.openhub.store.Db;
+import ir.aturzone.openhub.surface.WidgetHost;
 import ir.aturzone.openhub.vault.Vault;
 import org.bloodlang.ui.BloodView;
 
@@ -38,12 +40,17 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         System.loadLibrary("openhub");
     }
 
+    /** Of a pressed place, in bytes. No widget holds a longer one. */
+    private static final int MOST_PLACE = 2048;
+
     private BloodView view;
     private Picker picker;
     private Saver saver;
     private Camera camera;
     private Network network;
     private boolean powerRegistered;
+    /** The place of a widget that was pressed, until the view can take it. */
+    private byte[] pressed;
     /** A secret is on the screen, so a copy of it is one too. */
     private boolean secret;
     private final BroadcastReceiver powerReceiver = new BroadcastReceiver() {
@@ -62,6 +69,7 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
             @Override public void onViewAttachedToWindow(View attached) {
                 reportTheme();
                 reportPowerSave(); // The first onResume comes before this, and its report is lost.
+                reportPressed();
             }
 
             @Override public void onViewDetachedFromWindow(View detached) {}
@@ -71,7 +79,28 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
         camera = new Camera(this);
         network = new Network(this);
         Bridge.attach(this, view, Router.first(Db.get(this), Http.get(), Vault.get(), picker, saver, new Images(), new Links(this), camera));
+        // A restored activity and one from the list of recent apps still have the intent of an old press.
+        if (state == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) keepPressed(getIntent());
         setContentView(view);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        keepPressed(intent);
+        if (view.isAttachedToWindow()) reportPressed();
+    }
+
+    /** Any app can start this activity, so this is only a wish to see something, and Blood checks it again. */
+    private void keepPressed(Intent intent) {
+        Uri place = intent.getData();
+        if (place == null || !"openhub".equals(place.getScheme())) return;
+        byte[] bytes = place.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (bytes.length <= MOST_PLACE) pressed = bytes;
+    }
+
+    private void reportPressed() {
+        if (pressed != null && Bridge.send(new Message(Ops.WIDGET_OPEN, 0, pressed))) pressed = null;
     }
 
     @Override protected void onResume() {
@@ -103,6 +132,8 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
 
     @Override protected void onDestroy() {
         Bridge.detach(this);
+        // The word that something was saved can be lost with the view.
+        if (isFinishing()) WidgetHost.refresh(this);
         super.onDestroy();
     }
 
@@ -160,6 +191,10 @@ public final class HubActivity extends Activity implements Bridge.Receiver {
             int feedback = message.payload[0] == 0
                     ? HapticFeedbackConstants.KEYBOARD_TAP : HapticFeedbackConstants.LONG_PRESS;
             view.performHapticFeedback(feedback);
+            return true;
+        }
+        if (message.op == Ops.WIDGET_CHANGED && message.payload.length == 0) {
+            WidgetHost.refresh(this);
             return true;
         }
         return false;

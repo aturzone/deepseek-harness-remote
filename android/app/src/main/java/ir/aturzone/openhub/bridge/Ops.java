@@ -90,5 +90,16 @@ public final class Ops {
     /** Blood to Java, with the id of the scan. 1 to switch the light on, else 0. */
     public static final int CAMERA_TORCH = 84;
 
+    /** Java to headless Blood. A widget has to be painted. Payload: sizes, and what the phone is like. */
+    public static final int WIDGET_SHOW = 96;
+    /** Measures texts in the real fonts. Done: width, characters that fit, ascent and descent of each. */
+    public static final int WIDGET_MEASURE = 97;
+    /** Headless Blood to Java. The pictures, or none. It ends the run. */
+    public static final int WIDGET_PAINT = 98;
+    /** Blood to Java. What the widgets show has changed. No payload. */
+    public static final int WIDGET_CHANGED = 99;
+    /** Java to Blood. The user pressed a place of a widget. Payload: which one, UTF-8, as Blood wrote it. */
+    public static final int WIDGET_OPEN = 100;
+
     private Ops() {}
 }

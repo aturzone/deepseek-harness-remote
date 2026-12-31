@@ -298,7 +298,27 @@ priv fn Model.accept(mut s: Model, bytes: [u8]) {
     let now = s.now()
     openhub.app.runner.Runner.accept(mut s.runner, mut s.app, bytes.to_vec(), now)
     if s.app.ready() && !s.restored { s.restore_route() }
+    if s.app.ready() { s.open_place() }
     s.follow()
+}
+
+/// Goes where a pressed widget leads: the Hub, or a session above it. It only shows something. A session that is not
+/// known any more leads to the Hub.
+priv fn Model.open_place(mut s: Model) {
+    let .Some(place) = std.mem.take(mut s.runner.opened) else { return }
+    if place is .Session { source, session } {
+        if s.app.route.current() == (openhub.app.route.Screen.Session { source: source.clone(), session: session.clone() }) { return }
+    }
+    // A text for another session is not dropped without a question. The app only comes to the front then.
+    if s.app.hub.handoff.has_draft() || s.app.hub.handoff.in_flight() { return }
+    // What was typed for a sign-in does not outlive its screen (I-9).
+    if s.app.route.screens().contains(openhub.app.route.Screen.Connect) {
+        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect { msg: openhub.state.connect.Msg.Reset })
+    }
+    while s.app.route.can_back() { s.go(openhub.app.route.Msg.Back) }
+    if place is .Session { source, session } {
+        if s.app.hub.sessions.find_session(source, session) is .Some(_) { s.open_session(source, session) }
+    }
 }
 
 priv fn Model.restore_route(mut s: Model) {
@@ -2474,6 +2494,33 @@ pub fn open(snapshot: [u8]) -> u64 {
         surface: ui.android.Surface.new<Msg>(128u64, ui.tokens.Theme.Dark)
     })
 }
+
+// --- The run of a widget, which has no surface (D-131)
+
+/// Called on the thread of the widgets, inside `openhub_widget_accept`.
+extern service HeadlessBridge {
+    fn send(frame: [u8]) -> bool = "openhub_bridge_send_headless"
+}
+
+@export("openhub_widget_open")
+pub fn widget_open() -> u64 needs { openhub.port.clock.HostClock } {
+    let wall = openhub.port.clock.HostClock.wall_ms()
+    std.hot.box_new<openhub.app.widget.Run>(openhub.app.widget.start(wall.to_u64()))
+}
+
+/// False ends the run: Blood has no such run, or Java did not take a message.
+@export("openhub_widget_accept")
+pub fn widget_accept(handle: u64, frame: [u8]) -> bool needs { HeadlessBridge, openhub.port.clock.HostClock } {
+    let .Some(run) = std.hot.try_box_take<openhub.app.widget.Run>(handle) else { return false }
+    run.accept(frame, openhub.port.clock.HostClock.wall_ms())
+    let out = std.mem.take(mut run.outbox)
+    std.hot.box_put<openhub.app.widget.Run>(handle, move run)
+    for each in out { if !HeadlessBridge.send(each) { return false } }
+    true
+}
+
+@export("openhub_widget_close")
+pub fn widget_close(handle: u64) -> bool { std.hot.try_box_drop<openhub.app.widget.Run>(handle) }
 
 @export("blood_android_close")
 pub fn close(handle: u64) -> bool { std.hot.try_box_drop<ViewState>(handle) }

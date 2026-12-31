@@ -9,6 +9,8 @@ import ir.aturzone.openhub.media.QrReaderTest;
 import ir.aturzone.openhub.media.ScanCodecTest;
 import ir.aturzone.openhub.net.NetTest;
 import ir.aturzone.openhub.store.DbCodecTest;
+import ir.aturzone.openhub.surface.FitTest;
+import ir.aturzone.openhub.surface.WidgetCodecTest;
 import ir.aturzone.openhub.vault.VaultCodecTest;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -40,6 +42,8 @@ public final class HostTests {
         SaveCodecTest.run();
         LinkCodecTest.run();
         ScanCodecTest.run(vectors);
+        WidgetCodecTest.run(vectors);
+        FitTest.run();
         QrReaderTest.run(Path.of(args[1]));
         System.out.println(passed + " passed, " + failed + " failed");
         if (failed > 0 || passed == 0) System.exit(1);

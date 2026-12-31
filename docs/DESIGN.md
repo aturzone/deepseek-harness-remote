@@ -81,7 +81,7 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 Settings → Look → Colour (D-30, D-31, I-16). The default is neutral: near-black in light, near-white in dark. `tokens.blood` holds the default pair and the derivation; the user's values arrive as plain data, so no component knows whether the colour is custom.
 
 - **Any colour.** Light and dark each have a hex field (`#RRGGBB`, laid out left-to-right) and sliders for hue, saturation and brightness. There is no preset-only path. An incomplete or invalid hex changes nothing and says why.
-- **Live.** Each valid value redraws the app in the next frame, without a restart. Both modes have a preview with a button, a link and a selected row, so the inactive mode can be judged too. Widgets are repainted when the value is stored.
+- **Live.** Each valid value redraws the app in the next frame, without a restart. Both modes have a preview with a button, a link and a selected row, so the inactive mode can be judged too. Widgets are repainted when the app is left (D-131).
 - **Kept.** A value is stored when a slider is released or a valid hex is complete.
 - **Reset.** Each mode has "Use default", which removes the stored value and returns to `#161616` in light or `#FAFAFA` in dark.
 - **Never colour alone.** The default has the same value as `ink`, so a link is also underlined, a selection has a filled ground, and a toggle shows its position.
@@ -366,7 +366,9 @@ The deck of `core/screen/connect.blood` holds `ways`, `step`, `another` and `lea
 - Its own page is a canvas: title bar with Back, the picture in one island, one sentence below it, and "Type the address" as a row. It has no filled button.
 - It ends in the message of the state that typing ends in, `openhub.state.connect.Msg.Edit { text }`, and the user checks the address with the same button. So what a code holds is shown before anything is sent, and there is one path to test. `common.shown_address` leaves out what follows the computer, because a link can hold a code that signs in (I-9).
 
-**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They use the app's mode (§3.2) with the user's accent for that mode, show the time of their data and open the app; they never approve.
+**Widgets.** Attention 4×2, Hub 2×2, New 2×1. They use the app's mode (§3.2) with the user's accent for that mode, show the time of their data and open the app; they never approve. Attention is built (D-131); the other two come with M3.
+
+Attention is one island. Its head has the Hub mark, one sentence and the time at which it was true; below it stand as many whole rows as fit, each with the tile of its state, title, word and source, in the order of the Hub and without quiet sessions. At two cells of little height only the head is left. The sentence is one of: how many requests need the user; "Nothing needs you", under the same condition as on the Hub; "Not up to date"; "No sources yet". While a sample is a source it has the badge "Sample data". Words that are too wide become smaller first and are cut only then; with large letters there are fewer rows, never half of one.
 
 ## 10. States
 

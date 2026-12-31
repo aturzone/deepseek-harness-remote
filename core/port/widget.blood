@@ -1,15 +1,162 @@
-/// Widget port. Interface only: B7 defines the display list, its ops and the Java painter (D-10).
+/// Payloads of the WIDGET ops, equal to surface/WidgetCodec.java (ARCHITECTURE §5.7, D-131).
+///
+///     Java ─ WIDGET_SHOW ─► headless Blood ─ DB_QUERY, WIDGET_MEASURE ─► Java ─ answers ─► WIDGET_PAINT ─► Java
+///
+/// Lengths are u32 in 64ths of a dp, so that both sides round alike. What a picture holds is the business of
+/// core/surface/displaylist.blood; here it is bytes.
 namespace openhub.port.widget
 
-/// One placed widget, in dp.
+pub const UNIT: f32 = 64.0
+/// Sizes of one widget that are painted at once: upright and sideways, or what the launcher tells.
+pub const MOST_PLACES: u64 = 4
+/// No launcher has a larger one. In dp.
+pub const LARGEST: f32 = 4096.0
+pub const MOST_ASKED: u64 = 256
+/// No limit to the width of a text.
+pub const ANY_ROOM: u32 = 0xFFFFFFFFu32
+/// What Java adds to the minutes of the time zone, and the most that a place is from UTC.
+priv const ZONE_BASE: i64 = 1440
+priv const ZONE_MOST: i64 = 1080
+/// Android goes to 200%; a maker may go further.
+priv const SCALE_LEAST: f32 = 0.25
+priv const SCALE_MOST: f32 = 4.0
+
 @derive(Copy, Eq)
 pub struct Size {
-    pub widget: u32
-    pub width: u32
-    pub height: u32
+    pub width: f32
+    pub height: f32
 }
 
-pub service Widget {
-    /// `display_list` is encoded by core/surface/. False when it was not handed over.
-    fn paint(size: Size, display_list: [u8]) -> bool
+/// What Java knows when a widget has to be painted. All of it is fact and none of it a choice.
+pub struct Show {
+    /// The appearance of the phone. Only the System mode follows it.
+    pub dark: bool
+    /// The launcher can hold two pictures and shows the one that fits the appearance of the phone.
+    pub both: bool
+    /// Minutes east of UTC.
+    pub zone: i64
+    pub font_scale: f32
+    pub sizes: Vec<Size>
+}
+
+/// A text whose size is wanted. When it is wider than `room`, Java looks for the longest beginning that fits with
+/// `tail` behind it.
+@derive(Eq)
+pub struct Ask {
+    /// A font file of the app, or empty for the monospace face of the phone.
+    pub font: str
+    pub size: u32
+    pub text: str
+    pub tail: str = ""
+    pub room: u32 = ANY_ROOM
+}
+
+/// In 64ths of a dp, rounded up.
+@derive(Copy, Eq)
+pub struct Measured {
+    /// Of the whole text, or of the beginning together with the tail.
+    pub width: u32
+    /// Characters (Unicode scalars) that fit. All of them when nothing had to go.
+    pub kept: u32
+    /// From the baseline up, and down.
+    pub ascent: u32
+    pub descent: u32
+}
+
+/// Which appearance of the phone a picture is for.
+@derive(Copy, Eq)
+pub enum Shown { Always, InLight, InDark }
+
+pub struct Picture {
+    /// Its place in `Show.sizes`.
+    pub place: u64
+    pub shown: Shown
+    pub list: Vec<u8>
+}
+
+pub fn units(dp: f32) -> u32 { if dp > 0.0 { (dp * UNIT + 0.5).to_u32() } else { 0u32 } }
+
+pub fn dp(units: u32) -> f32 { units.to_f32() / UNIT }
+
+/// None for a payload that breaks a rule.
+pub fn read_show(payload: [u8]) -> Option<Show> {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(flags) = r.u8() else { return .None }
+    let .Some(zone) = r.u32_le() else { return .None }
+    let .Some(scale) = r.u32_le() else { return .None }
+    let .Some(count) = r.u8() else { return .None }
+    if flags > 3 || count == 0 || count.to_u64() > MOST_PLACES { return .None }
+    let minutes = zone.to_i64() - ZONE_BASE
+    if minutes < -ZONE_MOST || minutes > ZONE_MOST { return .None }
+    let font_scale = dp(scale)
+    if font_scale < SCALE_LEAST || font_scale > SCALE_MOST { return .None }
+    let sizes: Vec<Size> = []
+    for _ in 0u64..count.to_u64() {
+        let .Some(w) = r.u32_le() else { return .None }
+        let .Some(h) = r.u32_le() else { return .None }
+        let size = Size { width: dp(w), height: dp(h) }
+        if w == 0 || h == 0 || size.width > LARGEST || size.height > LARGEST { return .None }
+        sizes.push(size)
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(Show { dark: flags & 1u8 == 1u8, both: flags & 2u8 == 2u8, zone: minutes, font_scale, sizes })
+}
+
+pub fn measure(asks: Vec<Ask>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(asks.len().to_u16())
+    for ask in asks {
+        push_text(mut out, ask.font)
+        out.push_u32_le(ask.size)
+        push_text(mut out, ask.text)
+        push_text(mut out, ask.tail)
+        out.push_u32_le(ask.room)
+    }
+    out
+}
+
+/// The answer to `measure`, which has `count` parts.
+pub fn measured(payload: [u8], count: u64) -> Option<Vec<Measured>> {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(n) = r.u16_le() else { return .None }
+    if n.to_u64() != count || r.remaining() != count * 16 { return .None }
+    let out: Vec<Measured> = []
+    for _ in 0..count {
+        let .Some(width) = r.u32_le() else { return .None }
+        let .Some(kept) = r.u32_le() else { return .None }
+        let .Some(ascent) = r.u32_le() else { return .None }
+        let .Some(descent) = r.u32_le() else { return .None }
+        out.push(Measured { width, kept, ascent, descent })
+    }
+    .Some(out)
+}
+
+/// The end of a run. Without a picture the launcher keeps what it has.
+pub fn paint(pictures: Vec<Picture>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(pictures.len().to_u8())
+    for each in pictures {
+        out.push(each.place.to_u8())
+        out.push(match each.shown { .Always => 0u8, .InLight => 1u8, .InDark => 2u8 })
+        out.push_u32_le(each.list.len().to_u32())
+        out.push_bytes(each.list)
+    }
+    out
+}
+
+/// The event that says that the widgets have to be painted again.
+pub fn changed() -> Vec<u8> {
+    let nothing: Vec<u8> = []
+    let .Some(frames) = openhub.port.frame.encode(openhub.port.frame.WIDGET_CHANGED, 0u64, nothing) else { return [] }
+    frames[0].clone()
+}
+
+/// The place that was pressed, as text. None for one that is no text.
+pub fn opened(payload: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(payload)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
 }
