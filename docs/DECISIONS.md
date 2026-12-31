@@ -1207,11 +1207,11 @@ Verification (merged with D-49 DSH and 3-drawing marks): guards, Java 111/111, B
 
 ### D-60 Settings of DSH stay on the computer
 
-2026-12-31. **Not built, against the plan P2-6.** Q-4 allows only a fixed list of safe names and forbids reading raw settings. The only way to read one is `settings/describe`, which returns every namespace at once, with the values of plugins that may hold keys. A list on the phone would hide them on the screen after they had already travelled. Rights, models, presets and plugins are managed through methods of their own. Owner question: open item Q-7 below.
+2026-12-31. **Not built, against the plan P2-6.** The owner's DSH audit answer (Q-4 of that audit) allows only a fixed list of safe names and forbids reading raw settings. The only way to read one is `settings/describe`, which returns every namespace at once, with the values of plugins that may hold keys. A list on the phone would hide them on the screen after they had already travelled. Rights, models, presets and plugins are managed through methods of their own. Owner question: open item Q-7 below.
 
 ### D-61 More than one address for a source
 
-2026-12-31. Q-7. Capability `addresses`, subject `Source, Change`, in the Source screen as "Other addresses".
+2026-12-31. Capability `addresses` (DSH audit Q-7), subject `Source, Change`, in the Source screen as "Other addresses".
 
 | Topic | Decision | Reason |
 | --- | --- | --- |

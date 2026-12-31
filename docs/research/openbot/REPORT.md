@@ -833,7 +833,7 @@ Parity is claimed only after the M8 audit (D-25). I propose these ten daily task
 | Personas | `core/state/presence.blood`, `core/model/agent.blood` | `figure.blood`, `character.blood`, `hub.blood`, `session.blood`, `source.blood`, `schema.blood`, both text tables | UI team: after their merge |
 | Phase 0 | `core/state/handoff.blood`, `core/screen/handoff.blood` | `route.blood`, `main.blood`, `session.blood`, `schema.blood`, `block.blood` | All three teams touch `main.blood` |
 | Alerts | Java service, notifier, widget host; `core/surface/` | Manifest, `Ops.java`, `frame.blood`, SECURITY, D-11 record | QR team uses ops 15 and 80–84 |
-| Gateway | `gateway/`, `core/adapter/gateway/` | `registry.blood`, `contract.blood`, `runner.blood`, `tools/check`, guards | DSH team adds capabilities 64–75 |
+| Gateway | `gateway/`, `core/adapter/gateway/` | `registry.blood`, `contract.blood`, `runner.blood`, `tools/check`, guards | DSH team adds capabilities 64–76 |
 | Mesh, flows | `core/state/{mesh,flow}.blood`, five screens | `contract.blood`, `capability.blood`, `schema.blood`, ADAPTERS, SECURITY | – |
 
 **Merge order recommended:** DSH, then UI, then QR, then personas. All three teams change `main.blood` and the text tables, and numbers of ops, failures, capabilities and schema must be given at merge time.
