@@ -1,181 +1,93 @@
-/// Geometry of the characters: what must hold for every body, every kind of eyes and every state.
+/// Geometry of the characters. The numbers were worked out outside of Blood from the formulas and the outlines of the block
+/// "Eye tracker", so these tests say whether it is still that block.
 namespace openhub.test.ui.figure
 
-priv fn sizes() -> [u64; 3] { [openhub.ui.figure.POINTS, openhub.ui.figure.POINTS_MEDIUM, openhub.ui.figure.POINTS_ROW] }
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
 
-/// Whether the whole line can be seen from `o`: its points go round once and in one direction.
-priv fn is_star(o: ui.canvas.Pt, ring: Vec<ui.canvas.Pt>) -> bool {
-    let turned: f32 = 0.0
-    for i in 0..ring.len() {
-        let a = ring[i]
-        let b = ring[(i + 1) % ring.len()]
-        let cross = (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-        if cross < -0.05 { return false }
-        turned += std.f32.atan2(cross, (a.x - o.x) * (b.x - o.x) + (a.y - o.y) * (b.y - o.y))
-    }
-    turned > 6.2 && turned < 6.4
-}
+priv struct Want { eyes: openhub.model.persona.Eyes, side: f32, x: f32, y: f32, scale: f32, lid: f32, out: [f32; 6] }
 
-priv fn area(ring: Vec<ui.canvas.Pt>) -> f32 {
-    let sum: f32 = 0.0
-    for i in 0..ring.len() {
-        let b = ring[(i + 1) % ring.len()]
-        sum += (ring[i].x * b.y - b.x * ring[i].y) / 2.0
-    }
-    sum
-}
-
-priv fn gazes() -> Vec<openhub.ui.figure.Gaze> {
-    let out: Vec<openhub.ui.figure.Gaze> = [openhub.ui.figure.Gaze {}]
-    for i in 0u64..16u64 {
-        let a = i.to_f32() / 16.0 * 6.2831855
-        out.push(openhub.ui.figure.toward(std.f32.cos(a) * 900.0, std.f32.sin(a) * 900.0, 90.0, false))
-    }
-    out
-}
-
-test "every body is one closed line that can be seen whole from its middle, also when it is broken" {
-    for shape in openhub.model.persona.SHAPES {
-        for n in sizes() {
-            let f = openhub.ui.figure.form(shape, n)
-            assert f.ring.len() == n && f.rest.len() == n && f.piece.len() == openhub.ui.figure.form(.Cube, n).piece.len()
-            assert is_star(f.middle, f.ring) && is_star(f.middle, f.rest)
-            for p in f.ring { assert p.x >= 0.0 && p.x <= 100.0 && p.y >= 0.0 && p.y <= 101.0 && p.y <= f.foot + 0.1 }
-        }
+test "an eye lies where the block puts it, as large and as far turned" {
+    let all: Vec<Want> = [
+        Want { eyes: .Slant, side: -1.0, x: 0.0, y: 0.0, scale: 1.0, lid: 1.0, out: [-9.5, 0.0, 8.8611, 14.8497, 4.4306, 0.0] }
+        Want { eyes: .Slant, side: 1.0, x: 0.5, y: -0.4, scale: 1.0, lid: 1.0, out: [32.7718, -15.105, 6.786, 12.4606, 3.393, -12.8] }
+        Want { eyes: .Dots, side: -1.0, x: -0.7, y: 0.3, scale: 1.0, lid: 1.0, out: [-41.1468, 8.522, 7.0982, 8.2289, 3.5491, -13.44] }
+        Want { eyes: .Tiles, side: 1.0, x: 0.85, y: 0.0, scale: 1.0, lid: 1.0, out: [46.7303, 0.0, 6.25, 7.7475, 3.125, 0.0] }
+        Want { eyes: .Slant, side: -1.0, x: 0.2, y: 0.34, scale: 1.45, lid: 0.5, out: [-1.0433, 16.9963, 12.3946, 10.5174, 5.2587, 4.352] }
+        Want { eyes: .Dots, side: 1.0, x: 0.0, y: 0.0, scale: 1.0, lid: 0.02, out: [9.5, 0.0, 10.8303, 0.6, 0.3, 0.0] }
+    ]
+    for w in all {
+        let e = openhub.ui.figure.seen(openhub.ui.figure.eye(w.eyes), w.side, openhub.ui.figure.Gaze { x: w.x, y: w.y }, w.scale, w.lid, 0.6)
+        assert near(e.at.x, w.out[0]) && near(e.at.y, w.out[1]) && near(e.wide, w.out[2]) && near(e.high, w.out[3]) && near(e.round, w.out[4])
+        assert near(e.turn * 180.0 / openhub.ui.figure.half_turn(), w.out[5])
     }
 }
 
-test "the corner that has come off is the one that is missing" {
-    for shape in openhub.model.persona.SHAPES {
-        for n in sizes() {
-            let f = openhub.ui.figure.form(shape, n)
-            if shape == openhub.model.persona.Shape.Notch {
-                // Its loose tile falls instead.
-                assert f.rest == f.ring && f.tile == 1.0
-                continue
-            }
-            let whole = area(f.ring)
-            let gone = whole - area(f.rest)
-            assert gone > whole * 0.08 && gone < whole * 0.3
-            let far = area(f.piece) - gone
-            assert far.abs() < whole * 0.02
-            // Both ends of the break are on the line of the whole body.
-            for i in [f.from, f.to] { assert openhub.ui.figure.room(f.rest[i % n], f.ring) < 0.6 }
-        }
+test "each body has the outline of the block" {
+    // Every three degrees from the top on. Every fifth is enough for the hexagon, and its corners.
+    let six: [(u64, f32); 12] = [
+        (0u64, 44.25f32), (2u64, 43.85f32), (5u64, 42.14f32), (10u64, 40.7f32), (19u64, 44.15f32), (20u64, 44.25f32),
+        (25u64, 42.14f32), (30u64, 40.7f32), (37u64, 43.39f32), (40u64, 44.25f32), (50u64, 40.7f32), (60u64, 44.25f32),
+    ]
+    let point = openhub.ui.figure.radii(.Hexagon, 120)
+    let flat = openhub.ui.figure.radii(.HexFlat, 120)
+    for each in six {
+        let (i, want) = each
+        assert near(point[i], want) && near(flat[(i + 30) % 120], want)
     }
+    let cube = openhub.ui.figure.radii(.Cube, 120)
+    let pill = openhub.ui.figure.radii(.Pill, 120)
+    // Half a side, and the corner: the middle of its round is 20, 20 away and its radius 24.
+    assert near(cube[0], 44.0) && near(cube[30], 44.0) && near(cube[15], 20.0 * 1.41421 + 24.0)
+    assert near(pill[0], 33.0) && near(pill[30], 49.0) && near(pill[90], 49.0)
+    for r in openhub.ui.figure.radii(.Ball, 120) { assert r == 50.0 }
 }
 
-test "a corner turns by a small angle from point to point, so no outline looks cut" {
-    for shape in openhub.model.persona.SHAPES {
-        let f = openhub.ui.figure.form(shape, openhub.ui.figure.POINTS)
-        for i in 0..f.ring.len() {
-            let a = f.ring[i]
-            let b = f.ring[(i + 1) % f.ring.len()]
-            let c = f.ring[(i + 2) % f.ring.len()]
-            if ui.canvas.Pt.dist(a, b) < 0.5 || ui.canvas.Pt.dist(b, c) < 0.5 { continue }
-            let turn = std.f32.atan2((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x), (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y))
-            assert turn.abs() < 0.3
-        }
-    }
+test "a finger leads the gaze as far as in the block, and mirrored with the app" {
+    let a = openhub.ui.figure.toward(100.0, 0.0, openhub.ui.figure.reach(400.0, 500.0), false)
+    assert near(a.x, 0.6415) && a.y == 0.0
+    let b = openhub.ui.figure.toward(0.0, -30.0, openhub.ui.figure.reach(200.0, 120.0), false)
+    assert b.x == 0.0 && near(b.y, -0.4159)
+    assert openhub.ui.figure.toward(900.0, 0.0, 60.0, false).x == 0.85 && openhub.ui.figure.toward(900.0, 0.0, 60.0, true).x == -0.85
+    assert openhub.ui.figure.toward(0.0, 0.0, 60.0, false) == (openhub.ui.figure.Gaze {})
+    assert openhub.ui.figure.blink(0.0) == 1.0 && near(openhub.ui.figure.blink(0.5), 0.1) && near(openhub.ui.figure.blink(1.0), 1.0)
 }
 
-test "on the way to another body the line stays one line, and ends in the points of the other" {
-    for from in openhub.model.persona.SHAPES {
-        for to in openhub.model.persona.SHAPES {
-            let last = openhub.ui.figure.form(to, 48)
-            let first = openhub.ui.figure.form(from, 48).toward(last)
-            assert first.ring.len() == last.ring.len()
-            // The spring goes a little past its end.
-            for share in [0.0f32, 0.3f32, 0.7f32, 1.0f32, 1.05f32] {
-                let f = last.scaled(share).plus(first, 1.0 - share)
-                assert is_star(f.middle, f.ring) && is_star(f.middle, f.rest)
-            }
-            let end = last.scaled(1.0).plus(first, 0.0)
-            for i in 0..end.ring.len() { assert ui.canvas.Pt.dist(end.ring[i], last.ring[i]) < 0.01 }
-        }
-    }
-}
+/// How the sizes draw the eyes: scale and least height, as in the component.
+priv const SIZES: [(f32, f32); 3] = [(1.0f32, 1.8f32), (1.12f32, 3.0f32), (1.45f32, 5.0f32)]
 
-test "no eye leaves its body or touches the other one, wherever it looks" {
-    for shape in openhub.model.persona.SHAPES {
-        let f = openhub.ui.figure.form(shape, openhub.ui.figure.POINTS)
-        for style in openhub.model.persona.EYES {
+test "in no state does an eye leave its body or touch the other one" {
+    for shape in openhub.model.persona.SHAPES { for style in openhub.model.persona.EYES { for size in SIZES {
+        let (scale, slit) = size
+        let far = openhub.ui.figure.radii(shape, 120)
+        let looks: Vec<openhub.ui.figure.Stance> = []
+        for pose in openhub.ui.figure.POSES { looks.push(openhub.ui.figure.stance(pose)) }
+        for beat in 0u64..4u64 { looks.push(openhub.ui.figure.Stance { look: openhub.ui.figure.reading(beat) }) }
+        for st in looks {
             let eye = openhub.ui.figure.eye(style)
-            for g in gazes() {
-                let left = openhub.ui.figure.seen(f, eye, -1.0, g, 1.0, 1.2, 1.7)
-                let right = openhub.ui.figure.seen(f, eye, 1.0, g, 1.0, 1.2, 1.7)
-                for e in [left, right] {
-                    let dx = e.at.x - f.middle.x
-                    let dy = e.at.y - f.middle.y
-                    let far = std.f32.sqrt(dx * dx + dy * dy)
-                    // Its middle is inside. The rest of it is clipped by the component, which is tested there.
-                    if far > 0.01 { assert far < openhub.ui.figure.reach(f.middle, dx / far, dy / far, f.ring) - 2.0 }
-                    assert e.wide > 0.0 && e.high > 0.0 && e.round <= e.wide + 0.01 && e.round <= e.high + 0.01
+            let left = openhub.ui.figure.seen(eye, -1.0, st.look, scale * st.grow, st.lid, slit)
+            let right = openhub.ui.figure.seen(eye, 1.0, st.look, scale * st.grow, st.lid, slit)
+            for e in [left, right] { for p in e.ring(8) {
+                assert std.f32.sqrt(p.x * p.x + p.y * p.y) < openhub.ui.figure.line(far, p) - 0.5
+            } }
+            assert right.at.x - left.at.x > (left.wide + right.wide) / 2.0 + 1.0
+        }
+    } } }
+}
+
+test "wherever a finger leads them, the eyes end where the body does" {
+    for shape in openhub.model.persona.SHAPES {
+        let far = openhub.ui.figure.radii(shape, 120)
+        for i in 0u64..24u64 {
+            let a = i.to_f32() / 24.0 * 6.2831855
+            let gaze = openhub.ui.figure.toward(std.f32.cos(a) * 900.0, std.f32.sin(a) * 900.0, 60.0, false)
+            for side in [-1.0f32, 1.0f32] {
+                for p in openhub.ui.figure.seen(openhub.ui.figure.eye(.Tiles), side, gaze, 1.0, 1.0, 1.8).ring(8) {
+                    let q = openhub.ui.figure.kept(far, p)
+                    assert std.f32.sqrt(q.x * q.x + q.y * q.y) <= openhub.ui.figure.line(far, q) + 0.01
                 }
-                let near = std.num.max<f32>((right.at.x - left.at.x).abs() - left.wide - right.wide, (right.at.y - left.at.y).abs() - left.high - right.high)
-                assert near > 0.0
             }
         }
     }
-}
-
-test "the pair turns like a ball: the far eye gets narrower, and it leans only towards a corner" {
-    let f = openhub.ui.figure.form(.Cube, 72)
-    let eye = openhub.ui.figure.eye(.Dots)
-    let aside = openhub.ui.figure.Gaze { x: 0.5, y: 0.0 }
-    let left = openhub.ui.figure.seen(f, eye, -1.0, aside, 1.0, 1.0, 1.7)
-    let right = openhub.ui.figure.seen(f, eye, 1.0, aside, 1.0, 1.0, 1.7)
-    assert right.wide < left.wide && right.turn == 0.0
-    let straight = openhub.ui.figure.seen(f, eye, 1.0, openhub.ui.figure.Gaze {}, 1.0, 1.0, 1.7)
-    assert left.at.x + right.at.x > 2.0 * f.face.x && straight.turn == 0.0
-    let corner = openhub.ui.figure.seen(f, eye, 1.0, openhub.ui.figure.Gaze { x: 0.42, y: -0.42 }, 1.0, 1.0, 1.7)
-    let other = openhub.ui.figure.seen(f, eye, 1.0, openhub.ui.figure.Gaze { x: 0.42, y: 0.42 }, 1.0, 1.0, 1.7)
-    assert corner.turn < -0.15 && other.turn > 0.15
-}
-
-test "the gaze follows a finger softly, never too far, and mirrored with the app" {
-    let last: f32 = 0.0
-    for i in 1u64..40u64 {
-        let g = openhub.ui.figure.toward(i.to_f32() * 8.0, 0.0, 94.0, false)
-        assert g.x >= last && g.x <= openhub.ui.figure.most() && g.y == 0.0
-        last = g.x
-        assert openhub.ui.figure.toward(i.to_f32() * 8.0, 0.0, 94.0, true).x == -g.x
-    }
-    assert last == openhub.ui.figure.most()
-    assert openhub.ui.figure.toward(0.0, 0.0, 94.0, false) == (openhub.ui.figure.Gaze {})
-}
-
-test "every point of the inner line of a broken body lies inside at its distance, also at the corners" {
-    for shape in openhub.model.persona.SHAPES {
-        for n in sizes() {
-            let f = openhub.ui.figure.form(shape, n)
-            if f.tile == 1.0 { continue }
-            let line = openhub.ui.matter.mitred(f.rest, openhub.ui.mesh.ways(f.rest), [f.from % n, f.to % n], 6.0)
-            assert line.len() == n
-            // With few points a corner beside a round is a little nearer.
-            for p in line { assert openhub.ui.figure.clear(p, f.rest) > 5.0 }
-        }
-    }
-}
-
-test "the gleam of a wet skin never lies over itself, also where a break is near" {
-    for shape in openhub.model.persona.SHAPES {
-        let f = openhub.ui.figure.form(shape, openhub.ui.figure.POINTS)
-        for broken in [false, true] {
-            let ring = if broken { f.rest.clone() } else { f.ring.clone() }
-            let twice: Vec<ui.canvas.Pt> = []
-            for p in ring { twice.push(ui.canvas.Pt.new(p.x * 2.0, p.y * 2.0)) }
-            let to = if broken { f.to } else { 0 }
-            let mesh = openhub.ui.mesh.Mesh {}
-            openhub.ui.matter.gleam(mut mesh, openhub.ui.matter.Thing {
-                ring: twice, middle: f.middle, unit: 2.0, deep: 13.0, top: 0.0, foot: 200.0, broken, from: f.from, to, detail: .Large
-            })
-            assert !mesh.tris.is_empty()
-            for t in mesh.tris {
-                let (a, b, c) = (t.a.to_array(), t.b.to_array(), t.c.to_array())
-                // A fold would turn a triangle over.
-                assert (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) > -0.05
-            }
-        }
-    }
+    let inside = ui.canvas.Pt.new(10.0, -12.0)
+    assert openhub.ui.figure.kept(openhub.ui.figure.radii(.Pill, 48), inside) == inside
 }

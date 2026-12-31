@@ -23,6 +23,8 @@ harness and continue in order for all of them.
 Order follows the harness matrix in `docs/ECOSYSTEM.md` and `docs/ROADMAP.md`; if a harness has no
 verified protocol path yet, the first step is its inventory and a live probe, not a screen.
 
+When each one is expected: [CORE-TIMELINE](CORE-TIMELINE.md) §3.
+
 ## Definition of done for one harness
 
 **Protocol (adapter + shared layers)**

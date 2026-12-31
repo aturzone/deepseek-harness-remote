@@ -182,12 +182,21 @@ test "a screen that rests draws nothing" {
 
 test "the text fields have the ids that the app looks for" {
     let fields: Vec<(Kind, ui.Id)> = [
-        (.Details, openhub.screen.fields.session_name()), (.Models, openhub.screen.fields.choose_find())
-        (.Agents, openhub.screen.fields.choose_find()), (.Run, openhub.screen.fields.run_text()), (.New, openhub.screen.fields.new_name())
+        (.Details, openhub.screen.fields.session_name()), (.Models, openhub.screen.fields.search_text())
+        (.Agents, openhub.screen.fields.search_text()), (.Tools, openhub.screen.fields.search_text()), (.Commands, openhub.screen.fields.search_text())
+        (.Run, openhub.screen.fields.run_text()), (.New, openhub.screen.fields.new_name())
     ]
     for each in fields {
         let (kind, id) = each
-        let w = shown(kind, view(hub(all_caps())))
+        let v = view(hub(all_caps()))
+        // Only a long list has a search.
+        for i in 0u64..9u64 {
+            v.hub.catalog.choices[0].models.push(choice("three/$i", "Model $i", "Three"))
+            v.hub.catalog.choices[0].agents.push(choice("agent/$i", "Agent $i", ""))
+            v.hub.catalog.items[0].items.push(item(.Command, "command $i", .On, false))
+        }
+        v.seek = openhub.ui.components.seek.State { open: true }
+        let w = shown(kind, move v)
         let found = false
         for f in w.slab.v.fields { if f.id == id { found = true } }
         assert found
@@ -266,8 +275,9 @@ test "a model is chosen from the list of the source, and the search reaches all 
     let v = view(hub(all_caps()))
     v.text.value = "DEEP two"
     let found = shown(.Models, v.clone())
-    assert sent(found, list.child("row0")) is .Some(.SetModel { id }) && id == "two/deep"
-    assert !has(found, list.child("row1"))
+    // It keeps the key of its place in the whole list.
+    assert sent(found, list.child("row2")) is .Some(.SetModel { id }) && id == "two/deep"
+    assert !has(found, list.child("row0")) && !has(found, list.child("row1"))
     v.text.value = "nothing like it"
     assert has(shown(.Models, move v), main().child("none"))
     assert sent(shown(.Agents, view(hub(all_caps()))), list.child("row1")) is .Some(.SetAgent { id }) && id == "plan"
@@ -276,6 +286,23 @@ test "a model is chosen from the list of the source, and the search reaches all 
     for i in 0u64..100u64 { many.hub.catalog.choices[0].models.push(choice("three/$i", "Model $i", "Three")) }
     let long = shown(.Models, move many)
     assert has(long, list.child("row39")) && !has(long, list.child("row40")) && has(long, main().child("more"))
+}
+
+test "a long list of tools is searched on the phone, by name and by what they do, and a short one has no search" {
+    assert !has(shown(.Tools, view(hub(all_caps()))), main().child("search")) && !has(shown(.Models, view(hub(all_caps()))), main().child("search"))
+    let v = view(hub(all_caps()))
+    for i in 0u64..12u64 { v.hub.catalog.items[0].items.push(item(.Command, "command $i", .On, false)) }
+    let closed = openhub.ui.components.seek.hit(main().child("search"))
+    assert sent(shown(.Tools, v.clone()), closed) is .Some(.Seek { open }) && open
+    v.seek = openhub.ui.components.seek.State { open: true }
+    v.text.value = "COMMAND does"
+    let w = shown(.Tools, v.clone())
+    let list = main().child("commands").child("island")
+    // All that was found is there without another press, and nothing beside it.
+    assert has(w, list.child("row11")) && !has(w, list.child("more")) && !has(w, main().child("mcp")) && !has(w, main().child("skills"))
+    v.text.value = "no such thing"
+    let none = shown(.Tools, move v)
+    assert has(none, main().child("none")) && !has(none, main().child("commands"))
 }
 
 test "what is missing is being read, or can be read again" {
@@ -636,18 +663,18 @@ test "a source shows who is at work, and nobody when all is quiet or it cannot b
 test "the title bar of a session says what its agent does, and Send waits for the source" {
     let line = route().child("head").child("titles").child("line")
     let works = talk(dark(), session_view(all_caps(), true, "Hello"), 360.0, 780.0)
-    assert text_at(works, line.child("note")) == "Studio · Working" && has(works, line.child("figure").child("writing"))
-    assert works.slab.v.decl.drifting() && !has(works, route().child("held"))
+    assert text_at(works, line.child("note")) == "Studio · Working" && has(works, line.child("figure").child("eye0"))
+    assert !works.slab.v.decl.drifting() && !has(works, route().child("held"))
 
     // The turn is over, also when the index has not heard it yet.
     let over = talk(dark(), session_view(all_caps(), false, ""), 360.0, 780.0)
-    assert !has(over, line.child("figure").child("writing")) && !over.slab.v.decl.drifting()
+    assert !has(over, line.child("figure").child("eye0")) && !over.slab.v.decl.drifting()
 
     let away = session_view(all_caps(), true, "Hello")
     away.source_state = .Stale { since: 1 }
     away.hub.sources.entries[0].state = .Stale { since: 1 }
     let lost = talk(dark(), move away, 360.0, 780.0)
-    assert !has(lost, line.child("figure").child("writing")) && !lost.slab.v.decl.drifting()
+    assert !has(lost, line.child("figure").child("eye0")) && !lost.slab.v.decl.drifting()
     assert has(lost, route().child("held"))
 }
 

@@ -1,4 +1,4 @@
-/// How a session looks on this phone, or everyone from one source: body, eyes, surface, colour and name. It is a studio: the
+/// How a session looks on this phone, or everyone from one source: body, eyes, colour and name. It is a studio: the
 /// figure stands on a stage that stays where it is, and what is chosen on the page beside it is seen there at once. The
 /// stage shows every state on request and says that it is a preview, because the real state is on the other screens (I-10).
 /// Nothing of this needs the source, so it works without a connection.
@@ -6,15 +6,14 @@ namespace openhub.screen.persona
 
 /// What can be chosen, one tray each.
 @derive(Copy, Eq)
-pub enum Part { Shape, Eyes, Surface, Colour }
+pub enum Part { Shape, Eyes, Colour }
 
-pub const PARTS: [Part; 4] = [Part.Shape, Part.Eyes, Part.Surface, Part.Colour]
+pub const PARTS: [Part; 3] = [Part.Shape, Part.Eyes, Part.Colour]
 
 /// What the user does here. The app turns it into messages for core/state/persona.blood.
 pub enum Act {
     Shape { shape: openhub.model.persona.Shape }
     Eyes { eyes: openhub.model.persona.Eyes }
-    Treatment { treatment: openhub.model.persona.Treatment }
     Color { action: openhub.ui.components.color_picker.Action }
     /// Another state in the preview.
     Show { pose: openhub.ui.figure.Pose }
@@ -27,8 +26,8 @@ pub enum Act {
 
 /// What only this screen knows.
 pub struct Paint {
-    /// The first one looks at the user, and its eyes can be led.
-    pub shown: openhub.ui.figure.Pose = openhub.ui.figure.Pose.Needs
+    /// The first one is the figure at rest, whose eyes can be led.
+    pub shown: openhub.ui.figure.Pose = openhub.ui.figure.Pose.Idle
     pub held: Option<openhub.ui.figure.Gaze> = Option.None
     pub part: Part = Part.Shape
     /// The keyboard is up, and there is little room.
@@ -100,7 +99,8 @@ priv fn pose_word(pose: openhub.ui.figure.Pose, words: openhub.text.format.Words
     }
 }
 
-/// The figure with its state in words. A finger anywhere on the stage leads the eyes, and they go back when it is lifted.
+/// The figure on a plain ground, with its state in words. A finger anywhere on it leads the eyes, and they go back when it is
+/// lifted.
 priv fn stage(
     look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
     persona: openhub.model.persona.Look, words: openhub.text.format.Words, slim: bool,
@@ -108,22 +108,22 @@ priv fn stage(
     let share = std.f32.round(v.vp().h * openhub.ui.tokens.FIGURE_SHARE)
     let least = openhub.ui.tokens.MARK_HERO
     let side = if slim { least } else { std.num.max<f32>(least, std.num.min<f32>(share, openhub.ui.tokens.FIGURE_STAGE)) }
-    let pad = openhub.ui.tokens.SPACE_12
-    let ground = v.style(openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, 0.0))
+    let pad = if slim { openhub.ui.tokens.SPACE_4 } else { openhub.ui.tokens.SPACE_12 }
+    let behind = look.colors.well
+    let ground = v.style(openhub.ui.system.surface.flat(look, behind, openhub.ui.tokens.RADIUS_ISLAND, 0.0))
     let g = v.open_stack("stage", ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style: ground })
     let inside = v.style(ui.Style { direction: look.direction(), pad: ui.Insets { left: pad, top: pad, right: pad, bottom: if slim { pad } else { openhub.ui.tokens.SPACE_16 } } })
-    let box = ui.Box { gap: if slim { openhub.ui.tokens.SPACE_16 } else { 0.0 }, align: .Center, style: inside }
+    let box = ui.Box { gap: if slim { openhub.ui.tokens.SPACE_12 } else { 0.0 }, align: .Center, style: inside }
     let body = if slim { v.open_row("body", box) } else { v.open_col("body", box) }
     let word = pose_word(view.paint.shown, words)
     openhub.ui.components.character.draw(look, mut v, "figure", openhub.ui.components.character.Figure {
-        pose: view.paint.shown, persona: persona.clone(), held: view.paint.held
+        pose: view.paint.shown, persona: persona.clone(), held: view.paint.held, moving: true, beat: view.beat
         label: openhub.screen.common.named(words.persona_preview, word, words)
-    }, side, look.colors.island)
+    }, side, behind)
     let align: Option<ui.TextAlign> = if slim { .None } else { .Some(.Center) }
     let lines = v.open_col("words", ui.Box {})
     let ink = v.style(ui.Style {
-        color: .Some(openhub.ui.look.paint(look.colors.ink)), text_align: align
-        font: look.font(if look.sizes.is_large() && !(v.vp().w >= openhub.ui.tokens.WIDE) { openhub.ui.typography.Style.Label } else { openhub.ui.typography.Style.Heading })
+        color: .Some(openhub.ui.look.paint(look.colors.ink)), text_align: align, font: look.font(openhub.ui.typography.Style.Label)
     })
     v.text_box("state", word, .Fill, .Hug, ink)
     v.decorative()
@@ -143,7 +143,7 @@ priv fn stage(
         let start = pad + side / 2.0
         let x = ev.rect.x + (if !slim { ev.rect.w / 2.0 } else if rtl { ev.rect.w - start } else { start })
         let gaze: Option<openhub.ui.figure.Gaze> = if ev.kind is .End || ev.kind is .Cancel { .None } else {
-            .Some(openhub.ui.figure.toward(ev.x - x, ev.y - ev.rect.y - start, side / 2.0, rtl))
+            .Some(openhub.ui.figure.toward(ev.x - x, ev.y - ev.rect.y - start, openhub.ui.figure.reach(ev.rect.w, ev.rect.h), rtl))
         }
         if gaze == held { return .None }
         .Some(openhub.screen.manage.Msg.Persona { act: Act.Hold { gaze } })
@@ -176,7 +176,6 @@ priv fn part_word(part: Part, words: openhub.text.format.Words) -> str {
     match part {
         .Shape => words.persona_shape.clone()
         .Eyes => words.persona_eyes.clone()
-        .Surface => words.persona_treatment.clone()
         .Colour => words.persona_colour.clone()
     }
 }
@@ -222,7 +221,7 @@ priv fn tray(
     let choices: Vec<openhub.ui.components.persona_choice.Choice> = []
     match part {
         .Shape => {
-            let names = [w.persona_cube.clone(), w.persona_pill.clone(), w.persona_hexagon.clone(), w.persona_dome.clone(), w.persona_drop.clone(), w.persona_notch.clone()]
+            let names = [w.persona_cube.clone(), w.persona_pill.clone(), w.persona_hexagon.clone(), w.persona_ball.clone(), w.persona_hexagon_flat.clone()]
             for i in 0..openhub.model.persona.SHAPES.len() {
                 let shape = openhub.model.persona.SHAPES[i]
                 let marked = if all { persona.shape == shape } else { own.shape is .Some(s) && s == shape }
@@ -233,26 +232,14 @@ priv fn tray(
             })
         }
         .Eyes => {
-            let names = [w.persona_dots.clone(), w.persona_slant.clone(), w.persona_tiles.clone(), w.persona_lens.clone()]
+            let names = [w.persona_slant.clone(), w.persona_dots.clone(), w.persona_tiles.clone()]
             for i in 0..openhub.model.persona.EYES.len() {
                 let eyes = openhub.model.persona.EYES[i]
                 let marked = if all { persona.eyes == eyes } else { own.eyes is .Some(e) && e == eyes }
                 choices.push(choice(names[i], openhub.model.persona.Look { eyes, ..persona.clone() }, marked))
             }
-            openhub.ui.components.persona_choice.draw(look, mut v, "eyes", choices, 4, small, |i| openhub.screen.manage.Msg.Persona {
+            openhub.ui.components.persona_choice.draw(look, mut v, "eyes", choices, 3, small, |i| openhub.screen.manage.Msg.Persona {
                 act: Act.Eyes { eyes: openhub.model.persona.EYES[i] }
-            })
-        }
-        .Surface => {
-            // Larger, so that the finish is seen in full.
-            let names = [w.persona_solid.clone(), w.persona_soft.clone(), w.persona_outline.clone()]
-            for i in 0..openhub.model.persona.TREATMENTS.len() {
-                let treatment = openhub.model.persona.TREATMENTS[i]
-                let marked = if all { persona.treatment == treatment } else { own.treatment is .Some(t) && t == treatment }
-                choices.push(choice(names[i], openhub.model.persona.Look { treatment, ..persona.clone() }, marked))
-            }
-            openhub.ui.components.persona_choice.draw(look, mut v, "treatment", choices, 3, openhub.ui.tokens.MARK_LARGE, |i| openhub.screen.manage.Msg.Persona {
-                act: Act.Treatment { treatment: openhub.model.persona.TREATMENTS[i] }
             })
         }
         .Colour => colour(look, mut v, view, persona, words, lang, room)
@@ -263,7 +250,7 @@ priv fn tray(
 priv fn choice(word: str, move persona: openhub.model.persona.Look, selected: bool) -> openhub.ui.components.persona_choice.Choice {
     openhub.ui.components.persona_choice.Choice {
         word: word.clone()
-        figure: openhub.ui.components.character.Figure { pose: .Idle, persona, bare: true }
+        figure: openhub.ui.components.character.Figure { pose: .Idle, persona }
         selected
     }
 }
@@ -291,8 +278,8 @@ priv fn colour(
         reset: words.settings_default.clone()
         preview_button: "", preview_link: "", preview_row: "", faint: "", unreadable: ""
     }
-    let contrast = openhub.ui.tokens.contrast(rgb, look.colors.island)
-    let faint = contrast < openhub.ui.tokens.SHAPE_CONTRAST
+    let contrast = openhub.ui.tokens.contrast(rgb, look.colors.well)
+    let faint = contrast < openhub.ui.tokens.PERSONA_CONTRAST
     let mode = openhub.screen.common.mode_word(lang, words, look.colors.mode == openhub.ui.tokens.Mode.Light)
     let warning = openhub.text.format.fill(
         openhub.text.format.fill(words.persona_faint, "{mode}", mode), "{ratio}", openhub.text.format.digits(lang, openhub.screen.settings.ratio(contrast)),

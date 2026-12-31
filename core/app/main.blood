@@ -21,6 +21,13 @@ pub enum Msg {
     ScreenScan { msg: openhub.screen.scan.Msg }
     EditorSubmit { id: u64 }
     ClockTick
+    /// The beat of the pressed search field is over.
+    SeekOpens { turn: u64 }
+    /// A letter was typed into it, and none for a while.
+    SeekTyped
+    SeekRests { turn: u64 }
+    /// The keyboard went somewhere else.
+    SeekLeft
 }
 
 priv struct EditorSlot {
@@ -107,6 +114,19 @@ pub struct Model {
     priv handed: Option<(str, str, u64)> = Option.None
     /// The editor of a look, while it is open.
     priv paint: openhub.screen.persona.Paint = openhub.screen.persona.Paint {}
+    /// The finger on a control that is pushed along. None otherwise.
+    priv touch: Option<openhub.ui.look.Touch> = Option.None
+    /// Where the finger came down, and once it moves, where its first move was.
+    priv down_x: f32 = 0.0
+    priv down_y: f32 = 0.0
+    /// The search field of the screen.
+    priv seek: openhub.ui.components.seek.State = openhub.ui.components.seek.State {}
+    /// It opens by itself on a screen that is there for searching.
+    priv seek_arrives: bool = false
+    /// Which press and which letter a timer is for. An older one does nothing.
+    priv seek_turn: u64 = 0
+    /// The open field has reached its width once, and the text field of the phone may stand in it.
+    priv seek_landed: bool = false
     /// What this screen has already read.
     priv read: Vec<str> = []
     /// Something was changed, so what was read may be old.
@@ -138,8 +158,20 @@ impl ui.App<Msg> for Model {
                 s.clock_armed = false
                 s.tick += 1
             }
+            .SeekOpens { turn } => if turn == s.seek_turn && s.seek.pressed { s.open_seek(mut cmds) }
+            .SeekTyped => {
+                s.seek.typing = true
+                s.seek_turn += 1
+                cmds.after(std.time.millis(openhub.ui.motion.SEEK_REST_MS), Msg.SeekRests { turn: s.seek_turn })
+            }
+            .SeekRests { turn } => if turn == s.seek_turn { s.seek.typing = false }
+            .SeekLeft => if s.seek.open && s.note.trim() == "" { s.close_seek() }
         }
         s.follow()
+        if s.seek_arrives {
+            s.seek_arrives = false
+            s.press_seek(mut cmds)
+        }
         s.arm_timers(mut cmds)
         s.arm_clock(mut cmds)
     }
@@ -171,14 +203,54 @@ priv fn Model.arm_timers(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// One step a second, only while the screen shows something at work.
 priv fn Model.arm_clock(mut s: Model, mut cmds: ui.Cmds<Msg>) {
     if !s.app.ready() || s.clock_armed { return }
-    let .Session { source, session } = s.app.route.current() else { return }
-    if s.app.hub.sessions.running(source, session) {
+    let still = s.reduce_motion || s.app.power_save
+    let runs = match s.app.route.current() {
+        .Session { source, session } => s.app.hub.sessions.running(source, session)
+        .Hub => !still && openhub.screen.hub.has_reader(s.app.hub)
+        .Persona { .. } => !still && s.paint.shown == openhub.ui.figure.Pose.Working
+        _ => false
+    }
+    if runs {
         s.clock_armed = true
         let wait = openhub.ui.tokens.STEP_CLOCK_MS
         cmds.after(std.time.millis(wait), Msg.ClockTick)
     }
+}
+
+// --- The search field
+
+/// It gives way for a beat and then opens. With reduced motion it is open at once.
+priv fn Model.press_seek(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    if s.seek.open || s.seek.pressed { return }
+    if s.look().reduced { return s.open_seek(mut cmds) }
+    s.seek.pressed = true
+    s.seek_turn += 1
+    cmds.after(std.time.millis(openhub.ui.motion.SEEK_BEAT_MS), Msg.SeekOpens { turn: s.seek_turn })
+}
+
+priv fn Model.open_seek(mut s: Model, mut cmds: ui.Cmds<Msg>) {
+    s.seek = openhub.ui.components.seek.State { open: true }
+    s.seek_landed = false
+    cmds.focus(openhub.screen.fields.search_text())
+}
+
+/// Closed it holds nothing, so this ends the search too.
+priv fn Model.close_seek(mut s: Model) {
+    s.seek = openhub.ui.components.seek.State {}
+    s.seek_turn += 1
+    s.end_search()
+}
+
+priv fn Model.end_search(mut s: Model) {
+    s.note = ""
+    let looked = match s.app.route.current() {
+        .Find { text, .. } | .Files { text, .. } => text != ""
+        _ => false
+    }
+    if looked { s.search() }
 }
 
 // --- State
@@ -268,6 +340,7 @@ priv fn Model.enter(mut s: Model) {
     if s.shown is .Some(old) && old == screen { return }
     let before = s.shown.clone()
     s.shown = .Some(screen.clone())
+    if before is .Some(.Session { .. }) { s.open_groups.retain { k => !openhub.screen.session.is_fan(k) } }
     if before is .Some(.Link { .. }) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Link { msg: openhub.state.link.Msg.Close }) }
     // Whatever leads away from the scanner ends it, and with it the camera.
     if before is .Some(.Scan) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Scan { msg: openhub.state.scan.Msg.Close }) }
@@ -296,6 +369,20 @@ priv fn Model.enter(mut s: Model) {
     s.pages = 1
     if screen is .Find { text, .. } { s.note = text.clone() }
     if screen is .Files { text, .. } { s.note = text.clone() }
+    // The same list with another search keeps its field. Another list starts closed, and one with a search starts open.
+    let same = match screen {
+        .Find { source, .. } => before is .Some(.Find { source: old, .. }) && old == source
+        .Files { source, session, path, .. } => before is .Some(.Files { source: a, session: b, path: c, .. }) && a == source && b == session && c == path
+        _ => false
+    }
+    if !same {
+        s.seek_turn += 1
+        s.seek_landed = true
+        // One that the user comes back to does not take the keyboard. Its last screen is no longer below it.
+        let new = before is .Some(old) && s.app.route.screens().contains(old)
+        s.seek_arrives = screen is .Find { .. } && s.note == "" && new
+        s.seek = openhub.ui.components.seek.State { open: s.note != "" || (screen is .Find { .. } && !new) }
+    }
     if screen is .Persona { source, session } { s.note = s.app.hub.personas.own(source, session).name.clone() }
     if screen is .Handoff { source, session } && s.app.hub.handoff.is_about(source, session) { s.note = s.app.hub.handoff.note.clone() }
     if screen is .Details { source, session } {
@@ -559,6 +646,8 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
                     return
                 }
             }
+            // The first step back closes the search. Where searching is all there is to do, it leaves the screen.
+            if s.seek.open && !(s.app.route.current() is .Find { .. }) { return s.close_seek() }
             s.go(openhub.app.route.Msg.Back)
         }
         .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
@@ -639,6 +728,11 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             s.asked = openhub.screen.manage.Asked.Nothing
         }
         .Search => s.search()
+        .Seek { open } => if open { s.press_seek(mut cmds) } else { s.close_seek() }
+        .ClearSearch => {
+            s.end_search()
+            cmds.focus(openhub.screen.fields.search_text())
+        }
         .Restore { session: other } => s.carry_out(source, openhub.adapter.contract.Command.Unarchive(other.clone()))
         .Copy => {
             if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) || s.picked == "" { return }
@@ -800,7 +894,6 @@ priv fn Model.on_persona(mut s: Model, act: openhub.screen.persona.Act, source: 
     match act {
         .Shape { shape } => s.edit_persona(source, session, openhub.state.persona.Edit.Shape { shape })
         .Eyes { eyes } => s.edit_persona(source, session, openhub.state.persona.Edit.Eyes { eyes })
-        .Treatment { treatment } => s.edit_persona(source, session, openhub.state.persona.Edit.Treatment { treatment })
         .Color { action } => match action {
             .Drag { color } => {
                 s.paint.hsv = .Some(color)
@@ -1027,6 +1120,7 @@ priv fn Model.look(s: Model) -> openhub.ui.look.Look {
         rtl: lang == openhub.text.format.Language.Persian
         reduced: s.reduce_motion || s.app.power_save
         settled: s.host_ns < s.settled_until
+        touch: s.touch
     }
 }
 
@@ -1279,6 +1373,8 @@ priv fn Model.on_session(mut s: Model, msg: openhub.screen.session.Msg, mut cmds
     let .Session { source, session } = s.app.route.current() else {
         return
     }
+    // Anything that is done in the session puts the controls of a step back (D-121).
+    if !(msg is .ToggleGroup { .. }) { s.open_groups.retain { k => !openhub.screen.session.is_fan(k) } }
     match msg {
         .Back => {
             // `let_go` closes it, unless another screen below is about it too.
@@ -1287,6 +1383,7 @@ priv fn Model.on_session(mut s: Model, msg: openhub.screen.session.Msg, mut cmds
         .RetryOpen => { s.dispatch_hub(openhub.state.hub.Msg.OpenSession { source, session }, mut cmds) }
         .LoadHistory | .RetryHistory => { s.dispatch_hub(openhub.state.hub.Msg.LoadHistory { source, session }, mut cmds) }
         .ToggleGroup { key } => {
+            s.open_groups.retain { k => k == key || !openhub.screen.session.is_fan(k) }
             if s.open_groups.contains(key.clone()) {
                 s.open_groups.retain { k => k != key.clone() }
             } else {
@@ -1399,8 +1496,6 @@ priv fn sync_slot(mut slot: EditorSlot, wanted: str, focused: bool) {
 
 priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
     if !s.app.ready() { return }
-    let lang = s.app.language()
-    let words = openhub.text.format.words(lang)
     match s.app.route.current() {
         .Settings => {
             let scheme = s.app.hub.settings.editing
@@ -1469,7 +1564,6 @@ priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
             }
         }
     }
-    let _ = words
 }
 
 /// Editors of an earlier form go, with what was typed into them.
@@ -1532,10 +1626,9 @@ priv fn Model.target_for(mut s: Model, id: ui.Id) -> Option<FieldTarget> {
             if id == openhub.screen.fields.persona_name() { return .Some(FieldTarget.Note) }
             if id == openhub.screen.fields.persona_hex() { return .Some(FieldTarget.Hex) }
         }
-        .Models { .. } | .Agents { .. } => if id == openhub.screen.fields.choose_find() { return .Some(FieldTarget.Note) }
         .Run { .. } => if id == openhub.screen.fields.run_text() { return .Some(FieldTarget.Note) }
         .New { .. } => if id == openhub.screen.fields.new_name() { return .Some(FieldTarget.Note) }
-        .Find { .. } | .Files { .. } => if id == openhub.screen.fields.search_text() { return .Some(FieldTarget.Note) }
+        .Find { .. } | .Files { .. } | .Archived { .. } | .Models { .. } | .Agents { .. } | .Tools { .. } | .Commands { .. } => if id == openhub.screen.fields.search_text() { return .Some(FieldTarget.Note) }
         .Related { .. } => if id == openhub.screen.fields.beside_text() { return .Some(FieldTarget.Note) }
         .Handoff { .. } => if id == openhub.screen.fields.handoff_text() { return .Some(FieldTarget.Note) }
         .Move { .. } => if id == openhub.screen.fields.move_folder() { return .Some(FieldTarget.Note) }
@@ -1650,6 +1743,7 @@ priv fn Model.prepare_editor(mut s: Model, target: FieldTarget) {
                 .New { .. } => title = words.new_name.clone()
                 .Find { .. } => { title = words.find_hint.clone(); action = ui.android.ReturnKey.Search }
                 .Files { .. } => { title = words.files_find.clone(); action = ui.android.ReturnKey.Search }
+                .Archived { .. } => { title = words.find_hint.clone(); action = ui.android.ReturnKey.Done }
                 .Related { .. } => title = words.beside_hint.clone()
                 .Handoff { .. } => { title = words.hand_note.clone(); keyboard = ui.android.Keyboard.Message; action = ui.android.ReturnKey.Newline }
                 // Nothing is corrected in what a computer reads.
@@ -1676,7 +1770,13 @@ priv fn Model.prepare_editor(mut s: Model, target: FieldTarget) {
         .Hex => configure(mut s.hex_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
         .Address => configure(mut s.address_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
         .Composer { .. } => configure(mut s.composer_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
-        .Note => configure(mut s.note_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
+        .Note => {
+            configure(mut s.note_slot.editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action)
+            // While the search field still grows, its own text stands in it and moves with it, and the keyboard already comes.
+            let grows = s.seek.open && !s.seek_landed
+            s.note_slot.editor.hold_ime = grows
+            s.note_slot.editor.show_ime_while_held = grows
+        }
         .Form { slot, .. } => configure(mut s.form_slots[slot].editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
         .Question { slot, .. } | .Reason { slot, .. } => configure(mut s.question_slots[slot].editor, size, line, face, rgb, hint_rgb, caret, title, keyboard, action),
         .Fill { slot, .. } => {
@@ -2066,33 +2166,27 @@ priv fn ViewState.card_seen(s: ViewState, id: ui.Id, end: bool) -> bool {
 priv fn ViewState.mark_presented(mut s: ViewState) -> bool {
     if !s.model.app.ready() || s.model.app.hub.approvals.covered { return false }
     let route = s.model.app.route.current()
-    let entries = s.model.app.hub.approvals.entries.clone()
+    if !(route is .Hub || route is .Session { .. }) { return false }
     let changed = false
-    let k: u64 = 0
-    for entry in entries {
+    // This runs in every frame, so the requests are read where they are and not copied.
+    for k in 0..s.model.app.hub.approvals.entries.len() {
         let visible = match route {
-            .Hub => true
-            .Session { source, session } => entry.source == source && entry.request.session == session
-            _ => false
+            .Session { source, session } => s.model.app.hub.approvals.entries[k].source == source
+                && s.model.app.hub.approvals.entries[k].request.session == session
+            _ => true
         }
-        if visible {
-            let card_id = openhub.screen.fields.request_card(k)
-            if s.card_seen(card_id, false) {
-                let source = entry.source.clone()
-                let request = entry.request.id.clone()
-                if !entry.appeared {
-                    let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Appeared { source: source.clone(), request: request.clone() })
-                    changed = true
-                }
-                let is_approval = entry.request.kind is .Approval { .. }
-                if is_approval && entry.stage == openhub.model.approval_gate.Stage.Open && entry.complete() && !entry.end_shown
-                    && s.card_seen(openhub.screen.fields.request_action(k), true) {
-                    let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Shown { source, request, end: true })
-                    changed = true
-                }
-            }
-        }
-        k += 1
+        if !visible || !s.card_seen(openhub.screen.fields.request_card(k), false) { continue }
+        let appears = !s.model.app.hub.approvals.entries[k].appeared
+        let ends = s.model.app.hub.approvals.entries[k].request.kind is .Approval { .. }
+            && s.model.app.hub.approvals.entries[k].stage == openhub.model.approval_gate.Stage.Open
+            && s.model.app.hub.approvals.entries[k].complete() && !s.model.app.hub.approvals.entries[k].end_shown
+            && s.card_seen(openhub.screen.fields.request_action(k), true)
+        if !appears && !ends { continue }
+        let source = s.model.app.hub.approvals.entries[k].source.clone()
+        let request = s.model.app.hub.approvals.entries[k].request.id.clone()
+        if appears { let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Appeared { source: source.clone(), request: request.clone() }) }
+        if ends { let _ = s.model.apply_hub_quiet(openhub.state.hub.Msg.Shown { source, request, end: true }) }
+        changed = true
     }
     changed
 }
@@ -2366,6 +2460,7 @@ pub fn event(
     }
     let before_rev = s.model.app.revision
     let was_ready = s.model.app.ready()
+    let was_searching = s.model.seek.open && s.surface.inner.window.focused() == openhub.screen.fields.search_text()
     let was_failed = openhub.app.headless.App.failed(s.model.app)
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
     // `Surface.step` draws at the scene's own time and only routing a tick moves that time: without it a spring, a
@@ -2377,7 +2472,7 @@ pub fn event(
     }
     if kind == ui.android.EV_EXTERNAL {
         s.model.accept(text)
-        if s.model.runner.timers.len() > 0 || s.model.app.revision != before_rev {
+        if s.model.runner.timers.len() > 0 || s.model.app.revision != before_rev || s.model.seek_arrives {
             ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived)
         }
     } else if kind == ui.android.EV_EDGES {
@@ -2404,7 +2499,10 @@ pub fn event(
             s.model.sync_editors(focus_before)
             s.surface.step(s.model, handle)
             let focused = s.surface.inner.window.focused()
-            if s.model.app.ready() && s.model.target_for(focused) is .Some(_) {
+            s.land_seek()
+            // The keyboard's own text field takes over from the drawn one, but not while the search field grows.
+            let held = s.model.seek.open && !s.model.seek_landed && focused == openhub.screen.fields.search_text()
+            if s.model.app.ready() && !held && s.model.target_for(focused) is .Some(_) {
                 let _ = s.surface.overlay(focused)
             }
             s.surface.show(handle)
@@ -2417,15 +2515,17 @@ pub fn event(
                 s.see_pictures()
                 s.place_camera()
                 // Only a message of the view can start a timer.
-                if s.model.runner.timers.len() > 0 { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
+                if s.model.runner.timers.len() > 0 || s.model.seek_arrives { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.Arrived) }
             }
             s.flush_outbox()
         }
     } else if kind == ui.android.EV_EDIT || kind == ui.android.EV_EDITOR_HEIGHT {
         if s.model.app.ready() {
             let focus = s.surface.inner.window.focused()
+            let before = s.model.note.clone()
             if s.model.editor_edit(focus, ev, text) {
                 s.surface.inner.window.invalidate()
+                if s.model.seek.open && s.model.note != before { ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.SeekTyped) }
             }
         }
     } else if kind == ui.android.EV_SUBMIT {
@@ -2443,6 +2543,10 @@ pub fn event(
         }
     } else {
         ui.android.route(mut s.surface.inner.window, mut s.model, ev)
+        s.feel(ev)
+    }
+    if was_searching && s.model.seek.open && s.model.note.trim() == "" && s.surface.inner.window.focused() != openhub.screen.fields.search_text() {
+        ui.dispatch(mut s.surface.inner.window, mut s.model, Msg.SeekLeft)
     }
     s.surface.inner.window.prefer(if s.model.reduce_motion || s.model.app.power_save { .Reduced } else { .Full })
     if s.model.app.ready() { provide { PictureHost.Live } { s.place_pictures(handle) } }
@@ -2477,6 +2581,54 @@ pub fn system_edges_decode(text: [u8]) -> Option<ui.android.Insets> {
     .Some(ui.android.Insets { left: e.left, top: e.top, right: e.right, bottom: e.bottom })
 }
 
+/// The text field of the phone is placed by its rectangle and does not grow, so it waits until its place is all inside the
+/// search field for the first time.
+priv fn ViewState.land_seek(mut s: ViewState) {
+    if !s.model.seek.open || s.model.seek_landed { return }
+    let .Some(text) = s.surface.inner.window.rect_of(openhub.screen.fields.search_text()) else { return }
+    let .Some(shape) = s.surface.inner.window.rect_of(openhub.ui.components.seek.skin(openhub.screen.fields.search())) else { return }
+    let slack = openhub.ui.tokens.FEATHER
+    s.model.seek_landed = text.x >= shape.x - slack && text.x + text.w <= shape.x + shape.w + slack
+}
+
+/// Tells the control under the finger where the finger is, so that it follows it without a message. Only one that
+/// captures the finger (`View.on_drag`) asks for this; every other touch changes nothing and draws nothing here.
+priv fn ViewState.feel(mut s: ViewState, ev: ui.engine.HostEvent) {
+    let x = ev.a.to_f32() / TOUCH_UNITS.to_f32()
+    let y = ev.b.to_f32() / TOUCH_UNITS.to_f32()
+    if ev.kind == ui.engine.EV_DOWN {
+        s.model.down_x = x
+        s.model.down_y = y
+    }
+    let touch: Option<openhub.ui.look.Touch> = if s.surface.inner.window.is_dragging() {
+        // Another event while the finger rests, such as a key, does not move it.
+        if ev.kind != ui.engine.EV_DOWN && ev.kind != ui.engine.EV_MOVE { return }
+        let moved = ev.kind == ui.engine.EV_MOVE
+        if moved && !(s.model.touch is .Some(old) && old.moved) {
+            s.model.down_x = x
+            s.model.down_y = y
+        }
+        let id = s.surface.inner.window.drag_id()
+        match s.surface.inner.window.rect_of(id) {
+            .Some(r) => {
+                // Where the part that goes along was when the finger took it: it may still have been on its way.
+                let part: Option<f32> = if s.model.touch is .Some(old) && old.moved { old.part } else {
+                    match s.surface.inner.window.rect_of(id.child("drop")) { .Some(d) => .Some(d.x + d.w / 2.0 - r.x), .None => .None }
+                }
+                .Some(openhub.ui.look.Touch {
+                    part
+                    id: id.bits, x: x - r.x - r.w / 2.0, y: y - r.y - r.h / 2.0, moved, dx: x - s.model.down_x
+                    dy: y - s.model.down_y
+                })
+            }
+            .None => .None
+        }
+    } else { .None }
+    if touch == s.model.touch { return }
+    s.model.touch = touch
+    s.surface.inner.window.invalidate()
+}
+
 priv fn ViewState.flush_outbox(mut s: ViewState) needs { Bridge } {
     while s.model.runner.outbox.len() > 0 {
         let frame = s.model.runner.outbox.remove(0) catch { NotFound {} => break }
@@ -2503,6 +2655,9 @@ priv fn bind_font(handle: u64, weight: openhub.ui.typography.Weight) needs { ui.
     let _ = ui.android.font(handle, openhub.ui.look.face(weight), openhub.ui.typography.font_file(weight), 0, false)
 }
 
+/// Android sends the place of a finger in sixteenths of a dp.
+const TOUCH_UNITS: i32 = 16
+
 @export("blood_android_snapshot")
 pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
     let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u64 }
@@ -2517,6 +2672,11 @@ pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
 pub fn editor(handle: u64, mut out: [u8]) -> u64 {
     let .Some(s) = std.hot.try_box_take<ViewState>(handle) else { return 0u64 }
     defer { std.hot.box_put<ViewState>(handle, move s) }
+    s.write_editor(mut out)
+}
+
+/// What the text field of the phone is told, for the field that has the keyboard. The size it needs when `out` is too small.
+pub fn ViewState.write_editor(mut s: ViewState, mut out: [u8]) -> u64 {
     if !s.model.app.ready() { return 0u64 }
     let focus = s.surface.inner.window.focused()
     if focus.is_none() { return 0u64 }
@@ -2549,6 +2709,7 @@ pub fn reader(handle: u64, mut out: [u8]) -> u64 {
 
 priv fn draw_hub_route(mut sv: ui.View<openhub.screen.hub.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
     let view = openhub.screen.hub.View {
+        beat: s.tick
         side: s.insets.left + s.insets.right
         hub: s.app.hub.clone()
         marks: source_marks(s, "")
@@ -2655,6 +2816,7 @@ priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model
         .None => openhub.state.session.Transcript { source: source.clone(), session: session.clone() }
     }
     let view = openhub.screen.session.View {
+        beat: s.tick
         hub: s.app.hub.clone()
         source: source.clone()
         session: session.clone()
@@ -2678,6 +2840,7 @@ priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model
 priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, screen: openhub.app.route.Screen, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
     let (source, session) = s.subject()
     let view = openhub.screen.manage.View {
+        beat: s.tick
         hub: s.app.hub.clone()
         marks: source_marks(s, if screen is .Source { source: about } { about } else { "" })
         source, session
@@ -2686,6 +2849,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
             _ => ""
         }
         text: s.live_of(s.note_slot.clone(), "")
+        seek: s.seek
         asked: s.asked
         shown_all: s.shown_all.clone()
         folder: s.folder.clone()

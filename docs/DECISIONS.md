@@ -1267,6 +1267,8 @@ OpenCode takes several addresses from its pairing code and has no such form yet.
 
 ### D-73 A character for the work of a session
 
+**How it looks was changed by D-120.**
+
 2026-12-31. The owner wants sessions to feel like somebody works on them. One figure, drawn from the tile and the line of the product, shows what the source says: working, queued, needs you, new reply, failed, quiet, or nobody can be heard (DESIGN §6.2).
 
 | Topic | Decision | Reason |
@@ -1278,6 +1280,8 @@ OpenCode takes several addresses from its pairing code and has no such form yet.
 | Origin | Drawn for this product. Nothing was taken from OpenBot, which has portraits of its own | Its licence allows ideas only (AGENTS §7) |
 
 ### D-74 What may loop
+
+**The figure reads now instead of writing, one step a second (D-120).**
 
 2026-12-31. Replaces "the working mark only, at most one large instance" of DESIGN §7. Only work loops: the Hub mark in its title bar with the figure of the first session at work, and the figure in the title bar of a session. One figure on a page moves at most, until more has been measured on a phone; the research on OpenBot proposes the same (its D-91). Nothing loops while a request waits, with reduced motion or in battery saver.
 
@@ -1399,6 +1403,8 @@ They are worked out in [DECISION-PROPOSALS](research/openbot/DECISION-PROPOSALS.
 
 ### D-108 A family of characters
 
+**The bodies, eyes, materials and things beside them are replaced by D-120. The rule that a look says nothing, and that nothing is claimed about the agent, stays.**
+
 2026-12-31, on the owner's order. It changes "One figure for all" and "No name" of D-73; the rest of D-73 and all of D-74 stay. **Revised the same day:** the owner rejected the first figures (white shapes drawn with lines, crossed eyes, a desk) as cheap, and they were thrown away. Simple moulded bodies whose eyes sit on a ball and follow something are the art direction of "Eye Tracker" by Bencho (MIT). Bodies, light, materials, eyes, poses and code are our own and are Blood.
 
 | Topic | Decision | Reason |
@@ -1416,6 +1422,8 @@ A figure in a row has at most 448 triangles, one from 64 dp on at most 2,534. On
 
 ### D-109 The colour of a character
 
+**The surface is gone and the edge is thinner since D-120.**
+
 2026-12-31, owner: the user may choose it, and white is the default.
 
 | Topic | Decision | Reason |
@@ -1428,6 +1436,8 @@ A figure in a row has at most 448 triangles, one from 64 dp on at most 2,534. On
 | Accent | Independent of it. Changing one does not change the other | One is for the app, one for a figure |
 
 ### D-110 Whose look it is, and where it is kept
+
+**The surface is gone since D-120. Names, colours, shapes and eyes are kept as described here.**
 
 2026-12-31.
 
@@ -1553,6 +1563,8 @@ Nothing calls for the fallback to Rust. The design gate stays closed until the m
 
 ### D-119 Bodies with light: a mesh of our own
 
+**Holds for the donut only since D-120. Characters are flat.**
+
 2026-12-31. The owner wants bodies that look modelled, not lines and flat shapes. The toolkit has no gradient on a path, no 3D and no smoothing of triangles, but it paints triangles whose corners each have a tone. `core/ui/mesh.blood` builds bodies from them.
 
 | Topic | Decision | Reason |
@@ -1566,6 +1578,106 @@ Nothing calls for the fallback to Rust. The design gate stays closed until the m
 | Without 3D | No engine, no shader of our own, no vendored change, no Java or C | I-3 to I-5, I-13, I-14 |
 
 The time of a frame on a phone was **not measured**. If P-5 is missed because of it, the number of points is reduced first.
+
+### D-120 The characters are the block "Eye tracker"
+
+2026-12-31, on the owner's order: "exactly this one", and anything of our own only as a change of it. It replaces the look of the characters in D-108 and D-119, and the surface and the edge in D-109 and D-110. The donut keeps D-119. The design is "Eye tracker" by Bencho (MIT). Its measures are used; its code is not. Everything is Blood.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Body | Flat, in one colour: cube, pill, hexagon, ball, hexagon on its side. All five are outlines of the block. No light, shade, shadow, limb or thing beside it | Owner |
+| Eyes | Slanted 9 × 15, dots 11 × 11, squares 12 × 12 of 100. Two points of one ball, 0.19 of its half to each side, turned by one yaw and pitch. The far one gets narrower and smaller; the pair leans by 64° · x · y. They are cut off where the body ends | The formulas of the block. Tests hold numbers that were worked out outside of Blood |
+| Small sizes | Eyes are 1.45 times as large in a row and 1.12 times in a tile | The block has the same knob for a small mark |
+| States | Only gaze, lids, size and lean of the same eyes, the lean and fading of the same body, and the speech bubble of the block. The bubble has a caret and no words | I-10: a figure has no thoughts. The word stands beside it |
+| At work | It reads: four places on a line, one a second, then the next line. The toolkit moves the eyes between two steps, so nothing is built again. While it reads, the pair stands level, because a turned node costs a picture of its own. The clock runs only while such a figure is shown, and not with reduced motion | I-12 |
+| Without a choice | Cube, pill or hexagon and one of three eyes, from the same hash as before. Ball and flat hexagon are only a choice | The hash stays; the lists got shorter, so faces change once with 0.0.15 |
+| Surface | Gone, with dome, drop, tile and lenses. A stored one counts as never chosen; colour and name stay. The column stays in schema 8 and is written empty | They are not of the block |
+| Edge | Only below 2:1 on what is behind it, a hairline of its own hue at 2:1. It was 3:1 | At 3:1 it was an outline and changed the design. Eyes have at least 3:1 on the body, and the word at least 4.5:1 |
+| Appearance | The figure stands on a plain ground. A finger leads the eyes with the follow, reach, spring and blink of the block, and the body gives by 4% | It is the block |
+
+Small differences: the body goes over with a spring instead of the curve of the block, so it starts up to 17% later and passes its mark by as much. The caret stands still. The bubble has a gap in the colour of the page, because it can have the colour of the body.
+
+Not taken over: the lines that the block says when it is poked, and its glances and blinks without a reason. They would claim a mood, and cost frames while nothing happens.
+
+### D-121 A step is a card with its controls in the corner
+
+2026-12-31, on the owner's order: "Action node" by Bencho (MIT), without a visible difference, where it is useful in the chat. Rebuilt in Blood; no code of it is used.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Shape | Every size, the path along the outline, the hiding place, the order and the spring are those of the reference. `core/test/ui/action_node_tests.blood` compares 27 places with numbers worked out from its formulas in another language | Owner |
+| Corners | Circular on this card, not a squircle | The controls ride along the circle of the corner |
+| Where | One card for each group of steps in a conversation, for every harness | A step of an automation and a step of an agent are the same thing |
+| Controls | Only what the source can do: show the steps, what a step wrote (failed first, then running, then the last), the session a step started, the picture a step made. Two to four of them | I-10. Nothing was added so that there is something to show |
+| Only one thing to do | There are no controls, and the press of the card does it | A drawer with one thing in it is one press too many |
+| Press instead of hover | A press brings them out and the next one puts them back. One card at a time has them out, and anything else that is done in the session puts them back | A phone has no hover |
+| Room | The card keeps 54 dp free at its end always, and above it while it has controls | Nothing is covered, nothing moves when they come out. The reference keeps the same air |
+| Requests | Unchanged. They are never a step card | I-8 |
+| Hairline | In light mode card and controls have the hairline of an island. The reference has it as an option | White on `#FBFBFB` cannot be seen without it |
+| Spring | 0.30 s, bounce 0.26, the closest to the whole path of the reference (at most 2.3% apart at 60 frames). It passes its mark by 3.2% instead of 5.1%. The same for the search field | The toolkit knows duration and bounce only |
+| Type | The letter spacing of the product, not the −0.01 em of the block | DESIGN §4 |
+| Not taken over | The growth to 1.12 under the pointer. Blood 0.0.25 has no pressed scale; the control dims to 85% like every other one. The coloured discs are neutral with the sign of the kind of the step | DESIGN §3, §7 |
+
+**Exception to PERFORMANCE §5.** The controls start one after the other, and the toolkit's own transitions cannot wait. So four springs redraw the screen while they travel: 36 frames after a press, none before and none after.
+
+### D-122 The liquid switch
+
+2026-12-31, owner: the switch is "Liquid toggle" by Bencho (MIT), as a curved square. The code is our own and is Blood.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Shape | Track and drop are squircles. The one change of shape that the owner asked for | Owner |
+| Size | 64 × 32 with a drop of 25: the 92 × 46 × 36 of the reference at 32/46 | It stands at the end of a row |
+| Liquid | One drop. It gets longer with its speed and thinner by the same factor, so its area stays; 1.11 times as long in a full crossing. There is no goo filter: the current reference removed its own, because one body has nothing to merge with | Same as the reference |
+| Crossing | Stiffness 170, damping 21.5, mass 0.9. A test compares each frame with that spring: never more than 3% of the way apart | Same as the reference |
+| Colour | Off: `well` with 19% ink in the drop. On: the accent with `on_accent`. They go over in 420 ms | I-16 replaces the black of the reference |
+| Edge | A hairline in `quiet` while it is off. The reference has it as an option | Without it a light track on a white island cannot be told from the island |
+| Finger | Sideways the drop follows one to one, from where it is; the middle decides when it is let go. One that is taken on its way goes on from there. If the change waits for an answer, the drop goes back until the source says it is so. A tap turns it over. A finger that goes up or down scrolls | A phone. Unlike the reference the state changes on release and not in the middle of the push, because a change can go to a computer or ask a question. The colour does change in the middle |
+| Swell | 1.035 while it is touched | A finger does not hover |
+| TalkBack | The whole line stays the one target with its words and state | Unchanged |
+
+### D-123 Search is one object
+
+2026-12-31, on the owner's order: "Seek" by Bencho (MIT) without a visible difference, rebuilt in Blood. Geometry and behaviour are taken from it; the code is our own.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Shape | A circle of 48 with a lens of 20, 14 from its edge. It grows from its middle into the field; the lens keeps its distance. Fully round at every width, flat, no line | The reference. Nothing is swapped for something else |
+| Width | The room of the column, 360 at most | 360 is the widest setting of the reference; its usual 240 leaves too little for a file name on a phone |
+| Movement | Yields to 0.93, a beat of 90 ms, then opens and takes the keyboard. 0.30 s with bounce 0.26. The words come from 55% of the way on and slide 6. The lens goes from 1.5 to 1.8 until nothing was typed for 340 ms | The reference |
+| Leaning | Up to 4.5 dp, only while a finger is on it | A phone has no pointer that hovers. The hover size 1.045 is absent for the same reason |
+| Colour | `raised`, with the lens in ink and the hint in `quiet` | I-11 |
+| Added | A cross that clears, once something is written. The lens of an open search that the source carries out can be pressed to search | A phone has no Escape key, and TalkBack needs a way without the Search key of the keyboard |
+| Closing | Empty and without the keyboard it closes. Back closes it and forgets the search; in "Search sessions" Back leaves the screen, because there is nothing else on it | Escape and blur of the reference |
+| Text field of the phone | Waits (`hold_ime`, `show_ime_while_held`) until its place lies inside the grown shape for the first time. Until then the drawn words move with the shape, and the keyboard already comes | It is placed by a rectangle and would float |
+
+### D-124 What moves is not drawn again
+
+2026-12-31, owner: the choice of the colour mode lags while it slides.
+
+**Measured** on the build host, release build, one change of the mode: every one of its 19 frames drew the whole screen again and allocated (139 allocations, 37.7 KB a frame). The pill crossed in about 0.18 s with steps of up to 21.7 dp.
+**Not proven:** that this is what the owner sees. A frame took about 0.2 ms on the host, which is short. D-33 found about 30 ms a frame for filled cards on the reference phone, cause unknown. If that holds in Settings, a slide of 0.18 s had about five frames. Nothing was measured on a phone.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Choice, small choice, filter | The toolkit moves the pill and fades the words. The app is drawn once, for the change itself | No work per frame that can be left out |
+| Words | Each stands there twice: as it reads on the ground, below the pill, and as it reads on the pill, above it. The upper one shows while the pill is under it | A word cannot change its colour without a new draw |
+| Time | The spring of the switch, 0.457 s, steps of up to 9.6 dp | More frames for the same way, also when each is slow |
+| A new colour mode | Every colour changes in the first frame, that of the pill too. Only its place moves | Text cannot fade between two modes, so a slow change would be unreadable on the way |
+| Every frame | Requests that wait are read in place, and only where they can be seen. They were copied in every frame on every screen | Found while measuring |
+| Switch | It is drawn again while it moves, about 0.8 s. Its length depends on its speed, and the toolkit has no such movement | Recorded exception |
+
+### D-125 Version 0.0.15
+
+2026-12-31, owner: wave 3 goes into the next version.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Name | `0.0.15`, and `version_code` 2 | I-15. Android does not count a build with the same code as newer |
+| From now on | Each new `0.0.1x` that leaves the build computer raises `version_code` by 1. It never goes back | An update installs over the old one and keeps the data |
+| Release | None. `0.0.15` goes only to the owner's phone | D-18, ROADMAP §1 |
+| Old records | Acceptance records, reports and earlier decisions keep `0.0.14` | They say what was tested then |
+| Plan | [CORE-TIMELINE](plans/CORE-TIMELINE.md) holds the dates; ROADMAP keeps the conditions | One place for each |
 
 ## 3. Open items for the owner
 

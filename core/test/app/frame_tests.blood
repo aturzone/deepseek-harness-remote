@@ -285,10 +285,10 @@ test "a chosen appearance and language move the pill without another touch" {
             for name in ["mode", "language"] {
                 let choice = deck().child("main").child("look").child("island").child(name).child("choice")
                 let to = choice.child("row").child("part1")
-                assert (centre(p, choice.child("rail").child("pill")) - centre(p, to)).abs() > 20.0
+                assert (centre(p, choice.child("rail").child("mover").child("pill")) - centre(p, to)).abs() > 20.0
                 tap(mut p, to)
                 let _ = run(mut p, SETTLED)
-                assert (centre(p, choice.child("rail").child("pill")) - centre(p, to)).abs() < 1.0
+                assert (centre(p, choice.child("rail").child("mover").child("pill")) - centre(p, to)).abs() < 1.0
                 assert rests(mut p)
             }
             assert look(p, |s| s.model.app.mode()) == .Some(openhub.ui.tokens.Mode.Light)
@@ -469,4 +469,65 @@ priv fn still(mut p: Phone) -> bool needs { Host } {
     external(mut p, openhub.port.frame.SYSTEM_POWER_SAVE, 0, [0u8])
     let _ = run(mut p, SETTLED)
     calm
+}
+
+test "the controls of a step come out with a press, go back with the next one, open what they say, and then all rests" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            change(p, |mut s| {
+                let entry = s.model.app.hub.sessions.sessions[0].clone()
+                let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Session { source: entry.source.clone(), session: entry.session.id.clone() } })
+                s.surface.inner.window.invalidate()
+            })
+            send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+            let _ = run(mut p, SETTLED)
+            // One group of two steps, of which the second wrote something.
+            change(p, |mut s| {
+                let entry = s.model.app.hub.sessions.sessions[0].clone()
+                for i in 0..s.model.app.hub.sources.entries.len() { s.model.app.hub.sources.entries[i].capabilities.output = true }
+                let made: Vec<openhub.model.block.Block> = []
+                for i in 1u64..3u64 {
+                    made.push(openhub.model.block.Block { id: "n$i", author: .Agent, at: .None, body: .Step {
+                        title: "Read", kind: .Read, state: .Done, origin: .None, parent: .None, started: .None, duration: .None
+                        output: if i == 1 { .None } else { .Some("o1".clone()) }
+                    } })
+                }
+                s.model.app.hub.approvals.entries = []
+                s.model.app.hub.sessions.transcripts = [openhub.state.session.Transcript {
+                    source: entry.source.clone(), session: entry.session.id.clone(), loaded: true, blocks: move made
+                }]
+                s.surface.inner.window.invalidate()
+            })
+            send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+            let _ = run(mut p, SETTLED)
+            let group = deck().child("talk").child("g_n1")
+            let head = group.child("seat").child("card").child("head")
+            let place = group.child("fan").child("spots").child("place")
+            assert shown(p, head) && !shown(p, place.index(1).child("control"))
+            tap(mut p, head)
+            let drawn = run(mut p, SETTLED)
+            // The travel is short, and it is all that is drawn.
+            assert drawn < 60 && (reduced || drawn > 10)
+            assert seen(p, place.index(0).child("control")).pressable && seen(p, place.index(1).child("control")).pressable && rests(mut p)
+            tap(mut p, head)
+            let _ = run(mut p, SETTLED)
+            assert !shown(p, place.index(0).child("control")) && rests(mut p)
+            // Unfolding the steps puts the controls back.
+            tap(mut p, head)
+            let _ = run(mut p, SETTLED)
+            tap(mut p, place.index(0).child("control"))
+            let _ = run(mut p, SETTLED)
+            assert shown(p, group.child("seat").child("card").child("steps").child("step").index(1)) && !shown(p, place.index(0).child("control")) && rests(mut p)
+            tap(mut p, head)
+            let _ = run(mut p, SETTLED)
+            tap(mut p, place.index(1).child("control"))
+            let _ = run(mut p, SETTLED)
+            assert look(p, |s| s.model.app.route.current() is .Output { output, .. } && output == "o1") == .Some(true)
+            // Whoever comes back finds them put away.
+            assert look(p, |s| s.model.open_groups.any { key => openhub.screen.session.is_fan(key) }) == .Some(false)
+            assert openhub.app.close(p.handle)
+        }
+    }
 }

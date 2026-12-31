@@ -17,20 +17,33 @@ pub fn draw(
         let kinds: Vec<openhub.model.item.Kind> = if only_commands { [.Command] } else { [
             .Process, .Mcp, .Automation, .Command, .Agent, .Skill, .Plugin, .Provider, .Reference, .Artifact, .Media, .Folder, .Device, .Setting
         ] }
+        let count: u64 = 0
+        for kind in kinds { for each in view.hub.catalog.items_of(view.source) { if each.kind == kind { count += 1 } } }
+        // The whole list is on the phone, so it is searched here.
+        let long = openhub.screen.manage.has_search(view, count)
+        let ask = if only_commands { words.tools_find_command.clone() } else { words.tools_find.clone() }
+        if long { openhub.screen.manage.search(look, mut v, view, ask, words.choose_find, false, words) }
+        let looking = long && view.text.value.trim() != ""
         let order: u64 = 0
         for kind in kinds {
             let items = of_kind(view, kind)
+            // Nothing but what was found: no way to add one, and no word about a list that is missing.
+            if looking && !items.any({ each => is_found(each, view) }) { continue }
             if items.len() == 0 && !view.hub.catalog.lacks(view.source, kind) && (only_commands || adds(view, kind) is .None) { continue }
             section(look, mut v, view, kind, items, words, lang, opened, order, !only_commands)
             order += 1
         }
         if order == 0 {
-            openhub.screen.manage.empty(look, mut v, "none", if only_commands { words.tools_no_commands } else { words.tools_none })
+            openhub.screen.manage.empty(look, mut v, "none", if looking { words.choose_none } else if only_commands { words.tools_no_commands } else { words.tools_none })
         }
     } else {
         openhub.screen.manage.missing(look, mut v, view, words)
     }
     openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn is_found(item: openhub.model.item.Item, view: openhub.screen.manage.View) -> bool {
+    openhub.screen.manage.fits("${item.name} ${item.detail}", view.text.value)
 }
 
 /// Whether the source has answered. An empty answer is one too.
@@ -139,18 +152,26 @@ priv fn section(
     }
     let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
     let whole = view.shown_all.contains(kind)
+    let looking = view.text.value.trim() != ""
+    let most = if looking { openhub.screen.choose.MOST } else { FIRST }
     let i: u64 = 0
+    let fitting: u64 = 0
+    // A line keeps its place in the whole list as its key, so a search never turns one line and its switch into another.
     for item in items {
-        if i == FIRST && !whole { break }
-        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
-        line(look, mut v, view, "row$i", item, words)
+        if !looking || is_found(item, view) {
+            if whole || fitting < most {
+                if fitting > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+                line(look, mut v, view, "row$i", item, words)
+            }
+            fitting += 1
+        }
         i += 1
     }
-    if !whole && items.len() > FIRST {
+    if !whole && fitting > most {
         let inset = openhub.ui.tokens.SPACE_8
         let seat = v.open_col("more", ui.Box { pad: ui.Insets.all(inset) })
         openhub.ui.components.action.draw(
-            look, mut v, "all", openhub.text.format.fill(words.tools_show_all, "{n}", openhub.text.format.number(lang, items.len())),
+            look, mut v, "all", openhub.text.format.fill(words.tools_show_all, "{n}", openhub.text.format.number(lang, fitting)),
             openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET, .Some(.ShowAll { kind }),
         )
         v.end(move seat)

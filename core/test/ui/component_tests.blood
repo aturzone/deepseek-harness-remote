@@ -113,7 +113,10 @@ priv fn component(c: Case, mut v: ui.View<Msg>) {
                 look, mut v, "it", "Office", mark, state(c.turn), openhub.ui.tokens.MARK_LARGE, island, false,
             )
         }
-        .Steps => openhub.ui.components.step_group.draw(look, mut v, "it", "3 steps", steps(), odd, Msg.First, |at| Msg.Choice { at })
+        .Steps => openhub.ui.components.step_group.draw(
+            look, mut v, "it", openhub.ui.components.step_group.Group { summary: "3 steps", names: "Read, Test, Build", join: "{source} · {state}" },
+            steps(), controls(if odd { 4 } else { 1 }), odd, odd, Msg.First, |at| Msg.Choice { at },
+        )
         .Approval => openhub.ui.components.approval.draw(look, mut v, "it", request(), c.gate, answers())
         .Question => {
             let words = openhub.ui.components.question.Words {
@@ -259,6 +262,13 @@ priv fn signal(turn: u64) -> openhub.ui.tokens.Signal {
         3 => openhub.ui.tokens.Signal.Done
         _ => openhub.ui.tokens.Signal.Quiet
     }
+}
+
+priv fn controls(count: u64) -> Vec<openhub.ui.components.action_node.Control<Msg>> {
+    let icons = [openhub.ui.icon.Icon.Sessions, openhub.ui.icon.Icon.File, openhub.ui.icon.Icon.Agent, openhub.ui.icon.Icon.Image]
+    let out: Vec<openhub.ui.components.action_node.Control<Msg>> = []
+    for i in 0..count { out.push(openhub.ui.components.action_node.Control<Msg> { icon: icons[i], label: "Control $i", msg: Msg.Choice { at: 100u64 + i } }) }
+    out
 }
 
 priv fn steps() -> Vec<openhub.ui.components.step_group.Step> {
@@ -522,29 +532,42 @@ priv fn fill_at(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Color> {
 }
 
 priv fn part_id(l: openhub.ui.look.Look, i: u64) -> ui.Id {
-    if l.sizes.is_large() { it().child("part$i") } else { it().child("row").child("part$i") }
+    if l.sizes.is_large() { it().child("cell$i").child("part$i") } else { it().child("row").child("part$i") }
 }
 
 priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+
+/// Where a node stands in the frame that is shown, on its way included, and how much of it can be seen.
+priv fn shown_at(w: ui.Scene<Msg>, id: ui.Id) -> (ui.Rect, f32) {
+    let .Some(i) = at(w, id) else { return (ui.Rect.zero(), 0.0) }
+    (w.slab.shown.presented[i], w.slab.shown.alpha[i] * w.slab.shown.group_alpha_at(i))
+}
+
+/// The word of the part `i` in the colour for the chosen one.
+priv fn word_id(l: openhub.ui.look.Look, i: u64) -> ui.Id {
+    if l.sizes.is_large() { it().child("cell$i").child("on") } else { it().child("over").child("word$i") }
+}
+
+priv fn pill_id() -> ui.Id { it().child("rail").child("mover").child("pill") }
 
 /// Selected and not selected at rest, in the colours of `l`.
 priv fn rests(w: ui.Scene<Msg>, l: openhub.ui.look.Look, chosen: u64) -> bool {
     let c = l.colors
     for i in 0u64..3u64 {
-        let on = i == chosen
-        if ink_at(w, part_id(l, i)) != .Some(openhub.ui.look.paint(if on { c.on_accent } else { c.ink })) { return false }
-        if l.sizes.is_large() {
-            let ground = openhub.ui.look.paint(if on { c.accent } else { c.well })
-            if fill_at(w, part_id(l, i)) != .Some(ground) { return false }
-        }
+        let (upper, seen) = shown_at(w, word_id(l, i))
+        let (lower, _) = shown_at(w, part_id(l, i))
+        // Both words of a part have the same place, so only their colour differs.
+        if !near(upper.x, lower.x) || !near(upper.y, lower.y) || !near(upper.w, lower.w) || !near(upper.h, lower.h) { return false }
+        if ink_at(w, part_id(l, i)) != .Some(openhub.ui.look.paint(c.ink)) { return false }
+        if seen != (if i == chosen { 1.0 } else { 0.0 }) { return false }
     }
-    if l.sizes.is_large() { return true }
+    if l.sizes.is_large() { return fill_at(w, word_id(l, chosen)) == .Some(openhub.ui.look.paint(c.accent)) }
     // The pill lies exactly under the chosen part.
-    let pill = it().child("rail").child("pill")
-    let a = place_of(w, pill)
-    let b = place_of(w, part_id(l, chosen))
-    fill_at(w, pill) == .Some(openhub.ui.look.paint(c.accent)) && a.w > 0.0
+    let (a, _) = shown_at(w, pill_id())
+    let (b, _) = shown_at(w, part_id(l, chosen))
+    fill_at(w, pill_id()) == .Some(openhub.ui.look.paint(c.accent)) && a.w > 0.0
         && near(a.x, b.x) && near(a.w, b.w) && near(a.y, b.y) && near(a.h, b.h)
+        && ink_at(w, word_id(l, chosen)) == .Some(openhub.ui.look.paint(c.on_accent))
 }
 
 test "a selected segment and chip can be read in light and dark, wherever they are" {
@@ -561,36 +584,120 @@ test "a selected segment and chip can be read in light and dark, wherever they a
             assert rests(w, l, chosen)
             let chip = ui.key("root").child("chip")
             let on = chosen == 1
-            assert ink_at(w, chip) == .Some(openhub.ui.look.paint(if on { c.on_accent } else { c.on_raised }))
-            assert fill_at(w, chip) == .Some(openhub.ui.look.paint(if on { c.accent } else { c.raised }))
+            let (cover, seen) = shown_at(w, chip.child("on"))
+            assert cover == shown_at(w, chip.child("press")).0 && seen == (if on { 1.0 } else { 0.0 })
+            assert fill_at(w, chip.child("on")) == .Some(openhub.ui.look.paint(c.accent))
+            assert ink_at(w, chip.child("on").child("word")) == .Some(openhub.ui.look.paint(c.on_accent))
+            assert ink_at(w, chip.child("press")) == .Some(openhub.ui.look.paint(c.on_raised))
+            assert fill_at(w, chip.child("press")) == .Some(openhub.ui.look.paint(c.raised))
         }
     }
 }
 
-test "a label never changes its colour before the pill is under it" {
+/// The choice alone, so that nothing else on the page has a reason to be drawn again.
+priv fn draw_choice(c: Moving, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    let labels: Vec<str> = ["Dark".clone(), "Light".clone(), "System".clone()]
+    openhub.ui.components.chip.segments(c.look, mut v, "it", labels, c.chosen, |at| Msg.Choice { at })
+    v.end(move root)
+}
+
+priv fn step_choice(mut w: ui.Scene<Msg>, c: Moving, now_ns: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns }, draw_choice, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_choice)
+}
+
+test "a pill slides without a new draw, in small steps, and a word reads on it as far as it has come" {
     for l in looks() {
         if l.reduced || l.sizes.is_large() { continue }
         let w = ui.Scene.open<Msg>(256, WIDTH, HEIGHT)
-        let _ = step_moving(mut w, Moving { look: l, chosen: 0 }, FRAME_NS)
-        let seen: u64 = 0
-        for n in 2u64..40u64 {
-            w.invalidate()
-            let _ = step_moving(mut w, Moving { look: l, chosen: 2 }, FRAME_NS * n)
-            let pill = place_of(w, it().child("rail").child("pill"))
-            for i in 0u64..3u64 {
-                let part = place_of(w, part_id(l, i))
-                let share = ui.clamp01(1.0 - (pill.x - part.x).abs() / part.w)
-                if share > 0.05 && share < 0.95 { seen += 1 }
-                let low = openhub.ui.tokens.mix(l.colors.ink, l.colors.on_accent, ui.clamp01(share - 0.02))
-                let high = openhub.ui.tokens.mix(l.colors.ink, l.colors.on_accent, ui.clamp01(share + 0.02))
-                let .Some(ink) = ink_at(w, part_id(l, i)) else { assert false; return }
-                let a = openhub.ui.look.paint(low)
-                let b = openhub.ui.look.paint(high)
-                assert ink.r >= std.num.min<f32>(a.r, b.r) - 0.01 && ink.r <= std.num.max<f32>(a.r, b.r) + 0.01
-            }
+        let _ = step_choice(mut w, Moving { look: l, chosen: 0 }, FRAME_NS)
+        let (start, _) = shown_at(w, pill_id())
+        let (goal, _) = shown_at(w, part_id(l, 2))
+        w.invalidate()
+        assert step_choice(mut w, Moving { look: l, chosen: 2 }, FRAME_NS * 2) is .Rebuild(_)
+        assert shown_at(w, pill_id()).0 == start
+        let last: f32 = 0.0
+        let slid: u64 = 0
+        for n in 3u64..80u64 {
+            let kind = step_choice(mut w, Moving { look: l, chosen: 2 }, FRAME_NS * n)
+            if kind is .Idle { continue }
+            assert !(kind is .Rebuild(_))
+            slid += 1
+            let (pill, _) = shown_at(w, pill_id())
+            let gone = (pill.x - start.x) / (goal.x - start.x)
+            // On its way it never turns back, and at most a tenth of the way lies between two frames.
+            assert gone < last + 0.12 && (gone >= last || last > 0.99) && gone < 1.02
+            last = gone
+            // The bright word of the new choice comes when the pill reaches it, and the old one goes when the pill leaves.
+            let span = openhub.ui.motion.COVERS_TO - openhub.ui.motion.COVERS_FROM
+            assert (shown_at(w, word_id(l, 2)).1 - ui.clamp01((gone - openhub.ui.motion.COVERS_FROM) / span)).abs() < 0.05
+            assert (shown_at(w, word_id(l, 0)).1 - ui.clamp01((1.0 - gone - openhub.ui.motion.COVERS_FROM) / span)).abs() < 0.05
         }
-        // It did move, and it has arrived.
-        assert seen > 0 && rests(w, l, 2)
+        assert slid > 20 && rests(w, l, 2) && !w.wants_frame_now()
+    }
+}
+
+/// The drop of a switch: its place from the start of the track, how long and how high it is.
+priv fn drop_of(w: ui.Scene<Msg>, l: openhub.ui.look.Look) -> (f32, f32, f32) {
+    let track = it().child("face").child("track")
+    let (t, _) = shown_at(w, track)
+    let (d, _) = shown_at(w, track.child("drop"))
+    let middle = d.x + d.w / 2.0
+    (if l.rtl { t.x + t.w - middle } else { middle - t.x }, d.w, d.h)
+}
+
+priv fn draw_switch(c: Moving, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    openhub.ui.components.toggle.draw(c.look, mut v, "it", "Alerts", c.chosen == 1, Msg.First)
+    v.end(move root)
+}
+
+priv fn tick(mut w: ui.Scene<Msg>, c: Moving, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let own = c
+    w.input_with(mut own, ui.Input.Tick { now_ns: FRAME_NS * n }, draw_switch, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_switch)
+}
+
+/// The place of the drop of the reference at `t` seconds, 0 to 1: stiffness 170, damping 21.5, mass 0.9.
+priv fn settled(t: f32) -> f32 {
+    let omega: f32 = 13.744
+    let zeta: f32 = 0.869
+    let own = omega * std.f32.sqrt(1.0 - zeta * zeta)
+    1.0 - std.f32.exp(0.0 - zeta * omega * t) * (std.f32.cos(own * t) + zeta * omega / own * std.f32.sin(own * t))
+}
+
+test "the drop of a switch crosses as in the reference, gets longer with its speed and keeps its area" {
+    for l in looks() {
+        let w = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+        let state = Moving { look: l, chosen: 0 }
+        let _ = tick(mut w, state, 1)
+        let size = openhub.ui.tokens.TOGGLE_DROP
+        let (from, wide, high) = drop_of(w, l)
+        let edge = (openhub.ui.tokens.TOGGLE_H - size) / 2.0
+        assert near(from, edge + size / 2.0) && near(wide, size) && near(high, size)
+        state.chosen = 1
+        w.invalidate()
+        let _ = tick(mut w, state, 2)
+        let way = openhub.ui.tokens.TOGGLE_W - size - edge * 2.0
+        let longest: f32 = 0.0
+        let last: u64 = 0
+        for n in 3u64..80u64 {
+            if tick(mut w, state, n) is .Idle { continue }
+            last = n
+            let (at, own_w, own_h) = drop_of(w, l)
+            if !l.reduced { assert ((at - from) / way - settled((n - 2).to_f32() * 0.016)).abs() < 0.03 }
+            assert (own_w * own_h - size * size).abs() < 1.0
+            assert at - own_w / 2.0 > 0.0 && at + own_w / 2.0 < openhub.ui.tokens.TOGGLE_W
+            longest = std.num.max<f32>(longest, own_w / size)
+        }
+        let (to, _, _) = drop_of(w, l)
+        assert (to - from - way).abs() < 0.05 && last < 65 && !w.wants_frame_now()
+        // The reference gets 1.11 times as long in a full crossing.
+        if l.reduced { assert longest < 1.001 } else { assert longest > 1.08 && longest < 1.14 }
     }
 }
 
@@ -878,9 +985,9 @@ test "nothing a component draws has a hue unless the user chose one" {
 
 test "a failed step stays visible in a closed group" {
     let closed = frame(Case { part: Part.Steps, look: usual() })
-    assert at(closed, it().child("step").index(0)) == .None && at(closed, it().child("step").index(1)) != .None && at(closed, it().child("step").index(2)) == .None
+    assert at(closed, it().child("seat").child("card").child("steps").child("step").index(0)) == .None && at(closed, it().child("seat").child("card").child("steps").child("step").index(1)) != .None && at(closed, it().child("seat").child("card").child("steps").child("step").index(2)) == .None
     let open = frame(Case { part: Part.Steps, look: usual(), turn: 1 })
-    assert at(open, it().child("step").index(0)) != .None && at(open, it().child("step").index(2)) != .None
+    assert at(open, it().child("seat").child("card").child("steps").child("step").index(0)) != .None && at(open, it().child("seat").child("card").child("steps").child("step").index(2)) != .None
 }
 
 test "the picker warns about a faint colour and only then" {
@@ -931,12 +1038,12 @@ test "a picture fits its seat, opens with a press, and an empty seat sends nothi
 
 test "only a step with more to read opens, and it is large enough for a finger" {
     let w = frame(Case { part: .Steps, look: usual() })
-    let row = it().child("step").index(1).child("row")
+    let row = it().child("seat").child("card").child("steps").child("step").index(1).child("row")
     assert is_live(w, row)
     let .Some(i) = at(w, row) else { assert false; return }
     assert w.slab.laid.target[i].h >= openhub.ui.tokens.TARGET
     let open = frame(Case { part: .Steps, look: usual(), turn: 1 })
-    assert is_live(open, row) && !is_live(open, it().child("step").index(0).child("row"))
+    assert is_live(open, row) && !is_live(open, it().child("seat").child("card").child("steps").child("step").index(0).child("row"))
 }
 
 test "Latin text of a source keeps its order in Persian, also when a digit comes first" {

@@ -201,7 +201,7 @@ def make_manifest(elements, utf8):
 
 def self_test():
     hub = "ir.aturzone.openhub.HubActivity"
-    base = [("manifest", {"versionName": "0.0.14"}), ("activity", {"name": hub, "exported": True}),
+    base = [("manifest", {"versionName": "0.0.15"}), ("activity", {"name": hub, "exported": True}),
             ("service", {"name": "ir.aturzone.openhub.A", "exported": False})]
     own = ["Lir/aturzone/openhub/HubActivity;", "Lorg/bloodlang/ui/BloodView;"]
 
@@ -212,7 +212,7 @@ def self_test():
             out.writestr("classes.dex", make_dex(classes, strings))
             for name, data in (extra or {}).items():
                 out.writestr(name, data)
-        problems = inspect(archive, release, "0.0.14", set(), {hub})
+        problems = inspect(archive, release, "0.0.15", set(), {hub})
         good = any(wanted in p for p in problems) if wanted else not problems
         return [] if good else [f"{label}: wanted {wanted or 'no problem'}, got {problems}"]
 

@@ -11,16 +11,16 @@ priv struct Case {
     size: f32 = 28.0
     moving: bool = true
     shape: openhub.model.persona.Shape = openhub.model.persona.Shape.Cube
-    eyes: openhub.model.persona.Eyes = openhub.model.persona.Eyes.Dots
-    treatment: openhub.model.persona.Treatment = openhub.model.persona.Treatment.Solid
+    eyes: openhub.model.persona.Eyes = openhub.model.persona.Eyes.Slant
+    beat: u64 = 0
     color: Option<u32> = Option.None
     held: Option<openhub.ui.figure.Gaze> = Option.None
 }
 
 priv fn draw(c: Case, mut v: ui.View<Msg>) {
     let root = v.open_col("root", ui.Box { h: .Fill })
-    let persona = openhub.model.persona.Look { shape: c.shape, eyes: c.eyes, treatment: c.treatment, color: c.color }
-    let figure = openhub.ui.components.character.Figure { pose: c.pose, persona, moving: c.moving, label: "It", held: c.held }
+    let persona = openhub.model.persona.Look { shape: c.shape, eyes: c.eyes, color: c.color }
+    let figure = openhub.ui.components.character.Figure { pose: c.pose, persona, moving: c.moving, beat: c.beat, label: "It", held: c.held }
     openhub.ui.components.character.draw(c.look, mut v, "it", figure, c.size, c.look.colors.island)
     v.end(move root)
 }
@@ -68,81 +68,53 @@ priv fn at(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
     .None
 }
 
-/// Every stroke of the figure as `x1, y1, x2, y2`.
-priv fn lines(w: ui.Scene<Msg>) -> Vec<[f32; 4]> {
-    let out: Vec<[f32; 4]> = []
-    for s in w.slab.v.decl.strokes {
-        let a = std.simd.f32x4.to_array(s.ctrl)
-        let b = std.simd.f32x4.to_array(s.end_w)
-        out.push([a[0], a[1], b[0], b[1]])
-    }
-    out
-}
-
-/// All that a state draws, without a colour: every stroke and every triangle.
+/// All that a state draws, without a colour: every triangle, and every eye that the toolkit leads.
 priv fn form(w: ui.Scene<Msg>) -> Vec<f32> {
     let out: Vec<f32> = []
-    for each in lines(w) { for n in each { out.push(n) } }
     for t in w.slab.v.decl.tris {
         for n in std.simd.f32x2.to_array(t.tri.a) { out.push(n) }
         for n in std.simd.f32x2.to_array(t.tri.b) { out.push(n) }
         for n in std.simd.f32x2.to_array(t.tri.c) { out.push(n) }
     }
+    for i in 0u64..2u64 {
+        if at(w, it().child("eye$i").child("lid")) is .Some(k) {
+            let r = w.slab.laid.target[k]
+            for n in [r.x, r.y, r.w, r.h] { out.push(n) }
+        }
+    }
     out
 }
 
-// What one figure may cost, in triangles: the dearest look in the dearest state. A row must stay cheap; there is one hero.
-priv fn cost(size: f32) -> u64 { if size >= openhub.ui.tokens.MARK_LARGE { 2560 } else if size > openhub.ui.tokens.FIGURE { 900 } else { 450 } }
+// What one figure may cost, in triangles. A row must stay cheap; there is one on a stage.
+priv fn cost(size: f32) -> u64 { if size >= openhub.ui.tokens.MARK_LARGE { 1010 } else if size > openhub.ui.tokens.FIGURE { 600 } else { 440 } }
 
 test "every state of every character has a form of its own, and costs little" {
     // A colour that needs an edge in dark and one that needs none.
-    for color in [0x202020u32, 0xFFFFFFu32] {
-        for size in [24.0f32, 28.0f32, 44.0f32, 188.0f32] {
-            for shape in openhub.model.persona.SHAPES {
-                for eyes in openhub.model.persona.EYES {
-                    for treatment in openhub.model.persona.TREATMENTS {
-                        let seen: Vec<Vec<f32>> = []
-                        for pose in POSES {
-                            let c = Case { look: look(DARK, false, true), pose, size, shape, eyes, treatment, color: .Some(color) }
-                            let w = frame(c)
-                            let d = w.slab.v.decl
-                            for rec in d.canvases { assert rec.dropped == 0 }
-                            assert d.tris.len() <= cost(size) && d.strokes.len() <= 1
-                            let now = form(w)
-                            for other in seen { assert other != now }
-                            seen.push(now)
-                        }
-                    }
-                }
+    for color in [0x202020u32, 0xFFFFFFu32] { for size in [24.0f32, 28.0f32, 44.0f32, 188.0f32] {
+        for shape in openhub.model.persona.SHAPES { for eyes in openhub.model.persona.EYES {
+            let seen: Vec<Vec<f32>> = []
+            for pose in POSES {
+                let w = frame(Case { look: look(DARK, false, true), pose, size, shape, eyes, color: .Some(color) })
+                assert w.slab.v.decl.tris.len() <= cost(size) && w.slab.v.decl.strokes.is_empty()
+                let now = form(w)
+                for other in seen { assert other != now }
+                seen.push(now)
             }
-        }
-    }
-    // The usual one in a list.
-    for pose in POSES { assert frame(Case { look: looks()[0], pose }).slab.v.decl.tris.len() <= 280 }
+        } }
+    } }
+    // The usual one in a list, but for the one that has something to say.
+    for pose in POSES { if pose != .Needs { assert frame(Case { look: looks()[0], pose }).slab.v.decl.tris.len() <= 240 } }
 }
 
-test "nothing of a figure leaves its square by more than its light on the floor" {
-    for l in looks() {
-        for size in [28.0f32, 188.0f32] {
-            for shape in openhub.model.persona.SHAPES {
-                for pose in POSES {
-                    for t in frame(Case { look: l, pose, shape, size }).slab.v.decl.tris {
-                        for p in [std.simd.f32x2.to_array(t.tri.a), std.simd.f32x2.to_array(t.tri.b), std.simd.f32x2.to_array(t.tri.c)] {
-                            assert p[0] > -0.15 * size && p[0] < 1.15 * size && p[1] > -1.0 && p[1] < 1.04 * size
-                        }
-                    }
-                }
+test "nothing of a figure leaves its square" {
+    for l in looks() { for size in [24.0f32, 28.0f32, 188.0f32] { for shape in openhub.model.persona.SHAPES { for pose in POSES {
+        for t in frame(Case { look: l, pose, shape, size }).slab.v.decl.tris {
+            for p in [std.simd.f32x2.to_array(t.tri.a), std.simd.f32x2.to_array(t.tri.b), std.simd.f32x2.to_array(t.tri.c)] {
+                // But for the soft edge, and the gap around the bubble.
+                assert p[0] > -2.5 && p[0] < size + 2.5 && p[1] > -2.5 && p[1] < size + 2.5
             }
         }
-    }
-}
-
-test "a point is brought inside a body on the way to its middle" {
-    let f = openhub.ui.figure.form(.Drop, 72)
-    let out = openhub.ui.components.character.inside(ui.canvas.Pt.new(140.0, 58.0), f.middle, f.ring, 2.0)
-    assert out.x < 91.0 && out.x > 80.0 && (out.y - 58.0).abs() < 0.01
-    let kept = ui.canvas.Pt.new(60.0, 60.0)
-    assert openhub.ui.components.character.inside(kept, f.middle, f.ring, 2.0) == kept
+    } } } }
 }
 
 test "the figure has its place and its label in every look" {
@@ -153,8 +125,6 @@ test "the figure has its place and its label in every look" {
                 let .Some(i) = at(w, it()) else { assert false; return }
                 assert w.slab.laid.target[i].w == 28.0 && w.slab.laid.target[i].h == 28.0
                 assert !w.slab.v.decl.tris.is_empty()
-                // The one line that is written.
-                assert w.slab.v.decl.strokes.is_empty() == (pose != WORKS)
             }
         }
     }
@@ -163,17 +133,30 @@ test "the figure has its place and its label in every look" {
 test "the form of a state does not depend on the colour that the user chose" {
     // All of these can be told from what is behind them, so none of them needs an edge.
     for pose in POSES {
-        for treatment in openhub.model.persona.TREATMENTS {
-            let first = form(frame(Case { look: looks()[0], pose, treatment, color: .Some(0xFFFFFFu32) }))
-            for color in [0xF2B705u32, 0x5B8CFFu32, 0xFF5C5Cu32] {
-                assert form(frame(Case { look: looks()[0], pose, treatment, color: .Some(color) })) == first
-            }
+        let first = form(frame(Case { look: looks()[0], pose, color: .Some(0xFFFFFFu32) }))
+        for color in [0xF2B705u32, 0x5B8CFFu32, 0xFF5C5Cu32] {
+            assert form(frame(Case { look: looks()[0], pose, color: .Some(color) })) == first
         }
     }
 }
 
+test "a character is flat: a body in one colour, eyes in one colour, and nothing else" {
+    for color in [0xFFFFFFu32, 0x3D6BE5u32] {
+        let inks: Vec<str> = []
+        for t in frame(Case { look: looks()[0], pose: .Done, size: 188.0, color: .Some(color) }).slab.v.decl.tris {
+            for ink in [std.simd.f16x4.to_array(t.tri.ink_a), std.simd.f16x4.to_array(t.tri.ink_b), std.simd.f16x4.to_array(t.tri.ink_c)] {
+                // Only an edge fades out.
+                if ink[3].to_f32() != 1.0 { continue }
+                let tone = "${ink[0].to_f32()} ${ink[1].to_f32()} ${ink[2].to_f32()}"
+                if !inks.contains(tone) { inks.push(tone) }
+            }
+        }
+        assert inks.len() == 2
+    }
+}
+
 test "eyes that are held follow, and go back when they are let go" {
-    let still = Case { look: looks()[0], pose: .Needs, moving: false }
+    let still = Case { look: looks()[0], pose: .Idle, size: 188.0, moving: false }
     let held = Case { held: .Some(openhub.ui.figure.Gaze { x: 0.5, y: -0.3 }), ..still }
     let w = frame(still)
     let first = form(w)
@@ -185,27 +168,54 @@ test "eyes that are held follow, and go back when they are let go" {
     }
 }
 
-test "only a figure at work goes on by itself, and only where it may" {
-    for l in looks() {
-        for pose in POSES {
-            for moving in [false, true] {
-                let loops = pose == WORKS && moving && !l.reduced
-                let w = frame(Case { look: l, pose, moving })
-                assert w.slab.v.decl.drifting() == loops && w.wants_frame_now() == loops
-                if !loops { assert tick(mut w, Case { look: l, pose, moving }, 2) == ui.engine.FrameKind.Idle }
-            }
+test "a figure asks for no frame while nothing happens, also one at work between two steps" {
+    for l in looks() { for pose in POSES { for size in [28.0f32, 188.0f32] {
+        let c = Case { look: l, pose, size }
+        let w = frame(c)
+        assert !w.slab.v.decl.drifting() && !w.wants_frame_now() && tick(mut w, c, 2) == ui.engine.FrameKind.Idle
+    } } }
+}
+
+test "the one at work reads on with each step, and the toolkit moves its eyes without building anything again" {
+    for rtl in [false, true] {
+        let c = Case { look: look(DARK, rtl, false), pose: WORKS }
+        let w = frame(c)
+        let first = form(w)
+        let next = Case { beat: 1, ..c }
+        w.invalidate()
+        assert tick(mut w, next, 2) is .Rebuild { cause: _ }
+        let moved: u64 = 0
+        let last: u64 = 0
+        for n in 3u64..60u64 {
+            let kind = tick(mut w, next, n)
+            assert !(kind is .Rebuild { cause: _ })
+            if kind != ui.engine.FrameKind.Idle { moved += 1; last = n }
         }
+        assert moved > 8 && last < 58 && !w.wants_frame_now() && form(w) != first
+        let .Some(k) = at(w, it().child("eye0").child("lid")) else { assert false; return }
+        let there = w.slab.laid.target[k].x
+        let .Some(k) = at(frame(c), it().child("eye0").child("lid")) else { assert false; return }
+        // Along the line, in the direction in which the user reads.
+        assert (there > frame(c).slab.laid.target[k].x) != rtl
+        // Only the one that may, and with reduced motion none.
+        assert at(frame(Case { moving: false, ..c }), it().child("eye0")) is .None
+        assert at(frame(Case { look: look(DARK, rtl, true), ..c }), it().child("eye0")) is .None
     }
 }
 
-test "the toolkit writes the line, and nothing is built again" {
-    let c = Case { look: looks()[0], pose: WORKS }
-    let w = ui.Scene.open<Msg>(64, 360.0, 780.0)
-    let _ = tick(mut w, c, 1)
-    for n in 2u64..40u64 {
-        let kind = tick(mut w, c, n)
-        assert kind != ui.engine.FrameKind.Idle && !(kind is .Rebuild { cause: _ })
+test "it blinks once when a finger comes" {
+    let c = Case { look: looks()[0], pose: .Idle, size: 188.0, moving: false, held: .Some(openhub.ui.figure.Gaze {}) }
+    let w = frame(Case { held: .None, ..c })
+    w.invalidate()
+    let changed: u64 = 0
+    let before = form(w)
+    for n in 2u64..60u64 {
+        let _ = tick(mut w, c, n)
+        let now = form(w)
+        if now != before { changed += 1 }
+        before = now
     }
+    assert changed > 4 && !w.wants_frame_now()
 }
 
 test "every change of a state ends within a second, and then nothing is drawn" {
@@ -228,10 +238,10 @@ test "every change of a state ends within a second, and then nothing is drawn" {
 test "another look moves once, ends within a second, and is then exactly that look" {
     for l in [looks()[0], looks()[3]] {
         for shape in openhub.model.persona.SHAPES {
-            let c = Case { look: l, pose: .Failed, moving: false }
+            let c = Case { look: l, pose: .Failed, size: 188.0, moving: false }
             let w = frame(c)
             w.invalidate()
-            let to = Case { shape, eyes: .Lens, treatment: .Soft, ..c }
+            let to = Case { shape, eyes: .Tiles, ..c }
             let last: u64 = 0
             for n in 2u64..90u64 { if tick(mut w, to, n) != ui.engine.FrameKind.Idle { last = n } }
             assert last < 65 && !w.wants_frame_now() && form(w) == form(frame(to))
@@ -253,14 +263,10 @@ test "a figure is mirrored as a whole with the direction of the app" {
             assert (p[0] + q[0] - 28.0).abs() < 0.01 && p[1] == q[1]
         }
     }
-    let written = lines(frame(Case { look: ltr, pose: WORKS }))
-    let mirrored = lines(frame(Case { look: rtl, pose: WORKS }))
-    // It starts on the leading side.
-    assert written[0][0] < written[0][2] && mirrored[0][0] > mirrored[0][2]
 }
 
 test "every colour can be seen on every ground, with an edge where it needs one" {
-    let least = openhub.ui.tokens.SHAPE_CONTRAST
+    let least = openhub.ui.tokens.PERSONA_CONTRAST
     for l in looks() {
         let c = l.colors
         for behind in [c.island, c.ground, c.raised, c.well] {
@@ -270,25 +276,13 @@ test "every colour can be seen on every ground, with an edge where it needs one"
                 assert ink.body == color
                 assert openhub.ui.tokens.contrast(ink.edge ?? color, behind) >= least
                 assert (ink.edge is .Some(_)) == (openhub.ui.tokens.contrast(color, behind) < least)
-                assert openhub.ui.tokens.contrast(ink.eyes, color) >= least && openhub.ui.tokens.contrast(ink.open_eyes, behind) >= least
+                assert openhub.ui.tokens.contrast(ink.eyes, color) >= openhub.ui.tokens.SHAPE_CONTRAST
             }
         }
     }
     // The default needs one in light and none in dark.
     assert openhub.ui.tokens.persona_ink(openhub.ui.tokens.PERSONA, looks()[1].colors.island).edge is .Some(_)
     assert openhub.ui.tokens.persona_ink(openhub.ui.tokens.PERSONA, looks()[0].colors.island).edge is .None
-}
-
-test "the lit side of a body is lighter than the other, in every colour and on both grounds" {
-    for l in looks() {
-        for color in colors() {
-            let m = openhub.ui.matter.of(openhub.ui.tokens.persona_ink(color, l.colors.island), l.colors.island)
-            let lit = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, -0.6, -0.7, 0.1))
-            let front = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, 0.0, 0.0, 0.5))
-            let away = openhub.ui.matter.light_of(openhub.ui.matter.solid(m, 0.7, 0.6, 0.9))
-            assert lit >= front && front >= away && lit > away
-        }
-    }
 }
 
 // Steps through all of sRGB.

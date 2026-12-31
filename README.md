@@ -4,11 +4,13 @@
 
 OpenHub shows what every agent on every computer needs from you, lets you decide in one tap, and gets out of the way. It is drawn entirely in [Blood](https://github.com/anomalyco/blood): no WebView, no JavaScript, no borrowed web UI.
 
-> **Status: documentation only.** `main` is a clean start. No application code exists yet. The first milestone is M0 in [docs/ROADMAP.md](docs/ROADMAP.md). The previous app, DSH Remote, is preserved on branch `old` and is not maintained.
+> **Status, version `0.0.15`: in development, not accepted, not released.** The app runs on a phone with real OpenCode and DSH servers. No milestone is accepted yet: M0 waits for steady scrolling and for the right order of mixed Persian and Latin text ([docs/ROADMAP.md](docs/ROADMAP.md)). What comes when: [docs/plans/CORE-TIMELINE.md](docs/plans/CORE-TIMELINE.md). The previous app, DSH Remote, is preserved on branch `old` and is not maintained.
 
 OpenHub is an independent project. It is not built by, affiliated with or endorsed by Anomaly, the OpenCode team, Anthropic, OpenAI, Google or any harness vendor.
 
 ## What it does
+
+This is the whole product. Alerts, widgets, speech and connectors do not exist yet.
 
 | | |
 | --- | --- |
@@ -22,10 +24,12 @@ OpenHub is an independent project. It is not built by, affiliated with or endors
 
 ## Harnesses
 
+Only the first two exist today. The others have their marks and nothing else.
+
 | Harness | Path | Milestone |
 | --- | --- | --- |
-| DSH | Direct adapter | M1 |
-| OpenCode | Direct adapter (HTTP API, event stream, pairing links, push) | M4 |
+| DSH | Direct adapter. **Works, not accepted** | M1 |
+| OpenCode | Direct adapter (HTTP API, event stream, pairing links, push). **Works without push, not accepted** | M4 |
 | Claude Code, Codex, Gemini CLI and any ACP agent | Host-side gateway `openhubd` (ACP, then native stream, then PTY) | M5 |
 | Anything else with a terminal | Gateway PTY connector | M5 |
 | Grok CLI, Pi, OpenClaw | Gateway connectors | M6 |
@@ -49,6 +53,22 @@ Java   android/  Activity · TLS/HTTP/WebSocket/SSE · SQLite · Keystore · ser
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+### What is in the repository
+
+| Language | Files | Lines | What it is |
+| --- | --- | --- | --- |
+| **Blood**, the app | 182 | 51,556 | Every screen, component, state and adapter |
+| **Blood**, its tests | 52 | 20,597 | Not in the app |
+| Java | 38 | 4,857 | Platform shim: network, storage, camera, files |
+| Java, its tests | 11 | 1,742 | Not in the app |
+| C | 2 | 73 | JNI bridge |
+| Python | 20 | 2,188 | Build, rules and test data. Not in the app |
+| JavaScript, TypeScript, HTML, CSS | 0 | 0 | None |
+
+- **No JavaScript, TypeScript, HTML or CSS file exists.** CI refuses JavaScript, TypeScript and HTML (I-1, I-2). The Python runs on the build computer only: it checks the rules and makes test data. It is not in the app.
+- **GitHub does not show the Blood code** in its language bar. The bar counts only languages that [Linguist](https://github.com/github-linguist/linguist) knows, and Blood is not one of them. So it shows the small Java, Python and shell parts as if they were everything. A setting could only label Blood as some other language, which would be false.
+- Count again with `tools/count`.
+
 ## Design
 
 Curved, notched squircle islands in black, white and neutral grey, with values from OpenCode's grey scale; actions dock into the notch; components morph instead of cutting. Dark by default, with light and system modes to choose. The accent colour is yours: any colour, set separately for light and dark, with a neutral near-black and near-white pair as the default. Persian and English with full RTL, set in Vazirmatn. Motion is precise and a little playful, and never costs a frame. See [docs/DESIGN.md](docs/DESIGN.md).
@@ -66,20 +86,21 @@ Curved, notched squircle islands in black, white and neutral grey, with values f
 | [docs/SECURITY.md](docs/SECURITY.md) | Threat model, signing, secrets, transport, approvals |
 | [docs/TESTING.md](docs/TESTING.md) | Test layers, fixtures, guards, device acceptance |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | M0–M8 with acceptance criteria and the M0 scaffold |
+| [docs/plans/CORE-TIMELINE.md](docs/plans/CORE-TIMELINE.md) | All work that is left, with dates, order and what blocks it |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Resolved decisions with rationale, and open items |
 
-## Requirements (planned)
+## Requirements
 
 | | |
 | --- | --- |
 | Android | 10 (API 29) or later, arm64-v8a, Vulkan 1.1 |
 | Acceptance phone | Xiaomi 2209116AG (sweet), Android 13 |
 | Build host | Linux x86-64, pinned Blood toolchain (`tools/toolchain.toml`), Clang, Android SDK and NDK |
-| Build entry | `tools/build`, `tools/check` (arrive with M0) |
+| Build entry | `tools/build`, `tools/check` |
 
 ## Versioning and releases
 
-- Versions stay on `0.0.x` (I-15). `main` starts at `0.0.14`, because tags `v0.0.1`–`v0.0.13` in this repository belong to the legacy app. No `0.1.0` until the owner explicitly approves the engineering, structure, UI/UX, scope and plan (D-29).
+- Versions stay on `0.0.x` (I-15). `main` started at `0.0.14` and is now at `0.0.15`. It started there because tags `v0.0.1`–`v0.0.13` in this repository belong to the legacy app. No `0.1.0` until the owner explicitly approves the engineering, structure, UI/UX, scope and plan (D-29).
 - The package is new and signed with a new private key. OpenHub installs beside the legacy app and does not read its data.
 - Builds before M3 acceptance are pre-releases for the owner's device.
 

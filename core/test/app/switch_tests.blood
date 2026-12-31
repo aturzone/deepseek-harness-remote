@@ -1,0 +1,171 @@
+/// A switch and a choice under a real finger: whole pointer events, as BloodView sends them.
+namespace openhub.test.app
+
+priv const DP: f32 = 16.0
+
+priv fn finger(mut p: Phone, kind: u32, x: f32, y: f32) needs { Host } {
+    p.now += 3_000_000u64
+    send(mut p, kind, 0u32, (x * DP).to_i32(), (y * DP).to_i32(), [])
+}
+
+priv struct Pushed { phone: Phone, island: ui.Id, track: ui.Id, x: f32, y: f32 }
+
+/// The page of a form that may not be sent yet. It has the one switch, and turning that over asks a question.
+priv fn at_switch(handle: u64, reduced: bool) -> Pushed needs { Host } {
+    let p = phone(handle, reduced)
+    allowed(mut p, false)
+    open_screen(mut p, .Form { source: "s1", session: "x", subject: wanted(.File, .Change, "a.txt") })
+    let island = deck().child("main").child("phone").child("island").child("changes")
+    let track = island.child("allow").child("track")
+    let r = seen(p, track).rect
+    assert r.w == openhub.ui.tokens.TOGGLE_W && r.h == openhub.ui.tokens.TOGGLE_H
+    Pushed { phone: move p, island, track, x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }
+}
+
+priv fn drop_at(s: Pushed) -> f32 {
+    let r = seen(s.phone, s.track.child("drop")).rect
+    r.x + r.w / 2.0
+}
+
+priv fn asks(s: Pushed) -> bool { shown(s.phone, s.island.child("ask")) }
+
+test "a switch goes along with the finger from where it is, and the side on which it is let go counts" {
+    provide { Host } {
+        for reduced in [false, true] {
+            for turns in [true, false] {
+                let far: f32 = if turns { 24.0 } else { 9.0 }
+                let s = at_switch(openhub.app.open([]), reduced)
+                let rest = drop_at(s)
+                finger(mut s.phone, ui.engine.EV_DOWN, s.x, s.y)
+                let _ = run(mut s.phone, 30)
+                assert (drop_at(s) - rest).abs() < 0.1
+                // The host reports the first move only past its slop. That is where the way begins, so nothing jumps.
+                finger(mut s.phone, ui.engine.EV_MOVE, s.x + 9.0, s.y)
+                let _ = run(mut s.phone, 2)
+                assert (drop_at(s) - rest).abs() < 0.1
+                for part in 1u64..9u64 {
+                    let way = far * part.to_f32() / 8.0
+                    finger(mut s.phone, ui.engine.EV_MOVE, s.x + 9.0 + way, s.y)
+                    let _ = run(mut s.phone, 1)
+                    assert (drop_at(s) - rest - way).abs() < 0.1
+                }
+                assert !asks(s)
+                finger(mut s.phone, ui.engine.EV_UP, s.x + 9.0 + far, s.y)
+                let _ = run(mut s.phone, SETTLED)
+                assert asks(s) == turns
+                // The question has not been answered, so it is still off.
+                assert (drop_at(s) - rest).abs() < 0.1 && rests(mut s.phone)
+                assert look(s.phone, |x| x.model.touch is .None) == .Some(true)
+                assert openhub.app.close(s.phone.handle)
+            }
+        }
+    }
+}
+
+test "a switch that is taken while it is on its way goes on from there" {
+    provide { Host } {
+        let s = at_switch(openhub.app.open([]), false)
+        let rest = drop_at(s)
+        for way in [9.0f32, 27.0f32] {
+            finger(mut s.phone, if way == 9.0 { ui.engine.EV_DOWN } else { ui.engine.EV_MOVE }, s.x + way, s.y)
+            let _ = run(mut s.phone, 1)
+        }
+        finger(mut s.phone, ui.engine.EV_MOVE, s.x + 43.0, s.y)
+        let _ = run(mut s.phone, 1)
+        finger(mut s.phone, ui.engine.EV_UP, s.x + 43.0, s.y)
+        let _ = run(mut s.phone, 4)
+        finger(mut s.phone, ui.engine.EV_DOWN, s.x, s.y)
+        let here = drop_at(s)
+        assert here - rest > 3.0
+        finger(mut s.phone, ui.engine.EV_MOVE, s.x + 9.0, s.y)
+        let _ = run(mut s.phone, 1)
+        assert (drop_at(s) - here).abs() < 1.0
+        finger(mut s.phone, ui.engine.EV_MOVE, s.x + 11.0, s.y)
+        let _ = run(mut s.phone, 1)
+        assert (drop_at(s) - here - 2.0).abs() < 1.0
+        finger(mut s.phone, ui.engine.EV_UP, s.x + 11.0, s.y)
+        let _ = run(mut s.phone, SETTLED)
+        assert rests(mut s.phone)
+        assert openhub.app.close(s.phone.handle)
+    }
+}
+
+test "a switch that is pushed over and back again changes nothing" {
+    provide { Host } {
+        let s = at_switch(openhub.app.open([]), false)
+        finger(mut s.phone, ui.engine.EV_DOWN, s.x, s.y)
+        for way in [9.0f32, 40.0f32, 11.0f32] {
+            finger(mut s.phone, ui.engine.EV_MOVE, s.x + way, s.y)
+            let _ = run(mut s.phone, 2)
+        }
+        finger(mut s.phone, ui.engine.EV_UP, s.x + 11.0, s.y)
+        let _ = run(mut s.phone, SETTLED)
+        assert !asks(s) && rests(mut s.phone)
+        assert openhub.app.close(s.phone.handle)
+    }
+}
+
+test "a tap on the switch turns it over once, and a finger that scrolls does not" {
+    provide { Host } {
+        let s = at_switch(openhub.app.open([]), false)
+        // BloodView gives the finger back with a blur and scrolls when it goes up or down.
+        finger(mut s.phone, ui.engine.EV_DOWN, s.x, s.y)
+        assert look(s.phone, |x| x.surface.inner.window.is_dragging()) == .Some(true)
+        finger(mut s.phone, ui.engine.EV_BLUR, 0.0, 0.0)
+        let _ = run(mut s.phone, SETTLED)
+        assert !asks(s) && rests(mut s.phone) && look(s.phone, |x| x.model.touch is .None) == .Some(true)
+
+        tap(mut s.phone, s.track)
+        let _ = run(mut s.phone, SETTLED)
+        assert asks(s) && rests(mut s.phone)
+        assert openhub.app.close(s.phone.handle)
+    }
+}
+
+/// How often the app was drawn anew, and how often what is there only moved.
+priv fn slide(mut p: Phone, choice: ui.Id) -> (u64, u64) needs { Host } {
+    let drawn: u64 = 0
+    let moved: u64 = 0
+    let last = centre(p, choice.child("rail").child("mover").child("pill"))
+    let to = centre(p, choice.child("row").child("part1"))
+    let most: f32 = 0.0
+    for _ in 0u64..SETTLED {
+        p.now += FRAME_NS
+        if !p.wants { continue }
+        let before = look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64
+        send(mut p, ui.engine.EV_TICK, 0u32, 0i32, 0i32, [])
+        if (look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64) == before { moved += 1 } else { drawn += 1 }
+        let now = centre(p, choice.child("rail").child("mover").child("pill"))
+        most = std.num.max<f32>(most, (now - last).abs())
+        last = now
+    }
+    assert (last - to).abs() < 0.1
+    // Never more than about a tenth of the way at once, so that the eye can follow it.
+    assert most > 1.0 && most < 13.0
+    (drawn, moved)
+}
+
+test "a chosen mode slides without drawing the app again, and its colours are there at once" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        tap(mut p, ui.key("screen").child("route").child("head").child("settings"))
+        let _ = run(mut p, SETTLED)
+        let choice = deck().child("main").child("look").child("island").child("mode").child("choice")
+        tap(mut p, choice.child("row").child("part1"))
+        let (drawn, moved) = slide(mut p, choice)
+        // One draw for the choice, one for what the phone answers to it at most. The rest is only moved.
+        assert drawn <= 2 && moved >= 20
+        assert rests(mut p)
+        // Persian mirrors the choice of the language, so the chosen one is where the pill already is.
+        let language = deck().child("main").child("look").child("island").child("language").child("choice")
+        let pill = language.child("rail").child("mover").child("pill")
+        let place = centre(p, pill)
+        tap(mut p, language.child("row").child("part1"))
+        for _ in 0u64..30u64 {
+            let _ = run(mut p, 1)
+            assert (centre(p, pill) - place).abs() < 0.5
+        }
+        assert openhub.app.close(p.handle)
+    }
+}

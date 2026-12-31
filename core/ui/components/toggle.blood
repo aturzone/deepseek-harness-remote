@@ -1,8 +1,10 @@
-/// A setting that is on or off. The whole line is the target. The knob's place shows the state, so the user's
-/// colour is never the only sign.
+/// A setting that is on or off. The whole line is the target, and the switch at its end can also be pushed with a finger.
+/// The place of the drop shows the state, so the user's colour is never the only sign.
+///
+/// It is one drop that gets longer the faster it is and thinner by as much, after "Liquid toggle" by Bencho (D-122).
 namespace openhub.ui.components.toggle
 
-pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+pub fn draw<Msg: std.Clone>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
     let word = openhub.ui.typography.Style.Label
     let wide = openhub.ui.tokens.TOGGLE_W
     let line = std.num.max<f32>(look.sizes.line(word) + openhub.ui.tokens.SPACE_16, openhub.ui.tokens.TARGET)
@@ -15,37 +17,79 @@ pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, labe
         font: look.font(word)
         pad: ui.Insets { top: openhub.ui.system.surface.pad_to(look, word, line), right: wide + openhub.ui.tokens.SPACE_12 }
     })
+    let same = msg.clone()
     v.button_box("action", label, .Fill, .Fill, action, move msg)
     v.describe_switch(on)
 
     let face = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .End })
     v.decorative()
-    lever(look, mut v, on, owner)
+    lever(look, mut v, on, owner, .Some(move same))
     v.end(move face)
     v.end(move g)
 }
 
-/// The switch alone, for a line that is the target itself. `owner` is the node whose focus it shows.
-pub fn lever<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, on: bool, owner: ui.Id) {
+/// The switch alone, for a line that is the target itself and has the words for TalkBack. `owner` is the node whose focus it
+/// shows. `msg` turns it over, as a press on the line does; without one it cannot be pushed.
+///
+/// A finger that goes sideways takes the drop along from where it is. When it is let go, the side on which the drop is
+/// counts. A press that goes nowhere turns it over. A finger that goes up or down scrolls the page and changes nothing.
+pub fn lever<Msg: std.Clone>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, on: bool, owner: ui.Id, move msg: Option<Msg>) {
     let wide = openhub.ui.tokens.TOGGLE_W
     let high = openhub.ui.tokens.TOGGLE_H
+    let size = openhub.ui.tokens.TOGGLE_DROP
+    let edge = (high - size) / 2.0
+    let way = wide - size - edge * 2.0
+    let c = look.colors
+
+    let id = v.scope_id().child("track")
+    let touch: Option<openhub.ui.look.Touch> = if look.touch is .Some(t) && t.id == id.bits { look.touch } else { .None }
+    let pushed = touch is .Some(t) && t.moved
+    let home = if on { way } else { 0.0 }
+    let aim = match touch {
+        .Some(t) => {
+            let part = t.part ?? (edge + size / 2.0 + (if look.rtl { way - home } else { home }))
+            let from = (if look.rtl { wide - part } else { part }) - edge - size / 2.0
+            if t.moved { std.num.max<f32>(std.num.min<f32>(from + (if look.rtl { -t.dx } else { t.dx }), way), 0.0) } else { home }
+        }
+        .None => home
+    }
+    let side = if pushed { aim > way / 2.0 } else { on }
+
+    let at = openhub.ui.system.moving.led(look, mut v, "drop.at", aim, pushed, .Liquid)
+    // The last half dp is not speed that can be seen, and following it would only ask for frames.
+    let goes = if (at - aim).abs() < openhub.ui.motion.STILL { aim } else { at }
+    let behind = openhub.ui.system.moving.follow(look, mut v, "drop.behind", goes, .Swell)
+    let held = if touch is .Some(_) { openhub.ui.motion.SWELL } else { 1.0 }
+    let swell = openhub.ui.system.moving.follow(look, mut v, "drop.swell", held, .Swell)
+    let tone = openhub.ui.system.moving.follow(look, mut v, "drop.tone", if side { 1.0 } else { 0.0 }, .Enter)
+    let long = openhub.ui.motion.stretched((goes - behind) / openhub.ui.motion.STRETCH_LAG / size)
+
+    let corner = openhub.ui.tokens.SPACE_12
+    let fill = openhub.ui.tokens.mix(c.well, c.accent, tone)
     let track = v.style(ui.Style {
-        radius: openhub.ui.tokens.SPACE_12
+        radius: corner
         squircle: true
-        bg: .Some(openhub.ui.look.paint(if on { look.colors.accent } else { look.colors.quiet }))
+        bg: .Some(openhub.ui.look.paint(fill))
+        border_w: openhub.ui.tokens.HAIRLINE
+        border: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(c.quiet, fill, tone)))
         focus_for: owner
-        transition: openhub.ui.system.moving.transition(look, openhub.ui.motion.Moment.Change)
     })
-    let inset = openhub.ui.tokens.SPACE_4
-    let knob = high - inset * 2.0
-    let start = if on { wide - knob - inset } else { inset }
-    let rail = v.open_col("track", ui.Box { pad: ui.Insets { left: start, top: inset }, style: track, ..ui.Box.fixed(wide, high) })
-    let round = v.style(ui.Style {
-        radius: openhub.ui.shape.inner_radius(openhub.ui.tokens.SPACE_12, inset)
+    let w = size * long * swell
+    let h = size / long * swell
+    let rail = v.open_col("track", ui.Box {
+        pad: ui.Insets { left: edge + at + (size - w) / 2.0, top: (high - h) / 2.0 }, style: track, ..ui.Box.fixed(wide, high)
+    })
+    let off = openhub.ui.tokens.mix(c.well, c.ink, openhub.ui.tokens.TOGGLE_INK)
+    let drop = v.style(ui.Style {
+        radius: openhub.ui.shape.inner_radius(corner, edge)
         squircle: true
-        bg: .Some(openhub.ui.look.paint(if on { look.colors.on_accent } else { look.colors.island }))
-        transition: openhub.ui.system.moving.transition(look, openhub.ui.motion.Moment.Change)
+        bg: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(off, c.on_accent, tone)))
     })
-    v.rect("knob", ui.Box { style: round, ..ui.Box.fixed(knob, knob) })
+    v.rect("drop", ui.Box { style: drop, ..ui.Box.fixed(w, h) })
     v.end(move rail)
+    if move msg is .Some(turn) {
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .End && (!pushed || side != on) { .Some(turn.clone()) } else { .None }
+        })
+    }
 }

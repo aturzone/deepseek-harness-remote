@@ -1,0 +1,145 @@
+/// The search field in the whole app: it opens, takes the keyboard, is written in, cleared, and closes.
+namespace openhub.test.app
+
+priv fn seek(p: Phone) -> openhub.ui.components.seek.State { look(p, |s| s.model.seek) ?? openhub.ui.components.seek.State {} }
+
+priv fn asked_text(p: Phone) -> bool { look(p, |s| s.surface.inner.window.focused() == openhub.screen.fields.search_text()) ?? false }
+
+/// What the keyboard's own text field is told: whether it waits, and how wide the place is that it may paint.
+priv fn editor_of(p: Phone) -> (bool, f32) {
+    let out: Vec<u8> = []
+    for _ in 0u64..512u64 { out.push(0u8) }
+    let size: u64 = 0
+    change(p, |mut s| { size = s.write_editor(mut out) })
+    if size < 96u64 { return (false, 0.0) }
+    ((std.bytes.load_u32_le(out, 72u64 + 4u64) & 0x40000000u32) != 0u32, std.f32.from_bits(std.bytes.load_u32_le(out, 24u64 + 4u64 * 6u64)))
+}
+
+priv fn typed(mut p: Phone, text: str) needs { Host } {
+    let data: Vec<u8> = []
+    for bits in [openhub.screen.fields.search_text().bits, look(p, |s| s.model.note_slot.editor.revision) ?? 0u64] {
+        for i in 0u32..8u32 { data.push(((bits >> (i * 8u32)) & 255u64).to_u8()) }
+    }
+    for each in std.bytes.of_str(text) { data.push(each) }
+    let end = text.len().to_i32()
+    send(mut p, ui.android.EV_EDIT, 0, end, end, data)
+}
+
+/// Search on the keyboard.
+priv fn submit(mut p: Phone) needs { Host } {
+    let data: Vec<u8> = []
+    for bits in [openhub.screen.fields.search_text().bits, look(p, |s| s.model.note_slot.editor.revision) ?? 0u64] {
+        for i in 0u32..8u32 { data.push(((bits >> (i * 8u32)) & 255u64).to_u8()) }
+    }
+    send(mut p, ui.android.EV_SUBMIT, 0, 0, 0, data)
+    let _ = run(mut p, SETTLED)
+}
+
+priv fn closed_hit() -> ui.Id { openhub.ui.components.seek.hit(openhub.screen.fields.search()) }
+
+priv fn files() -> openhub.app.route.Screen { .Files { source: "s1", session: "x", path: "", text: "" } }
+
+test "searching sessions opens its field by itself, takes the keyboard, and its place waits until the field has grown" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            deep(p)
+            change(p, |mut s| {
+                let _ = openhub.app.route.on(mut s.model.app.route, .Open { screen: .Find { source: "s1", text: "" } })
+                s.model.app.revision += 1
+                s.surface.inner.window.invalidate()
+            })
+            external(mut p, openhub.port.frame.SYSTEM_THEME, 0, [1u8])
+            assert seek(p).open == reduced && seek(p).pressed == !reduced
+            let waited: u64 = 0
+            for _ in 0u64..SETTLED {
+                let _ = run(mut p, 1)
+                if !asked_text(p) { continue }
+                let (waits, wide) = editor_of(p)
+                if waits { waited += 1 } else { assert wide > 100.0 }
+                if waits { assert wide == 0.0 }
+            }
+            assert seek(p).open
+            assert asked_text(p)
+            if reduced { assert waited == 0 } else {
+                assert waited > 3
+                assert waited < 20
+            }
+            let (waits, wide) = editor_of(p)
+            assert !waits && wide > 200.0 && rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "the search of files opens with a press, is written in, cleared, and closes when it is left empty" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, files())
+        assert !seek(p).open && !asked_text(p) && rests(mut p)
+        tap(mut p, closed_hit())
+        assert seek(p).pressed && !seek(p).open
+        let _ = run(mut p, SETTLED)
+        assert seek(p).open && asked_text(p) && rests(mut p)
+
+        typed(mut p, "باران")
+        assert seek(p).typing && look(p, |s| s.model.note.clone()) == .Some("باران")
+        let _ = run(mut p, SETTLED)
+        assert !seek(p).typing && rests(mut p)
+        submit(mut p)
+        assert now_at(p) is .Files { text, .. } && text == "باران" && seek(p).open
+
+        tap(mut p, openhub.ui.components.seek.skin(openhub.screen.fields.search()).child("end").child("clear"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Files { text: none, .. } && none == "" && seek(p).open && asked_text(p) && rests(mut p)
+
+        // The keyboard goes away.
+        let bits = openhub.screen.fields.search_text().bits
+        send(mut p, ui.android.EV_EDITOR_DISMISS, 0u32, (bits & 0xFFFFFFFFu64).to_u32().to_i32(), (bits >> 32u32).to_u32().to_i32(), [])
+        let _ = run(mut p, SETTLED)
+        assert !seek(p).open && !asked_text(p) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "going back closes the search of files first, and forgets what it found" {
+    let back = ui.key("screen").child("route").child("head").child("back")
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, files())
+        tap(mut p, closed_hit())
+        let _ = run(mut p, SETTLED)
+        typed(mut p, "a")
+        submit(mut p)
+        assert now_at(p) is .Files { text, .. } && text == "a" && seek(p).open
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == files() && !seek(p).open && rests(mut p)
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == openhub.app.route.Screen.Hub
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a finger that leaves the closed field before it lifts opens nothing" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        deep(p)
+        open_screen(mut p, files())
+        let r = seen(p, closed_hit()).rect
+        let x = r.x + r.w / 2.0
+        let y = ((r.y + r.h / 2.0) * 16.0).to_i32()
+        send(mut p, ui.engine.EV_DOWN, 0u32, (x * 16.0).to_i32(), y, [])
+        let _ = run(mut p, 10)
+        assert look(p, |s| s.model.touch is .Some(t) && t.id == closed_hit().bits) == .Some(true)
+        assert seen(p, openhub.ui.components.seek.skin(openhub.screen.fields.search())).rect.w < 47.0
+        send(mut p, ui.engine.EV_MOVE, 0u32, ((x + 90.0) * 16.0).to_i32(), y, [])
+        send(mut p, ui.engine.EV_UP, 0u32, ((x + 90.0) * 16.0).to_i32(), y, [])
+        let _ = run(mut p, SETTLED)
+        assert !seek(p).open && !seek(p).pressed && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}

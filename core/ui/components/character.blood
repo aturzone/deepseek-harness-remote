@@ -1,23 +1,21 @@
-/// The one who does the work of a session: a small object with two eyes, moulded from one material, under one lamp and on one
-/// floor. The body, the eyes, the surface and the colour say who it is, and are chosen by the user or come from the id of the
-/// session (core/model/persona.blood). None of them says whose agent it is; the mark beside it does that (I-6).
+/// The one who does the work of a session: a flat body in one colour and two eyes on a ball. It is the block "Eye tracker" by
+/// Bencho (MIT), drawn again in Blood from its measures (D-120); core/ui/figure.blood has the geometry. Body, eyes and colour
+/// say who it is, and are chosen by the user or come from the id of the session (core/model/persona.blood). None of them says
+/// whose agent it is; the mark beside it does that (I-6).
 ///
-/// What it does is what the source says about the session, and never more (I-10). Every body shows it in the same way, by
-/// what a photograph of the object would show and not by a mood:
+/// What it does is what the source says about the session, and never more (I-10). Only where it looks, how far its eyes are
+/// open and how it stands tell it, and with "Needs you" the speech bubble of the block:
 ///
-///     Working   it leans over a slate and reads the line that is written there
-///     Queued    it sits in its dock and looks up
-///     Needs     it is off the floor, looks at the user with wide eyes and holds up a hand
-///     Done      it stands beside a card with what it has brought
-///     Failed    it has tipped over, a corner has come off and lies beside it, and its eyes are switched off
-///     Idle      it has settled low with closed eyes
-///     Away      nobody can be heard: only the hollow in which it stands
+///     Idle      looks straight ahead
+///     Working   reads, from side to side
+///     Queued    looks up
+///     Needs     looks at the user with larger eyes, and has something to say
+///     Done      glances up to the side, with a lean
+///     Failed    has tipped over and looks down, with heavy lids
+///     Away      nobody can be heard: its eyes are shut and it has faded
 ///
-/// Every state differs by its form and not by a colour, in every surface. Between two states, and between two looks, the
-/// figure moves once. Only the line of `Working` goes on, and only where a screen lets it (DESIGN §7).
-///
-/// All of it is one mesh in strict order (core/ui/mesh.blood), so no part depends on the order of nodes. The line that is
-/// written is a stroke above it, because the toolkit moves a stroke without building anything again.
+/// Between two states it moves once. Only one at work goes on, and only where a screen lets it (DESIGN §7): a step a second, on
+/// springs of the toolkit, so nothing is built again between two steps.
 namespace openhub.ui.components.character
 
 /// One figure as a part of another component. Without a `label` it is decoration, for a place where a word beside it
@@ -26,12 +24,12 @@ namespace openhub.ui.components.character
 pub struct Figure {
     pub pose: openhub.ui.figure.Pose
     pub persona: openhub.model.persona.Look = openhub.model.persona.Look {}
+    /// One at work reads on, a place further with each `beat`.
     pub moving: bool = false
+    pub beat: u64 = 0
     pub label: str = ""
     /// Where the user holds the eyes, only where a figure can be touched.
     pub held: Option<openhub.ui.figure.Gaze> = Option.None
-    /// Only itself, awake and upright, with nothing around it: for a place where a look is chosen and not a state.
-    pub bare: bool = false
 }
 
 /// The most figures that stand side by side. The words beside them say how many there are.
@@ -55,656 +53,189 @@ pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figu
     let flow = openhub.ui.look.flow(look, mut v)
     let g = v.open_stack(key, ui.Box { style: flow, ..ui.Box.fixed(size, size) })
     if figure.label == "" { v.decorative() } else { v.describe_label(figure.label) }
-    let now = moving(look, mut v, figure, size)
-    let slate = now.stance.slate
-    let scene = Scene.of(look, now, size, behind)
-    scene.paint(mut v)
-    if slate > 0.5 {
-        let writes = figure.moving && !look.reduced && figure.pose == openhub.ui.figure.Pose.Working
-        let ink = openhub.ui.matter.fade(openhub.ui.look.paint(look.colors.ink), openhub.ui.figure.unit(slate * 2.0 - 1.0))
-        let line = scene.line()
-        // The toolkit writes the line, and nothing is built again. At rest a part of it is written.
-        v.canvas("writing", ui.Size.new(size, size)) { mut p, _t =>
-            let style = ui.canvas.StrokeStyle { width: line.weight, ink, caps: ui.CAP_ROUND }
-            if writes {
-                p.line(line.from, line.to, ui.canvas.StrokeStyle { drift: ui.canvas.Drift.Fill { period_ns: openhub.ui.motion.WORKING_PERIOD_NS }, ..style })
-            } else {
-                p.line(line.from, openhub.ui.figure.way(line.from, line.to, written()), style)
-            }
+    let measure = measure_of(size)
+    let now = moving(look, mut v, figure, measure)
+    let color = figure.persona.color ?? openhub.ui.tokens.PERSONA
+    let ink = openhub.ui.tokens.persona_ink(color, behind)
+    let sheet = Sheet {
+        mesh: openhub.ui.mesh.Mesh { mirror: if look.rtl { .Some(size) } else { .None } }
+        middle: size / 2.0
+        // The body gives a little under a finger.
+        unit: size / 100.0 * measure.body * (1.0 - 0.04 * openhub.ui.figure.unit(now.led))
+        lean: now.stance.lean
+    }
+    sheet.body(now.far, ink, behind, now.stance.dim)
+    let eye = openhub.ui.figure.eye(figure.persona.eyes)
+    let scale = measure.eyes * now.stance.grow
+    // Once it looks at its line, the toolkit leads the eyes.
+    let reads = figure.moving && !look.reduced && figure.pose == openhub.ui.figure.Pose.Working && now.stance == openhub.ui.figure.stance(.Working) && now.led == 0.0
+    if !reads { for side in [-1.0f32, 1.0f32] {
+        let one = openhub.ui.figure.seen(eye, side, now.stance.look, scale, now.stance.lid, measure.slit)
+        sheet.eye(one, now.far, openhub.ui.tokens.mix(ink.eyes, behind, now.stance.dim * 0.5), measure.points)
+    } }
+    if now.stance.say > 0.01 { sheet.bubble(now.stance.say, measure, look.colors.ink, behind) }
+    sheet.mesh.paint(mut v)
+    if reads {
+        for i in 0u64..2u64 {
+            // Along a line the pair stands level.
+            let one = openhub.ui.figure.seen(eye, if i == 0 { -1.0 } else { 1.0 }, openhub.ui.figure.reading(figure.beat), scale, 1.0, measure.slit)
+            let style = v.style(ui.Style {
+                bg: .Some(openhub.ui.look.paint(ink.eyes)), radius: one.round * sheet.unit
+                transition: openhub.ui.system.moving.transition(look, openhub.ui.motion.Moment.Gaze)
+            })
+            let wide = one.wide * sheet.unit
+            let high = one.high * sheet.unit
+            let place = v.open_col("eye$i", ui.Box {
+                h: .Fill, pad: ui.Insets { left: sheet.middle + one.at.x * sheet.unit - wide / 2.0, top: sheet.middle + one.at.y * sheet.unit - high / 2.0 }
+            })
+            v.rect("lid", ui.Box { style, ..ui.Box.fixed(wide, high) })
+            v.spring_size()
+            v.end(move place)
         }
-        v.decorative()
     }
     v.end(move g)
 }
 
-/// How much of the line is written when the figure works and stands still.
-pub fn written() -> f32 { 2.0 / 3.0 }
+// --- What depends on the size
+
+/// A small one needs larger eyes to be read at all, and its closed eyes must still be a line.
+@derive(Copy)
+struct Measure {
+    rays: u64
+    /// Points in a corner of an eye.
+    points: u64
+    /// The body in its square. What is left is for the bubble and for a body that has tipped.
+    body: f32
+    eyes: f32
+    slit: f32
+    large: bool
+}
+
+priv fn measure_of(size: f32) -> Measure {
+    if size >= openhub.ui.tokens.MARK_LARGE { return Measure { rays: openhub.ui.figure.RAYS, points: 8, body: 0.66, eyes: 1.0, slit: 1.5, large: true } }
+    if size > openhub.ui.tokens.FIGURE { return Measure { rays: openhub.ui.figure.RAYS_MEDIUM, points: 5, body: 0.86, eyes: 1.12, slit: 3.0, large: false } }
+    Measure { rays: openhub.ui.figure.RAYS_ROW, points: 4, body: 0.86, eyes: 1.45, slit: 5.0, large: false }
+}
 
 // --- What moves
 
-/// Everything about a figure that can be on its way from one value to another.
 struct Now {
     stance: openhub.ui.figure.Stance
-    gaze: openhub.ui.figure.Gaze
-    eye: openhub.ui.figure.Eye
-    form: openhub.ui.figure.Form
-    /// Of each surface.
-    finish: [f32; 3]
-    color: u32
+    /// How much a finger leads it.
+    led: f32
+    far: Vec<f32>
 }
 
-// How much of each of `count` values there is. A value on its way to 1 and one on its way to 0 use the same spring, so
-// together they are always 1, and a sum of them moves like one spring from the one to the other.
-priv fn shares<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, name: str, at: u64, count: u64, moment: openhub.ui.motion.Moment) -> Vec<f32> {
-    let out: Vec<f32> = []
-    for i in 0..count { out.push(openhub.ui.system.moving.follow(look, mut v, "$name$i", if i == at { 1.0 } else { 0.0 }, moment)) }
-    out
-}
+priv fn moving<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, figure: Figure, measure: Measure) -> Now {
+    let to = openhub.ui.figure.stance(figure.pose)
+    let stance = openhub.ui.figure.Stance {
+        look: openhub.ui.figure.Gaze {
+            x: openhub.ui.system.moving.follow(look, mut v, "look_x", to.look.x, .Gaze)
+            y: openhub.ui.system.moving.follow(look, mut v, "look_y", to.look.y, .Gaze)
+        }
+        lid: openhub.ui.system.moving.follow(look, mut v, "lid", to.lid, .Pose)
+        grow: openhub.ui.system.moving.follow(look, mut v, "grow", to.grow, .Pose)
+        lean: openhub.ui.system.moving.follow(look, mut v, "lean", to.lean, .Pose)
+        dim: openhub.ui.figure.unit(openhub.ui.system.moving.follow(look, mut v, "dim", to.dim, .Pose))
+        say: openhub.ui.system.moving.follow(look, mut v, "say", to.say, .Pose)
+    }
+    let shape = figure.persona.shape
+    if !measure.large { return Now { stance, led: 0.0, far: openhub.ui.figure.radii(shape, measure.rays) } }
 
-priv fn moving<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, figure: Figure, size: f32) -> Now {
-    let persona = figure.persona
-    let large = size >= openhub.ui.tokens.MARK_LARGE
-    let points = if large { openhub.ui.figure.POINTS } else if size > openhub.ui.tokens.FIGURE { openhub.ui.figure.POINTS_MEDIUM } else { openhub.ui.figure.POINTS_ROW }
-
-    let at: u64 = 0
-    for i in 0..openhub.ui.figure.POSES.len() { if openhub.ui.figure.POSES[i] == figure.pose { at = i } }
-    let poses = shares(look, mut v, "pose", at, openhub.ui.figure.POSES.len(), .Pose)
-    let stance = openhub.ui.figure.nothing()
-    for i in 0..poses.len() { if poses[i] != 0.0 { stance = stance.plus(openhub.ui.figure.stance(openhub.ui.figure.POSES[i], large), poses[i]) } }
-    if figure.bare { stance = openhub.ui.figure.Stance {} }
-    // Between two states the eyes close once.
-    let way = openhub.ui.figure.unit(poses[at])
-    if way < 1.0 { stance.open = stance.open * (1.0 - 0.9 * openhub.ui.figure.smooth(0.05, 0.4, way) * (1.0 - openhub.ui.figure.smooth(0.55, 0.95, way))) }
-
-    // The own gaze of a state comes with the state; a finger has a spring of its own.
+    let is_held = figure.held is .Some(_)
     let held = figure.held ?? openhub.ui.figure.Gaze {}
-    let led = openhub.ui.system.moving.follow(look, mut v, "led", if figure.held is .Some(_) { 1.0 } else { 0.0 }, .Gaze)
-    let gaze = openhub.ui.figure.Gaze {
-        x: stance.look_x * (1.0 - led) + openhub.ui.system.moving.follow(look, mut v, "gaze_x", held.x, .Gaze)
-        y: stance.look_y * (1.0 - led) + openhub.ui.system.moving.follow(look, mut v, "gaze_y", held.y, .Gaze)
+    let led = openhub.ui.system.moving.follow(look, mut v, "led", if is_held { 1.0 } else { 0.0 }, .Gaze)
+    stance.look = openhub.ui.figure.Gaze {
+        x: stance.look.x * (1.0 - led) + openhub.ui.system.moving.follow(look, mut v, "held_x", held.x, .Gaze)
+        y: stance.look.y * (1.0 - led) + openhub.ui.system.moving.follow(look, mut v, "held_y", held.y, .Gaze)
     }
+    // It blinks when the finger comes, and when it goes.
+    stance.lid = stance.lid * openhub.ui.figure.blink(openhub.ui.system.moving.follow(look, mut v, "blink", if is_held { 1.0 } else { 0.0 }, .Blink))
 
-    let at: u64 = 0
-    for i in 0..openhub.model.persona.EYES.len() { if openhub.model.persona.EYES[i] == persona.eyes { at = i } }
-    let styles = shares(look, mut v, "eyes", at, openhub.model.persona.EYES.len(), .Morph)
-    let eye = openhub.ui.figure.Eye {}
-    for i in 0..styles.len() { if styles[i] != 0.0 { eye = eye.plus(openhub.ui.figure.eye(openhub.model.persona.EYES[i]), styles[i]) } }
-
-    let at: u64 = 0
-    for i in 0..openhub.model.persona.SHAPES.len() { if openhub.model.persona.SHAPES[i] == persona.shape { at = i } }
-    let bodies = shares(look, mut v, "body", at, openhub.model.persona.SHAPES.len(), .Morph)
-    let form = openhub.ui.figure.form(persona.shape, points)
-    if bodies[at] != 1.0 {
-        let own = form
-        form = own.scaled(bodies[at])
-        for i in 0..bodies.len() {
-            if i != at && bodies[i] != 0.0 { form = form.plus(openhub.ui.figure.form(openhub.model.persona.SHAPES[i], points).toward(own), bodies[i]) }
-        }
+    // One spring for each body, of which together there is always one: a sum of them goes from the one to the other.
+    let far: Vec<f32> = []
+    for _ in 0..measure.rays { far.push(0.0) }
+    for one in openhub.model.persona.SHAPES {
+        let key = openhub.model.persona.shape_key(one)
+        let share = openhub.ui.system.moving.follow(look, mut v, "body_$key", if one == shape { 1.0 } else { 0.0 }, .Morph)
+        if share == 0.0 { continue }
+        for i in 0..measure.rays { far[i] += openhub.ui.figure.radius(one, openhub.ui.figure.ray(i, measure.rays)) * share }
     }
-
-    let at: u64 = 0
-    for i in 0..openhub.model.persona.TREATMENTS.len() { if openhub.model.persona.TREATMENTS[i] == persona.treatment { at = i } }
-    let finish = shares(look, mut v, "finish", at, openhub.model.persona.TREATMENTS.len(), .Change)
-    Now { stance, gaze, eye, form, finish: [finish[0], finish[1], finish[2]], color: persona.color ?? openhub.ui.tokens.PERSONA }
+    Now { stance, led, far }
 }
 
-// --- The scene
+// --- What is painted
 
-/// Where the line on the slate runs.
-struct Line { from: ui.canvas.Pt, to: ui.canvas.Pt, weight: f32 }
-
-/// The neutral tones of the things around a body. They never have the colour of the user.
-@derive(Copy)
-struct Props { top: ui.Color, front: ui.Color, side: ui.Color }
-
-struct Scene {
-    look: openhub.ui.look.Look
-    now: Now
-    size: f32
-    /// One hundredth of the square.
-    u: f32
-    large: bool
-    detail: openhub.ui.matter.Detail
-    dark: bool
-    ink: ui.Color
-    behind: ui.Color
-    inks: openhub.ui.tokens.PersonaInk
-    matter: openhub.ui.matter.Matter
-    /// The size of a body in its square, and the height of the floor.
-    body: f32
-    floor: f32
-    /// How far it had to be moved so that it stands on the floor.
-    settle: f32
+struct Sheet {
     mesh: openhub.ui.mesh.Mesh
+    middle: f32
+    /// One unit of the grid of the body, in dp.
+    unit: f32
+    lean: f32
 }
 
-priv fn Scene.of(look: openhub.ui.look.Look, move now: Now, size: f32, behind: u32) -> Scene {
-    let large = size >= openhub.ui.tokens.MARK_LARGE
-    let detail: openhub.ui.matter.Detail = if large { .Large } else if size > openhub.ui.tokens.FIGURE { .Medium } else { .Row }
-    let inks = openhub.ui.tokens.persona_ink(now.color, behind)
-    let back = openhub.ui.look.paint(behind)
-    Scene {
-        look, now, size, large, detail, inks
-        u: size / 100.0
-        dark: openhub.ui.matter.light_of(back) < 0.18
-        ink: openhub.ui.look.paint(look.colors.ink)
-        behind: back
-        matter: openhub.ui.matter.of(inks, behind)
-        body: if large { 0.7 } else { 0.78 }
-        floor: if large { 87.0 } else { 91.0 }
-        settle: 0.0
-        mesh: openhub.ui.mesh.Mesh { mirror: if look.rtl { .Some(size) } else { .None } }
-    }
+// From the grid of the body to the square.
+priv fn Sheet.at(s: Sheet, p: ui.canvas.Pt) -> ui.canvas.Pt {
+    let c = std.f32.cos(s.lean) * s.unit
+    let n = std.f32.sin(s.lean) * s.unit
+    ui.canvas.Pt.new(s.middle + p.x * c - p.y * n, s.middle + p.x * n + p.y * c)
 }
 
-// A neutral: a share of the ink on what is behind.
-priv fn Scene.grey(s: Scene, share: f32) -> ui.Color { openhub.ui.matter.mix(s.behind, s.ink, share) }
-
-priv fn Scene.props(s: Scene) -> Props {
-    if !s.large {
-        let one = s.grey(if s.dark { 0.24 } else { 0.66 })
-        return Props { top: one, front: one, side: one }
-    }
-    if s.dark { return Props { top: s.grey(0.3), front: s.grey(0.17), side: s.grey(0.06) } }
-    Props { top: s.grey(0.13), front: s.grey(0.24), side: s.grey(0.5) }
-}
-
-priv fn Scene.at(s: Scene, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * s.u, y * s.u) }
-
-// From the grid of the body to the square: pressed, leaning around its foot, lifted.
-priv fn Scene.pose(s: Scene, p: ui.canvas.Pt) -> ui.canvas.Pt {
-    let st = s.now.stance
-    let x = (p.x - 50.0) * st.wide * s.body
-    let y = (p.y - s.now.form.foot) * st.tall * s.body
-    // One that falls tips over its edge.
-    let edge = -24.0 * s.body * openhub.ui.figure.unit(st.broken)
-    let c = std.f32.cos(st.lean)
-    let n = std.f32.sin(st.lean)
-    let lift = st.lift * (if s.large { 1.0 } else { 0.8 })
-    s.at(50.0 + st.aside + edge + (x - edge) * c - y * n, s.floor - lift + (x - edge) * n + y * c + s.settle)
-}
-
-priv fn Scene.posed(s: Scene, ring: Vec<ui.canvas.Pt>) -> Vec<ui.canvas.Pt> {
-    let out: Vec<ui.canvas.Pt> = []
-    for p in ring { out.push(s.pose(p)) }
-    out
-}
-
-/// The least and the most of a ring, across and down.
-priv fn extent(ring: Vec<ui.canvas.Pt>) -> (ui.canvas.Pt, ui.canvas.Pt) {
-    let low = ring[0]
-    let high = ring[0]
-    for p in ring {
-        low = ui.canvas.Pt.new(std.num.min<f32>(low.x, p.x), std.num.min<f32>(low.y, p.y))
-        high = ui.canvas.Pt.new(std.num.max<f32>(high.x, p.x), std.num.max<f32>(high.y, p.y))
-    }
-    (low, high)
-}
-
-priv fn Scene.paint<Msg>(mut s: Scene, mut v: ui.View<Msg>) {
-    let st = s.now.stance
-    let there = openhub.ui.figure.smooth(0.05, 0.6, 1.0 - st.gone)
-    if there > 0.0 {
-        // The crack goes through at once; then the corner falls.
-        let broken = if st.broken > split() { 1.0 - openhub.ui.figure.unit(s.now.form.tile) } else { 0.0 }
-        let line: Vec<ui.canvas.Pt> = []
-        for i in 0..s.now.form.ring.len() { line.push(openhub.ui.figure.way(s.now.form.ring[i], s.now.form.rest[i], broken)) }
-        // It stands on its lowest point, however it leans.
-        let (_, low) = extent(s.posed(s.now.form.ring))
-        s.settle = s.floor - st.lift * (if s.large { 1.0 } else { 0.8 }) - low.y / s.u + 4.0 * (1.0 - there) * s.body
-        let ring = s.posed(line)
-        s.ground(ring, there)
-        if st.dock > 0.0 && s.large { s.back(there) }
-        s.whole(ring, there)
-        s.eyes(ring, there)
-        s.extras(there)
-        if st.dock > 0.0 { s.dock() }
-        if st.slate > 0.0 { s.slate() }
-        if st.card > 0.0 { s.card() }
-    }
-    if st.gone > 0.0 { s.hollow(openhub.ui.figure.unit(st.gone)) }
-    s.mesh.paint(mut v)
-}
-
-// The light that a body throws on a dark floor, or its shadow on a light one, and the thin dark line where they touch.
-priv fn Scene.ground(mut s: Scene, ring: Vec<ui.canvas.Pt>, there: f32) {
-    let (low, high) = extent(ring)
-    let half = (high.x - low.x) / 2.0
-    let x = (high.x + low.x) / 2.0
-    let y = s.floor * s.u
-    let lift = std.num.max<f32>(s.now.stance.lift, 0.0)
-    let far = openhub.ui.figure.unit(1.0 - lift / 26.0) * there
-    let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    if !s.large {
-        let ink = if s.dark { openhub.ui.matter.fade(s.ink, 0.2 * far) } else { openhub.ui.matter.fade(black, 0.42 * far) }
-        openhub.ui.matter.pool(mut s.mesh, x, y + 0.5 * s.u, half * 1.12, 5.5 * s.u, ink, [1.0], 12)
-        return
-    }
-    // A white body throws more light than a black one.
-    let bright = 0.04 + 0.03 * (1.0 - s.matter.dark)
-    if s.dark {
-        // Its brightest place is under the body. No shadow is cut into it, so it is one soft pool.
-        openhub.ui.matter.pool(mut s.mesh, x + 2.0 * s.u, y + 1.5 * s.u, half * 1.35, 9.0 * s.u, openhub.ui.matter.fade(s.ink, bright * far), [1.0, 0.84, 0.66, 0.46, 0.24], 24)
-    } else {
-        openhub.ui.matter.pool(mut s.mesh, x + 3.0 * s.u, y + 1.0 * s.u, half * 1.35, 8.0 * s.u, openhub.ui.matter.fade(black, 0.24 * far), [1.0, 0.78, 0.54, 0.28], 24)
-    }
-    let near = openhub.ui.figure.unit(1.0 - lift / 5.0) * there
-    if near > 0.0 {
-        openhub.ui.matter.pool(mut s.mesh, x + 0.5 * s.u, y, half * 0.98, 2.2 * s.u, openhub.ui.matter.fade(black, (if s.dark { 0.85 } else { 0.6 }) * near), [1.0, 0.6], 16)
-    }
-}
-
-priv fn Scene.thing(s: Scene, move ring: Vec<ui.canvas.Pt>, middle: ui.canvas.Pt, deep: f32, share: f32) -> openhub.ui.matter.Thing {
-    let (low, high) = extent(ring)
-    let g = s.now.gaze
-    let turn = if s.large { ui.canvas.Pt.new(g.x * 0.42, g.y * 0.42) } else { ui.canvas.Pt.new(0.0, 0.0) }
-    openhub.ui.matter.Thing { ring, middle, unit: s.u * s.body, deep, top: low.y, foot: high.y, share, turn, detail: s.detail }
-}
-
-priv fn Scene.made(mut s: Scene, mut thing: openhub.ui.matter.Thing, gleams: bool) {
-    let share = thing.share
-    for i in 0u64..3u64 {
-        let part = openhub.ui.figure.unit(s.now.finish[i]) * share
-        if !(part > 0.0) { continue }
-        thing.share = part
-        openhub.ui.matter.draw(mut s.mesh, thing, s.matter, openhub.model.persona.TREATMENTS[i])
-        if gleams && openhub.model.persona.TREATMENTS[i] == openhub.model.persona.Treatment.Soft { openhub.ui.matter.gleam(mut s.mesh, thing) }
-    }
-}
-
-// From here on a body is in two pieces.
-priv fn split() -> f32 { 0.02 }
-
-priv fn Scene.whole(mut s: Scene, ring: Vec<ui.canvas.Pt>, there: f32) {
-    let middle = s.pose(s.now.form.middle)
-    let thing = s.thing(ring.clone(), middle, 13.0, there)
-    thing.tight = 0.5 * openhub.ui.figure.unit(s.now.form.tile)
-    if s.now.stance.broken > split() && s.now.form.tile < 0.5 {
-        thing.broken = true
-        thing.from = s.now.form.from
-        thing.to = s.now.form.to
-    }
-    s.made(mut thing, true)
-    let open = openhub.ui.figure.smooth(split(), 0.3, s.now.stance.broken) * (1.0 - openhub.ui.figure.unit(s.now.form.tile))
-    if open > 0.0 { s.raw(ring, s.now.form.from, s.now.form.to, 5.0, open * there) }
-}
-
-// --- The eyes
-
-priv fn Scene.eyes(mut s: Scene, ring: Vec<ui.canvas.Pt>, there: f32) {
-    let st = s.now.stance
-    let eye = s.now.eye
-    let scale = st.grow * (if s.large { 1.0 } else { 1.42 })
-    // A large round eye needs more points than a small one.
-    let n: u64 = if s.large { if eye.lens > 0.0 { 48 } else { 32 } } else if s.detail == openhub.ui.matter.Detail.Medium { 20 } else { 12 }
-    let slit = if s.large { 1.7 } else { 2.6 }
-    let solid = openhub.ui.figure.unit(s.now.finish[0])
-    let soft = openhub.ui.figure.unit(s.now.finish[1])
-    let ink = openhub.ui.look.paint(if s.now.finish[0] >= 0.5 { s.inks.eyes } else if s.now.finish[1] >= 0.5 { s.inks.soft_eyes } else { s.inks.open_eyes })
-    let light = openhub.ui.matter.light_of(ink) > 0.3
-    let skin = openhub.ui.matter.mix(s.behind, s.matter.body, solid + 0.7 * soft)
-    // Switched off: one flat tone, nearer to that of the skin.
-    let off = openhub.ui.figure.unit(st.broken)
-    let glass = openhub.ui.matter.mix(ink, skin, off * (if light { 0.5 } else { 0.26 }))
-    let awake = (1.0 - off) * openhub.ui.figure.smooth(0.45, 0.9, st.open) * there
-    let feather = openhub.ui.tokens.FEATHER
-    let wide = s.u * s.body
-    for side in [-1.0f32, 1.0f32] {
-        let seen = openhub.ui.figure.seen(s.now.form, eye, side, s.now.gaze, st.open, scale, slit)
-        let at = s.pose(seen.at)
-        let round = s.eye_ring(seen, at, n, 1.0, 0.0, 0.0, ring)
-        let ways = openhub.ui.mesh.ways(round)
-        if s.large && solid + soft > 0.0 {
-            // It is set into the skin, so there is a soft shade around it, wider below in gel, where it floats.
-            let shade = if soft > 0.5 { 0.3 } else { 0.26 }
-            let dark = openhub.ui.matter.fade(openhub.ui.matter.times(s.matter.body, 0.3), shade * there * (solid + soft) * (if light { 1.6 } else { 1.0 }))
-            let drop = soft * 2.2 * wide
-            let from: Vec<ui.canvas.Pt> = []
-            for p in round { from.push(ui.canvas.Pt.new(p.x + drop, p.y + drop * 1.2)) }
-            let to = openhub.ui.mesh.moved(from, ways, 2.4 * wide)
-            let o = s.pose(s.now.form.middle)
-            for i in 0..to.len() {
-                from[i] = inside(from[i], o, ring, wide)
-                to[i] = inside(to[i], o, ring, wide)
-            }
-            // Without gel nothing but its outside is seen.
-            if soft > 0.0 { s.mesh.fan(ui.canvas.Pt.new(at.x + drop, at.y + drop * 1.2), dark, from, openhub.ui.mesh.flat(from, dark)) }
-            s.mesh.band(from, to, openhub.ui.mesh.flat(from, dark), openhub.ui.mesh.flat(to, openhub.ui.mesh.clear(dark)))
-        }
-        // A little lighter towards its foot, where a dark glass mirrors the floor; a light one gets darker there.
-        let clear = if s.large { (1.0 - off) * openhub.ui.figure.unit(st.open) } else { 0.0 }
-        let tones: Vec<ui.Color> = []
-        let half = std.num.max<f32>(seen.high * wide, 0.1)
-        for p in round {
-            tones.push(openhub.ui.matter.fade(shone(glass, skin, light, clear * openhub.ui.figure.unit((p.y - at.y) / half * 0.5 + 0.5)), there))
-        }
-        s.mesh.body(round, tones, at, openhub.ui.matter.fade(shone(glass, skin, light, clear * 0.5), there), feather)
-        let lens = openhub.ui.figure.unit(eye.lens) * awake
-        if (s.large || light) && lens > 0.0 { s.iris(seen, at, ring, skin, ink, lens, light) }
-        // The lamp in it.
-        let shine = if light { 0.0 } else { awake * (if s.large { 1.0 } else { openhub.ui.figure.unit(eye.lens) }) }
-        if shine > 0.0 {
-            let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.95 * shine }
-            let r = std.num.min<f32>(seen.wide, seen.high) * (if s.large { 0.27 - 0.05 * eye.lens } else { 0.34 })
-            s.dot(seen, at, -0.36 * seen.wide, -0.42 * seen.high, r, white, ring)
-            if s.large { s.dot(seen, at, 0.36 * seen.wide, 0.46 * seen.high, r * 0.45, openhub.ui.matter.fade(white, 0.35), ring) }
-        }
-    }
-}
-
-priv fn shone(glass: ui.Color, skin: ui.Color, light: bool, low: f32) -> ui.Color {
-    if light { openhub.ui.matter.times(glass, 1.0 - 0.2 * low) } else { openhub.ui.matter.mix(glass, skin, 0.07 * low) }
-}
-
-// The ring inside a lens, lit from below. In a light lens a dark pupil goes ahead of the turn.
-priv fn Scene.iris(mut s: Scene, seen: openhub.ui.figure.Seen, at: ui.canvas.Pt, ring: Vec<ui.canvas.Pt>, skin: ui.Color, ink: ui.Color, share: f32, light: bool) {
-    let n: u64 = if s.large { 32 } else { 8 }
-    let g = s.now.gaze
-    if light {
-        let dark = openhub.ui.matter.fade(openhub.ui.matter.mix(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, skin, 0.25), share)
-        let middle = s.offset(seen, at, g.x * 5.0, g.y * 5.0)
-        if s.large {
-            let pupil = s.eye_ring(seen, at, n, 0.52, g.x * 5.0, g.y * 5.0, ring)
-            s.mesh.body(pupil, openhub.ui.mesh.flat(pupil, dark), middle, dark, openhub.ui.tokens.FEATHER)
-        } else {
-            // Dark in its whole middle, and soft at its edge.
-            let pupil = s.eye_ring(seen, at, n, 0.72, g.x * 5.0, g.y * 5.0, ring)
-            s.mesh.fan(middle, ui.Color { a: dark.a * 1.8, ..dark }, pupil, openhub.ui.mesh.flat(pupil, openhub.ui.mesh.clear(dark)))
-        }
-        return
-    }
-    let tone = openhub.ui.matter.mix(ink, ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, 0.28)
-    let from: Vec<ui.canvas.Pt> = []
-    let inks: Vec<ui.Color> = []
-    let steps = [(0.82f32, 0.0f32), (0.64f32, 1.0f32), (0.32f32, 0.0f32)]
-    for step in steps {
-        let (by, much) = step
-        let round = s.eye_ring(seen, at, n, by, g.x * 2.0, g.y * 2.0, ring)
-        let own: Vec<ui.Color> = []
-        for p in round { own.push(openhub.ui.matter.fade(tone, share * much * openhub.ui.figure.smooth(-0.5, 1.0, (p.y - at.y) / (seen.high * s.u * s.body * by)))) }
-        if from.len() > 0 { s.mesh.band(from, round, inks, own) }
-        from = round
-        inks = own
-    }
-}
-
-// A place on an eye, as units from its middle.
-priv fn Scene.offset(s: Scene, seen: openhub.ui.figure.Seen, at: ui.canvas.Pt, x: f32, y: f32) -> ui.canvas.Pt {
-    let turn = seen.turn + s.now.stance.lean
-    let c = std.f32.cos(turn)
-    let n = std.f32.sin(turn)
-    let by = s.u * s.body
-    ui.canvas.Pt.new(at.x + (x * c - y * n) * by, at.y + (x * n + y * c) * by)
-}
-
-// The line of an eye, `by` of its size. No point of it leaves the body.
-priv fn Scene.eye_ring(s: Scene, seen: openhub.ui.figure.Seen, at: ui.canvas.Pt, n: u64, by: f32, x: f32, y: f32, body: Vec<ui.canvas.Pt>) -> Vec<ui.canvas.Pt> {
-    let out: Vec<ui.canvas.Pt> = []
-    let o = s.pose(s.now.form.middle)
-    for p in seen.ring(by, n) { out.push(inside(s.offset(seen, at, p.x + x, p.y + y), o, body, 2.0 * s.u * s.body)) }
-    out
-}
-
-// A small light. A very small one is only a soft point.
-priv fn Scene.dot(mut s: Scene, seen: openhub.ui.figure.Seen, at: ui.canvas.Pt, x: f32, y: f32, r: f32, ink: ui.Color, body: Vec<ui.canvas.Pt>) {
-    let ring: Vec<ui.canvas.Pt> = []
-    let o = s.pose(s.now.form.middle)
-    let fine = r * s.u * s.body > 1.0
-    let r = if fine { r } else { r * 1.7 }
-    for p in openhub.ui.figure.squarish(x, y, r * 2.0, r * 2.0, r, if fine { 12 } else { 8 }) { ring.push(inside(s.offset(seen, at, p.x, p.y), o, body, 2.0 * s.u * s.body)) }
-    let middle = s.offset(seen, at, x, y)
-    if !fine {
-        s.mesh.fan(middle, ink, ring, openhub.ui.mesh.flat(ring, openhub.ui.mesh.clear(ink)))
-        return
-    }
+priv fn Sheet.fill(mut s: Sheet, ring: Vec<ui.canvas.Pt>, middle: ui.canvas.Pt, ink: ui.Color) {
     s.mesh.body(ring, openhub.ui.mesh.flat(ring, ink), middle, ink, openhub.ui.tokens.FEATHER)
 }
 
-/// `p`, or where the way to it from `o` comes within `rim` of the line around `o`.
-pub fn inside(p: ui.canvas.Pt, o: ui.canvas.Pt, ring: Vec<ui.canvas.Pt>, rim: f32) -> ui.canvas.Pt {
-    let dx = p.x - o.x
-    let dy = p.y - o.y
-    let far = std.f32.sqrt(dx * dx + dy * dy)
-    if !(far > 0.0) { return p }
-    let most = openhub.ui.figure.reach(o, dx / far, dy / far, ring) - rim
-    if !(most > 0.0) || far <= most { return p }
-    ui.canvas.Pt.new(o.x + dx / far * most, o.y + dy / far * most)
-}
-
-// --- Parts of the body that stand apart
-
-priv fn Scene.extras(mut s: Scene, there: f32) {
-    let st = s.now.stance
-    let tile = openhub.ui.figure.unit(s.now.form.tile)
-    let hand = openhub.ui.figure.unit(st.hand)
-    let broken = openhub.ui.figure.unit(st.broken)
-    let n: u64 = if s.large { 36 } else { 12 }
-    if tile > 0.0 {
-        // In its place, up as a hand, or on the floor.
-        let seat = openhub.ui.figure.tile(n)
-        let ring: Vec<ui.canvas.Pt> = []
-        let away = 1.0 - tile
-        for p in seat {
-            let q = ui.canvas.Pt.new(p.x + 17.0 * st.hand, p.y + 3.0 * st.hand)
-            ring.push(openhub.ui.figure.way(q, ui.canvas.Pt.new(77.5, 21.5), away))
-        }
-        let ring = s.posed(ring)
-        if broken > 0.0 {
-            let fallen = s.lying(seat, ui.canvas.Pt.new(77.5, 21.5), 0.0)
-            let fall = broken * broken
-            for i in 0..ring.len() { ring[i] = openhub.ui.figure.way(ring[i], fallen[i], fall) }
-        }
-        s.shade(ring, broken * broken * tile * there)
-        s.part(ring, 7.0 * tile, tile * there, false)
-    }
-    if hand > 0.0 && tile < 1.0 {
-        let turn = 0.33
-        let c = std.f32.cos(turn)
-        let k = std.f32.sin(turn)
-        let (x, y, by): (f32, f32, f32) = if s.large { (83.5, s.floor - 55.0, 1.0) } else { (87.0, 29.0, 1.08) }
-        let ring: Vec<ui.canvas.Pt> = []
-        for p in openhub.ui.figure.hand(n) {
-            // It comes up from beside the body.
-            ring.push(s.at(x + (p.x * c - p.y * k) * by, y + (p.x * k + p.y * c) * by + 14.0 * (1.0 - st.hand)))
-        }
-        s.part(ring, 7.0, hand * (1.0 - tile) * there, false)
-    }
-    if st.broken > split() && tile < 1.0 {
-        let own = s.posed(s.now.form.piece)
-        let middle = centre(s.now.form.piece)
-        let fallen = s.lying(s.now.form.piece, middle, -s.now.form.down)
-        let fall = broken * broken
-        for i in 0..own.len() { own[i] = openhub.ui.figure.way(own[i], fallen[i], fall) }
-        let share = (1.0 - tile) * there
-        s.shade(own, share * fall)
-        let room = openhub.ui.figure.room(middle, s.now.form.piece)
-        s.part(own.clone(), std.num.min<f32>(6.0, 0.62 * room), share, true)
-        let skin = openhub.ui.figure.piece_skin(s.now.form.ring.len())
-        s.raw(own, skin - 1, own.len(), std.num.min<f32>(5.0, 0.5 * room), share * openhub.ui.figure.smooth(split(), 0.3, broken))
-    }
-}
-
-priv fn centre(ring: Vec<ui.canvas.Pt>) -> ui.canvas.Pt {
-    let x: f32 = 0.0
-    let y: f32 = 0.0
-    for p in ring { x += p.x; y += p.y }
-    ui.canvas.Pt.new(x / ring.len().to_f32(), y / ring.len().to_f32())
-}
-
-// A part of the body that lies on the floor at the end of the square, turned by `turn`.
-priv fn Scene.lying(s: Scene, ring: Vec<ui.canvas.Pt>, middle: ui.canvas.Pt, turn: f32) -> Vec<ui.canvas.Pt> {
-    let c = std.f32.cos(turn)
-    let n = std.f32.sin(turn)
-    let out: Vec<ui.canvas.Pt> = []
-    for p in ring {
-        let x = (p.x - middle.x) * s.body
-        let y = (p.y - middle.y) * s.body
-        out.push(ui.canvas.Pt.new(x * c - y * n, x * n + y * c))
-    }
-    let (_, high) = extent(out)
-    for i in 0..out.len() { out[i] = s.at(96.0 - high.x + out[i].x, s.floor - high.y + out[i].y) }
-    out
-}
-
-// Where a part of a large body lies on the floor.
-priv fn Scene.shade(mut s: Scene, ring: Vec<ui.canvas.Pt>, share: f32) {
-    if !s.large || !(share > 0.0) { return }
-    let (low, high) = extent(ring)
-    let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: share * (if s.dark { 0.8 } else { 0.5 }) }
-    openhub.ui.matter.pool(mut s.mesh, (low.x + high.x) / 2.0 + 0.5 * s.u, s.floor * s.u, (high.x - low.x) * 0.52, 2.0 * s.u, black, [1.0, 0.6], 16)
-}
-
-// The break from point `from` to point `to`, on what is not only a wire.
-priv fn Scene.raw(mut s: Scene, ring: Vec<ui.canvas.Pt>, from: u64, to: u64, wide: f32, share: f32) {
-    let full = openhub.ui.figure.unit(s.now.finish[0] + s.now.finish[1]) * share
-    if !(full > 0.0) { return }
-    let thing = s.thing(ring.clone(), centre(ring), 1.0, 1.0)
-    openhub.ui.matter.raw(mut s.mesh, thing, s.matter, from, to, wide, full)
-}
-
-priv fn Scene.part(mut s: Scene, move ring: Vec<ui.canvas.Pt>, deep: f32, share: f32, broken: bool) {
-    if !(share > 0.0) { return }
-    let middle = centre(ring)
-    let thing = s.thing(ring, middle, deep, share)
-    thing.turn = ui.canvas.Pt.new(0.0, 0.0)
-    thing.broken = broken
-    if !s.large && s.now.finish[2] == 1.0 {
-        // So small a wire would be all wire.
-        openhub.ui.matter.draw(mut s.mesh, thing, s.matter, .Solid)
-        return
-    }
-    s.made(mut thing, false)
-}
-
-// --- What stands around it
-
-// A neutral thing with a lit top edge: `x`, `y` is its upper leading corner, in hundredths.
-priv fn Scene.plate(mut s: Scene, x: f32, y: f32, wide: f32, high: f32, r: f32, props: Props, side: f32, share: f32) {
+priv fn Sheet.body(mut s: Sheet, far: Vec<f32>, ink: openhub.ui.tokens.PersonaInk, behind: u32, dim: f32) {
+    let n = far.len()
     let ring: Vec<ui.canvas.Pt> = []
-    for p in openhub.ui.figure.squarish(x + wide / 2.0, y + high / 2.0, wide, high, r, if s.large { 24 } else { 12 }) { ring.push(s.at(p.x, p.y)) }
-    let feather = openhub.ui.tokens.FEATHER
-    let middle = s.at(x + wide / 2.0, y + high / 2.0)
-    if side > 0.0 && s.large {
-        let under: Vec<ui.canvas.Pt> = []
-        for p in ring { under.push(ui.canvas.Pt.new(p.x, p.y + side * s.u)) }
-        let ink = openhub.ui.matter.fade(props.side, share)
-        s.mesh.body(under, openhub.ui.mesh.flat(under, ink), middle, ink, feather)
+    for i in 0..n {
+        let way = openhub.ui.figure.ray(i, n)
+        ring.push(s.at(ui.canvas.Pt.new(way.x * far[i], way.y * far[i])))
     }
-    let inks: Vec<ui.Color> = []
-    for p in ring { inks.push(openhub.ui.matter.fade(openhub.ui.matter.mix(props.top, props.front, (p.y / s.u - y) / high), share)) }
-    let ink = openhub.ui.matter.fade(openhub.ui.matter.mix(props.top, props.front, 0.5), share)
-    if !s.large {
-        s.mesh.body(ring, inks, middle, ink, feather)
+    let middle = ui.canvas.Pt.new(s.middle, s.middle)
+    let body = openhub.ui.look.paint(openhub.ui.tokens.mix(ink.body, behind, dim))
+    let .Some(edge) = ink.edge else {
+        s.fill(ring, middle, body)
         return
     }
+    let feather = openhub.ui.tokens.FEATHER
     let ways = openhub.ui.mesh.ways(ring)
-    if !s.dark {
-        // On white it needs a line.
-        let line = openhub.ui.mesh.flat(ring, openhub.ui.matter.fade(s.grey(0.4), share))
-        s.mesh.edge(ring, ways, line, feather)
-        s.mesh.band(openhub.ui.mesh.moved(ring, ways, -feather / 2.0), openhub.ui.mesh.moved(ring, ways, -feather * 2.0), line, inks)
-        s.mesh.fan(middle, ink, openhub.ui.mesh.moved(ring, ways, -feather * 2.0), inks)
-        return
-    }
-    s.mesh.body(ring, inks, middle, ink, feather)
-    let shine: Vec<ui.Color> = []
-    let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
-    for w in ways { shine.push(openhub.ui.matter.fade(white, share * 0.4 * openhub.ui.figure.smooth(0.3, 1.0, -w.y))) }
-    s.mesh.strip(ring, ways, 0.0, 0.5 * s.u, shine, feather)
+    let line = openhub.ui.mesh.flat(ring, openhub.ui.look.paint(edge))
+    let own = openhub.ui.mesh.flat(ring, body)
+    let inner = openhub.ui.mesh.moved(ring, ways, -openhub.ui.tokens.HAIRLINE)
+    s.mesh.edge(ring, ways, line, feather)
+    s.mesh.band(openhub.ui.mesh.moved(ring, ways, -feather / 2.0), inner, line, own)
+    s.mesh.fan(middle, body, inner, own)
 }
 
-// A thing of the figure arrives a little after the body.
-priv fn late(share: f32) -> f32 { openhub.ui.figure.smooth(0.45, 0.8, share) }
-
-priv fn Scene.deep_dock(s: Scene) -> f32 { openhub.ui.figure.between(17.0, 22.0, openhub.ui.figure.unit((s.now.form.foot - 84.0) / 8.0)) }
-
-priv fn Scene.back(mut s: Scene, there: f32) {
-    let share = late(s.now.stance.dock) * there
-    let up = 20.0 * (1.0 - s.now.stance.dock)
-    let high = s.deep_dock()
-    let props = if s.dark { Props { top: s.grey(0.08), front: s.grey(0.03), side: s.behind } } else { Props { top: s.grey(0.36), front: s.grey(0.3), side: s.behind } }
-    s.plate(10.0, s.floor - high - 9.0 + up, 80.0, high + 6.0, 13.0, props, 0.0, share)
-}
-
-priv fn Scene.dock(mut s: Scene) {
-    let share = late(s.now.stance.dock)
-    let up = 20.0 * (1.0 - s.now.stance.dock)
-    let high = s.deep_dock()
-    let props = s.props()
-    if s.large { s.plate(9.0, s.floor - high - 2.0 + up, 82.0, high, 10.0, props, 2.2, share) } else { s.plate(6.0, s.floor - high - 3.0 + up, 88.0, high + 3.0, 10.0, props, 0.0, share) }
-}
-
-priv fn Scene.slate(mut s: Scene) {
-    let share = late(s.now.stance.slate)
-    let up = 12.0 * (1.0 - s.now.stance.slate)
-    let props = s.props()
-    if !s.large {
-        // The groove is what the slate leaves open, so the line has the strongest contrast.
-        s.plate(6.0, s.floor - 12.0 + up, 88.0, 13.0, 6.5, props, 0.0, share)
-        return
-    }
-    s.plate(11.0, s.floor - 9.0 + up, 78.0, 11.0, 5.0, props, 2.6, share)
+priv fn Sheet.eye(mut s: Sheet, seen: openhub.ui.figure.Seen, far: Vec<f32>, ink: u32, points: u64) {
     let ring: Vec<ui.canvas.Pt> = []
-    for p in openhub.ui.figure.squarish(50.0, s.floor - 3.5 + up, 66.0, 4.0, 2.0, 12) { ring.push(s.at(p.x, p.y)) }
-    let ink = openhub.ui.matter.fade(if s.dark { ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } } else { ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }, share * 0.5)
-    s.mesh.body(ring, openhub.ui.mesh.flat(ring, ink), s.at(50.0, s.floor - 3.5 + up), ink, openhub.ui.tokens.FEATHER)
+    for p in seen.ring(points) { ring.push(s.at(openhub.ui.figure.kept(far, p))) }
+    s.fill(ring, s.at(openhub.ui.figure.kept(far, seen.at)), openhub.ui.look.paint(ink))
 }
 
-// On the slate, from the leading side.
-priv fn Scene.line(s: Scene) -> Line {
-    let up = 12.0 * (1.0 - s.now.stance.slate)
-    let (from, y, weight): (f32, f32, f32) = if s.large { (19.0, s.floor - 3.5 + up, 2.6) } else { (14.0, s.floor - 5.5 + up, 6.0) }
-    let a = if s.look.rtl { 100.0 - from } else { from }
-    Line { from: s.at(a, y), to: s.at(100.0 - a, y), weight: weight * s.u }
+// The bubble at the lower corner. Its square corner points back at the face, and it opens from there. It is empty but for the
+// caret, because the words are on the page and not in a mouth (I-10).
+priv fn Sheet.bubble(mut s: Sheet, say: f32, measure: Measure, ink: u32, behind: u32) {
+    let there = openhub.ui.figure.unit(say)
+    let grown = 0.85 + 0.15 * say
+    let (left, top, wide, high): (f32, f32, f32, f32) = if measure.large { (36.0, 30.0, 33.5, 34.0) } else { (21.0, 19.0, 36.0, 32.0) }
+    let small = 6.0 * grown
+    let round = 14.0 * grown
+    let at = ui.canvas.Pt.new(left + wide * grown / 2.0, top + high * grown / 2.0)
+    let ink = ui.Color { a: there, ..openhub.ui.look.paint(ink) }
+    let behind = ui.Color { a: there, ..openhub.ui.look.paint(behind) }
+    let points = measure.points
+    s.lean = 0.0
+    // A gap in the colour of the page parts it from the body, which may have the same colour.
+    let gap = (if measure.large { openhub.ui.tokens.STROKE * 1.5 } else { openhub.ui.tokens.STROKE }) / s.unit
+    s.box(at, wide * grown + gap * 2.0, high * grown + gap * 2.0, [round + gap, round + gap, round + gap, small + gap], points, behind)
+    s.box(at, wide * grown, high * grown, [round, round, round, small], points, ink)
+    if measure.large { s.box(at, 1.5 * grown, 13.0 * grown, [0.75, 0.75, 0.75, 0.75], 2, behind) }
 }
 
-// What it has brought: a card with three lines. No tick, because nobody has checked it.
-priv fn Scene.card(mut s: Scene) {
-    let share = late(s.now.stance.card)
-    let aside = 10.0 * (1.0 - s.now.stance.card)
-    let feather = openhub.ui.tokens.FEATHER
-    let (x, y, wide, high): (f32, f32, f32, f32) = if s.large { (65.0, s.floor - 33.0, 29.0, 32.0) } else { (66.0, s.floor - 39.0, 32.0, 39.0) }
-    let x = x + aside
-    if s.large { openhub.ui.matter.pool(mut s.mesh, (x + wide / 2.0 + 1.0) * s.u, (s.floor + 0.8) * s.u, 19.0 * s.u, 2.8 * s.u, ui.Color { r: 0.0, g: 0.0, b: 0.0, a: share * (if s.dark { 0.8 } else { 0.35 }) }, [1.0, 0.6], 16) }
-    let props = if !s.large { s.props() } else if s.dark { Props { top: s.grey(0.66), front: s.grey(0.44), side: s.grey(0.14) } } else { Props { top: s.grey(0.0), front: s.grey(0.05), side: s.grey(0.45) } }
-    s.plate(x, y, wide, high, 8.0, props, 1.8, share)
-    let ink = openhub.ui.matter.fade(if s.large { s.grey(if s.dark { 0.0 } else { 0.75 }) } else if s.dark { s.ink } else { s.behind }, share)
-    let lines: Vec<(f32, f32)> = if s.large { [(9.5, 17.0), (16.2, 17.0), (22.9, 10.0)] } else { [(13.0, 18.0), (25.5, 11.0)] }
-    for each in lines {
-        let (down, long) = each
-        let weight = if s.large { 2.6 } else { 5.4 }
-        let from = x + (if s.large { 6.0 } else { 7.0 })
-        let ring: Vec<ui.canvas.Pt> = []
-        for p in openhub.ui.figure.squarish(from + long / 2.0, y + down, long, weight, weight / 2.0, if s.large { 12 } else { 4 }) { ring.push(s.at(p.x, p.y)) }
-        s.mesh.body(ring, openhub.ui.mesh.flat(ring, ink), s.at(from + long / 2.0, y + down), ink, feather)
-    }
-}
-
-// The hollow in which it stands, pressed into the island: its upper lip lies in the shade, its lower one catches the light.
-priv fn Scene.hollow(mut s: Scene, share: f32) {
+priv fn Sheet.box(mut s: Sheet, at: ui.canvas.Pt, wide: f32, high: f32, corners: [f32; 4], points: u64, ink: ui.Color) {
     let ring: Vec<ui.canvas.Pt> = []
-    for p in s.now.form.ring { ring.push(s.at(50.0 + (p.x - 50.0) * s.body, s.floor + (p.y - s.now.form.foot) * s.body)) }
-    let ways = openhub.ui.mesh.ways(ring)
-    let feather = openhub.ui.tokens.FEATHER
-    let black = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-    let floor = if s.dark { openhub.ui.matter.mix(s.behind, black, 0.5) } else { s.grey(0.09) }
-    let (shaded, lit) = if s.dark { (s.grey(0.16), s.grey(0.32)) } else if s.large { (s.grey(0.5), s.grey(0.34)) } else { (s.grey(0.6), s.grey(0.5)) }
-    let lip: Vec<ui.Color> = []
-    let under: Vec<ui.Color> = []
-    for w in ways {
-        let turn = openhub.ui.figure.smooth(-0.6, 0.8, 0.46 * w.x + 0.7 * w.y)
-        lip.push(openhub.ui.matter.fade(openhub.ui.matter.mix(shaded, lit, turn), share))
-        under.push(openhub.ui.matter.fade(openhub.ui.matter.mix(floor, black, (1.0 - turn) * (if s.dark { 0.6 } else { 0.22 })), share))
-    }
-    let thin = if s.large { 1.3 * s.u } else { openhub.ui.tokens.HAIRLINE }
-    s.mesh.edge(ring, ways, lip, feather)
-    let a = openhub.ui.mesh.moved(ring, ways, -feather / 2.0)
-    let b = openhub.ui.mesh.moved(ring, ways, -thin)
-    let c = openhub.ui.mesh.moved(ring, ways, -thin - feather)
-    let d = openhub.ui.mesh.moved(ring, ways, -(if s.large { 7.0 } else { 9.0 }) * s.u)
-    let flat = openhub.ui.mesh.flat(ring, openhub.ui.matter.fade(floor, share))
-    s.mesh.band(a, b, lip, lip)
-    s.mesh.band(b, c, lip, under)
-    s.mesh.band(c, d, under, flat)
-    s.mesh.fan(s.at(50.0 + (s.now.form.middle.x - 50.0) * s.body, s.floor + (s.now.form.middle.y - s.now.form.foot) * s.body), openhub.ui.matter.fade(floor, share), d, flat)
+    for p in openhub.ui.figure.box(at, wide, high, corners, 0.0, points) { ring.push(s.at(p)) }
+    s.fill(ring, s.at(at), ink)
 }

@@ -257,7 +257,9 @@ test "the text fields have the ids that the app looks for" {
     ]
     for each in fields {
         let (kind, id) = each
-        let w = plain(kind)
+        let own = view(kind, full())
+        own.seek = openhub.ui.components.seek.State { open: true }
+        let w = shown(kind, move own)
         let found = false
         for f in w.slab.v.fields { if f.id == id { found = true } }
         assert found
@@ -320,9 +322,34 @@ test "a found session opens, and an archived one can come back" {
     assert sent(w, pair.child("second")) is .Some(.Restore { session: back }) && back == "old"
 }
 
+test "archived sessions are searched on the phone only when all of them are there" {
+    let h = bare(every())
+    let some: Vec<openhub.model.session.Session> = []
+    for i in 0u64..9u64 { some.push(session("s$i", "Walk $i")) }
+    some.push(session("r", "Rain"))
+    learn(mut h, .Sessions { filter: .Archived, sessions: some.clone() })
+    let v = view(.Archived, h)
+    v.text.value = "rain"
+    let w = shown(.Archived, v.clone())
+    assert has(w, main().child("search")) && sent(w, main().child("island").child("row9")) is .Some(.Pick { id }) && id == "r"
+    assert !has(w, main().child("island").child("row0"))
+    // One of nine comes back while the list is searched. The search stays, or nobody could end it.
+    let short = v.clone()
+    for i in 0u64..short.hub.workspace.found.len() { short.hub.workspace.found[i].sessions.retain { s => s.id == "r" || s.id == "s1" } }
+    let still = shown(.Archived, move short)
+    assert has(still, main().child("search")) && has(still, main().child("island").child("row1")) && !has(still, main().child("island").child("row0"))
+    v.text.value = "snow"
+    assert has(shown(.Archived, v.clone()), main().child("none"))
+    // The list goes on at the source, which finds none of these by a title.
+    for i in 0u64..v.hub.workspace.found.len() { v.hub.workspace.found[i].next = .Some("more") }
+    let open = shown(.Archived, move v)
+    assert !has(open, main().child("search")) && has(open, main().child("island").child("row9"))
+}
+
 test "a search waits for another text" {
-    let go = main().child("search").child("go").child("press")
+    let go = openhub.ui.components.seek.skin(main().child("search")).child("go")
     let v = view(.Find, full())
+    v.seek = openhub.ui.components.seek.State { open: true }
     v.text.value = "rain"
     assert sent(shown(.Find, v.clone()), go) is .None
     v.text.value = "snow"
@@ -764,7 +791,7 @@ test "one picture alone is as wide as the page, and a file that is a picture sho
 
 test "a step with an output opens it, when the source can send it" {
     let v = conversation()
-    let line = deck().child("talk").child("g_s1").child("step").index(0).child("row")
+    let line = deck().child("talk").child("g_s1").child("seat").child("card").child("steps").child("step").index(0).child("row")
     v.transcript.blocks[0].body = .Step {
         title: "Run tests", kind: .Run, state: .Failed, origin: .None, parent: .None, started: .None, duration: .None, output: .Some("o1")
     }
@@ -1107,4 +1134,34 @@ test "a source without a price shows only what was read and written" {
     let box = main().child("context").child("island")
     assert has(s, box.child("tokens")) && !has(s, box.child("cost"))
     assert has(priced, box.child("tokens")) && has(priced, box.child("cost"))
+}
+
+test "the controls of a group of steps are what the source can do, and one group has them out at a time" {
+    let group = deck().child("talk").child("g_s1")
+    let head = group.child("seat").child("card").child("head")
+    let v = conversation()
+    // Two steps, and nothing else to do: the press unfolds them.
+    assert sent(talk(dark(), v.clone(), 360.0, 3000.0), head) is .Some(.ToggleGroup { key }) && key == "s1"
+    v.transcript.blocks[1].body = .Step {
+        title: "Run tests", kind: .Run, state: .Done, origin: .None, parent: .None, started: .None, duration: .None, output: .Some("o1")
+    }
+    for i in 0..v.transcript.blocks.len() {
+        if v.transcript.blocks[i].id == "c" { v.transcript.blocks[i].body = .Child { session: "c1", title: "Rain", state: .Running, step: .Some("s2") } }
+        if v.transcript.blocks[i].id == "i" { v.transcript.blocks[i].body = .Image { name: "chart.png", mime: "image/png", media: .Some("m"), step: .Some("s1") } }
+    }
+    assert sent(talk(dark(), v.clone(), 360.0, 3000.0), head) is .Some(.ToggleGroup { key }) && key == openhub.screen.session.fan_key("s1")
+    v.open_groups = [openhub.screen.session.fan_key("s1")]
+    let spots = group.child("fan").child("spots")
+    for l in [dark(), look(1.0, true, false), look(2.0, false, false), look(2.0, true, true)] {
+        let w = talk(l, v.clone(), 360.0, 3000.0)
+        assert sound(w, 360.0)
+        assert sent(w, spots.child("place").index(0).child("control")) is .Some(.ToggleGroup { key }) && key == "s1"
+        assert sent(w, spots.child("place").index(1).child("control")) is .Some(.OpenOutput { output }) && output == "o1"
+        assert sent(w, spots.child("place").index(2).child("control")) is .Some(.OpenChild { session }) && session == "c1"
+        assert sent(w, spots.child("place").index(3).child("control")) is .Some(.OpenPicture { media, name }) && media == "m" && name == "chart.png"
+    }
+    // A source that cannot send an output has no control for it.
+    v.hub.sources.entries[0].capabilities.output = false
+    let less = talk(dark(), move v, 360.0, 3000.0)
+    assert sent(less, spots.child("place").index(1).child("control")) is .Some(.OpenChild { .. }) && !has(less, spots.child("place").index(3))
 }

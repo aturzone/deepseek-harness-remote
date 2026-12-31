@@ -95,6 +95,10 @@ pub enum Msg {
     Pick { id: str }
     /// Look for what is in the text field.
     Search
+    /// The search field opens, or closes and forgets its text.
+    Seek { open: bool }
+    /// Its text goes, and it stays open.
+    ClearSearch
     Restore { session: str }
     /// A copy of the session, up to the picked message or whole.
     Copy
@@ -169,6 +173,8 @@ pub struct View {
     pub name: str = ""
     /// The text field of the screen, when it has one.
     pub text: openhub.ui.components.field.Live = openhub.ui.components.field.Live {}
+    /// The search field, on a screen that has one.
+    pub seek: openhub.ui.components.seek.State = openhub.ui.components.seek.State {}
     pub asked: Asked = Asked.Nothing
     /// Kinds of which every item is shown.
     pub shown_all: Vec<openhub.model.item.Kind> = []
@@ -196,6 +202,8 @@ pub struct View {
     /// The fields of a form.
     pub lives: openhub.screen.common.Lives = openhub.screen.common.Lives {}
     pub paint: openhub.screen.persona.Paint = openhub.screen.persona.Paint {}
+    /// The step of the figure that reads.
+    pub beat: u64 = 0
 }
 
 pub fn View.entry(view: View) -> Option<openhub.state.source.Entry> { view.hub.sources.entry(view.source) }
@@ -295,18 +303,37 @@ priv fn typed(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label
     v.end(move g)
 }
 
-/// The text field with a button that looks for what is in it.
-pub fn search(look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, label: str, words: openhub.text.format.Words) {
-    let flow = openhub.ui.look.flow(look, mut v)
-    let g = v.open_row("search", ui.Box { gap: openhub.ui.tokens.CLUSTER_GAP, align: .Center, style: flow })
-    input(look, mut v, view, label)
+/// Search. `asks` is for one that the source carries out when it is sent; without it the list on the screen follows every
+/// letter. What a closed one holds is nothing: closing it ends the search.
+pub fn search(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, open: str, hint: str, asks: bool, words: openhub.text.format.Words,
+) {
+    let said = openhub.ui.components.seek.Words { open: open.clone(), hint: hint.clone(), go: words.find_go.clone(), clear: words.find_clear.clone() }
     // An empty field ends a search.
-    let can = view.live() && view.text.value.trim() != view.wanted
-    openhub.ui.components.action.icon(
-        look, mut v, "go", words.find_go, openhub.ui.icon.Icon.Search, openhub.ui.components.action.Tone.Raised,
-        openhub.ui.tokens.TARGET, if can { .Some(Msg.Search) } else { .None },
+    let can = asks && view.live() && view.text.value.trim() != view.wanted
+    let room = openhub.ui.system.layout.room(mut v, view.side, false)
+    openhub.ui.components.seek.draw(
+        look, mut v, "search", said, view.text, view.seek, room, || Msg.Seek { open: true }, || Msg.ClearSearch,
+        if can { .Some(Msg.Search) } else { .None },
     )
-    v.end(move g)
+}
+
+/// Whether a list on the screen is long enough to be searched. It stays so while a search makes it shorter.
+pub fn is_long(count: u64) -> bool { count > LONG }
+
+/// Whether a list of `count` has its search. One that gets short while it is searched keeps it, or the user could not end it.
+pub fn has_search(view: View, count: u64) -> bool { is_long(count) || view.seek.open || view.text.value.trim() != "" }
+
+/// As many lines as a phone shows at once.
+pub const LONG: u64 = 8
+
+/// Every word of the search is in `text`.
+pub fn fits(text: str, search: str) -> bool {
+    let all = std.text.ascii_lower_str(text)
+    for word in std.text.ascii_lower_str(search.trim()).split(" ") {
+        if !all.contains(word) { return false }
+    }
+    true
 }
 
 /// A sentence that belongs to what stands above it.

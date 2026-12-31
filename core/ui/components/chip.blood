@@ -1,20 +1,21 @@
 /// A small word: a filter that can be selected, or a state that is only read.
 namespace openhub.ui.components.chip
 
-// The toolkit can spring a fill but not the colour of a text. With a transition on the fill, a new label is already in
-// its new colour while its ground still has the old one, and cannot be read. So one number moves everything here.
+// Nothing here is drawn again while it moves. A word cannot change its colour without that, so each of them is there twice:
+// below, as it reads on the ground, and above, as it reads on what is chosen. What is chosen is opaque and lies between the
+// two. It slides over the lower words, and the upper ones come up and go. The toolkit does both by itself (D-124).
 
 /// The selected one is filled, so colour is not the only sign.
 pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
-    let share = openhub.ui.system.moving.follow(
-        look, mut v, "$key.on", if selected { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Change,
-    )
-    let fill = openhub.ui.tokens.mix(look.colors.raised, look.colors.accent, share)
-    let ink = openhub.ui.tokens.mix(look.colors.on_raised, look.colors.on_accent, share)
+    let c = look.colors
+    let corner = openhub.ui.tokens.RADIUS_CONTROL
     let side = openhub.ui.tokens.SPACE_16
-    let style = v.style(face(look, openhub.ui.look.paint(fill), ink, side, openhub.ui.tokens.RADIUS_CONTROL))
-    v.button_box(key, label, .Hug, .Hug, style, move msg)
+    let g = v.open_stack(key, ui.Box.hug())
+    let style = v.style(face(look, openhub.ui.look.paint(c.raised), c.on_raised, side, corner))
+    v.button_box("press", label, .Hug, .Hug, style, move msg)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    cover(look, mut v, "on", label, side, corner, selected)
+    v.end(move g)
 }
 
 priv fn face(look: openhub.ui.look.Look, fill: ui.Color, ink: u32, side: f32, corner: f32) -> ui.Style {
@@ -32,59 +33,88 @@ priv fn face(look: openhub.ui.look.Look, fill: ui.Color, ink: u32, side: f32, co
     }
 }
 
+/// What is chosen, over what is not: the same words in the same place on the user's colour.
+priv fn cover<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, side: f32, corner: f32, on: bool) {
+    let word = openhub.ui.typography.Style.Label
+    let own = face(look, openhub.ui.look.paint(look.colors.accent), look.colors.on_accent, side, corner)
+    let ground = v.style(ui.Style { opacity: if on { 1.0 } else { 0.0 }, transition: openhub.ui.system.moving.sliding(look, .Change), ..own })
+    let g = v.open_col(key, ui.Box { h: .Fill, style: ground })
+    v.decorative()
+    let ink = v.style(ui.Style {
+        direction: own.direction, color: own.color, font: own.font, text_align: own.text_align
+    })
+    v.text_box("word", label, .Fill, .Hug, ink)
+    v.decorative()
+    v.end(move g)
+}
+
 /// One choice out of a few, as a trough with equal parts. A pill in the user's colour lies under the chosen part and
-/// slides to the next one. Each label takes the colour for the pill only as far as the pill is under it. Large text
-/// stacks the parts, and there the chosen one is filled in its place.
+/// slides to the next one, over the words between them. Large text stacks the parts, and there the chosen one is filled in
+/// its place.
 pub fn segments<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, labels: Vec<str>, selected: u64, on_select: |u64| -> Msg,
 ) {
     let inset = openhub.ui.tokens.SPACE_4
-    let count = labels.len()
-    let at = openhub.ui.system.moving.follow(look, mut v, "$key.at", selected.to_f32(), openhub.ui.motion.Moment.Change)
+    let c = look.colors
     let corner = openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_TILE, inset)
+    let side = openhub.ui.tokens.SPACE_8
     let trough = v.style(openhub.ui.system.surface.recess(look, openhub.ui.tokens.RADIUS_TILE, inset))
     if look.sizes.is_large() {
         let g = v.open_col(key, ui.Box { style: trough })
-        parts(look, mut v, labels, selected, at, true, on_select)
+        for i in 0..labels.len() {
+            let cell = v.open_stack("cell$i", ui.Box {})
+            part(look, mut v, i, labels[i], i == selected, side, corner, on_select(i))
+            cover(look, mut v, "on", labels[i], side, corner, i == selected)
+            v.end(move cell)
+        }
         v.end(move g)
         return
     }
     let g = v.open_stack(key, ui.Box { style: trough })
-    let after = std.num.max<f32>(count.to_f32() - 1.0 - at, 0.0)
+    let row = v.open_row("row", ui.Box {})
+    for i in 0..labels.len() { part(look, mut v, i, labels[i], i == selected, side, corner, on_select(i)) }
+    v.end(move row)
+
+    let after = if labels.len() > selected + 1 { labels.len() - 1 - selected } else { 0u64 }
     let tracks: [ui.GridTrack; 3] = [
-        ui.GridTrack.Fr { n: std.num.max<f32>(at, 0.0) }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: after },
+        ui.GridTrack.Fr { n: selected.to_f32() }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: after.to_f32() },
     ]
     let rail = v.open_grid("rail", ui.Box { h: .Fill }, tracks)
     v.decorative()
     v.spacer("before", .Fill, .Fill)
-    let pill = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(look.colors.accent)), radius: corner, squircle: true })
+    // Only its place springs. Its colour is at once that of the words on it, also when the choice changes every colour.
+    let seat = v.style(ui.Style { transition: openhub.ui.system.moving.sliding(look, .Liquid) })
+    let mover = v.open_col("mover", ui.Box { h: .Fill, style: seat })
+    let pill = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(c.accent)), radius: corner, squircle: true })
     v.rect("pill", ui.Box { h: .Fill, style: pill })
+    v.end(move mover)
     v.spacer("after", .Fill, .Fill)
     v.end(move rail)
-    let row = v.open_row("row", ui.Box {})
-    parts(look, mut v, labels, selected, at, false, on_select)
-    v.end(move row)
+
+    let over = v.open_row("over", ui.Box {})
+    v.decorative()
+    let base = face(look, ui.Color.clear(), c.on_accent, side, corner)
+    for i in 0..labels.len() { above(look, mut v, i, labels[i], base, .Fill, i == selected) }
+    v.end(move over)
     v.end(move g)
 }
 
-priv fn parts<Msg>(
-    look: openhub.ui.look.Look, mut v: ui.View<Msg>, labels: Vec<str>, selected: u64, at: f32, filled: bool,
-    on_select: |u64| -> Msg,
+priv fn part<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, i: u64, label: str, on: bool, side: f32, corner: f32, move msg: Msg,
 ) {
-    let corner = openhub.ui.shape.inner_radius(openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_4)
-    let i: u64 = 0
-    for label in labels {
-        // How much of this part the pill covers.
-        let share = ui.clamp01(1.0 - (i.to_f32() - at).abs())
-        let ink = openhub.ui.tokens.mix(look.colors.ink, look.colors.on_accent, share)
-        let fill = if filled {
-            openhub.ui.look.paint(openhub.ui.tokens.mix(look.colors.well, look.colors.accent, share))
-        } else { ui.Color.clear() }
-        let style = v.style(face(look, fill, ink, openhub.ui.tokens.SPACE_8, corner))
-        v.button_box("part$i", label, .Fill, .Hug, style, on_select(i))
-        v.describe(if i == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        i += 1
-    }
+    let style = v.style(face(look, ui.Color.clear(), look.colors.ink, side, corner))
+    v.button_box("part$i", label, .Fill, .Hug, style, move msg)
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+/// A word as it reads on what is chosen. It has the spring of the pill, and is only there while the pill is under it.
+priv fn above<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, i: u64, label: str, base: ui.Style, w: ui.Sizing, on: bool) {
+    let style = v.style(ui.Style {
+        opacity: if on { 1.0 } else { 0.0 }, transition: openhub.ui.system.moving.sliding(look, .Liquid)
+        opacity_window: ui.OpacityWindow.new(openhub.ui.motion.COVERS_FROM, openhub.ui.motion.COVERS_TO), ..base
+    })
+    v.text_box("word$i", label, w, .Hug, style)
+    v.decorative()
 }
 
 /// The same choice for the head of an island: neutral, and lower than it can be pressed. The parts are equally wide, and a
@@ -100,7 +130,6 @@ pub fn switcher<Msg>(
     let low = std.num.max<f32>(openhub.ui.tokens.SWITCH_H, look.sizes.line(kind) + openhub.ui.tokens.SPACE_6 * 2.0)
     let high = std.num.max<f32>(low, openhub.ui.tokens.TARGET)
     let count = labels.len().to_f32()
-    let at = openhub.ui.system.moving.follow(look, mut v, "$key.at", selected.to_f32(), openhub.ui.motion.Moment.Open)
     let c = look.colors
     let dark = c.mode == openhub.ui.tokens.Mode.Dark
     let flow = openhub.ui.look.flow(look, mut v)
@@ -108,25 +137,35 @@ pub fn switcher<Msg>(
     v.describe_label(name)
     let corner = openhub.ui.tokens.RADIUS_CONTROL
     let trough = v.style(openhub.ui.system.surface.recess(look, corner, 0.0))
-    let above = (high - low) / 2.0
-    openhub.ui.system.surface.place(mut v, "trough", 0.0, above, part * count + inset * 2.0, low, trough)
-    v.decorative()
-    // The chosen side is lighter than its trough in both modes.
-    let face = openhub.ui.system.surface.flat(look, if dark { openhub.ui.tokens.mix(c.raised, c.ink, 0.1) } else { c.island }, corner - inset, 0.0)
-    let thumb = v.style(if dark { face } else { openhub.ui.system.surface.contoured(look, face) })
-    openhub.ui.system.surface.place(mut v, "thumb", inset + part * at, above + inset, part, low - inset * 2.0, thumb)
+    let top = (high - low) / 2.0
+    openhub.ui.system.surface.place(mut v, "trough", 0.0, top, part * count + inset * 2.0, low, trough)
     v.decorative()
     let row = v.open_row("row", ui.Box { h: .Fill, pad: ui.Insets.xy(inset, 0.0) })
+    let base = ui.Style {
+        bg: .Some(ui.Color.clear()), color: .Some(openhub.ui.look.paint(c.quiet)), font
+        text_align: .Some(.Center), pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    }
+    let style = v.style(base)
     for i in 0..labels.len() {
-        let on = ui.clamp01(1.0 - (i.to_f32() - at).abs())
-        let style = v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), color: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(c.quiet, c.ink, on))), font
-            text_align: .Some(.Center), pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
-        })
         v.button_box("part$i", labels[i], .Fixed { pt: part }, .Fill, style, on_select(i))
         v.describe(if i == selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
     }
     v.end(move row)
+    // The chosen side is lighter than its trough in both modes.
+    let face = openhub.ui.system.surface.flat(look, if dark { openhub.ui.tokens.mix(c.raised, c.ink, 0.1) } else { c.island }, corner - inset, 0.0)
+    let thumb = v.style(if dark { face } else { openhub.ui.system.surface.contoured(look, face) })
+    let rail = v.open_col("rail", ui.Box { h: .Fill, pad: ui.Insets { left: inset + part * selected.to_f32(), top: top + inset } })
+    v.decorative()
+    let seat = v.style(ui.Style { transition: openhub.ui.system.moving.sliding(look, .Liquid) })
+    let mover = v.open_col("mover", ui.Box { style: seat, ..ui.Box.fixed(part, low - inset * 2.0) })
+    v.rect("thumb", ui.Box { style: thumb, ..ui.Box.fixed(part, low - inset * 2.0) })
+    v.end(move mover)
+    v.end(move rail)
+    let over = v.open_row("over", ui.Box { h: .Fill, pad: ui.Insets.xy(inset, (high - look.sizes.line(kind)) / 2.0) })
+    v.decorative()
+    let bright = ui.Style { color: .Some(openhub.ui.look.paint(c.ink)), font, text_align: .Some(.Center) }
+    for i in 0..labels.len() { above(look, mut v, i, labels[i], bright, .Fixed { pt: part }, i == selected) }
+    v.end(move over)
     v.end(move g)
 }
 

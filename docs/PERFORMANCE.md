@@ -56,8 +56,20 @@ Scrolling, streaming and animation may not allocate beyond this:
 | --- | --- |
 | Scrolling | Rows entering the window; layout reused by key and revision |
 | Streaming | Appending to one block buffer that grows geometrically; re-layout of its last paragraph only |
-| Animation | Nothing. Exception: the triangles of the donut and of a character while it moves (D-119) |
+| Animation | Nothing. Exception: the triangles of the donut (D-119) and of a character (D-120) while they move, and the controls of a step, which start one after the other (D-121), and a switch, whose length depends on its speed (D-122). Each ends within a second |
 | Bridge | Frames from a fixed pool |
+
+- What only changes its place or opacity goes through `moving.sliding`: the toolkit moves it and nothing is drawn again. `moving.follow` draws the whole screen in every frame.
+
+Change of the colour mode in Settings, build host, release build (D-124). Not measured on a phone:
+
+| | Before | After |
+| --- | --- | --- |
+| Frames | 19 | 35 |
+| Of them drawn anew | 19 | 1 |
+| Allocations a frame, mean | 139 | 29 |
+| Memory a frame, mean | 37.7 KB | 8.0 KB |
+| Largest step | 21.7 dp | 9.6 dp |
 
 - Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`.
 - Markdown is parsed once per finished block and incrementally for the open one, off `hub-ui`.

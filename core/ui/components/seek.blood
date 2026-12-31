@@ -1,0 +1,187 @@
+/// Search as one object (D-123): a circle with a lens, whose width grows until it is a field. Nothing is swapped for
+/// something else, so the lens never leaves its place in the shape. After "Seek" by Bencho (MIT); the code is our own.
+///
+/// The toolkit moves everything here at commit. Opening it draws the screen once, not once for every frame.
+namespace openhub.ui.components.seek
+
+/// How it stands. The app keeps it, because it also moves the keyboard.
+@derive(Copy, Eq)
+pub struct State {
+    pub open: bool = false
+    /// The beat between the press and the opening.
+    pub pressed: bool = false
+    /// A letter was typed a moment ago.
+    pub typing: bool = false
+}
+
+pub struct Words {
+    /// What the closed one is called.
+    pub open: str
+    /// The hint of the field, which is its name too.
+    pub hint: str
+    /// The lens of an open one that is pressed to search.
+    pub go: str = ""
+    pub clear: str
+}
+
+@derive(Copy, Eq)
+pub struct Place {
+    pub x: f32
+    pub y: f32
+}
+
+/// How far the closed one leans towards a finger that is `x` and `y` from its middle.
+pub fn lean(x: f32, y: f32) -> Place {
+    let away = std.f32.sqrt(x * x + y * y)
+    if away >= openhub.ui.tokens.SEEK_REACH || away < openhub.ui.tokens.FEATHER { return Place { x: 0.0, y: 0.0 } }
+    let pull = std.f32.pow(1.0 - away / openhub.ui.tokens.SEEK_REACH, 1.4) * openhub.ui.tokens.SEEK_GIVE
+    Place { x: x / away * pull, y: y / away * pull }
+}
+
+/// Its height, and the width of the closed one: 48, or more for large text.
+pub fn height(look: openhub.ui.look.Look) -> f32 {
+    std.num.max<f32>(openhub.ui.tokens.SEEK_H, look.sizes.line(openhub.ui.typography.Style.Body) + openhub.ui.tokens.SPACE_8 * 2.0)
+}
+
+/// How wide the open one is where `room` is left.
+pub fn width(look: openhub.ui.look.Look, room: f32) -> f32 {
+    std.num.max<f32>(height(look), std.num.min<f32>(room, openhub.ui.tokens.SEEK_W))
+}
+
+/// Where the words start in the open one.
+pub fn start(look: openhub.ui.look.Look) -> f32 {
+    inset(look) + openhub.ui.tokens.SEEK_LENS + openhub.ui.tokens.SEEK_GAP
+}
+
+priv fn inset(look: openhub.ui.look.Look) -> f32 { (height(look) - openhub.ui.tokens.SEEK_LENS) / 2.0 }
+
+/// Ids of its parts below its own.
+pub fn field(own: ui.Id) -> ui.Id { skin(own).child("say").child("input") }
+
+pub fn skin(own: ui.Id) -> ui.Id { own.child("lean").child("skin") }
+
+pub fn hit(own: ui.Id) -> ui.Id { skin(own).child("open") }
+
+/// `room` is the width it may take. `on_go` searches for what is typed; without it the list below follows every letter.
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, live: openhub.ui.components.field.Live, state: State,
+    room: f32, on_open: || -> Msg, on_clear: || -> Msg, move on_go: Option<Msg>,
+) {
+    let c = look.colors
+    let high = height(look)
+    let long = width(look, room)
+    let slack = openhub.ui.tokens.SEEK_GIVE
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_row(key, ui.Box { h: .Fixed { pt: high + slack * 2.0 }, justify: .Center, style: flow })
+    let own = v.scope_id()
+
+    // A phone has no pointer that hovers, so it leans towards the finger only while that is on it.
+    let held = !state.open && look.touch is .Some(t) && t.id == hit(own).bits
+    let to = if held && !look.reduced && look.touch is .Some(t) { lean(if look.rtl { -t.x } else { t.x }, t.y) } else { Place { x: 0.0, y: 0.0 } }
+    let yields = held || state.pressed
+    let seat = v.style(ui.Style {
+        direction: look.direction()
+        scale: if yields && !look.reduced { openhub.ui.tokens.SEEK_PRESSED } else { 1.0 }
+        transition: openhub.ui.system.moving.transition(look, if yields { openhub.ui.motion.Moment.Yield } else { openhub.ui.motion.Moment.Lean })
+    })
+    // The row keeps it in its middle, so a pad on one side moves it by half.
+    let leaning = v.open_col("lean", ui.Box {
+        w: .Hug, h: .Hug, style: seat
+        pad: ui.Insets { left: std.num.max<f32>(to.x, 0.0) * 2.0, right: std.num.max<f32>(-to.x, 0.0) * 2.0, top: slack + to.y }
+    })
+    let grows = openhub.ui.system.moving.transition(look, openhub.ui.motion.Moment.Seek)
+    let shape = v.style(ui.Style {
+        direction: look.direction(), bg: .Some(openhub.ui.look.paint(c.raised)), radius: high / 2.0, clip_children: true, transition: grows
+    })
+    let body = v.open_stack("skin", ui.Box { style: shape, ..ui.Box.fixed(if state.open { long } else { high }, high) })
+    let filled = live.value.len() > 0
+    let from = start(look)
+    let after = if filled { high } else { openhub.ui.tokens.SEEK_END }
+    let wide = std.num.max<f32>(long - from - after, 0.0)
+
+    // The words are in the shape from the beginning. They can be seen once it is wide enough for them.
+    let said = v.style(ui.Style {
+        direction: look.direction(), opacity: if state.open { 1.0 } else { 0.0 }, transition: grows
+        opacity_window: ui.OpacityWindow { start: openhub.ui.motion.SEEK_SAYS_AT, end: 1.0 }
+    })
+    let row = v.open_row("say", ui.Box { h: .Fill, style: said })
+    let far = openhub.ui.tokens.SEEK_SLIDE / (1.0 - openhub.ui.motion.SEEK_SAYS_AT)
+    let slides = v.style(ui.Style { transition: grows })
+    v.rect("slide", ui.Box { style: slides, ..ui.Box.fixed(if state.open { from } else { from - far }, high) })
+    v.spring_size()
+    let kind = openhub.ui.typography.Style.Body
+    let written = ui.Style {
+        direction: look.direction(), bg: .Some(ui.Color.clear())
+        color: .Some(openhub.ui.look.paint(if filled { c.ink } else { c.quiet })), caret_ink: .Some(openhub.ui.look.paint(c.accent_text))
+        font: look.font(kind)
+    }
+    let style = v.style(written)
+    if state.open {
+        let spec = ui.FieldSpec { w: .Fixed { pt: wide }, h: .Fixed { pt: high }, font: .Some(look.font(kind)), style }
+        v.platform_field_with_hint("input", words.hint, words.hint, live.value, ui.doc.Selection { anchor: live.anchor, caret: live.caret }, live.revision, false, spec)
+    } else {
+        let seat = v.open_col("gone", ui.Box { h: .Fill, justify: .Center })
+        v.text("hint", if filled { live.value } else { words.hint }, style)
+        v.decorative()
+        v.end(move seat)
+    }
+    v.end(move row)
+    lens(look, mut v, state)
+
+    if state.open {
+        if on_go is .Some(_) {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY) })
+            v.button_box("go", "", .Fixed { pt: high }, .Fill, clear, on_go ?? on_open())
+            v.describe_label(words.go)
+        }
+        if filled {
+            let end = v.open_row("end", ui.Box { h: .Fill, justify: .End })
+            openhub.ui.components.action.icon(
+                look, mut v, "clear", words.clear, openhub.ui.icon.Icon.Close, openhub.ui.components.action.Tone.Plain, high, .Some(on_clear()),
+            )
+            v.end(move end)
+        }
+    } else {
+        // For a finger the release opens it, because a control that follows the finger gets no press. A key and TalkBack press.
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: high / 2.0 })
+        v.button_box("open", "", .Fill, .Fill, clear, on_open())
+        v.describe_label(words.open)
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            let on = ev.x >= ev.rect.x && ev.x <= ev.rect.x + ev.rect.w && ev.y >= ev.rect.y && ev.y <= ev.rect.y + ev.rect.h
+            if ev.kind is .End && on { .Some(on_open()) } else { .None }
+        })
+    }
+    v.end(move body)
+    v.spring_size()
+    v.end(move leaning)
+    v.end(move g)
+}
+
+/// A ring and a handle, as shapes of the toolkit, so that it can make them heavier by itself.
+priv fn lens<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, state: State) {
+    let c = look.colors
+    let unit = openhub.ui.tokens.SEEK_LENS / openhub.ui.tokens.SEEK_GRID
+    let stroke = unit * (if state.typing { openhub.ui.tokens.SEEK_STROKE_BUSY } else { openhub.ui.tokens.SEEK_STROKE })
+    let ink = openhub.ui.look.paint(if state.typing { c.ink } else if state.open { c.quiet } else { openhub.ui.tokens.mix(c.raised, c.ink, openhub.ui.tokens.SEEK_LENS_INK) })
+    let turns = openhub.ui.system.moving.transition(look, openhub.ui.motion.Moment.Lean)
+    let side = inset(look)
+    // Its handle points down and to the right in every language.
+    let straight = v.style(ui.Style { direction: .LeftToRight })
+    let g = v.open_col("lens", ui.Box { h: .Fill, pad: ui.Insets { left: side, top: side } })
+    v.decorative()
+    let glass = v.open_stack("glass", ui.Box { style: straight, ..ui.Box.fixed(openhub.ui.tokens.SEEK_LENS, openhub.ui.tokens.SEEK_LENS) })
+    let round = openhub.ui.tokens.SEEK_RING * unit * 2.0 + stroke
+    let ring = v.style(ui.Style { radius: round / 2.0, border_w: stroke, border: .Some(ink), transition: turns })
+    let at = openhub.ui.tokens.SEEK_EYE * unit - round / 2.0
+    let eye = v.open_col("eye", ui.Box { pad: ui.Insets { left: at, top: at } })
+    v.rect("ring", ui.Box { style: ring, ..ui.Box.fixed(round, round) })
+    v.end(move eye)
+    let run = (openhub.ui.tokens.SEEK_HANDLE_TO - openhub.ui.tokens.SEEK_HANDLE_FROM) * unit * std.f32.sqrt(2.0) + stroke
+    let middle = (openhub.ui.tokens.SEEK_HANDLE_TO + openhub.ui.tokens.SEEK_HANDLE_FROM) / 2.0 * unit
+    let bar = v.style(ui.Style { bg: .Some(ink), radius: stroke / 2.0, rotation: 45.0, transition: turns })
+    let grip = v.open_col("grip", ui.Box { pad: ui.Insets { left: middle - run / 2.0, top: middle - stroke / 2.0 } })
+    v.rect("bar", ui.Box { style: bar, ..ui.Box.fixed(run, stroke) })
+    v.end(move grip)
+    v.end(move glass)
+    v.end(move g)
+}

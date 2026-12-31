@@ -39,6 +39,8 @@ pub enum Msg {
 }
 
 pub struct View {
+    /// The step of the figure that reads.
+    pub beat: u64 = 0
     pub hub: openhub.state.hub.State
     pub source: str
     pub session: str
@@ -152,6 +154,7 @@ priv fn header(
         pose: if live { openhub.screen.common.session_pose(state.clone(), true) } else { openhub.ui.figure.Pose.Away }
         // One thing moves at a time.
         moving: !fetching
+        beat: view.beat
         label: if live && state is .Idle { words.session_idle.clone() } else { "" }
     }
     let line = openhub.text.format.fill(words.source_line, "{source}", view.source_name.clone())
@@ -508,6 +511,61 @@ priv fn transcript(
     }
 }
 
+/// The key of the controls of a group in the list of what is open. Only one group at a time has them out.
+pub fn fan_key(group: str) -> str { "$group$FAN" }
+
+pub fn is_fan(key: str) -> bool { key.ends_with(FAN) }
+
+priv const FAN: str = "|fan"
+
+/// What can be done with a group besides reading its steps, in the order of the controls. Each is something that the source
+/// has said it can do, and each goes to where the same thing is reached from its own place too. None is invented.
+struct Reach {
+    /// What a step wrote: the one that failed, else the one that runs, else the last one.
+    output: str = ""
+    child: str = ""
+    picture: str = ""
+    picture_name: str = ""
+}
+
+priv fn reach(row: Row, blocks: Vec<openhub.model.block.Block>, reads: bool) -> Reach {
+    let out = Reach {}
+    let rank: u64 = 0
+    let ids: Vec<str> = []
+    for i in row.start..row.end {
+        ids.push(blocks[i].id.clone())
+        if reads && blocks[i].body is .Step { state, output: .Some(own), .. } && own != "" {
+            let weight: u64 = match state { .Done => 1, .Running => 2, .Failed => 3 }
+            if weight >= rank { rank = weight; out.output = own.clone() }
+        }
+    }
+    for block in blocks {
+        match block.body {
+            .Child { session, step: .Some(from), .. } => if session != "" && ids.contains(from) { out.child = session.clone() }
+            .Image { name, media: .Some(own), step: .Some(from), .. } => if own != "" && ids.contains(from) {
+                out.picture = own.clone()
+                out.picture_name = name.clone()
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn kind_icon(kind: openhub.model.block.StepKind) -> openhub.ui.icon.Icon {
+    match kind {
+        .Read => .File
+        .Edit => .Changes
+        .Run => .Command
+        .Search => .Search
+        .Web | .Browser => .Link
+        .Tool | .Hook | .Other => .Tools
+        .Skill => .Skill
+        .Agent => .Agent
+        .Screen => .Device
+    }
+}
+
 priv fn steps(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, row: Row, blocks: Vec<openhub.model.block.Block>,
     view: View, words: openhub.text.format.Words, lang: openhub.text.format.Language,
@@ -516,9 +574,10 @@ priv fn steps(
     let items: Vec<openhub.ui.components.step_group.Step> = []
     let outputs: Vec<str> = []
     let reads = view.hub.capabilities(view.source).output
+    let names = ""
     let count: u64 = 0
     for i in row.start..row.end {
-        if blocks[i].body is .Step { title, state, duration, started, origin, output, .. } {
+        if blocks[i].body is .Step { title, kind, state, duration, started, origin, output, .. } {
             let note = note_for(state, duration, started, view.now, lang)
             // Who brought the tool, such as a server.
             if origin is .Some(from) && from != "" {
@@ -535,16 +594,42 @@ priv fn steps(
                 .Some(id) => id.clone()
                 .None => ""
             }
-            items.push(openhub.ui.components.step_group.Step { label: title.clone(), note, state: mapped, opens: reads && own != "" })
+            if count < openhub.ui.components.step_group.NAMED {
+                if names != "" { names.push(words.steps_comma) }
+                names.push(title)
+            }
+            items.push(openhub.ui.components.step_group.Step {
+                label: title.clone(), note, state: mapped, opens: reads && own != "", icon: kind_icon(kind)
+            })
             outputs.push(own)
             count += 1
         }
     }
-    let summary = openhub.text.format.count(lang, count, words.steps_one, words.steps_many)
     let open = view.open_groups.contains(first_id.clone())
+    let to = reach(row, blocks, reads)
+    let fan = fan_key(first_id)
+    let controls: Vec<openhub.ui.components.action_node.Control<Msg>> = [openhub.ui.components.action_node.Control<Msg> {
+        icon: .Sessions, label: if open { words.steps_hide.clone() } else { words.steps_show.clone() }, msg: Msg.ToggleGroup { key: first_id.clone() }
+    }]
+    if to.output != "" { controls.push(openhub.ui.components.action_node.Control<Msg> {
+        icon: .File, label: words.job_output.clone(), msg: Msg.OpenOutput { output: to.output.clone() }
+    }) }
+    if to.child != "" { controls.push(openhub.ui.components.action_node.Control<Msg> {
+        icon: .Agent, label: words.action_open_session.clone(), msg: Msg.OpenChild { session: to.child.clone() }
+    }) }
+    if to.picture != "" { controls.push(openhub.ui.components.action_node.Control<Msg> {
+        icon: .Image, label: words.steps_picture.clone()
+        msg: Msg.OpenPicture { media: to.picture.clone(), name: openhub.screen.common.brief(to.picture_name, words) }
+    }) }
+    let named = openhub.ui.components.step_group.NAMED
+    let group = openhub.ui.components.step_group.Group {
+        summary: openhub.text.format.count(lang, count, words.steps_one, words.steps_many), names
+        more: if count > named { openhub.text.format.fill(words.steps_more, "{n}", openhub.text.format.number(lang, count - named)) } else { "" }
+        join: words.source_line.clone()
+    }
+    let press = Msg.ToggleGroup { key: if controls.len() > 1 { fan.clone() } else { first_id.clone() } }
     openhub.ui.components.step_group.draw(
-        look, mut v, "g_${first_id}", summary, items, open, Msg.ToggleGroup { key: first_id },
-        |at| Msg.OpenOutput { output: outputs[at].clone() },
+        look, mut v, "g_${first_id}", group, items, controls, view.open_groups.contains(fan), open, move press, |at| Msg.OpenOutput { output: outputs[at].clone() },
     )
 }
 

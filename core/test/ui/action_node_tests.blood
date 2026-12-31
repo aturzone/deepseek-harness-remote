@@ -1,0 +1,219 @@
+/// The card of a step and the controls in its corner, against the numbers of the reference (D-121).
+namespace openhub.test.ui.action_node
+
+@derive(Copy, Eq)
+priv enum Msg { Card, Control { at: u64 } }
+
+@derive(Copy)
+priv struct Case { look: openhub.ui.look.Look, count: u64, out: bool, unfolded: bool = false }
+
+priv const WIDTH: f32 = 360.0
+priv const HEIGHT: f32 = 780.0
+
+/// Corner, controls, which one, and its place: worked out in another language from the formulas of the reference.
+priv const PLACES: [(f32, u64, u64, f32, f32); 27] = [
+    (0.0, 2, 0, -0.4381, -30.0000),
+    (0.0, 2, 1, 30.0000, 0.4381),
+    (0.0, 3, 0, -24.4381, -30.0000),
+    (0.0, 3, 1, 21.2132, -21.2132),
+    (0.0, 3, 2, 30.0000, 24.4381),
+    (0.0, 4, 0, -48.4381, -30.0000),
+    (0.0, 4, 1, -0.4381, -30.0000),
+    (0.0, 4, 2, 30.0000, 0.4381),
+    (0.0, 4, 3, 30.0000, 48.4381),
+    (20.0, 2, 0, -4.9664, -27.6864),
+    (20.0, 2, 1, 27.6864, 4.9664),
+    (20.0, 3, 0, -28.7301, -30.0000),
+    (20.0, 3, 1, 15.3553, -15.3553),
+    (20.0, 3, 2, 30.0000, 28.7301),
+    (20.0, 4, 0, -52.7301, -30.0000),
+    (20.0, 4, 1, -4.9664, -27.6864),
+    (20.0, 4, 2, 27.6864, 4.9664),
+    (20.0, 4, 3, 30.0000, 52.7301),
+    (32.0, 2, 0, -7.9531, -25.1467),
+    (32.0, 2, 1, 25.1467, 7.9531),
+    (32.0, 3, 0, -31.3053, -29.9961),
+    (32.0, 3, 1, 11.8406, -11.8406),
+    (32.0, 3, 2, 29.9961, 31.3053),
+    (32.0, 4, 0, -55.3053, -30.0000),
+    (32.0, 4, 1, -7.9531, -25.1467),
+    (32.0, 4, 2, 25.1467, 7.9531),
+    (32.0, 4, 3, 30.0000, 55.3053),
+]
+
+test "every control rests where the reference puts it" {
+    for (corner, count, at, x, y) in PLACES {
+        let s = openhub.ui.components.action_node.spot(at, count, corner)
+        assert (s.x - x).abs() < 0.01 && (s.y - y).abs() < 0.01
+    }
+}
+
+test "a folded control is wholly under the card at every corner" {
+    let deep: [(f32, f32); 5] = [(0.0, 19.4142), (8.0, 19.4142), (16.0, 28.7279), (20.0, 20.0000), (32.0, 32.0000)]
+    for (corner, want) in deep {
+        let s = openhub.ui.components.action_node.hidden(corner)
+        assert (s.y - want).abs() < 0.01 && s.x == -s.y
+    }
+    for step in 0u64..33u64 {
+        let corner = step.to_f32()
+        let s = openhub.ui.components.action_node.hidden(corner)
+        let half = openhub.ui.tokens.NODE_DISC / 2.0
+        assert s.y >= half
+        // In the square of the corner the arc is the edge. Its middle is as far in as it is round.
+        if s.y < corner {
+            let away = std.f32.sqrt((corner - s.y) * (corner - s.y) * 2.0)
+            assert corner - away >= half
+        }
+    }
+}
+
+priv fn look(light: bool, scale: f32, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    let mode = if light { openhub.ui.tokens.Mode.Light } else { openhub.ui.tokens.Mode.Dark }
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode)), sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale), rtl, reduced
+    }
+}
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let icons = [openhub.ui.icon.Icon.Sessions, openhub.ui.icon.Icon.File, openhub.ui.icon.Icon.Agent, openhub.ui.icon.Icon.Image]
+    let controls: Vec<openhub.ui.components.action_node.Control<Msg>> = []
+    for i in 0..c.count { controls.push(openhub.ui.components.action_node.Control<Msg> { icon: icons[i], label: "Control $i", msg: Msg.Control { at: i } }) }
+    let words = openhub.ui.components.action_node.Words { name: "3 steps", note: "Read, Test, Build", spoken: "3 steps", more: "+3" }
+    let flow = openhub.ui.look.flow(c.look, mut v)
+    let root = v.open_col("root", ui.Box { h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN), style: flow })
+    let node = openhub.ui.components.action_node.open(
+        c.look, mut v, "it", words, .Step, [openhub.ui.icon.Icon.File, openhub.ui.icon.Icon.Command, openhub.ui.icon.Icon.Search], controls, c.out,
+        c.unfolded, Msg.Card)
+    openhub.ui.components.action_node.close(mut v, move node)
+    v.end(move root)
+}
+
+priv struct Film { w: ui.Scene<Msg>, shell: ui.FakeShell, frame: u64 }
+
+priv fn film(c: Case) -> Film {
+    let f = Film { w: ui.Scene.open<Msg>(64, WIDTH, HEIGHT), shell: ui.FakeShell {}, frame: 0 }
+    show(mut f, c)
+    f
+}
+
+priv fn show(mut f: Film, c: Case) { let _ = f.w.step_with(c, mut f.shell, ui.OutlineText { line: 22.0 }, draw) }
+
+/// One more frame of the display.
+priv fn next(mut f: Film, c: Case) {
+    f.frame += 1
+    let state = c
+    f.w.input_with(mut state, ui.Input.Tick { now_ns: f.frame * 16_666_667u64 }, draw, |mut _s, move _m, move cmds| { cmds })
+    show(mut f, c)
+}
+
+priv fn spots() -> ui.Id { ui.key("root").child("it").child("fan").child("spots") }
+
+priv fn disc(f: Film, at: u64) -> Option<ui.Rect> { f.w.rect_of(spots().child("place").index(at).child("control")) }
+
+priv fn card(f: Film) -> ui.Rect { f.w.rect_of(ui.key("root").child("it").child("seat").child("card")) ?? ui.Rect.zero() }
+
+priv fn presses(f: Film) -> u64 {
+    let n: u64 = 0
+    for m in f.w.slab.v.decl.msg { if m is .Some(_) { n += 1 } }
+    n
+}
+
+test "folded controls are not on the screen, and open ones stand round the corner without covering the card or leaving the screen" {
+    for l in [look(false, 1.0, false, false), look(true, 1.0, true, false), look(false, 2.0, false, true), look(true, 2.0, true, true)] {
+        for count in [2u64, 3u64, 4u64] {
+            let shut = film(Case { look: l, count, out: false })
+            assert disc(shut, 0) is .None && presses(shut) == 1
+            let f = film(Case { look: l, count, out: true })
+            assert presses(f) == count + 1
+            let c = card(f)
+            for i in 0..count {
+                let r = disc(f, i) ?? ui.Rect.zero()
+                assert r.w == openhub.ui.tokens.TARGET && r.h == openhub.ui.tokens.TARGET && r.x >= 0.0 && r.x + r.w <= WIDTH && r.y >= 0.0
+                // Its place from the corner of the card, and the other way round in Persian.
+                let want = openhub.ui.components.action_node.spot(i, count, openhub.ui.tokens.RADIUS_TILE)
+                let edge = if l.rtl { c.x } else { c.x + c.w }
+                let x = (r.x + r.w / 2.0 - edge) * (if l.rtl { -1.0 } else { 1.0 })
+                assert (x - want.x).abs() < 0.6
+                assert (r.y + r.h / 2.0 - c.y - openhub.ui.tokens.NODE_LIFT - want.y).abs() < 0.6
+                // The disc itself keeps its distance from the card, also at the round corner. What can be pressed around it lies
+                // under the card, so the card always gets its own press.
+                let corner = openhub.ui.tokens.RADIUS_TILE
+                let past = std.num.max<f32>(want.x + corner, 0.0)
+                let over = std.num.max<f32>(corner - want.y, 0.0)
+                let reach = corner + openhub.ui.tokens.NODE_REACH + openhub.ui.tokens.NODE_DISC / 2.0
+                assert std.f32.sqrt(past * past + over * over) >= reach - 0.01
+            }
+        }
+    }
+}
+
+test "one thing to do is the press of the card itself" {
+    for count in [0u64, 1u64] {
+        let f = film(Case { look: look(false, 1.0, false, false), count, out: true })
+        assert presses(f) == 1 && disc(f, 0) is .None
+        // No air is kept for controls that are not there.
+        assert card(f).y == openhub.ui.tokens.SCREEN_MARGIN
+    }
+}
+
+test "the controls come out one after another, go back from the last to the first, and then nothing is drawn" {
+    let l = look(false, 1.0, false, false)
+    let shut = Case { look: l, count: 4, out: false }
+    let out = Case { look: l, count: 4, out: true }
+    let f = film(shut)
+    let at_rest = card(f)
+    assert !f.w.wants_frame_now()
+    let from = openhub.ui.components.action_node.hidden(openhub.ui.tokens.RADIUS_TILE)
+    let first: [u64; 4] = [0, 0, 0, 0]
+    let most: f32 = 0.0
+    let frames: u64 = 0
+    show_changed(mut f, out)
+    while f.w.wants_frame_now() && frames < 120 {
+        next(mut f, out)
+        frames += 1
+        for i in 0u64..4u64 {
+            let way = gone(f, i, from)
+            if way > most { most = way }
+            if first[i] == 0 && way > 0.1 { first[i] = frames }
+        }
+        // The card does not move besides its lift, and nothing below it does.
+        assert (card(f).y - at_rest.y).abs() <= openhub.ui.tokens.NODE_LIFT + 0.01 && card(f).h == at_rest.h
+    }
+    assert first[0] > 0 && first[0] < first[1] && first[1] < first[2] && first[2] < first[3]
+    // About 50 ms apart, and all of it in well under a second.
+    assert first[3] - first[0] >= 7 && first[3] - first[0] <= 13 && frames < 60
+    // They pass their mark, and not by much.
+    assert most > 1.01 && most < 1.1
+    let left: [u64; 4] = [0, 0, 0, 0]
+    let start = frames
+    show_changed(mut f, shut)
+    // While they go back they cannot be pressed any more.
+    assert presses(f) == 1
+    while f.w.wants_frame_now() && frames < 240 {
+        next(mut f, shut)
+        frames += 1
+        for i in 0u64..4u64 { if left[i] == 0 && gone(f, i, from) < 0.9 { left[i] = frames } }
+    }
+    assert left[3] < left[2] && left[2] < left[1] && left[1] < left[0] && frames - start < 60
+    assert disc(f, 0) is .None && card(f) == at_rest
+}
+
+priv fn show_changed(mut f: Film, c: Case) {
+    f.w.invalidate()
+    next(mut f, c)
+}
+
+/// How far a control has come, as a part of its way.
+priv fn gone(f: Film, at: u64, from: openhub.ui.components.action_node.Spot) -> f32 {
+    let .Some(r) = disc(f, at) else { return 0.0 }
+    let c = card(f)
+    let to = openhub.ui.components.action_node.spot(at, 4, openhub.ui.tokens.RADIUS_TILE)
+    (r.x + r.w / 2.0 - c.x - c.w - from.x) / (to.x - from.x)
+}
+
+test "with reduced motion the controls are there at once" {
+    let l = look(true, 1.0, false, true)
+    let f = film(Case { look: l, count: 4, out: false })
+    show_changed(mut f, Case { look: l, count: 4, out: true })
+    assert disc(f, 3) is .Some(_) && !f.w.wants_frame_now()
+}

@@ -22,7 +22,7 @@ Plain            Notched                 Cluster              Nested
 ```
 
 1. Corners are squircles (continuous curvature), not circular arcs.
-2. Islands are flat: no shadow, gradient or blur. Only two things that lie on them have volume, the donut and the characters (D-119). A hairline in `line` appears only where a surface could not be seen without it: around an island in light mode, and around whatever is let into an island in both modes (a command, a field, a notice, a trough). An island in dark mode has none.
+2. Islands are flat: no shadow, gradient or blur. Only one thing that lies on them has volume, the donut (D-119). A hairline in `line` appears only where a surface could not be seen without it: around an island in light mode, and around whatever is let into an island in both modes (a command, a field, a notice, a trough). An island in dark mode has none.
 3. At most one notch per island, at the trailing bottom corner, holding its one main action. It mirrors in RTL.
 4. Corners are concentric: inner radius = outer radius − gap.
 5. One nesting level. No more than two consecutive islands of equal size when a screen is composed; list rows share one island.
@@ -172,37 +172,34 @@ The mark of the product stands on a page once at most, and only where the produc
 
 ### 6.2 The character
 
-A small modelled body with two eyes, in the light of one lamp. It stands for the work of a session and not for a harness (I-6); the mark beside it says whose it is. The shapes and poses are in `core/ui/figure.blood`, light and materials in `core/ui/matter.blood`, what is drawn in `core/ui/components/character.blood`.
-
-**What the source says** is told by the pose, the gaze and one thing, for every body in the same way.
+A flat body in one colour with two eyes: the block "Eye tracker" by Bencho, in Blood (D-120). It stands for the work of a session and not for a harness (I-6); the mark beside it says whose it is. Geometry is in `core/ui/figure.blood`, what is drawn in `core/ui/components/character.blood`.
 
 | The source says | It does | Moves |
 | --- | --- | --- |
-| Working | Leans over a slate and looks down, and a line is written on it | The line, in 1.6 s, for one figure on a page |
-| Queued | Sits in a dock and looks up | No |
-| Needs you | Has risen, looks at the user and holds up a hand | No |
-| New reply | Stands beside a page with lines and looks at it | No |
-| Failed | Tipped over, with dull eyes; a corner has broken off and lies beside it | No |
-| Quiet | Sits low and wide, with closed eyes | No |
-| Nobody can be heard | Only its hollow is there, without eyes | No |
+| Quiet | Looks straight ahead | No |
+| Working | Looks down and reads from side to side | One step a second, for one figure on a page |
+| Queued | Looks up | No |
+| Needs you | Looks at the user with larger eyes, with a speech bubble at its lower corner | No |
+| New reply | Glances up to the side, with a lean | No |
+| Failed | Has tipped over and looks down, with heavy lids | No |
+| Nobody can be heard | Shuts its eyes and fades | No |
 
-**How it looks** says nothing. It is a face to recognise (D-108 to D-110).
+**How it looks** says nothing. It is a face to recognise.
 
 | Part | Choices | Without a choice |
 | --- | --- | --- |
-| Body | Cube, pill, hexagon, dome, drop, tile | From the id of the session |
-| Eyes | Dots, slanted, squares, lenses | From the id of the session |
-| Surface | Solid: matte. Soft: gel, lit from within, with a gleam. Outline: a round wire with a pane | Solid |
+| Body | Cube, pill, hexagon, ball, flat hexagon | Cube, pill or hexagon, from the id of the session |
+| Eyes | Slanted, dots, squares | From the id of the session |
 | Colour | Any | White |
 | Name | Up to 24 characters | None |
 
-- **Colour never says a state.** Slate, dock and page are neutral. Below 3:1 the body gets a thin edge of its own hue.
-- **Size.** From 64 dp on there are fine rings of shade, a floor with light and shadow, and light in the eyes. In a row there are fewer, the eyes are larger and the things simpler.
-- **Eyes stay on the body** in every pose, because they turn with a ball inside it. Tests check it.
+- **It is flat.** No light, shade, shadow, gradient, limb or thing beside it.
+- **Eyes lie on a ball.** They turn and never slide. In every state they stay on the body, and where a finger leads them further, they end where it ends.
+- **Colour never says a state.** Below 2:1 the body gets a hairline of its own hue.
 - **Only what is known.** A session of a source that cannot be heard is never shown at work (I-10). A character has no mood and no words of its own.
 - **Where.** At the end of a session row on the Hub, above its word; before the note in the title bar of a session; on the page of a source, one for each session in which something goes on, five at most, with the numbers in words; and on the screen Appearance. Nowhere else.
-- Light, things and the direction of writing mirror in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
-- **Appearance** is a studio. The figure stands on its stage and stays in place while the choices scroll below. A row shows the seven states in the chosen look; a press shows one, and the page says that it is not what happens now. The eyes follow the finger and go back when it is lifted. Shape, Eyes, Surface and Colour are four tabs with real figures as choices. With large text or an open keyboard the stage becomes a strip.
+- It mirrors in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
+- **Appearance** is a studio: the figure on a plain ground that stays in place while the choices scroll below. A row shows the seven states in the chosen look; a press shows one, and the page says that it is not what happens now. The eyes follow the finger and go back when it is lifted. Shape, Eyes and Colour are three tabs with real figures as choices. With large text or an open keyboard the stage becomes a strip.
 
 ## 7. Motion
 
@@ -211,19 +208,25 @@ A small modelled body with two eyes, in the light of one lamp. It stands for the
 | Moment | Time | Behaviour |
 | --- | --- | --- |
 | Press | 90 ms | Scale to 0.97 |
-| Tile, chip or button change | 180 ms | Quartic ease-out |
+| Tile, button or filter change | 180 ms | Quartic ease-out |
 | Island to screen | 280 ms | Grows from its place; follows the Back gesture and can be reversed |
-| Dock or undock | 320 ms | Small overshoot. Besides docking only the slices of the donut (D-111) and the characters (D-108) have one. A main tile waits at 84% of its size and docks when it gets something to do |
+| Dock or undock | 320 ms | Small overshoot. What else may overshoot stands below the table. A main tile waits at 84% of its size and docks when it gets something to do |
 | Sheet | 220 ms in, 160 ms out | Follows the finger |
 | Screen opens | 420 ms | Its islands rise 16 dp, its sections dock one after the other from 94% size, the slices of the donut fall into place one after the other |
 | Figure change | 400 ms | The slices of the donut grow and shrink in place |
 | Slice of the donut chosen | 350 ms | Is picked up: out of the ring and up, a little past its mark. The one before goes back at the same time, the others go dim |
 | Donut from flat to 3D and back | 990 ms | The ring leans back and turns once, then the slices rise one after the other. Back: they sink, then it stands up. The ring itself never overshoots |
 | Number in the donut | 400 ms | Each digit slides out and the new one in |
-| Character changes its pose, gaze or body | Under 1 s | Goes over from one to the other, with a small overshoot |
+| Character changes its pose, gaze or body | Under 1 s | Goes over once, a little past its mark. Gaze 350 ms, body 420 ms, blink 160 ms |
+| Choice, small choice | 457 ms | The pill slides under the words, a little past its mark, and the words change where it is. Nothing is drawn again (D-124) |
+| Switch | 457 ms, colours 420 ms | The drop crosses, longer and thinner with its speed. It follows a finger one to one (D-122) |
+| Controls of a step | 300 ms each, 50 ms apart | Come out from under the corner of the card, a little past their mark. Back in the other order. The card lifts 1 dp (D-121) |
+| Search field pressed | 160 ms | To 0.93, leaning towards the finger; back in 220 ms |
+| Search field opens or closes | 300 ms after a beat of 90 ms | One shape grows from its middle, a little past its mark (D-123) |
+| Someone types in it | 220 ms | Its lens gets a hair heavier, and lighter again after 340 ms |
 | Reduced motion | None | Everything goes straight to its end. Only the darkness behind a sheet still fades, in 120 ms |
 
-- Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking, the slices of the donut and the characters bounce (D-40, D-111, D-108).
+- Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking, the slices of the donut, the characters, the controls of a step, the switch with every sliding choice, and the search field bounce (D-40, D-111, D-120 to D-124).
 - Press dims the control to 85%. Blood 0.0.25 has no pressed scale, so 0.97 is not implemented.
 - What moves, and which name to use for it, is listed in [core/ui/system/README.md](../core/ui/system/README.md).
 - The tile is what moves: it docks in a notch, grows into the seat of a finished step, slides under a chosen segment, and carries the mark of a session from its row to the title bar.
@@ -231,9 +234,9 @@ A small modelled body with two eyes, in the light of one lamp. It stands for the
 - A start is not delayed: the first screen of the app is in place in its first frame. A request never scales, so it can be read and answered at once.
 - Movement starts within one frame of input and never delays it. A new input interrupts it.
 - Only transform, opacity and corner geometry animate. Lists do not re-lay out per frame.
-- **Looping movement means that work is going on, and nothing else loops** (D-74). On the Hub the mark in the title bar turns, and with it the figure of the first session at work writes, the others stand in their pose; in a session the figure in the title bar writes. The toolkit moves the strokes and nothing is built again. With reduced motion and in battery saver all of them stand.
+- **Looping movement means that work is going on, and nothing else loops** (D-74). On the Hub the mark in the title bar turns, and with it the figure of the first session at work reads, one step a second; the others stand in their pose. In a session the figure in the title bar reads. The toolkit moves both, and only a step of the figure builds a frame. With reduced motion and in battery saver all of them stand.
 - While a request waits, nothing loops: it is the only thing to look at. The tile of a source turns only while its session is being fetched, and the figure then stands.
-- The figure in a row moves only together with the mark in the title bar, which never leaves the screen. So a row that is scrolled away costs no frame that would not be drawn anyway. On the page of a source, which scrolls and has no such mark, they stand still.
+- The figure in a row moves only together with the mark in the title bar, which never leaves the screen. A row that is scrolled away still costs its one build a second, because the page does not know what is in view. On the page of a source, which scrolls and has no such mark, they stand still.
 - **Back does not open a screen again** (D-75). What the user left stands as it was, in the first frame and where it was scrolled to; only the mark still travels home. A new screen starts at its top.
 - Haptics: send, approval result, failure. Nothing else.
 
@@ -241,7 +244,7 @@ A small modelled body with two eyes, in the light of one lamp. It stands for the
 
 The foundation is `core/ui/system/`: surfaces, states, lines, movement and page layout. Its [README](../core/ui/system/README.md) is the catalogue.
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Donut`, `ItemRow`, `Meter`, `Confirm`, `Character`, `PersonaChoice`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Donut`, `ItemRow`, `Meter`, `Confirm`, `Character`, `PersonaChoice`, `ActionNode`, `Seek`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
@@ -264,6 +267,12 @@ While a session works and its source can take a message in the middle of a turn,
 When the source cannot be heard, what is typed stays, Send and Stop are empty seats, and one line above the composer says why.
 
 **Confirm.** Deleting, archiving, compacting and removing a source ask once, in the place of the button that was pressed: one sentence that says what will happen, then Cancel and the action. It is not a request of an agent and never looks like one.
+
+**Action node.** The card of a group of steps: a sign, a name, a sentence, and the kinds of its steps as overlapping discs. Two to four controls lie under its upper end corner and come out with a press. They are only what the source can do; with one thing to do the card does it itself. A failed step is always shown, and a request is never such a card (D-121).
+
+**Toggle.** A drop in a curved square track, 64 × 32, at the end of a row that is the target. A tap turns it over, a push sideways leads the drop, and the middle decides (D-122).
+
+**Seek.** The only form of search. Closed it is a round button called what it searches; open it is a text field with that hint. It is one shape that grows. Empty and without the keyboard it closes; a cross clears it (D-123).
 
 **Item row.** One line that is read, opened, switched or chosen. A round sign means one of the list, a square with a tick any number of it. The whole line is the target. Something that can only be changed on the computer has no switch, and a line below the island says so.
 
@@ -318,7 +327,7 @@ Hub                                  Session
 | --- | --- |
 | First run | The mark, what is missing, one sentence, and the way in, docked. No tutorial |
 | Hub | Requests, sessions, sources. A row has the tile of its source, its title, and at its end the figure with its word. New session is docked in the sessions; without a source that can start one, Connect is docked in the sources |
-| Appearance | The figure on its stage, which stays; the row of states; four tabs for shape, eyes, surface and colour; the name; "Use default" at the end (§6.2) |
+| Appearance | The figure on its stage, which stays; the row of states; three tabs for shape, eyes and colour; the name; "Use default" at the end (§6.2) |
 | Scan | A camera picture in one island, one sentence, and one way back to typing (D-81). The frame stands around the picture and nothing lies on it or moves. A code that was read is shown as an address and waits for a press |
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at its end, or at its top when a request waits there; a request that arrives brings the page to the top. Steps are grouped; errors and requests never fold. The title bar says what the agent does, with its figure |
@@ -329,7 +338,7 @@ Hub                                  Session
 | Related sessions | A question beside the session, its subagents, and where a copy came from |
 | Files, changes, move | Read from the computer. Nothing here writes a file or makes a commit |
 | Background work, permissions | A running job stops, and an allowed action is forgotten, with a second press |
-| Model, agent, commands | One list each. A long one has a search field. What is in use is marked |
+| Model, agent, commands | One list each. One with nine entries or more has a search field. What is in use is marked |
 | Send to another agent | What it should do, what goes with it, and where. Then the whole text on a page of its own, and Send docked there. A line that looks like a secret stands out with its number, and Send asks once more. The end is said on the same page, with the way to the other session (D-112) |
 | Run a command | Its name, what it does, one optional text, Run |
 | Connect | One island with one step at a time under one heading, which says where the connection stands. Nothing on it moves. Each failure names the failed step and one action. Other ways in, such as a code, stand above the step (§9.3) |

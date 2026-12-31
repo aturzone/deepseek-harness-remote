@@ -1,0 +1,185 @@
+/// The search field (D-123) against the numbers of its reference, frame by frame.
+namespace openhub.test.ui.seek
+
+priv enum Msg { Open, Clear, Go }
+
+priv struct Case {
+    look: openhub.ui.look.Look
+    live: openhub.ui.components.field.Live = openhub.ui.components.field.Live {}
+    state: openhub.ui.components.seek.State = openhub.ui.components.seek.State {}
+    searches: bool = true
+}
+
+priv const ROOM: f32 = 344.0
+priv const PAGE: f32 = 360.0
+
+priv fn plain() -> openhub.ui.look.Look {
+    openhub.ui.look.Look { colors: openhub.ui.tokens.default_palette(), sizes: openhub.ui.typography.Sizes.scaled(|sp| sp) }
+}
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let said = openhub.ui.components.seek.Words { open: "Find", hint: "Words", go: "Search", clear: "Clear" }
+    openhub.ui.components.seek.draw(c.look, mut v, "seek", said, c.live, c.state, ROOM, || Msg.Open, || Msg.Clear, if c.searches { .Some(Msg.Go) } else { .None })
+}
+priv fn own() -> ui.Id { ui.key("seek") }
+
+priv fn at(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
+
+priv struct Run { w: ui.Scene<Msg>, now: u64 = 0 }
+
+priv fn frames(mut r: Run, mut c: Case, n: u64) {
+    for _ in 0..n {
+        r.now += 16_666_667u64
+        r.w.input_with(mut c, ui.Input.Tick { now_ns: r.now }, draw, |mut _s, move _m, move cmds| { cmds })
+        let shell = ui.FakeShell {}
+        let _ = r.w.step_with(c, mut shell, ui.OutlineText { line: 26.0 }, draw)
+    }
+}
+
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+priv fn open() -> openhub.ui.components.seek.State { openhub.ui.components.seek.State { open: true } }
+
+priv fn alpha(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    match w.slab.v.decl.find(id) {
+        .Some(i) => w.slab.shown.alpha[i.to_u64()]
+        .None => -1.0
+    }
+}
+
+test "closed it is a circle of 48 around a lens of 20, and open the lens stands at the same distance from its edge" {
+    let r = Run { w: ui.Scene.open<Msg>(128, PAGE, 200.0) }
+    let c = Case { look: plain() }
+    frames(mut r, mut c, 60)
+    let skin = openhub.ui.components.seek.skin(own())
+    let glass = skin.child("lens").child("glass")
+    let s = at(r.w, skin)
+    assert s.w == 48.0 && s.h == 48.0 && near(s.x + 24.0, PAGE / 2.0, 0.01)
+    let l = at(r.w, glass)
+    assert l.w == 20.0 && near(l.x - s.x, 14.0, 0.01) && near(l.y - s.y, 14.0, 0.01)
+    // The ring of 5.4 around 7.6, on a grid of 18, with its line of 1.5.
+    let ring = at(r.w, glass.child("eye").child("ring"))
+    assert near(ring.w, 13.667, 0.01) && near(ring.x + ring.w / 2.0 - l.x, 8.444, 0.01)
+    let bar = at(r.w, glass.child("grip").child("bar"))
+    assert near(bar.h, 1.667, 0.01) && near(bar.w, 7.638, 0.01) && near(bar.x + bar.w / 2.0 - l.x, 15.0, 0.01)
+    // Its name is for TalkBack. Written on the button it would lie over the lens.
+    assert r.w.slab.v.decl.find(openhub.ui.components.seek.hit(own())) is .Some(hit) && r.w.slab.v.decl.text_len[hit.to_u64()] == 0u32
+    // There is no field to write in, and the words cannot be seen.
+    assert r.w.slab.v.fields.len() == 0 && alpha(r.w, skin.child("say")) == 0.0
+
+    c.state = open()
+    r.w.invalidate()
+    frames(mut r, mut c, 90)
+    let wide = at(r.w, skin)
+    assert near(wide.w, ROOM, 0.05) && near(at(r.w, glass).x - wide.x, 14.0, 0.01)
+    let field = at(r.w, openhub.ui.components.seek.field(own()))
+    assert near(field.x - wide.x, 45.0, 0.05) && near(wide.x + wide.w - field.x - field.w, 14.0, 0.1) && field.h == 48.0
+    assert alpha(r.w, skin.child("say")) == 1.0
+}
+
+test "it grows from its middle as one shape, a little past its mark, and is not built again on the way" {
+    let r = Run { w: ui.Scene.open<Msg>(128, PAGE, 200.0) }
+    let c = Case { look: plain() }
+    frames(mut r, mut c, 60)
+    let skin = openhub.ui.components.seek.skin(own())
+    c.state = open()
+    r.w.invalidate()
+    let most: f32 = 0.0
+    let step: f32 = 0.0
+    let last: f32 = 48.0
+    let built: u64 = 0
+    let first: f32 = 0.0
+    for i in 0u64..60u64 {
+        r.now += 16_666_667u64
+        r.w.input_with(mut c, ui.Input.Tick { now_ns: r.now }, draw, |mut _s, move _m, move cmds| { cmds })
+        let shell = ui.FakeShell {}
+        let kind = r.w.step_with(c, mut shell, ui.OutlineText { line: 26.0 }, draw)
+        if kind is .Rebuild { built += 1 }
+        let s = at(r.w, skin)
+        assert near(s.x + s.w / 2.0, PAGE / 2.0, 0.05) && s.x >= 0.0 && s.x + s.w <= PAGE
+        assert near(at(r.w, skin.child("lens").child("glass")).x - s.x, 14.0, 0.01)
+        // The words come when there is room for them.
+        if s.w < 48.0 + (ROOM - 48.0) * 0.5 { assert alpha(r.w, skin.child("say")) == 0.0 }
+        if i == 9 { first = s.w }
+        most = std.num.max<f32>(most, s.w)
+        step = std.num.max<f32>(step, (s.w - last).abs())
+        last = s.w
+    }
+    assert built <= 1
+    // The spring of the reference is within a frame of this one: nearly there after ten frames.
+    assert first > ROOM * 0.93 && most > ROOM + 2.0 && most < ROOM * 1.06 && step < 50.0
+    assert last == ROOM && !r.w.wants_frame_now()
+}
+
+test "it leans towards a finger by no more than a few dp, and gives way" {
+    let none = openhub.ui.components.seek.lean(0.0, 0.0)
+    assert none.x == 0.0 && none.y == 0.0
+    let far = openhub.ui.components.seek.lean(0.0, 110.0)
+    assert far.x == 0.0 && far.y == 0.0
+    let half = openhub.ui.components.seek.lean(55.0, 0.0)
+    assert near(half.x, 1.705, 0.01) && half.y == 0.0
+    let up = openhub.ui.components.seek.lean(-3.0, -4.0)
+    assert near(up.y / up.x, 1.333, 0.01) && up.x < 0.0 && std.f32.sqrt(up.x * up.x + up.y * up.y) < 4.5
+
+    for rtl in [false, true] {
+        let r = Run { w: ui.Scene.open<Msg>(128, PAGE, 200.0) }
+        let base = openhub.ui.look.Look { rtl, ..plain() }
+        let c = Case { look: base }
+        frames(mut r, mut c, 60)
+        let skin = openhub.ui.components.seek.skin(own())
+        let before = at(r.w, skin)
+        c.look = openhub.ui.look.Look { touch: .Some(openhub.ui.look.Touch { id: openhub.ui.components.seek.hit(own()).bits, x: 20.0, y: 0.0 }), ..base }
+        r.w.invalidate()
+        frames(mut r, mut c, 60)
+        let now = at(r.w, skin)
+        // To the right in both directions of writing, and smaller around its middle.
+        assert near(now.x + now.w / 2.0 - before.x - before.w / 2.0, openhub.ui.components.seek.lean(20.0, 0.0).x, 0.3) && near(now.w, 48.0 * 0.93, 0.2)
+        c.look = base
+        r.w.invalidate()
+        frames(mut r, mut c, 60)
+        assert at(r.w, skin) == before && !r.w.wants_frame_now()
+    }
+}
+
+test "the lens gets heavier while someone types, without another drawing" {
+    let r = Run { w: ui.Scene.open<Msg>(128, PAGE, 200.0) }
+    let c = Case { look: plain(), state: open() }
+    c.live.value = "rain"
+    frames(mut r, mut c, 60)
+    let bar = openhub.ui.components.seek.skin(own()).child("lens").child("glass").child("grip").child("bar")
+    assert near(at(r.w, bar).h, 1.667, 0.01)
+    c.state = openhub.ui.components.seek.State { open: true, typing: true }
+    r.w.invalidate()
+    frames(mut r, mut c, 60)
+    assert near(at(r.w, bar).h, 2.0, 0.01) && !r.w.wants_frame_now()
+    // What was written can be taken away with one press.
+    assert at(r.w, openhub.ui.components.seek.skin(own()).child("end").child("clear")).w >= openhub.ui.tokens.TARGET
+}
+
+test "it mirrors, grows with large text, and is there at once with reduced motion" {
+    for scale in [1.0f32, 2.0f32] {
+        for rtl in [false, true] {
+            for reduced in [false, true] {
+                let base = openhub.ui.look.Look { rtl, reduced, ..plain() }
+                let look = openhub.ui.look.Look { sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale), ..base }
+                let r = Run { w: ui.Scene.open<Msg>(128, PAGE, 200.0) }
+                let c = Case { look }
+                r.w.prefer(if reduced { .Reduced } else { .Full })
+                frames(mut r, mut c, 60)
+                let skin = openhub.ui.components.seek.skin(own())
+                let high = openhub.ui.components.seek.height(look)
+                assert high >= 48.0 && high >= look.sizes.line(.Body) && at(r.w, skin).w == high
+                c.state = open()
+                r.w.invalidate()
+                frames(mut r, mut c, if reduced { 1 } else { 90 })
+                let s = at(r.w, skin)
+                assert near(s.w, ROOM, 0.05) && near(s.h, high, 0.01)
+                let field = at(r.w, openhub.ui.components.seek.field(own()))
+                let lens = at(r.w, skin.child("lens").child("glass"))
+                if rtl { assert field.x + field.w <= lens.x && near(s.x + s.w - lens.x - lens.w, (high - 20.0) / 2.0, 0.01) } else { assert lens.x + lens.w <= field.x }
+                assert field.x >= s.x && field.x + field.w <= s.x + s.w + 0.05
+            }
+        }
+    }
+}

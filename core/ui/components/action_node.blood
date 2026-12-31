@@ -1,0 +1,254 @@
+/// A card for one step of the work, with its controls folded into a corner until they are wanted (D-121). It is "Action
+/// node" by Bencho (MIT), drawn again in Blood: the same sizes, the same path and the same spring.
+///
+/// The controls lie under the card and come out of its upper end corner. They do not fade in: a control that comes out of
+/// a thing visibly belongs to it. They ride along the outline of the card, one after the other, and go back in the other
+/// order. While they are inside there is nothing of them on the screen, so nothing can press, focus or read them.
+namespace openhub.ui.components.action_node
+
+@derive(Copy, Eq)
+pub struct Spot { pub x: f32, pub y: f32 }
+
+/// The outline of a card with the corner `corner`, pushed out by `off`: along the top, round the corner, down the side.
+/// `s` is the way along it from where the corner starts. The place is from the outer point of the corner, right and down.
+@budget(max_heap_allocs: 0)
+pub fn ride(s: f32, corner: f32, off: f32) -> Spot {
+    let arc = std.num.max<f32>(corner + off, 0.001)
+    let long = arc * openhub.ui.shape.quarter_turn()
+    if s <= 0.0 { return Spot { x: s - corner, y: -off } }
+    if s >= long { return Spot { x: off, y: corner + s - long } }
+    let turn = openhub.ui.shape.quarter_turn() - s / arc
+    Spot { x: arc * std.f32.cos(turn) - corner, y: corner - arc * std.f32.sin(turn) }
+}
+
+/// Where control `at` of `count` rests: spread to both sides of the middle of the corner, equally far apart along the path.
+@budget(max_heap_allocs: 0)
+pub fn spot(at: u64, count: u64, corner: f32) -> Spot {
+    let off = openhub.ui.tokens.NODE_REACH + openhub.ui.tokens.NODE_DISC / 2.0
+    let middle = (corner + off) * openhub.ui.shape.quarter_turn() / 2.0
+    let apart = openhub.ui.tokens.NODE_DISC + openhub.ui.tokens.NODE_REACH
+    ride(middle + (at.to_f32() - (count.to_f32() - 1.0) / 2.0) * apart, corner, off)
+}
+
+/// Where a folded control lies: so deep under the corner that nothing of it can be seen, however round the corner is.
+@budget(max_heap_allocs: 0)
+pub fn hidden(corner: f32) -> Spot {
+    let half = openhub.ui.tokens.NODE_DISC / 2.0
+    let spare = openhub.ui.tokens.NODE_RING
+    let root = std.f32.sqrt(2.0)
+    let deep = if corner >= half + spare { corner } else {
+        std.num.max<f32>(half * root + spare, corner * root + corner + spare) / root
+    }
+    Spot { x: -deep, y: deep }
+}
+
+/// The corner of the mark goes with that of the card.
+pub fn mark_corner(corner: f32) -> f32 { std.num.min<f32>(openhub.ui.tokens.NODE_MARK / 2.0, corner * openhub.ui.tokens.NODE_MARK_CORNER) }
+
+pub const MOST: u64 = 4
+
+/// What a control does is said by its word, which TalkBack reads. Only the icon is seen.
+pub struct Control<Msg> {
+    pub icon: openhub.ui.icon.Icon
+    pub label: str
+    pub msg: Msg
+}
+
+pub struct Words {
+    pub name: str
+    /// What it does. May be empty.
+    pub note: str = ""
+    /// What TalkBack reads for the whole card.
+    pub spoken: str
+    /// How many more there are than `chain` shows, such as "+3".
+    pub more: str = ""
+}
+
+/// Room that the controls need above the card and at its end. The card keeps it all the time, so nothing around it moves.
+pub fn air() -> f32 { openhub.ui.tokens.NODE_AIR }
+
+/// An open card. The caller draws what stands inside below its head, and gives it back to `close`.
+pub struct Node { card: ui.Group, seat: ui.Group, whole: ui.Group }
+
+/// `out`: the controls are out. `unfolded`: something stands below the head. A
+/// card with fewer than two controls has none in its corner; what the press does is then the one thing it can do.
+pub fn open<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, mark: openhub.ui.icon.Icon,
+    chain: Vec<openhub.ui.icon.Icon>, controls: Vec<Control<Msg>>, out: bool, unfolded: bool, move on_press: Msg,
+) -> Node {
+    let corner = openhub.ui.tokens.RADIUS_TILE
+    let count = if controls.len() < 2 { 0u64 } else { std.num.min<u64>(controls.len(), MOST) }
+    let flow = openhub.ui.look.flow(look, mut v)
+    let g = v.open_stack(key, ui.Box { style: flow })
+    let ways: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let top: f32 = 0.0
+    if count > 0 {
+        top = air()
+        ways = opened(look, mut v, count, out)
+        fan(look, mut v, controls, count, ways, out, top, corner)
+    }
+    // It answers together with the first control: the two are one thing that does one thing.
+    let lift = std.num.min<f32>(ways[0], 1.0) * openhub.ui.tokens.NODE_LIFT
+    let seat = v.open_col("seat", ui.Box { pad: ui.Insets { top: top - lift, right: air(), bottom: lift } })
+    let ground = v.style(cut(look, corner))
+    let card = v.open_col("card", ui.Box { style: ground })
+    head(look, mut v, words, mark, chain, corner, unfolded, if count > 0 { out } else { unfolded }, move on_press)
+    Node { card: move card, seat: move seat, whole: move g }
+}
+
+pub fn close<Msg>(mut v: ui.View<Msg>, move node: Node) {
+    let Node { card, seat, whole } = move node
+    v.end(move card)
+    v.end(move seat)
+    v.end(move whole)
+}
+
+/// How far each control has come. Each starts when the one before it has gone a third of its way, which is 50 ms, and they
+/// go back from the last to the first. These numbers redraw the screen while the controls travel, and never otherwise.
+priv fn opened<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, count: u64, out: bool) -> [f32; 4] {
+    let ways: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let next = openhub.ui.motion.NEXT_OUT
+    for step in 0..count {
+        let i = if out { step } else { count - 1 - step }
+        let starts = step == 0 || (if out { ways[i - 1] > next } else { ways[i + 1] < 1.0 - next })
+        let target: f32 = if out == starts { 1.0 } else { 0.0 }
+        ways[i] = openhub.ui.system.moving.follow(look, mut v, "way$i", target, openhub.ui.motion.Moment.Fan)
+    }
+    ways
+}
+
+priv fn fan<Msg: std.Clone>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, controls: Vec<Control<Msg>>, count: u64, ways: [f32; 4], out: bool,
+    top: f32, corner: f32,
+) {
+    let some = out
+    for i in 0..count { if ways[i] > 0.0 { some = true } }
+    if !some { return }
+    let side = openhub.ui.tokens.NODE_FAN
+    let from = hidden(corner)
+    let edge = v.open_row("fan", ui.Box { justify: .End })
+    let g = v.open_stack("spots", ui.Box.fixed(side, side))
+    for i in 0..count {
+        let way = std.num.min<f32>(std.num.max<f32>(ways[i], 0.0), openhub.ui.tokens.NODE_PAST)
+        let to = spot(i, count, corner)
+        // The corner of the card in this square, and half of what can be pressed.
+        let half = openhub.ui.tokens.TARGET / 2.0
+        let x = side - air() + from.x + (to.x - from.x) * way - half
+        let y = top + from.y + (to.y - from.y) * way - half
+        let place = v.open_col_at("place", i, ui.Box { pad: ui.Insets { left: x, top: y } })
+        let least = openhub.ui.tokens.NODE_SMALL
+        let sized = v.style(ui.Style {
+            scale: least + (1.0 - least) * std.num.min<f32>(way, 1.0), pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+        })
+        let square = openhub.ui.tokens.TARGET
+        let press = v.open_row("control", ui.Box { align: .Center, justify: .Center, style: sized, ..ui.Box.fixed(square, square) })
+        if out {
+            v.on_click(controls[i].msg.clone())
+            v.describe_label(controls[i].label)
+        } else { v.decorative() }
+        let disc = v.style(cut(look, openhub.ui.tokens.NODE_DISC / 2.0))
+        let round = v.open_row("disc", ui.Box {
+            align: .Center, justify: .Center, style: disc, ..ui.Box.fixed(openhub.ui.tokens.NODE_DISC, openhub.ui.tokens.NODE_DISC)
+        })
+        openhub.ui.icon.draw(look, mut v, "icon", controls[i].icon, openhub.ui.tokens.SPACE_16, look.colors.ink, false)
+        v.end(move round)
+        v.end(move press)
+        v.end(move place)
+    }
+    v.end(move g)
+    v.end(move edge)
+}
+
+/// An island with circular corners, because the controls ride along circles.
+priv fn cut(look: openhub.ui.look.Look, corner: f32) -> ui.Style {
+    ui.Style { squircle: false, ..openhub.ui.system.surface.island(look, corner, 0.0) }
+}
+
+priv fn font(look: openhub.ui.look.Look, style: openhub.ui.typography.Style, weight: openhub.ui.typography.Weight) -> ui.Font {
+    ui.Font { line_height: look.sizes.line(style), ..ui.Font.sized(look.sizes.of(style), openhub.ui.look.face(weight)) }
+}
+
+priv fn head<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: Words, mark: openhub.ui.icon.Icon, chain: Vec<openhub.ui.icon.Icon>,
+    corner: f32, unfolded: bool, expanded: bool, move on_press: Msg,
+) {
+    let c = look.colors
+    let inset = openhub.ui.tokens.SPACE_20
+    let low = if unfolded { openhub.ui.tokens.SPACE_12 } else if chain.len() > 0 { inset - openhub.ui.tokens.NODE_RING } else { inset }
+    let style = v.style(ui.Style {
+        direction: look.direction(), pad: ui.Insets { left: inset, top: inset, right: inset, bottom: low }, radius: corner
+        pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
+    })
+    let g = v.open_col("head", ui.Box { style })
+    v.on_click(move on_press)
+    v.describe_label(words.spoken)
+    v.describe(if expanded { ui.EXPANDED } else { 0u8 }, "")
+
+    let line = v.open_row("top", ui.Box { gap: openhub.ui.tokens.SPACE_8, align: .Center })
+    let side = openhub.ui.tokens.NODE_MARK
+    let wash = if c.mode == openhub.ui.tokens.Mode.Dark { openhub.ui.tokens.NODE_WASH_DARK } else { openhub.ui.tokens.NODE_WASH_LIGHT }
+    let tile = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(c.island, c.ink, wash))), radius: mark_corner(corner) })
+    let seat = v.open_row("mark", ui.Box { align: .Center, justify: .Center, style: tile, ..ui.Box.fixed(side, side) })
+    v.decorative()
+    openhub.ui.icon.draw(look, mut v, "icon", mark, openhub.ui.tokens.NODE_SIGN, c.ink, false)
+    v.end(move seat)
+    let name = v.style(ui.Style {
+        color: .Some(openhub.ui.look.paint(c.ink)), font: font(look, openhub.ui.typography.Style.Body, openhub.ui.typography.Weight.Medium)
+    })
+    v.text_box("name", words.name, .Fill, .Hug, name)
+    v.end(move line)
+
+    let small = openhub.ui.typography.Style.Note
+    if words.note != "" {
+        let quiet = v.style(ui.Style { color: .Some(openhub.ui.look.paint(c.quiet)), font: font(look, small, openhub.ui.typography.Weight.Regular) })
+        let said = v.open_col("said", ui.Box { pad: ui.Insets { top: openhub.ui.tokens.NODE_SAY } })
+        v.text_box("note", words.note, .Fill, .Hug, quiet)
+        v.end(move said)
+    }
+    if !unfolded && chain.len() > 0 { links(look, mut v, chain, words.more) }
+    v.end(move g)
+}
+
+/// The services, one over the other. The ring has the colour of the card, so it reads as a stack.
+priv fn links<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, chain: Vec<openhub.ui.icon.Icon>, more: str) {
+    let c = look.colors
+    let ring = openhub.ui.tokens.NODE_RING
+    let disc = openhub.ui.tokens.NODE_LINK
+    let whole = disc + ring * 2.0
+    let step = disc - openhub.ui.tokens.SPACE_6
+    let count = chain.len()
+    // The ring of a disc lies outside of it: above and below it takes the room of the inset, and the first one needs none.
+    let row = v.open_row("chain", ui.Box { align: .Center, pad: ui.Insets { top: openhub.ui.tokens.SPACE_16 - ring } })
+    v.decorative()
+    let g = v.open_stack("links", ui.Box.fixed(whole + step * (count.to_f32() - 1.0), whole))
+    let fill = openhub.ui.look.paint(openhub.ui.tokens.mix(c.island, c.ink, openhub.ui.tokens.NODE_LINK_INK))
+    let bare = v.style(ui.Style { bg: .Some(fill), radius: disc / 2.0 })
+    let ringed = v.style(ui.Style { bg: .Some(fill), radius: whole / 2.0, border_w: ring, border: .Some(openhub.ui.look.paint(c.island)) })
+    let at: u64 = 0
+    for icon in chain {
+        let first = at == 0
+        let side = if first { disc } else { whole }
+        let seat = v.open_col_at("link", at, ui.Box {
+            pad: if first { ui.Insets { left: 0.0, top: ring } } else { ui.Insets { left: step * at.to_f32() - ring } }
+        })
+        // The next disc covers the end of this one, so its sign stands in the middle of what is left.
+        let covered = if at + 1 < count { openhub.ui.tokens.SPACE_6 } else { 0.0 }
+        let face = v.open_row("disc", ui.Box {
+            align: .Center, justify: .Center, style: if first { bare } else { ringed }, pad: ui.Insets { left: 0.0, right: covered }, ..ui.Box.fixed(side, side)
+        })
+        openhub.ui.icon.draw(look, mut v, "icon", icon, openhub.ui.tokens.NODE_LINK_ICON, c.ink, false)
+        v.end(move face)
+        v.end(move seat)
+        at += 1
+    }
+    v.end(move g)
+    if more != "" {
+        v.spacer("gap", .Fixed { pt: openhub.ui.tokens.SPACE_8 - ring }, .Fixed { pt: whole })
+        let size = look.sizes.note * openhub.ui.tokens.NODE_MORE
+        let few = v.style(ui.Style {
+            color: .Some(openhub.ui.look.paint(c.quiet)), font: ui.Font.sized(size, openhub.ui.look.face(openhub.ui.typography.Weight.Medium))
+        })
+        v.text("more", more, few)
+    }
+    v.end(move row)
+}
