@@ -9,6 +9,9 @@ pub enum Msg {
     DismissProblem
     OpenSession { source: str, session: str }
     Card { msg: openhub.screen.request_card.Msg }
+    /// The donut: a group is chosen or let go, or the disc is tilted.
+    Tally { msg: openhub.state.tally.Msg }
+    Tilt { on: bool }
 }
 
 pub struct View {
@@ -25,7 +28,7 @@ pub fn draw(
     lang: openhub.text.format.Language, now: i64,
 ) {
     let opened = openhub.screen.common.opening(look, mut v, .Hub)
-    // The ring sweeps when the user comes to the Hub and when the first sessions arrive, not when a count changes.
+    // The slices arrive when the user comes to the Hub and when the first sessions do, not when a count changes.
     let some = view.hub.sessions.sessions.len() > 1
     let counted = openhub.ui.system.moving.follow(
         look, mut v, "counted", if some { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Enter,
@@ -240,50 +243,42 @@ priv fn request_cards(
     request_cards(look, mut v, view, entries, at + 1u64, words, lang)
 }
 
-/// From here on the sessions no longer fit on the screen at once, and a sum of them says something that the rows do not.
-priv const SUMMED: u64 = 5
-
-/// What the sessions are doing, as shares of all of them. Only where there are many and they differ: otherwise the rows
-/// have said it already.
+/// What the sessions are doing, as shares of all of them. Only where that says more than the rows do.
 priv fn summary(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     lang: openhub.text.format.Language, opened: f32,
 ) {
-    let total = view.hub.sessions.sessions.len()
-    if total < SUMMED { return }
-    let needs: u64 = 0
-    let working: u64 = 0
-    let replies: u64 = 0
-    let failed: u64 = 0
-    let idle: u64 = 0
-    for entry in view.hub.sessions.sessions {
-        match entry.session.state {
-            .NeedsYou => needs += 1
-            .Working | .Queued { .. } => working += 1
-            .NewReply => replies += 1
-            .Failed => failed += 1
-            .Idle => idle += 1
-        }
+    let counts = view.hub.counts()
+    if !counts.tells() { return }
+    let shares: Vec<openhub.ui.components.donut.Share> = []
+    let chosen: Option<u64> = .None
+    for group in openhub.state.tally.GROUPS {
+        if view.hub.tally.chosen == .Some(group) { chosen = .Some(shares.len()) }
+        let (word, line) = group_look(group, words)
+        let count = counts.of(group)
+        shares.push(openhub.ui.components.donut.Share { word, count, number: openhub.text.format.number(lang, count), line })
     }
-    let kinds: u64 = 0
-    for n in [needs, working, replies, failed, idle] { if n > 0 { kinds += 1 } }
-    if kinds < 2 { return }
-    let shares: Vec<openhub.ui.components.shares.Share> = [
-        share(words.session_needs_you, needs, .Bold, lang)
-        share(words.session_working, working, .Thin, lang)
-        share(words.session_new_reply, replies, .Plain, lang)
-        share(words.session_failed, failed, .Broken, lang)
-        share(words.session_idle, idle, .Faint, lang)
-    ]
-    openhub.ui.components.shares.draw(
-        look, mut v, "summary", openhub.text.format.number(lang, total), words.title_sessions, shares, opened,
-    )
+    let donut = openhub.ui.components.donut.Donut {
+        total: openhub.text.format.number(lang, counts.total()), name: words.title_sessions.clone(), shares, chosen
+        depth: view.hub.settings.depth, tilt_word: if view.hub.settings.depth { words.hub_flat.clone() } else { words.hub_depth.clone() }
+    }
+    openhub.ui.components.donut.draw(look, mut v, "summary", donut, opened, |action| match action {
+        .Choose { at } => Msg.Tally { msg: openhub.state.tally.Msg.Choose { group: openhub.state.tally.GROUPS[at] } }
+        .Clear => Msg.Tally { msg: openhub.state.tally.Msg.Clear }
+        .Tilt { on } => Msg.Tilt { on }
+    })
 }
 
-priv fn share(
-    word: str, count: u64, line: openhub.ui.system.line.Kind, lang: openhub.text.format.Language,
-) -> openhub.ui.components.shares.Share {
-    openhub.ui.components.shares.Share { word: word.clone(), count, number: openhub.text.format.number(lang, count), line }
+/// The strongest form belongs to what needs the user.
+priv fn group_look(group: openhub.state.tally.Group, words: openhub.text.format.Words) -> (str, openhub.ui.system.line.Kind) {
+    match group {
+        .Needs => (words.session_needs_you.clone(), openhub.ui.system.line.Kind.Bold)
+        .Failed => (words.session_failed.clone(), openhub.ui.system.line.Kind.Broken)
+        .Replies => (words.session_new_reply.clone(), openhub.ui.system.line.Kind.Plain)
+        .Working => (words.session_working.clone(), openhub.ui.system.line.Kind.Thin)
+        .Away => (words.session_away.clone(), openhub.ui.system.line.Kind.Dotted)
+        .Idle => (words.session_idle.clone(), openhub.ui.system.line.Kind.Faint)
+    }
 }
 
 priv fn sessions(
@@ -319,9 +314,10 @@ priv fn sessions(
             }
         }
         let state = entry.session.state.clone()
+        let persona = view.hub.personas.look(entry.source, entry.session.id)
         let item = openhub.ui.components.row.Words {
             title: entry.session.title.clone()
-            note: source_name.clone()
+            note: openhub.screen.common.named(persona.name, source_name, words)
             value: openhub.screen.common.session_word(state.clone(), lang, words)
             signal: openhub.screen.common.session_signal(state.clone())
             // "2 waiting to start" is a sentence, and beside the title it would squeeze it.
@@ -331,7 +327,7 @@ priv fn sessions(
         let mark = if heard is .Live { openhub.ui.shape.MarkState.Docked } else { openhub.ui.shape.MarkState.Offline }
         let pose = openhub.screen.common.session_pose(state.clone(), heard is .Live)
         let works = pose == openhub.ui.figure.Pose.Working
-        let figure = openhub.ui.components.character.Figure { pose, moving: works && may_move }
+        let figure = openhub.ui.components.character.Figure { pose, persona: persona.clone(), moving: works && may_move }
         if works { may_move = false }
         if state is .Idle {
             figure.label = words.session_idle.clone()

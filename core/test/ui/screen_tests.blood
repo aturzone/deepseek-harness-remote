@@ -1013,3 +1013,59 @@ test "an option shows its name and what it means, and a limit says when it ends"
     c.view.hub.approvals.entries[1].request.late = true
     let late = hub_at(c, 360.0, 780.0)
     assert node(late, inner.child("keep")) is .None && node(late, inner.child("limit")) is .Some(_)}
+
+/// What TalkBack reads for a node with a label of its own.
+priv fn label(w: ui.Scene<openhub.screen.hub.Msg>, id: ui.Id) -> str {
+    let .Some(i) = node(w, id) else { return "" }
+    let d = w.slab.v.decl
+    let out = ""
+    for m in d.marks {
+        if m.node.to_u64() == i && m.extra == ui.engine.MARK_LABEL {
+            let bytes: Vec<u8> = []
+            for k in m.value_at.to_u64()..(m.value_at + m.value_len).to_u64() { bytes.push(d.bytes[k]) }
+            out = str.from_utf8(bytes) ?? ""
+        }
+    }
+    out
+}
+
+/// Six sessions of a source that is `heard`: one failed, two at work, three quiet.
+priv fn hub_summed(l: openhub.ui.look.Look, lang: openhub.text.format.Language, heard: openhub.model.source.State) -> HubCase {
+    let c = hub_case(l, lang)
+    c.view.hub.approvals.entries = []
+    c.view.hub.sources.entries[0].state = heard.clone()
+    c.view.hub.sessions.sessions = []
+    for i in 0u64..6u64 {
+        let one = session_entry()
+        one.session.id = "s$i"
+        one.session.state = if i == 0 { .Failed } else if i < 3 { .Working } else { .Idle }
+        c.view.hub.sessions.sessions.push(one)
+    }
+    c
+}
+
+test "the donut counts only what is known, and fits every width" {
+    let summary = deck().child("rest").child("summary")
+    let line = summary.child("legend").child("line")
+    for l in [dark(), light(), fa(), large(), reduced()] {
+        let lang: openhub.text.format.Language = if l.rtl { .Persian } else { .English }
+        for (wide, high) in [(360.0f32, 1600.0f32), (800.0, 1000.0), (840.0, 390.0)] {
+            let live = hub_at(hub_summed(l, lang, .Live), wide, high)
+            assert node(live, line.index(3)) is .Some(_) && node(live, line.index(4)) is .None
+            assert sound(live, wide)
+            // Nobody knows whether they still work, so they are a group of their own.
+            let lost = hub_at(hub_summed(l, lang, .Stale { since: 1 }), wide, high)
+            assert node(lost, line.index(3)) is .None && node(lost, line.index(4)) is .Some(_)
+            assert sound(lost, wide)
+        }
+        // The button says what a press will do.
+        let tilt = summary.child("stage").child("tilt")
+        let c = hub_summed(l, lang, .Live)
+        assert label(hub_at(c, 360.0, 1600.0), tilt) == c.words.hub_depth
+        c.view.hub.settings.depth = true
+        assert label(hub_at(c, 360.0, 1600.0), tilt) == c.words.hub_flat && c.words.hub_flat != c.words.hub_depth
+        let few = hub_summed(l, lang, .Live)
+        few.view.hub.sessions.sessions.truncate(4)
+        assert node(hub_at(few, 360.0, 1600.0), summary) is .None
+    }
+}

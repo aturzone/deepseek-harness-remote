@@ -283,11 +283,11 @@ If the last one or the delivery fails, the fallback is a self-hosted forwarder i
 
 ## 6. Gateway `openhubd` (M5)
 
-One host program, one phone adapter, protocol **OGP v1** (D-03, D-12). A design gate precedes implementation.
+One host program, one phone adapter, protocol **OGP v1** (D-03, D-12). A design gate precedes implementation. The draft is [OGP-V1](plans/OGP-V1.md); where it says more than this table, it is a proposal until the gate (D-93).
 
 | Item | Design |
 | --- | --- |
-| Transport | One WebSocket for events and commands, HTTP for files. Loopback by default |
+| Transport | One WebSocket for events and commands, HTTP for files. Loopback by default, with a port of its own for a tunnel. Sealed on every path, with the key of the gateway pinned at pairing (D-113) |
 | Encoding | JSON with a version, message id and per-session sequence number |
 | Resume | Client sends its last sequence; the gateway replays from a bounded log or sends a snapshot |
 | Pairing | One-use code, 5 minutes, shown as QR; per-device token, listed and revocable on the host |

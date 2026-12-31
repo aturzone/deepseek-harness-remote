@@ -87,6 +87,7 @@ C-14, C-27, C-28, C-30 and C-31 belong to the gateway, C-37, C-47 and C-50 to th
 | --- | --- | --- | --- |
 | `/x/generate/image`, `/x/blob`, `/x/artifacts` | Probed: store, read, rename, remove a file; artifacts are refused while they are off. Tests: a picture and artifacts. Video: not done | Yes. Make a picture; look, save, rename, remove | phone; to be tried with a real model |
 | `/api/websearch`, `/api/reference` | Probed: refused without a provider; an empty list. Tests: results | Yes, on the Source and Tools screens | phone; to be tried with a real provider |
+| Text from another session (D-112): the prompt and create operations above | Nothing new | From the options of a session; the exact text first | phone; **not tried** between two real servers |
 | `PATCH /api/project/{id}`, `/api/vcs/init` | Probed | Yes. Name and start command; begin a repository | phone |
 
 ## Every operation

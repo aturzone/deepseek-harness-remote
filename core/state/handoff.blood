@@ -1,0 +1,457 @@
+/// Sending a part of one session to another one (D-101). The user sees the exact text, and one press sends it once.
+///
+///     Writing ─ Look ─► Preview ─ Send ─► (Sure) ─► Creating ─► Sending ─► Sent, Refused or Unknown
+///
+/// What is written and chosen is only here: no store, draft or snapshot has it (I-9). Nothing is sent later or a second time
+/// by itself. Only the link between the two sessions is kept.
+namespace openhub.state.handoff
+
+@derive(Eq)
+pub enum Target {
+    Session { source: str, session: str }
+    /// A session that is started for it. An empty folder leaves the place to the source.
+    New { source: str, folder: str }
+}
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Closed
+    Writing
+    /// The exact text is on the screen.
+    Preview
+    /// Something in it looks like a secret, and the user has pressed once.
+    Sure
+    /// The new session is on its way.
+    Creating
+    Sending
+    Sent
+    /// It has certainly not arrived.
+    Refused
+    /// The connection was lost on the way. Only the user can find out.
+    Unknown
+}
+
+/// Whether a session can be given a text now.
+@derive(Copy, Eq)
+pub enum Reach {
+    Can { mode: openhub.adapter.contract.Mode }
+    /// Its source cannot be heard.
+    Away
+    /// It works, and takes nothing while it does.
+    Busy
+    Never
+}
+
+/// What the rest of the state says about the handover, as it is now.
+pub struct Around {
+    pub session: str
+    pub source: str
+    pub pieces: Vec<openhub.model.handoff.Piece>
+    pub reach: Reach
+    /// The app is in front.
+    pub open: bool
+}
+
+@derive(Eq)
+pub struct State {
+    pub source: str = ""
+    pub session: str = ""
+    pub stage: Stage = Stage.Closed
+    pub note: str = ""
+    /// Ids of pieces.
+    pub picked: Vec<str> = []
+    pub target: Option<Target> = Option.None
+    /// Exactly what is shown and sent.
+    pub text: str = ""
+    pub findings: Vec<openhub.model.handoff.Finding> = []
+    /// Something that was chosen is not the same any more, so the text has to be looked at again.
+    pub changed: bool = false
+    /// The session that was started for this text.
+    pub made: str = ""
+    pub trouble: Option<openhub.adapter.contract.End> = Option.None
+    /// The command that is on its way, or was last.
+    pub client: str = ""
+    /// Sessions that a text went to, oldest first.
+    pub links: Vec<openhub.model.handoff.Link> = []
+    /// Steady monotonic milliseconds of what is on the screen now.
+    pub since: i64 = 0
+    /// The words of the message, in the language it was opened in.
+    pub phrases: openhub.model.handoff.Phrases = openhub.model.handoff.Phrases {}
+}
+
+pub enum Msg {
+    Open { source: str, session: str, phrases: openhub.model.handoff.Phrases }
+    Note { text: str }
+    /// Takes a piece in, or out again.
+    Pick { id: str }
+    Aim { target: Target }
+    /// Makes the text and shows it.
+    Look
+    /// Back to what is written.
+    Change
+    Send
+    /// The second press.
+    SendAnyway
+    /// The screen is left. What is on its way goes on, and how it ends stays to be read.
+    Close
+    Created { source: str, client: str, session: str }
+    Ended { client: str, end: openhub.adapter.contract.End }
+    /// A source cannot be heard any more.
+    Lost { source: str }
+    RemoveSource { source: str }
+    /// What was kept, when the app starts.
+    Kept { links: Vec<openhub.model.handoff.Link> }
+}
+
+/// What the database keeps.
+@derive(Eq)
+pub enum Change {
+    Put { link: openhub.model.handoff.Link }
+    Drop { link: openhub.model.handoff.Link }
+}
+
+// --- Queries
+
+pub fn Target.source(t: Target) -> str {
+    match t {
+        .Session { source, .. } | .New { source, .. } => source.clone()
+    }
+}
+
+pub fn State.is_about(s: State, source: str, session: str) -> bool { s.stage != Stage.Closed && s.source == source && s.session == session }
+
+pub fn State.in_flight(s: State) -> bool { s.stage == Stage.Creating || s.stage == Stage.Sending }
+
+/// Whether leaving would lose something that was written or chosen.
+pub fn State.has_draft(s: State) -> bool {
+    if s.stage == Stage.Closed || s.stage == Stage.Sent || s.in_flight() { return false }
+    s.note.trim() != "" || s.picked.len() > 0
+}
+
+/// Whether the command belongs to a handover, so that its end comes here.
+pub fn State.owns(s: State, client: str) -> bool { client != "" && s.client == client && s.stage != Stage.Closed }
+
+/// The text as it would be now.
+pub fn State.message(s: State, around: Around) -> str {
+    let chosen: Vec<openhub.model.handoff.Piece> = []
+    for each in around.pieces { if s.picked.contains(each.id) { chosen.push(each.clone()) } }
+    openhub.model.handoff.assemble(s.phrases, around.session, around.source, s.note, chosen)
+}
+
+/// Whether there is something to look at, and it is not too large. `text` is that of `message`.
+pub fn State.can_look(s: State, around: Around, text: str) -> bool {
+    s.stage == Stage.Writing && s.target is .Some(_) && around.reach is .Can { .. } && (s.note.trim() != "" || s.picked.len() > 0)
+        && text.len() <= openhub.model.handoff.MOST
+}
+
+/// Links that begin or end at a session, newest first, and only the newest between the same two.
+pub fn State.links_of(s: State, source: str, session: str) -> Vec<openhub.model.handoff.Link> {
+    let out: Vec<openhub.model.handoff.Link> = []
+    let i = s.links.len()
+    while i > 0 {
+        i -= 1
+        let l = s.links[i].clone()
+        if (l.from_source == source && l.from_session == session) || (l.to_source == source && l.to_session == session) {
+            let known = false
+            for each in out {
+                if each.from_source == l.from_source && each.from_session == l.from_session && each.to_source == l.to_source && each.to_session == l.to_session { known = true }
+            }
+            if !known { out.push(l) }
+        }
+    }
+    out
+}
+
+/// Everything of a session that this phone has loaded and that is text, in its order, and then its changed files.
+pub fn pieces(
+    sessions: openhub.state.session.State, workspace: openhub.state.workspace.State, source: str, session: str,
+    phrases: openhub.model.handoff.Phrases,
+) -> Vec<openhub.model.handoff.Piece> {
+    let out: Vec<openhub.model.handoff.Piece> = []
+    if sessions.find_transcript(source, session) is .Some(t) {
+        for block in sessions.transcripts[t].blocks {
+            let output: Option<str> = match block.body {
+                .Step { output: named, .. } => if named is .Some(id) { sessions.output(source, id) } else { .None }
+                _ => .None
+            }
+            if openhub.model.handoff.piece(block, output, phrases) is .Some(p) { out.push(p.clone()) }
+        }
+    }
+    let kinds: Vec<(openhub.model.change.Against, str)> = [(.Commit, "changes:commit"), (.Branch, "changes:branch"), (.Session, "changes:session")]
+    for each in kinds {
+        let (against, id) = each
+        if workspace.changes_of(source, session, against) is .Some(found) && found.files.len() > 0 {
+            out.push(openhub.model.handoff.changes(id, found.files, phrases))
+        }
+    }
+    out
+}
+
+/// Whether a session can be given a text now. The session it comes from never can.
+pub fn reach(
+    sources: openhub.state.source.State, sessions: openhub.state.session.State, target: Target, from: (str, str), made: str,
+) -> Reach {
+    let source = target.source()
+    let .Some(entry) = sources.entry(source) else { return .Never }
+    let caps = entry.capabilities
+    match target {
+        .New { .. } => {
+            if !caps.create { return .Never }
+            if sources.is_live(source) { .Can { mode: .Send } } else { .Away }
+        }
+        .Session { session, .. } => {
+            let known = sessions.find_session(source, session)
+            if (source.clone(), session.clone()) == from || (known is .None && session != made) { return .Never }
+            if !sources.is_live(source) { return .Away }
+            let works = sessions.running(source, session)
+            // The index knows of sessions that are not open here.
+            if sessions.transcript(source, session) is .None && known is .Some(i) {
+                works = match sessions.sessions[i].session.state {
+                    .Working | .NeedsYou | .Queued { .. } => true
+                    _ => false
+                }
+            }
+            if !works { return .Can { mode: .Send } }
+            if caps.queue { return .Can { mode: .Queue } }
+            if caps.steer { return .Can { mode: .Steer } }
+            .Busy
+        }
+    }
+}
+
+// --- Reducer
+
+/// Returns whether anything visible changed. `around` is about the state before the message.
+pub fn on(
+    mut s: State, move msg: Msg, around: Around, mut compose: openhub.state.compose.State, mut asks: Vec<openhub.state.source.Ask>,
+    mut changes: Vec<Change>, now: i64, steady: i64,
+) -> bool {
+    let wanted = if msg is .SendAnyway { Stage.Sure } else { Stage.Preview }
+    match msg {
+        .Open { source, session, phrases } => {
+            if s.is_about(source, session) || s.in_flight() { return false }
+            s = State { source, session, phrases, stage: Stage.Writing, since: steady, links: s.links.clone() }
+            true
+        }
+        .Note { text } => {
+            if s.stage != Stage.Writing || s.note == text { return false }
+            s.note = text
+            s.changed = false
+            true
+        }
+        .Pick { id } => {
+            if s.stage != Stage.Writing { return false }
+            if s.picked.contains(id) { s.picked.retain { p => p != id } } else {
+                let known = false
+                for each in around.pieces { if each.id == id { known = true } }
+                if !known { return false }
+                s.picked.push(id)
+            }
+            s.changed = false
+            true
+        }
+        .Aim { target } => {
+            if s.stage != Stage.Writing || s.target is .Some(old) && old == target { return false }
+            s.target = .Some(target)
+            s.changed = false
+            true
+        }
+        .Look => {
+            let text = s.message(around)
+            if !s.can_look(around, text) { return false }
+            s.findings = openhub.model.handoff.secrets(text)
+            s.text = text
+            s.stage = Stage.Preview
+            s.changed = false
+            s.since = steady
+            true
+        }
+        .Change => {
+            if s.stage == Stage.Closed || s.stage == Stage.Writing || s.stage == Stage.Sent || s.in_flight() { return false }
+            s.rewrite(steady)
+            // Whatever comes of it now is not about this text any more.
+            s.trouble = .None
+            true
+        }
+        .Send | .SendAnyway => {
+            // The finger that opened it is still on the way.
+            if s.stage != wanted || !around.open || steady - s.since < openhub.state.approval.TAP_WAIT_MS { return false }
+            // What is sent is what was shown, or nothing.
+            if s.refresh(around, steady) { return true }
+            if s.findings.len() > 0 && s.stage == Stage.Preview {
+                s.stage = Stage.Sure
+                s.since = steady
+                return true
+            }
+            let .Can { mode } = around.reach else { return false }
+            let .Some(target) = s.target.clone() else { return false }
+            s.trouble = .None
+            match target {
+                .Session { source, session } => s.send(source, session, mode, mut compose, mut asks, mut changes, now)
+                .New { source, folder } => {
+                    s.client = compose.next_client_id()
+                    s.stage = Stage.Creating
+                    asks.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.Create {
+                        client_id: s.client.clone(), folder: folder.clone(), title: ""
+                    } })
+                }
+            }
+            true
+        }
+        .Close => {
+            if s.stage == Stage.Closed || s.in_flight() { return false }
+            s = State { links: s.links.clone() }
+            true
+        }
+        .Created { source, client, session } => {
+            if !s.owns(client) || !(s.target is .Some(.New { source: wanted, .. }) && wanted == source) { return false }
+            s.made = session.clone()
+            s.target = .Some(Target.Session { source: source.clone(), session: session.clone() })
+            if s.stage == Stage.Creating {
+                s.send(source, session, .Send, mut compose, mut asks, mut changes, now)
+                return true
+            }
+            // It comes after the connection was lost. Nothing is sent later, so the session is there without the text.
+            if s.stage == Stage.Unknown { s.stage = Stage.Refused }
+            s.put(openhub.model.handoff.Link {
+                from_source: s.source.clone(), from_session: s.session.clone(), to_source: source, to_session: session, client, at: now, outcome: .Empty
+            }, mut changes)
+            true
+        }
+        .Ended { client, end } => {
+            if !s.owns(client) { return false }
+            let creating = s.target is .Some(.New { .. })
+            if !s.in_flight() && s.stage != Stage.Unknown { return s.settle(client, end, mut changes) }
+            if !creating { let _ = s.settle(client, end, mut changes) }
+            if end is .Done {
+                // A session that was started is told by `Created`. Without that nobody knows where the text should go.
+                s.stage = if creating { .Unknown } else { .Sent }
+                s.trouble = .None
+                if !creating {
+                    s.note = ""
+                    s.picked = []
+                    s.text = ""
+                    s.findings = []
+                }
+                return true
+            }
+            s.stage = if refuses(end) { .Refused } else { .Unknown }
+            s.trouble = .Some(end)
+            true
+        }
+        .Lost { source } => {
+            if !s.in_flight() || !(s.target is .Some(target) && target.source() == source) { return false }
+            s.stage = Stage.Unknown
+            s.trouble = .None
+            true
+        }
+        .RemoveSource { source } => {
+            let before = s.links.len()
+            // The rows in the database go with that of the source.
+            s.links.retain { l => l.from_source != source && l.to_source != source }
+            let gone = s.links.len() != before
+            if s.stage == Stage.Closed { return gone }
+            if s.source == source {
+                s = State { links: s.links.clone() }
+                return true
+            }
+            if !(s.target is .Some(target) && target.source() == source) { return gone }
+            s.target = .None
+            s.made = ""
+            if s.in_flight() { s.stage = .Unknown } else if s.stage == Stage.Preview || s.stage == Stage.Sure {
+                s.rewrite(steady)
+                s.changed = true
+            }
+            true
+        }
+        .Kept { links } => {
+            if links.len() == 0 { return false }
+            let all: Vec<openhub.model.handoff.Link> = []
+            for each in links { all.push(each.clone()) }
+            for each in s.links { all.push(each.clone()) }
+            s.links = all
+            true
+        }
+    }
+}
+
+/// Runs after every change of the state. When what was chosen is not what was shown any more, the text has to be made and
+/// looked at again; a piece that is gone is taken out, and that is said too.
+pub fn State.refresh(mut s: State, around: Around, steady: i64) -> bool {
+    if s.stage != Stage.Writing && s.stage != Stage.Preview && s.stage != Stage.Sure { return false }
+    let gone: Vec<str> = []
+    for id in s.picked {
+        let there = false
+        for each in around.pieces { if each.id == id { there = true } }
+        if !there { gone.push(id.clone()) }
+    }
+    if gone.len() > 0 { s.picked.retain { p => !gone.contains(p) } }
+    if s.stage == Stage.Writing {
+        if gone.len() > 0 { s.changed = true }
+        return gone.len() > 0
+    }
+    if gone.len() == 0 && around.reach is .Can { .. } && s.message(around) == s.text { return false }
+    s.rewrite(steady)
+    s.changed = true
+    true
+}
+
+priv fn State.rewrite(mut s: State, steady: i64) {
+    s.stage = Stage.Writing
+    s.text = ""
+    s.findings = []
+    s.since = steady
+}
+
+/// The text goes to a session, exactly as it was shown. Until the end is known, the link says that it is not.
+priv fn State.send(
+    mut s: State, source: str, session: str, mode: openhub.adapter.contract.Mode, mut compose: openhub.state.compose.State,
+    mut asks: Vec<openhub.state.source.Ask>, mut changes: Vec<Change>, now: i64,
+) {
+    s.client = compose.next_client_id()
+    s.stage = Stage.Sending
+    asks.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.Prompt {
+        client_id: s.client.clone(), session: session.clone(), text: s.text.clone(), mode, files: []
+    } })
+    s.put(openhub.model.handoff.Link {
+        from_source: s.source.clone(), from_session: s.session.clone(), to_source: source.clone(), to_session: session.clone()
+        client: s.client.clone(), at: now, outcome: .Unknown
+    }, mut changes)
+}
+
+priv fn State.put(mut s: State, move link: openhub.model.handoff.Link, mut changes: Vec<Change>) {
+    changes.push(Change.Put { link: link.clone() })
+    s.links.push(link)
+}
+
+/// What the end of a text means for its link. The newest one with this id is meant: ids begin again with every start.
+priv fn State.settle(mut s: State, client: str, end: openhub.adapter.contract.End, mut changes: Vec<Change>) -> bool {
+    let i = s.links.len()
+    while i > 0 {
+        i -= 1
+        if s.links[i].client != client || s.links[i].outcome != openhub.model.handoff.Outcome.Unknown { continue }
+        if end is .Done { s.links[i].outcome = .Sent } else if refuses(end) {
+            if s.made != s.links[i].to_session {
+                changes.push(Change.Drop { link: s.links[i].clone() })
+                let _ = s.links.remove(i) catch { NotFound {} => return false }
+                return true
+            }
+            s.links[i].outcome = .Empty
+        } else { return false }
+        changes.push(Change.Put { link: s.links[i].clone() })
+        return true
+    }
+    false
+}
+
+/// Whether the text has certainly not arrived. After everything else it may have.
+pub fn refuses(end: openhub.adapter.contract.End) -> bool {
+    match end {
+        .Unsupported | .Unavailable => true
+        .Failed(why) => match why {
+            .Offline | .Unreachable | .Protocol { .. } | .Broken { .. } => false
+            _ => true
+        }
+        .Done | .Cancelled => false
+    }
+}

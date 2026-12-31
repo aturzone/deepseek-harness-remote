@@ -1,0 +1,297 @@
+/// The screen that sends a part of one session to another one: what is offered, what a press sends, that all of the text is
+/// there, and that all of it fits. Text is measured with fixed widths, so this is not an image golden.
+namespace openhub.test.ui.handoff
+
+priv fn look(scale: f32, rtl: bool, light: bool) -> openhub.ui.look.Look {
+    let mode = if light { openhub.ui.tokens.Mode.Light } else { openhub.ui.tokens.Mode.Dark }
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale)
+        rtl
+        reduced: false
+    }
+}
+
+priv fn dark() -> openhub.ui.look.Look { look(1.0, false, false) }
+
+priv fn tell(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg, steady: i64) { let _ = openhub.state.hub.on(mut h, move msg, 500, steady) }
+
+priv fn session(id: str, title: str, move state: openhub.model.session.State) -> openhub.model.session.Session {
+    openhub.model.session.Session { id: id.clone(), project: .None, title: title.clone(), state, last_activity: .Some(1) }
+}
+
+/// Two sources that are heard and one that is not. Session `x` is open, with one short text and ten steps.
+priv fn hub() -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    let caps = openhub.model.capability.Capabilities { create: true, changes: true }
+    for each in [("s1", "Studio"), ("s2", "Laptop"), ("s3", "Attic")] {
+        let (id, name) = each
+        tell(mut h, .AddSource { info: openhub.model.source.Source { id: id.clone(), name: name.clone(), adapter: "t" }, capabilities: caps }, 1)
+        if id != "s3" { tell(mut h, .Fact { source: id.clone(), fact: .SourceState(.Live) }, 1) }
+    }
+    let folders: Vec<openhub.model.project.Project> = []
+    for id in ["/one", "/two"] { folders.push(openhub.model.project.Project { id: id.clone(), title: id.clone(), last_activity: .None }) }
+    tell(mut h, .Fact { source: "s1", fact: .IndexSnapshot { projects: [], sessions: [session("x", "Rain", .Idle), session("w", "Snow", .Working)] } }, 1)
+    tell(mut h, .Fact { source: "s2", fact: .IndexSnapshot { projects: folders, sessions: [session("y", "Sun", .Idle)] } }, 1)
+    tell(mut h, .OpenSession { source: "s1", session: "x" }, 1)
+    let blocks: Vec<openhub.model.block.Block> = []
+    for i in 0..11 { blocks.push(openhub.model.block.Block { id: "$i", author: .Agent, at: .None, body: .Text("Part $i of the answer") }) }
+    tell(mut h, .Fact { source: "s1", fact: .SessionSnapshot { session: "x", blocks, earlier: .None, running: false, queue: [] } }, 1)
+    h
+}
+
+priv fn hand(mut h: openhub.state.hub.State, move msg: openhub.state.handoff.Msg, steady: i64) { tell(mut h, .Handoff { msg }, steady) }
+
+@derive(Copy, Eq)
+priv enum Step { Writing, Large, Preview, Secret, Sure, Sending, Sent, Refused, Empty, Unknown }
+
+priv fn steps() -> Vec<Step> { [.Writing, .Large, .Preview, .Secret, .Sure, .Sending, .Sent, .Refused, .Empty, .Unknown] }
+
+priv fn hidden_value() -> str { "hunter22x" }
+
+/// The app after the presses that lead there.
+priv fn after(step: Step, lang: openhub.text.format.Language) -> openhub.state.hub.State {
+    let h = hub()
+    hand(mut h, .Open { source: "s1", session: "x", phrases: openhub.screen.handoff.phrases(openhub.text.format.words(lang)) }, 1000)
+    let note = "Check this"
+    if step == Step.Secret || step == Step.Sure { note = std.text.join(["pass", "word=", hidden_value()], "") }
+    if step == Step.Large { for _ in 0..openhub.model.handoff.MOST { note.push("a") } }
+    hand(mut h, .Note { text: note }, 1000)
+    hand(mut h, .Pick { id: "block:10" }, 1000)
+    let target = if step == Step.Empty { openhub.state.handoff.Target.New { source: "s2", folder: "/one" } } else { openhub.state.handoff.Target.Session { source: "s2", session: "y" } }
+    hand(mut h, .Aim { target }, 1000)
+    if step == Step.Writing || step == Step.Large { return h }
+    hand(mut h, .Look, 1000)
+    if step == Step.Preview || step == Step.Secret { return h }
+    hand(mut h, .Send, 3000)
+    if step == Step.Empty {
+        let client = h.handoff.client.clone()
+        tell(mut h, .Fact { source: "s2", fact: .Created { client_id: client, session: "fresh" } }, 3000)
+    }
+    let client = h.handoff.client.clone()
+    match step {
+        .Sent => hand(mut h, .Ended { client, end: .Done }, 4000)
+        .Refused | .Empty => hand(mut h, .Ended { client, end: .Failed(.Refused { words: "It is full." }) }, 4000)
+        .Unknown => hand(mut h, .Ended { client, end: .Failed(.Unreachable) }, 4000)
+        _ => ()
+    }
+    h
+}
+
+priv fn view(h: openhub.state.hub.State) -> openhub.screen.manage.View {
+    openhub.screen.manage.View { hub: h.clone(), source: "s1", session: "x", text: openhub.ui.components.field.Live { value: h.handoff.note.clone() }, marks: openhub.screen.common.Marks { items: [] } }
+}
+
+priv struct Case { options: bool, look: openhub.ui.look.Look, view: openhub.screen.manage.View, lang: openhub.text.format.Language }
+
+priv fn draw(c: Case, mut v: ui.View<openhub.screen.manage.Msg>) {
+    let words = openhub.text.format.words(c.lang)
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.manage.Msg>| {
+        if c.options { openhub.screen.details.draw(c.look, mut sv, c.view, words, c.lang) } else { openhub.screen.handoff.draw(c.look, mut sv, c.view, words, c.lang) }
+    })
+    v.end(move screen)
+}
+
+priv fn at(options: bool, l: openhub.ui.look.Look, move view: openhub.screen.manage.View, w: f32, h: f32) -> ui.Scene<openhub.screen.manage.Msg> {
+    let scene = ui.Scene.open<openhub.screen.manage.Msg>(512, w, h)
+    let shell = ui.FakeShell {}
+    let c = Case { options, look: l, view, lang: if l.rtl { .Persian } else { .English } }
+    let _ = scene.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+    scene
+}
+
+priv fn shown(move view: openhub.screen.manage.View) -> ui.Scene<openhub.screen.manage.Msg> { at(false, dark(), move view, 360.0, 4000.0) }
+
+priv fn node<M>(w: ui.Scene<M>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn has<M>(w: ui.Scene<M>, id: ui.Id) -> bool { node(w, id) is .Some(_) }
+
+/// What a press sends. None when there is no such node or it is disabled.
+priv fn sent<M: std.Clone>(w: ui.Scene<M>, id: ui.Id) -> Option<M> {
+    let .Some(i) = node(w, id) else { return .None }
+    let .Some(m) = w.slab.v.decl.msg[i] else { return .None }
+    for b in w.bindings { if m.to_u64() < b.msgs.len() { return .Some(b.msgs[m.to_u64()].clone()) } }
+    .None
+}
+
+priv fn text_of<M>(w: ui.Scene<M>, i: u64) -> str {
+    let d = w.slab.v.decl
+    let out: Vec<u8> = []
+    for k in d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64() { out.push(d.bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
+
+priv fn text_at<M>(w: ui.Scene<M>, id: ui.Id) -> str { if node(w, id) is .Some(i) { text_of(w, i) } else { "" } }
+
+priv fn says<M>(w: ui.Scene<M>, text: str) -> bool {
+    for i in 0..w.slab.v.decl.len() { if text_of(w, i) == text { return true } }
+    false
+}
+
+priv fn sound<M>(w: ui.Scene<M>, width: f32) -> bool {
+    let least = openhub.ui.tokens.TARGET - 0.01
+    for i in 0..w.slab.laid.target.len() {
+        let r = w.slab.laid.target[i]
+        if r.x < -0.01 || r.x + r.w > width + 0.01 { return false }
+        if w.slab.v.decl.msg[i] is .Some(_) && (r.w < least || r.h < least) { return false }
+    }
+    true
+}
+
+priv fn page() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck").child("main") }
+
+priv fn docked() -> ui.Id { page().child("go").child("island").child("bottom").child("corner").child("notch").child("seat").child("tile").child("press") }
+
+test "every step fits and can be pressed, in each look and on each size" {
+    let sizes: Vec<(f32, f32)> = [(360.0, 780.0), (800.0, 360.0), (1280.0, 800.0)]
+    for l in [dark(), look(1.0, true, true), look(2.0, false, false), look(2.0, true, false), look(1.0, false, true)] {
+        for size in sizes {
+            let (w, h) = size
+            for step in steps() {
+                let lang = if l.rtl { openhub.text.format.Language.Persian } else { openhub.text.format.Language.English }
+                assert sound(at(false, l, view(after(step, lang)), w, h), w)
+                assert sound(at(true, l, view(after(step, lang)), w, h), w)
+            }
+            let v = view(after(.Preview, openhub.text.format.Language.English))
+            v.asked = .DropText
+            assert sound(at(false, l, move v, w, h), w)
+        }
+    }
+}
+
+test "what goes with it is chosen, newest first, and earlier parts are one press away" {
+    let w = shown(view(after(.Writing, .English)))
+    let island = page().child("parts").child("island")
+    assert has(w, openhub.screen.fields.handoff_text())
+    assert sent(w, island.child("block:10")) is .Some(.Handoff { msg: .Pick { id } }) && id == "block:10"
+    // Several can go, so the sign is the seat with a tick and not the round one of a single choice.
+    assert has(w, island.child("block:10").child("check").child("face"))
+    assert has(w, island.child("block:3")) && !has(w, island.child("block:2"))
+    assert sent(w, page().child("parts").child("more")) is .Some(.MoreText)
+    let more = view(after(.Writing, .English))
+    more.pages = 2
+    let all = shown(move more)
+    assert has(all, island.child("block:0")) && !has(all, page().child("parts").child("more"))
+    // The files that changed are not read yet, and the way to them is said.
+    assert has(w, page().child("changes_hint"))
+}
+
+test "only what can take a text is offered, and the rest says why" {
+    let w = shown(view(after(.Writing, .English)))
+    let island = page().child("to").child("island")
+    assert sent(w, island.child("session.s2.y")) is .Some(.Handoff { msg: .Aim { .. } })
+    assert sent(w, island.child("new.s1")) is .Some(.Handoff { msg: .Aim { .. } }) && has(w, island.child("new.s2"))
+    // Never itself; one that works and takes nothing cannot be pressed.
+    assert !has(w, island.child("session.s1.x")) && has(w, island.child("session.s1.w")) && sent(w, island.child("session.s1.w")) is .None
+    assert !has(w, island.child("new.s3")) && says(w, "Attic cannot be reached now.")
+    // Where a new session starts can be chosen when there is a choice.
+    let h = after(.Writing, .English)
+    hand(mut h, .Aim { target: .New { source: "s2", folder: "/one" } }, 1000)
+    let new = shown(view(h))
+    assert sent(new, page().child("folder").child("island").child("row1")) is .Some(.Handoff { msg: .Aim { target: .New { folder, .. } } }) && folder == "/two"
+    assert !has(w, page().child("folder"))
+}
+
+test "a text that is too large says its size and what to take out" {
+    let w = shown(view(after(.Large, .English)))
+    let said = text_at(w, page().child("go").child("island").child("body").child("size"))
+    assert said.contains("is the most") && said.contains("Part 10 of the answer")
+    assert sent(w, docked()) is .None
+    let fine = shown(view(after(.Writing, .English)))
+    assert sent(fine, docked()) is .Some(.Handoff { msg: .Look })
+}
+
+/// The parts of the text on the screen, put together again.
+priv fn read(w: ui.Scene<openhub.screen.manage.Msg>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while node(w, page().child("whole").child("part$i")) is .Some(at) {
+        out.push(text_of(w, at))
+        i += 1
+    }
+    std.text.join(out, "\n")
+}
+
+test "all of the text is on the screen, exactly, and Send comes after it" {
+    for lang in [openhub.text.format.Language.English, .Persian] {
+        let h = after(.Preview, lang)
+        let w = shown(view(h))
+        assert h.handoff.text != "" && read(w) == h.handoff.text && h.handoff.text.contains("Check this") && h.handoff.text.contains("Part 10")
+        assert sent(w, docked()) is .Some(.Handoff { msg: .Send })
+        let text = node(w, page().child("whole")) ?? 0u64
+        let press = node(w, docked()) ?? 0u64
+        assert w.slab.laid.target[press].y > w.slab.laid.target[text].y + w.slab.laid.target[text].h
+        assert !has(w, page().child("found")) && !has(w, page().child("hidden"))
+    }
+}
+
+test "a warning names the kind and the line, and never the value" {
+    let h = after(.Secret, .English)
+    let w = shown(view(h))
+    let said = text_at(w, page().child("found").child("text"))
+    assert has(w, page().child("found")) && has(w, page().child("found_note"))
+    let warned = false
+    let times: u64 = 0
+    for i in 0..w.slab.v.decl.len() {
+        let text = text_of(w, i)
+        if text == "Looks like a password: line 3" { warned = true }
+        if text.contains(hidden_value()) { times += 1 }
+    }
+    // Only in the text itself.
+    assert warned && times == 1 && !said.contains(hidden_value()) && read(w) == h.handoff.text
+    let sure = shown(view(after(.Sure, .English)))
+    let answers = page().child("sure").child("answers")
+    assert sent(sure, answers.child("first")) is .Some(.Handoff { msg: .Change }) && sent(sure, answers.child("second")) is .Some(.Handoff { msg: .SendAnyway })
+    assert !has(sure, docked()) && read(sure) == h.handoff.text
+}
+
+test "a character that cannot be seen is shown as a code and announced" {
+    let h = after(.Writing, .English)
+    hand(mut h, .Note { text: "a\u{202E}b" }, 1000)
+    hand(mut h, .Look, 1000)
+    let w = shown(view(h))
+    assert has(w, page().child("hidden")) && read(w).contains("a⟨U+202E⟩b")
+}
+
+test "nothing can be pressed twice while it is on its way" {
+    let w = shown(view(after(.Sending, .English)))
+    assert has(w, docked()) && sent(w, docked()) is .None && sent(w, page().child("edit")) is .None
+}
+
+test "each end says what is known, and offers what is left to do" {
+    let done = shown(view(after(.Sent, .English)))
+    assert sent(done, page().child("open")) is .Some(.OpenOther { source, session }) && source == "s2" && session == "y" && !has(done, page().child("edit"))
+    let refused = shown(view(after(.Refused, .English)))
+    assert has(refused, page().child("why")) && sent(refused, page().child("edit")) is .Some(.Handoff { msg: .Change }) && !has(refused, page().child("open"))
+    // A session that was started without its text can be opened, and the text is still here.
+    let empty = shown(view(after(.Empty, .English)))
+    assert has(empty, page().child("why")) && has(empty, page().child("edit")) && sent(empty, page().child("open")) is .Some(.OpenOther { session, .. }) && session == "fresh"
+    let unknown = shown(view(after(.Unknown, .English)))
+    assert !has(unknown, page().child("why")) && has(unknown, page().child("open")) && has(unknown, page().child("edit"))
+}
+
+test "the options of both sessions lead to the other one" {
+    let h = after(.Sent, .English)
+    let island = page().child("hand").child("island")
+    let from = at(true, dark(), view(h), 360.0, 4000.0)
+    assert has(from, island.child("go")) && sent(from, island.child("link0")) is .Some(.OpenOther { source, session }) && source == "s2" && session == "y"
+    let other = view(h)
+    other.source = "s2"
+    other.session = "y"
+    let to = at(true, dark(), move other, 360.0, 4000.0)
+    assert sent(to, island.child("link0")) is .Some(.OpenOther { source, session }) && source == "s1" && session == "x"
+}
+
+test "without anybody to take it there is no way in" {
+    let h = hub()
+    for id in ["s1", "s2"] { tell(mut h, .Fact { source: id.clone(), fact: .CapabilityChanged(openhub.model.capability.Capabilities {}) }, 1) }
+    for id in ["s2"] { tell(mut h, .Fact { source: id.clone(), fact: .SourceState(.Stale(1)) }, 1) }
+    tell(mut h, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [], removed: ["w"] } }, 1)
+    assert !openhub.screen.handoff.has(h, "s1", "x")
+    assert !has(at(true, dark(), view(h), 360.0, 4000.0), page().child("hand"))
+}

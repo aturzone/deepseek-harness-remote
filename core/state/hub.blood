@@ -5,6 +5,8 @@ namespace openhub.state.hub
 pub enum Command {
     Ask { ask: openhub.state.source.Ask }
     Setting { change: openhub.state.settings.Change }
+    /// A link between two sessions is kept or forgotten.
+    Link { change: openhub.state.handoff.Change }
 }
 
 pub enum Msg {
@@ -12,6 +14,8 @@ pub enum Msg {
     RemoveSource { source: str }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
     Settings { msg: openhub.state.settings.Msg }
+    /// The group of sessions that the user looks at on the Hub.
+    Tally { msg: openhub.state.tally.Msg }
     OpenSession { source: str, session: str }
     OpenFailed { source: str, session: str }
     CloseSession { source: str, session: str }
@@ -69,6 +73,10 @@ pub enum Msg {
     Cached { source: str, session: str, blocks: Vec<openhub.model.block.Block>, queue: Vec<openhub.model.queue.Queued>, saved: i64 }
     /// The same for the open requests of a source that has not answered yet. None of them can be answered.
     CachedRequests { source: str, requests: Vec<openhub.model.request.Request> }
+    /// How a session looks on this phone.
+    Persona { msg: openhub.state.persona.Msg }
+    /// A part of one session goes to another one.
+    Handoff { msg: openhub.state.handoff.Msg }
 }
 
 @derive(Eq)
@@ -86,6 +94,9 @@ pub struct State {
     pub scan: openhub.state.scan.State = openhub.state.scan.State {}
     pub access: openhub.state.settings.Access = openhub.state.settings.Access {}
     pub editor: openhub.state.editor.State = openhub.state.editor.State {}
+    pub tally: openhub.state.tally.State = openhub.state.tally.State {}
+    pub personas: openhub.state.persona.State = openhub.state.persona.State {}
+    pub handoff: openhub.state.handoff.State = openhub.state.handoff.State {}
     /// Minutes that the clock of the phone is ahead of UTC.
     pub zone: i64 = 0
     /// Increases once for each message that changed something visible.
@@ -93,6 +104,9 @@ pub struct State {
 }
 
 // --- Queries
+
+/// The sessions of all sources in groups.
+pub fn State.counts(s: State) -> openhub.state.tally.Counts { openhub.state.tally.count(s.sessions, s.sources) }
 
 pub fn State.live(s: State, source: str) -> bool { s.sources.is_live(source) }
 
@@ -120,6 +134,14 @@ pub fn State.restore_settings(mut s: State, value: openhub.state.settings.State)
 pub fn State.restore_access(mut s: State, value: openhub.state.settings.Access) -> bool {
     if s.access == value { return false }
     s.access = value.clone()
+    s.revision += 1
+    true
+}
+
+/// The same for the looks of the sessions.
+pub fn State.restore_personas(mut s: State, value: openhub.state.persona.State) -> bool {
+    if s.personas == value { return false }
+    s.personas = value.clone()
     s.revision += 1
     true
 }
@@ -194,6 +216,36 @@ pub fn State.capabilities(s: State, source: str) -> openhub.model.capability.Cap
     entry.capabilities
 }
 
+/// What a handover needs to know, as it is now.
+pub fn State.handing(s: State) -> openhub.state.handoff.Around {
+    let h = s.handoff
+    let source = h.source.clone()
+    openhub.state.handoff.Around {
+        session: if s.session_of(source, h.session) is .Some(own) { own.title.clone() } else { "" }
+        source: if s.sources.entry(source) is .Some(entry) { entry.name.clone() } else { "" }
+        pieces: openhub.state.handoff.pieces(s.sessions, s.workspace, source, h.session, h.phrases)
+        reach: if h.target is .Some(target) { s.reach(target, source, h.session) } else { .Never }
+        open: !s.approvals.covered
+    }
+}
+
+/// Whether `target` can be given a text of the session now.
+pub fn State.reach(s: State, target: openhub.state.handoff.Target, source: str, session: str) -> openhub.state.handoff.Reach {
+    openhub.state.handoff.reach(s.sources, s.sessions, target, (source.clone(), session.clone()), s.handoff.made)
+}
+
+/// Whether some session or source could take a text of the session now.
+pub fn State.hands_over(s: State, source: str, session: str) -> bool {
+    for each in s.sources.entries {
+        if s.reach(openhub.state.handoff.Target.New { source: each.id.clone(), folder: "" }, source, session) is .Can { .. } { return true }
+    }
+    for each in s.sessions.sessions {
+        let target = openhub.state.handoff.Target.Session { source: each.source.clone(), session: each.session.id.clone() }
+        if s.reach(target, source, session) is .Can { .. } { return true }
+    }
+    false
+}
+
 // --- Reducer
 
 /// Runs one message and returns its commands. `now` is Unix milliseconds for data times; `steady`
@@ -202,6 +254,7 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
     let changed = false
     let asks: Vec<openhub.state.source.Ask> = []
     let changes: Vec<openhub.state.settings.Change> = []
+    let links: Vec<openhub.state.handoff.Change> = []
 
     match msg {
         .AddSource { info, capabilities } => {
@@ -239,13 +292,22 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             // The row in the database goes with that of the source.
             let h = s.access.set(source, false)
             if s.access.set_changes(source, false) { h = true }
+            let _ = openhub.state.persona.on(mut s.personas, openhub.state.persona.Msg.RemoveSource { source: source.clone() })
             if openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.RemoveSource { source: source.clone() }, mut asks, false, steady) { h = true }
+            if s.hand(openhub.state.handoff.Msg.RemoveSource { source: source.clone() }, mut asks, mut links, now, steady) { h = true }
             let _ = openhub.state.picture.on(mut s.pictures, openhub.state.picture.Msg.RemoveSource { source }, false, mut asks)
             changed = a || b || c || d || e || f || g || h
         }
         .Fact { source, fact } => {
-            let changed_fact = apply_fact(mut s, source, fact, mut asks, now, steady)
-            if changed_fact { changed = true }
+            // The session that was started for a handover opens no screen, and is no news for the others.
+            if fact is .Created { client_id, session } && s.handoff.owns(client_id) {
+                let made = openhub.state.handoff.Msg.Created { source: source.clone(), client: client_id.clone(), session: session.clone() }
+                changed = s.hand(made, mut asks, mut links, now, steady)
+            } else {
+                let changed_fact = apply_fact(mut s, source, fact, mut asks, now, steady)
+                if changed_fact { changed = true }
+                if !s.sources.is_live(source) && s.hand(openhub.state.handoff.Msg.Lost { source: source.clone() }, mut asks, mut links, now, steady) { changed = true }
+            }
         }
         .Settings { msg } => {
             let before = s.settings
@@ -254,6 +316,10 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                 changed = true
                 for change in got { changes.push(change.clone()) }
             }
+        }
+        .Tally { msg } => {
+            let counts = s.counts()
+            if openhub.state.tally.on(mut s.tally, msg, counts) { changed = true }
         }
         .OpenSession { source, session } => {
             if openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.Open { source, session }, mut asks, now) {
@@ -452,6 +518,12 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
         .Connect { msg } => {
             if openhub.state.connect.on(mut s.connect, msg, mut asks, now) { changed = true }
         }
+        .Persona { msg } => {
+            if openhub.state.persona.on(mut s.personas, msg) is .Some(entry) {
+                changed = true
+                changes.push(openhub.state.settings.Change.Persona { source: entry.source.clone(), session: entry.session.clone(), own: entry.own.clone() })
+            }
+        }
         .AllowTerminal { source, on } => {
             if s.sources.find(source) is .None || !s.access.set(source, on) { return [] }
             changed = true
@@ -580,12 +652,15 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                 changed = true
             }
         }
+        .Handoff { msg } => { if s.hand(move msg, mut asks, mut links, now, steady) { changed = true } }
         .ConnectEnded { source, end } => {
             if openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Ended { source, end }, mut asks, now) {
                 changed = true
             }
         }
     }
+
+    if changed && s.handoff.stage != openhub.state.handoff.Stage.Closed { let _ = s.handoff.refresh(s.handing(), steady) }
 
     let out: Vec<Command> = []
     for ask in asks {
@@ -595,8 +670,21 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
         }
     }
     for change in changes { out.push(Command.Setting { change: change.clone() }) }
+    if changed && s.tally.chosen is .Some(_) {
+        let counts = s.counts()
+        let _ = openhub.state.tally.settle(mut s.tally, counts)
+    }
+    for change in links { out.push(Command.Link { change: change.clone() }) }
     if changed { s.revision += 1 }
     out
+}
+
+priv fn State.hand(
+    mut s: State, move msg: openhub.state.handoff.Msg, mut asks: Vec<openhub.state.source.Ask>,
+    mut links: Vec<openhub.state.handoff.Change>, now: i64, steady: i64,
+) -> bool {
+    let around = s.handing()
+    openhub.state.handoff.on(mut s.handoff, move msg, around, mut s.compose, mut asks, mut links, now, steady)
 }
 
 /// What a command changes here once it was carried out.

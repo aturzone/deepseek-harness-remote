@@ -1,0 +1,91 @@
+/// What the sessions are doing, in numbers, and which of these groups the user looks at (DESIGN §9.1).
+///
+/// Every session is in exactly one group, so the numbers add up to all of them. One that was at work when its source was
+/// last heard is not counted as working: nobody can say that it still is (I-10).
+namespace openhub.state.tally
+
+/// From what the user should see first to what can wait.
+@derive(Copy, Eq)
+pub enum Group { Needs, Failed, Replies, Working, Away, Idle }
+
+pub const GROUPS: [Group; 6] = [Group.Needs, Group.Failed, Group.Replies, Group.Working, Group.Away, Group.Idle]
+
+@derive(Copy, Eq)
+pub struct Counts {
+    pub needs: u64 = 0
+    pub failed: u64 = 0
+    pub replies: u64 = 0
+    pub working: u64 = 0
+    pub away: u64 = 0
+    pub idle: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct State {
+    /// It always has sessions, and the sum is on the Hub.
+    pub chosen: Option<Group> = Option.None
+}
+
+@derive(Copy, Eq)
+pub enum Msg {
+    /// A group that is chosen already is let go.
+    Choose { group: Group }
+    Clear
+}
+
+/// From here on the sessions no longer fit on the screen at once, and a sum of them says something that the rows do not.
+priv const SUMMED: u64 = 5
+
+pub fn count(sessions: openhub.state.session.State, sources: openhub.state.source.State) -> Counts {
+    let n = Counts {}
+    for entry in sessions.sessions {
+        match entry.session.state {
+            .NeedsYou => n.needs += 1
+            .Working | .Queued { .. } => if sources.is_live(entry.source) { n.working += 1 } else { n.away += 1 }
+            .NewReply => n.replies += 1
+            .Failed => n.failed += 1
+            .Idle => n.idle += 1
+        }
+    }
+    n
+}
+
+pub fn Counts.of(n: Counts, group: Group) -> u64 {
+    match group {
+        .Needs => n.needs
+        .Failed => n.failed
+        .Replies => n.replies
+        .Working => n.working
+        .Away => n.away
+        .Idle => n.idle
+    }
+}
+
+pub fn Counts.total(n: Counts) -> u64 { n.needs + n.failed + n.replies + n.working + n.away + n.idle }
+
+/// Only where there are many and they differ. Otherwise the rows have said it already.
+pub fn Counts.tells(n: Counts) -> bool {
+    let kinds: u64 = 0
+    for group in GROUPS { if n.of(group) > 0 { kinds += 1 } }
+    kinds > 1 && n.total() >= SUMMED
+}
+
+/// Returns whether anything visible changed.
+pub fn on(mut s: State, msg: Msg, counts: Counts) -> bool {
+    let next: Option<Group> = match msg {
+        .Choose { group } => if s.chosen == .Some(group) { .None } else { .Some(group) }
+        .Clear => .None
+    }
+    let before = s.chosen
+    s.chosen = next
+    let _ = settle(mut s, counts)
+    s.chosen != before
+}
+
+/// After the sessions or their sources have changed: a group without sessions is not looked at any longer.
+pub fn settle(mut s: State, counts: Counts) -> bool {
+    let .Some(group) = s.chosen else { return false }
+    if counts.tells() && counts.of(group) > 0 { return false }
+    s.chosen = .None
+    true
+}

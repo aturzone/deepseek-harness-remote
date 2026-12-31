@@ -75,13 +75,7 @@ The card must show the exact action, source and folder. These rules hold in ever
 5. Nothing approves by swipe, widget, voice, link, plugin, MCP tool or offline queue.
 6. Silence, timeout, crash and lost connection never mean Allow.
 
-**Allow from a notification** is off by default. All three conditions must hold:
-
-1. The user turned it on for that source, and the phone is unlocked when the action is tapped.
-2. The complete action, source and folder fit in the notification uncut, and the answer is "once".
-3. At the moment of the tap the source is live and confirms that the same request is still open with the same content.
-
-If one fails, the tap opens the card. Deny from a notification needs a live source too; if it cannot be delivered, the user is told.
+**A notification never decides** (D-115). None has Allow, Deny or another control that answers. A tap opens the card in the app, after the app lock.
 
 ## 8. Untrusted content
 
@@ -100,12 +94,13 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 - A box that fails authentication gives the generic alert at most. Its error is not reported to the sender.
 - Seen nonces are remembered per route until its expiry, so a replayed box does not alert twice. Rate limit: 20 per source per minute.
 - The endpoint is a bearer capability: stored sealed, never shown or logged, revoked when a source is removed.
+- A host that sends (from M5) treats the endpoint as untrusted: `https` only, every resolved address checked, no redirect, no private address unless an exception was made at the computer (D-114).
 
 ## 10. On the phone
 
-- App lock uses the system biometric or device credential. It covers the app, share target and notification actions.
-- Lock-screen notifications hide commands and titles by default.
-- `FLAG_SECURE` is set by `system.secure` while a form has a hidden field or shows a pairing link (D-51), and while the scanner is open (D-81). Long hidden fields, such as variables and headers, are readable while they are typed. The rest of this rule is open: it is to be set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
+- App lock uses the system biometric or device credential. It covers the app, the share target and what a notification opens.
+- No notification contains a command, a path or an output, on the lock screen or elsewhere (D-115). Titles of sessions are left out unless the user turns them on.
+- `FLAG_SECURE` is set by `system.secure` while a form has a hidden field or shows a pairing link (D-51), while the scanner is open (D-81), and while a text for another session seems to hold a secret (D-112). Long hidden fields, such as variables and headers, are readable while they are typed. The rest of this rule is open: it is to be set on pairing, sign-in, lock and secret fields, and on all screens when "Hide in recents" is on.
 - Only the launcher activity, share target, widget providers and push receiver are exported, each with validated input. Pending intents are immutable and explicit.
 - The manifest has `INTERNET` and `ACCESS_NETWORK_STATE` (D-46), which Android grants without asking. A file is chosen in the system's document chooser, so the app sees that one file and needs no storage permission.
 - The camera runs only while the scanner is on the screen (D-80). Its pictures stay in memory until the next one. Neither a picture nor the text of a code is stored, logged or sent anywhere, and a covered app forgets a code that was read (D-81, D-83).
@@ -114,6 +109,7 @@ If one fails, the tap opens the card. Deny from a notification needs a live sour
 ## 11. Gateway, connectors, plugins and MCP
 
 - `openhubd` binds to loopback and refuses a public address without an explicit setting. It checks Host and Origin and uses per-device tokens, stored hashed and revocable.
+- The phone pins the key of the gateway at pairing, and OGP is sealed on every path. A tunnel or relay is never what protects the traffic: whoever controls its domain could get a second certificate (D-113).
 - It runs as the user, never as root. The phone cannot supply a command line, path or environment value for a connector.
 - Agents get only the environment keys their connector names.
 - Plugin manifests are data with a strict schema (D-13). They cannot read credentials, answer approvals or name another source.
@@ -148,10 +144,11 @@ Changing a tool can be as powerful as running a command: a hook, an MCP server o
 3. **No silent overwrite.** A change names the revision it was made from; a newer one is shown, not replaced. OpenCode has no revisions of files: the bytes are read again right before the writing and compared. A change within that one request is not noticed.
 4. **Installing** names the publisher and origin. For DSH (D-56) the server looks at the package first; what it found is shown, and only a second press that says that new code will run installs it. What carries the connection of the phone cannot be switched, updated or removed there. A catalogue description is the publisher's claim and is labelled so.
 5. **Widening rights** (permission mode, rule, sandbox) states its reach and lifetime, needs its own confirmation, and never happens as part of an approval. The shared state asks twice for every subject of `Rights`, whatever an adapter says, and for a typed command that does the same (D-53).
-6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them. App and account sign-in finishes in the user's browser. For OpenCode this holds for every hidden field (D-51): an `http` address gets none, except one of this phone itself, such as the near end of an SSH forward. DSH follows the same rule (D-57); of a key that is there the phone learns only that it is set and where from. Its settings are never read, because they may hold keys (D-60).
+6. **Keys** typed for a provider or MCP server go to the computer over an encrypted connection and are not stored on the phone. A source marked "not encrypted" cannot receive them, and there is no "send anyway" (D-116). App and account sign-in finishes in the user's browser. For OpenCode this holds for every hidden field (D-51): an `http` address gets none, except one of this phone itself, such as the near end of an SSH forward. DSH follows the same rule (D-57); of a key that is there the phone learns only that it is set and where from. Its settings are never read, because they may hold keys (D-60).
 7. **Terminal** input is full access to the computer as that user. It is off per source until enabled on the computer. Pasted text with several lines is shown before it is sent. OpenCode has no such switch on the computer: whoever has its password has its terminals. The adapter can do it (D-46), so for such a source the switch is on the phone: "Allow terminal and shell on this phone", for one source at a time, off until the user turns it on with a second press after reading what it means. The state layer refuses every command that lists, opens, watches, types into or ends a terminal, and every shell command, while it is off, whatever a screen asks for. Turning it off leaves a watched terminal at once and forgets its text. It is kept as the id of the source alone and goes when the source is removed. It protects against a mistake and a borrowed phone, not against someone who has the password of the server.
 8. **Files** stay inside folders allowed on the computer; the host resolves links before checking. The adapter also refuses `..`, absolute paths and `~` before it asks, because not every server does. Received files are never opened automatically.
 9. **Screen, browser and computer control** need consent on the computer, show an indicator there, and end with the screen, the connection or a stop from either side. An approval visible on the shared screen is still answered through its own card where the source provides one.
 10. **Microphone** in live voice and meetings has a visible state and a named destination. Voice never approves (§7).
 11. **Automations and webhooks** created from the phone show when they run and with which rights. Webhook addresses and secrets stay on the host.
 12. **Transfer between devices** (M8) is encrypted end to end and confirmed on both devices.
+13. **Text for another session** (D-112) leaves this phone only by a press on the whole text that is shown. It can hold what a stranger wrote, so its origin stands in the first line and every part is fenced; that does not make the text trustworthy, and the rights of the other session still decide what it can do. Lines with a common form of a secret are named before. Text and choices are never stored or logged; only the link is.

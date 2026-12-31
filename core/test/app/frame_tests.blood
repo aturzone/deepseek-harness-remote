@@ -385,3 +385,87 @@ test "a code that was read leads back to Connect only with a press, and a restor
         assert openhub.app.close(q.handle)
     }
 }
+
+/// One tap at a place of a node, given as parts of its width and height.
+priv fn tap_at(mut p: Phone, id: ui.Id, across: f32, down: f32) needs { Host } {
+    let r = seen(p, id).rect
+    let x = ((r.x + r.w * across) * 16.0).to_i32()
+    let y = ((r.y + r.h * down) * 16.0).to_i32()
+    assert y > 0 && y < (HEIGHT * 16.0).to_i32()
+    p.now += 3_000_000u64
+    send(mut p, ui.engine.EV_DOWN, 0u32, x, y, [])
+    let _ = run(mut p, 3)
+    p.now += 3_000_000u64
+    send(mut p, ui.engine.EV_UP, 0u32, x, y, [])
+}
+
+test "a slice of the donut, its legend and its middle choose and let go, the disc tilts, and then all rests" {
+    let summary = deck().child("rest").child("summary")
+    let figure = summary.child("stage").child("figure")
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            // Nobody waits, so the donut is at the top: six at work, then two that are quiet.
+            change(p, |mut s| {
+                s.model.app.hub.approvals.entries = []
+                let one = s.model.app.hub.sessions.sessions[0].clone()
+                let source = s.model.app.hub.sources.entries[0].id.clone()
+                s.model.app.hub.sessions.sessions = []
+                for i in 0u64..8u64 {
+                    let next = one.clone()
+                    next.source = source.clone()
+                    next.session.id = "s$i"
+                    next.session.state = if i < 6 { .Working } else { .Idle }
+                    s.model.app.hub.sessions.sessions.push(next)
+                }
+                s.surface.inner.window.invalidate()
+            })
+            send(mut p, ui.engine.EV_FOCUS, 0u32, 0i32, 0i32, [])
+            let _ = run(mut p, SETTLED)
+            assert shown(p, figure) && group(p) is .None && !seen(p, figure).pressable
+
+            // Right of the middle is the first slice, and the last one ends at the top from the left.
+            tap_at(mut p, figure, 0.92, 0.5)
+            let drawn = run(mut p, SETTLED)
+            assert group(p) == .Some(openhub.state.tally.Group.Working) && seen(p, figure).pressable
+            if !reduced { assert drawn > 4 }
+            assert still(mut p)
+            tap_at(mut p, figure, 0.25, 0.18)
+            let _ = run(mut p, SETTLED)
+            assert group(p) == .Some(openhub.state.tally.Group.Idle)
+            tap_at(mut p, figure, 0.5, 0.5)
+            let _ = run(mut p, SETTLED)
+            assert group(p) is .None
+
+            let line = summary.child("legend").child("line").index(3)
+            tap(mut p, line)
+            let _ = run(mut p, SETTLED)
+            assert group(p) == .Some(openhub.state.tally.Group.Working)
+            tap(mut p, line)
+            let _ = run(mut p, SETTLED)
+            assert group(p) is .None
+
+            tap(mut p, summary.child("stage").child("tilt"))
+            let _ = run(mut p, SETTLED)
+            assert look(p, |s| s.model.app.hub.settings.depth) == .Some(true)
+            tap_at(mut p, figure, 0.92, 0.5)
+            let _ = run(mut p, SETTLED)
+            assert group(p) == .Some(openhub.state.tally.Group.Working)
+            assert still(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+priv fn group(p: Phone) -> Option<openhub.state.tally.Group> { look(p, |s| s.model.app.hub.tally.chosen) ?? .None }
+
+/// The donut asks for no frame. The mark of a Hub at work goes on turning, so battery saver stops that first.
+priv fn still(mut p: Phone) -> bool needs { Host } {
+    external(mut p, openhub.port.frame.SYSTEM_POWER_SAVE, 0, [1u8])
+    let _ = run(mut p, SETTLED)
+    let calm = rests(mut p)
+    external(mut p, openhub.port.frame.SYSTEM_POWER_SAVE, 0, [0u8])
+    let _ = run(mut p, SETTLED)
+    calm
+}

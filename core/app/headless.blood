@@ -205,6 +205,7 @@ pub fn boot_reply(mut a: App, job: DbJob, result: DbResult, now: i64) -> Outcome
                     }
                     let _ = a.hub.restore_settings(loaded)
                     let _ = a.hub.restore_access(restore_access(rows))
+                    let _ = a.hub.restore_personas(restore_personas(rows))
                     a.boot = Boot.Ready
                     changed = true
                 }
@@ -277,6 +278,9 @@ pub fn restore_look(rows: openhub.port.db.Rows) -> Option<openhub.state.settings
         } else if key == openhub.store.queries.META_ACCENT_DARK {
             let .Some(rgb) = openhub.ui.tokens.parse_hex(text) else { return .None }
             state.dark = .Some(rgb)
+        } else if key == openhub.store.queries.META_DEPTH {
+            let .Some(on) = openhub.state.settings.parse_depth(text) else { return .None }
+            state.depth = on
         }
         i += 2
     }
@@ -298,6 +302,33 @@ pub fn restore_access(rows: openhub.port.db.Rows) -> openhub.state.settings.Acce
         i += 2
     }
     access
+}
+
+/// How the sessions look, out of the same rows. What is not understood is as if it had not been set, and a damaged row is
+/// left out: it is not worth the database.
+pub fn restore_personas(rows: openhub.port.db.Rows) -> openhub.state.persona.State {
+    let state = openhub.state.persona.State {}
+    if rows.columns != 2 || rows.values.len() % 2 != 0 { return state }
+    let i: u64 = 0
+    while i < rows.values.len() {
+        if rows.values[i] is .Text(key) && key == openhub.store.queries.LOOKS && rows.values[i + 1u64] is .Text(value) {
+            let t = value.split(openhub.store.queries.LOOK_CUT)
+            if t.len() == 7 && t[0] != "" {
+                state.put(openhub.state.persona.Entry {
+                    source: t[0].clone(), session: t[1].clone()
+                    own: openhub.model.persona.Own {
+                        shape: openhub.model.persona.shape_of(t[2])
+                        eyes: openhub.model.persona.eyes_of(t[3])
+                        treatment: openhub.model.persona.treatment_of(t[4])
+                        color: openhub.ui.tokens.parse_hex(t[5])
+                        name: openhub.model.persona.clean_name(t[6])
+                    }
+                })
+            }
+        }
+        i += 2
+    }
+    state
 }
 
 // --- Messages
@@ -335,6 +366,10 @@ pub fn App.apply(mut a: App, move msg: Msg, now: i64, steady: i64) -> Outcome {
                 match command {
                     .Ask { ask } => asks.push(ask.clone())
                     .Setting { change } => statements.push(setting_statement(change))
+                    .Link { change } => statements.push(match change {
+                        .Put { link } => openhub.store.queries.put_link(link)
+                        .Drop { link } => openhub.store.queries.drop_link(link)
+                    })
                 }
             }
             if statements.len() > 0 {
@@ -365,11 +400,27 @@ priv fn setting_statement(change: openhub.state.settings.Change) -> openhub.port
             openhub.port.db.Value.Text { value: openhub.ui.tokens.hex(rgb) },
         )
         .ClearAccent { scheme } => openhub.store.queries.clear_meta(setting_key(scheme))
+        .Depth { on } => if on {
+            openhub.store.queries.write_meta(
+                openhub.store.queries.META_DEPTH, openhub.port.db.Value.Text { value: openhub.state.settings.DEPTH_ON },
+            )
+        } else { openhub.store.queries.clear_meta(openhub.store.queries.META_DEPTH) }
         .Access { source, on } => {
             if on { openhub.store.queries.allow_terminal(source) } else { openhub.store.queries.refuse_terminal(source) }
         }
         .Changes { source, on } => {
             if on { openhub.store.queries.allow_changes(source) } else { openhub.store.queries.refuse_changes(source) }
+        }
+        .Persona { source, session, own } => {
+            if own.is_empty() { return openhub.store.queries.remove_look(source, session) }
+            openhub.store.queries.put_look(
+                source, session
+                if own.shape is .Some(shape) { openhub.model.persona.shape_key(shape) } else { "" }
+                if own.eyes is .Some(eyes) { openhub.model.persona.eyes_key(eyes) } else { "" }
+                if own.treatment is .Some(treatment) { openhub.model.persona.treatment_key(treatment) } else { "" }
+                if own.color is .Some(rgb) { openhub.ui.tokens.hex(rgb) } else { "" }
+                own.name
+            )
         }
     }
 }

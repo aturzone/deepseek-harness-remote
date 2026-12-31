@@ -331,13 +331,15 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 | `items` (M4) | Tools and other managed things: kind, name, state, revision | Details |
 | `drafts` | Unsent text, without its files. Never what is typed into a form (D-51) | Body |
 | `terminal_access`, `change_access` | Ids of the sources the user allowed that for | – |
+| `looks` | How a session, or all from one source, look on this phone: body, eyes, surface, colour, name | – |
+| `links` | A text went from one session to another: both ids, time, how it ended. Never the text | – |
 | `activity_days` | Finished and failed turns seen by this phone | – |
 | `push_routes` | Push instance, `ref`, peer key, expiry | Keys |
 
 - Terminal, voice and screen streams are not stored.
 - Titles, folder names and item names are app-private but not sealed, because lists and widgets need them before the vault opens. Sealed bodies cannot be searched in SQL: local search covers titles; full-text search is asked of the source.
 - Migrations run in one transaction on a copy; the old file is replaced only on success. `db.migrate` closes the database, which empties its write-ahead log, copies the file, runs the statements on the copy, syncs it and renames it over the old file.
-- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed and belongs to the adapter, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. Version 4 (D-47) adds `terminal_access` and version 5 (D-50) `change_access`: the sources whose terminals this phone may use, and those where it may change the computer. Version 6 (D-52) adds folder, parent and origin to `sessions`. The other tables come as later versions.
+- Schema version 1 (M0) has `meta`, `sources`, `projects` and `sessions`. Version 2 (D-44) adds `sources.credential`, which is sealed and belongs to the adapter, and `addresses` with the source, a position and the URL. Version 3 (D-46) adds `transcripts`, `drafts` and `requests`, all removed with their source. Version 4 (D-47) adds `terminal_access` and version 5 (D-50) `change_access`: the sources whose terminals this phone may use, and those where it may change the computer. Version 6 (D-52) adds folder, parent and origin to `sessions`. Version 7 (D-110) adds `looks` and version 8 (D-112) `links`, both removed with their source. The other tables come as later versions.
 - SQL is limited to the SQLite of Android 10 (3.22): no upsert, `RETURNING`, `STRICT` or `DROP COLUMN`.
 - Removing a source deletes its rows, its vault key and its push route.
 
@@ -345,10 +347,11 @@ One file, `openhub.db`, WAL mode, schema version in `meta` (D-09).
 
 | Mode | Runs | Used when |
 | --- | --- | --- |
-| Push | Nothing persistent. A push event starts headless Blood, which opens it and posts a notification | The source can send it and an endpoint is configured |
-| Link | `HubLinkService` holds one light attention stream per source | The user turned on "Stay connected" |
+| Link (M3) | `HubLinkService` holds one light attention stream per source | The user turned on "Stay connected" |
+| Push (M4) | Nothing persistent. A push event starts headless Blood, which opens it and posts a notification | The source can send it, and a test message has arrived at the endpoint |
 | Refresh | Periodic job, 15-minute platform minimum | Always, as a safety net |
 
+- None of the three is built yet. Link comes first and push is an option (D-114). A notification opens the app and never answers a request (D-115).
 - The push wire format and its limits are in [ADAPTERS.md](ADAPTERS.md) §5.4.
 - Headless Blood (`core/app/headless.blood`) uses the same reducers without a surface. Spike S-2 verified this path from a service, without a GPU context (D-37); text measurement with the real font is still open. Rules must not move silently into Java.
 - Generic text for a push that cannot be opened is prepared by Blood in advance and stored, so Java still invents no wording.

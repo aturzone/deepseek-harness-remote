@@ -42,6 +42,7 @@ pub const META_APPEARANCE: str = "appearance"
 pub const META_LANGUAGE: str = "language"
 pub const META_ACCENT_LIGHT: str = "accent.light"
 pub const META_ACCENT_DARK: str = "accent.dark"
+pub const META_DEPTH: str = "hub.depth"
 
 pub fn read_meta(key: str) -> openhub.port.db.Statement {
     let s = openhub.port.db.statement("SELECT value FROM meta WHERE key = ?")
@@ -53,14 +54,19 @@ pub fn read_meta(key: str) -> openhub.port.db.Statement {
 pub const TERMINAL_ACCESS: str = "terminal_access"
 /// The same for one whose computer may be changed.
 pub const CHANGE_ACCESS: str = "change_access"
+/// The same for how a session looks. Its value is seven texts with `LOOK_CUT` between them: source, session, shape, eyes,
+/// treatment, colour and name. An empty one is not set.
+pub const LOOKS: str = "looks"
+pub const LOOK_CUT: str = "\u{1f}"
 
 /// One query returns everything the user has set, before the first frame.
 pub fn read_look() -> openhub.port.db.Statement {
-    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?) UNION ALL SELECT 'terminal_access', source FROM terminal_access UNION ALL SELECT 'change_access', source FROM change_access ORDER BY 1, 2")
+    let s = openhub.port.db.statement("SELECT key, value FROM meta WHERE key IN (?, ?, ?, ?, ?) UNION ALL SELECT 'terminal_access', source FROM terminal_access UNION ALL SELECT 'change_access', source FROM change_access UNION ALL SELECT 'looks', source || char(31) || session || char(31) || ifnull(shape, '') || char(31) || ifnull(eyes, '') || char(31) || ifnull(treatment, '') || char(31) || ifnull(color, '') || char(31) || ifnull(name, '') FROM looks ORDER BY 1, 2")
     s.args.push(text(META_ACCENT_DARK))
     s.args.push(text(META_ACCENT_LIGHT))
     s.args.push(text(META_APPEARANCE))
     s.args.push(text(META_LANGUAGE))
+    s.args.push(text(META_DEPTH))
     s
 }
 
@@ -86,6 +92,20 @@ pub fn allow_changes(source: str) -> openhub.port.db.Statement {
 pub fn refuse_changes(source: str) -> openhub.port.db.Statement {
     let s = openhub.port.db.statement("DELETE FROM change_access WHERE source = ?")
     s.args.push(text(source))
+    s
+}
+
+/// An empty text is stored as NULL. Does nothing for a source that is not saved.
+pub fn put_look(source: str, session: str, shape: str, eyes: str, treatment: str, color: str, name: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR REPLACE INTO looks (source, session, shape, eyes, treatment, color, name) SELECT id, ?, nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, '') FROM sources WHERE id = ?")
+    for each in [session.clone(), shape.clone(), eyes.clone(), treatment.clone(), color.clone(), name.clone(), source.clone()] { s.args.push(text(each)) }
+    s
+}
+
+pub fn remove_look(source: str, session: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM looks WHERE source = ? AND session = ?")
+    s.args.push(text(source))
+    s.args.push(text(session))
     s
 }
 
@@ -348,4 +368,33 @@ priv fn pair(move first: openhub.port.db.Statement, move second: openhub.port.db
     out.push(move first)
     out.push(move second)
     out
+}
+
+// --- links between sessions (D-101)
+
+/// Oldest first. More than `most` are of no use to anybody.
+pub fn list_links(most: u64) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("SELECT at, client, from_source, from_session, to_source, to_session, outcome FROM (SELECT * FROM links ORDER BY at DESC, client DESC LIMIT ?) ORDER BY at, client")
+    s.args.push(openhub.port.db.Value.Int(most.to_i64()))
+    s
+}
+
+/// Writes a link, or its new outcome. Nothing is written for a source that is not saved, such as one with sample data.
+pub fn put_link(link: openhub.model.handoff.Link) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR REPLACE INTO links (at, client, from_source, from_session, to_source, to_session, outcome) SELECT ?, ?, a.id, ?, b.id, ?, ? FROM sources a, sources b WHERE a.id = ? AND b.id = ?")
+    s.args.push(openhub.port.db.Value.Int(link.at))
+    s.args.push(openhub.port.db.Value.Text(link.client.clone()))
+    s.args.push(openhub.port.db.Value.Text(link.from_session.clone()))
+    s.args.push(openhub.port.db.Value.Text(link.to_session.clone()))
+    s.args.push(openhub.port.db.Value.Int(link.outcome.number()))
+    s.args.push(openhub.port.db.Value.Text(link.from_source.clone()))
+    s.args.push(openhub.port.db.Value.Text(link.to_source.clone()))
+    s
+}
+
+pub fn drop_link(link: openhub.model.handoff.Link) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM links WHERE at = ? AND client = ?")
+    s.args.push(openhub.port.db.Value.Int(link.at))
+    s.args.push(openhub.port.db.Value.Text(link.client.clone()))
+    s
 }

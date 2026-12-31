@@ -1,0 +1,148 @@
+/// Geometry of the donut as plain numbers: how a circle is shared, where a slice starts and ends, how the disc is tilted,
+/// and what lies under a finger. `components/donut` draws it.
+///
+/// Angles are in radians, clockwise from the top; in a right-to-left layout they run the other way round. A share is a
+/// part of the whole circle, from 0 to 1.
+namespace openhub.ui.donut_shape
+
+pub fn whole_turn() -> f32 { openhub.ui.shape.quarter_turn() * 4.0 }
+
+/// The part of the circle that each count takes. Without a count there is none. The parts are exact as long as the
+/// smallest can be seen and pressed. Otherwise all of them are moved towards equal parts, only as far as the smallest
+/// needs to take `least`. So a larger count always has a larger part, and equal counts have equal ones.
+pub fn shares(counts: Vec<u64>, least: f32) -> Vec<f32> {
+    let sum: u64 = 0
+    let kinds: u64 = 0
+    let lowest: u64 = 0
+    for n in counts {
+        if n == 0 { continue }
+        sum += n
+        kinds += 1
+        if lowest == 0 || n < lowest { lowest = n }
+    }
+    let out: Vec<f32> = []
+    if sum == 0 { for _ in counts { out.push(0.0) }; return out }
+    let even = 1.0 / kinds.to_f32()
+    let small = lowest.to_f32() / sum.to_f32()
+    let shift: f32 = if small < least && small < even { std.num.min<f32>((least - small) / (even - small), 1.0) } else { 0.0 }
+    for n in counts {
+        let own = n.to_f32() / sum.to_f32()
+        out.push(if n == 0 { 0.0 } else { own + (even - own) * shift })
+    }
+    out
+}
+
+/// The disc in a square of `side`.
+@derive(Copy, Eq)
+pub struct Disc {
+    pub side: f32
+    pub outer: f32
+    pub hole: f32
+    /// The radius of the corners of a slice.
+    pub corner: f32
+    pub gap: f32
+    /// How high the tilted disc looks: 1 from above, less from the side.
+    pub squash: f32 = 1.0
+    /// How far its side reaches down.
+    pub drop: f32 = 0.0
+}
+
+/// `turned` from 0, seen from above, to 1, tilted and with its full side. The two knobs of the look are `hole` and `drop`.
+pub fn Disc.tilted(d: Disc, turned: f32, squash: f32, drop: f32) -> Disc {
+    Disc { squash: 1.0 - (1.0 - squash) * turned, drop: drop * turned, ..d }
+}
+
+/// The place at `reach` from the middle, `up` above the disc.
+pub fn Disc.at(d: Disc, reach: f32, angle: f32, up: f32, rtl: bool) -> (f32, f32) {
+    let across = std.f32.sin(angle) * reach
+    (d.side / 2.0 + (if rtl { -across } else { across }), d.middle() - std.f32.cos(angle) * reach * d.squash - up)
+}
+
+/// The middle of the upper face. The face and the side below it stand in the middle of the square together.
+pub fn Disc.middle(d: Disc) -> f32 { (d.side - d.drop) / 2.0 }
+
+/// The line along which a round pen of the radius `corner` draws a slice, so that all corners are round. The pieces
+/// between two slices are as wide at the hole as outside.
+@derive(Copy, Eq)
+pub struct Slice {
+    pub outer: f32
+    pub inner: f32
+    pub outer_from: f32
+    pub outer_to: f32
+    pub inner_from: f32
+    pub inner_to: f32
+    /// The whole circle, without ends.
+    pub closed: bool = false
+}
+
+/// The slice between two shares, `grown` wider than the others. It grows outwards only, because the hole has words in it,
+/// and shrinks on both sides. None when there is no room for its corners.
+pub fn Disc.slice(d: Disc, from: f32, to: f32, grown: f32) -> Option<Slice> {
+    let outer = d.outer + grown - d.corner
+    let inner = d.hole - std.num.min<f32>(grown, 0.0) / 2.0 + d.corner
+    if to - from > 0.999 {
+        return .Some(Slice { outer, inner, outer_from: 0.0, outer_to: whole_turn(), inner_from: 0.0, inner_to: whole_turn(), closed: true })
+    }
+    let a = from * whole_turn()
+    let b = to * whole_turn()
+    let half = (b - a) / 2.0
+    let away = d.gap / 2.0 + d.corner
+    if half <= 0.0 || turn(away, outer) >= half { return .None }
+    // Close to the hole a narrow slice has no room for two ends. There it comes to one point.
+    let far = turn(away, inner)
+    let (deep, bent) = if far < half { (inner, far) } else { (away / std.f32.sin(half), half) }
+    let near = turn(away, outer)
+    .Some(Slice { outer, inner: deep, outer_from: a + near, outer_to: b - near, inner_from: a + bent, inner_to: b - bent })
+}
+
+/// The point between the four corners of the slice: `along` from its start to its end, `out` from the hole outwards.
+pub fn Slice.spot(s: Slice, along: f32, out: f32) -> (f32, f32) {
+    let low = s.inner_from + (s.inner_to - s.inner_from) * along
+    let high = s.outer_from + (s.outer_to - s.outer_from) * along
+    (s.inner + (s.outer - s.inner) * out, low + (high - low) * out)
+}
+
+/// How long the slice is in the middle of its band.
+pub fn Slice.length(s: Slice) -> f32 {
+    ((s.outer_to - s.outer_from) * s.outer + (s.inner_to - s.inner_from) * s.inner) / 2.0
+}
+
+// The angle under which `away` beside a ray is seen at `reach`.
+priv fn turn(away: f32, reach: f32) -> f32 {
+    if reach <= away { return openhub.ui.shape.quarter_turn() }
+    std.f32.atan2(away, std.f32.sqrt(reach * reach - away * away))
+}
+
+@derive(Copy, Eq)
+pub enum Hit {
+    Slice { at: u64 }
+    Middle
+    Outside
+}
+
+/// What lies at `x`, `y` of the square. `ends` is where each slice ends, as a share. Each half of a gap belongs
+/// to the slice beside it, and a finger may miss the outer edge by `slack`.
+pub fn Disc.hit(d: Disc, x: f32, y: f32, ends: Vec<f32>, slack: f32, rtl: bool) -> Hit {
+    let across = if rtl { d.side / 2.0 - x } else { x - d.side / 2.0 }
+    let down = (y - d.middle()) / d.squash
+    let reach = std.f32.sqrt(across * across + down * down)
+    // Below the front edge one sees the side of a slice, which is as good as its face.
+    if reach > d.outer && down > 0.0 && d.drop > 0.0 {
+        let above = std.num.max<f32>(down - d.drop / d.squash, 0.0)
+        reach = std.num.min<f32>(reach, std.num.max<f32>(std.f32.sqrt(across * across + above * above), d.hole))
+    }
+    if reach < d.hole { return .Middle }
+    if reach > d.outer + slack { return .Outside }
+    let angle = std.f32.atan2(across, -down)
+    let share = (if angle < 0.0 { angle + whole_turn() } else { angle }) / whole_turn()
+    let from: f32 = 0.0
+    let last: Option<u64> = .None
+    for i in 0..ends.len() {
+        if ends[i] > from {
+            last = .Some(i)
+            if share < ends[i] { return .Slice { at: i } }
+            from = ends[i]
+        }
+    }
+    if last is .Some(i) { .Slice { at: i } } else { .Outside }
+}

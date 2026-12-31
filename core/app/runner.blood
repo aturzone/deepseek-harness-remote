@@ -21,6 +21,8 @@ priv const SAVE_RUNNING: i64 = 15000
 priv const KEPT_TRANSCRIPTS: u64 = 30
 priv const KEPT_BLOCKS: u64 = 200
 priv const KEPT_SIZE: u64 = 400000
+/// Links between sessions that are shown.
+priv const LINKS: u64 = 500
 
 @derive(Copy)
 pub struct Clock {
@@ -60,6 +62,7 @@ priv enum Job {
     Requests
     OpenRequests { source: str }
     SealRequests { source: str }
+    Links
     Pick { source: str, session: str }
     /// Making pixels of a picture.
     Decode { source: str, media: str }
@@ -91,6 +94,8 @@ priv enum Purpose {
     Media { media: str }
     Manage
     Form { subject: openhub.model.form.Subject }
+    /// Its text stays on its own screen, and never goes to the draft of the session.
+    Handoff { client: str }
 }
 
 priv struct Call {
@@ -306,6 +311,7 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
             } else { r.save_failed = true }
         }
         .Drafts | .Requests => r.open_rows(job, end)
+        .Links => r.show_links(mut app, end, now)
         .OpenDraft { source, session } => {
             if end is .Done(payload) {
                 let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
@@ -608,7 +614,11 @@ priv fn Runner.ask(mut r: Runner, mut app: openhub.app.headless.App, ask: openhu
     }
     r.next_call += 1
     let call = r.next_call
-    let purpose = match command.clone() {
+    let handed: Option<str> = match command {
+        .Prompt { client_id, .. } | .Create { client_id, .. } => if app.hub.handoff.owns(client_id) { .Some(client_id.clone()) } else { .None }
+        _ => .None
+    }
+    let purpose = if handed is .Some(client) { Purpose.Handoff(client.clone()) } else { match command.clone() {
         .Probe(_) | .SignIn(_) => Purpose.Connect
         .OpenSession(session) => Purpose.Open(session)
         .ReadHistory { session, .. } => Purpose.History(session)
@@ -618,7 +628,7 @@ priv fn Runner.ask(mut r: Runner, mut app: openhub.app.headless.App, ask: openhu
         .ReadMedia(media) => Purpose.Media(media)
         .OpenForm { subject, .. } | .SendForm { subject, .. } => Purpose.Form(subject)
         other => if openhub.state.catalog.manages(other) { Purpose.Manage } else { Purpose.Other }
-    }
+    } }
     r.pending.push(Call { call, source: source.clone(), purpose })
     let reply = openhub.adapter.registry.Runtime.run(mut r.running[i].runtime, call, command, now.wall)
     r.take_reply(mut app, source, move reply, now)
@@ -735,6 +745,10 @@ priv fn Runner.ended(mut r: Runner, mut app: openhub.app.headless.App, call: u64
         .Form(subject) => {
             let msg = openhub.state.editor.Msg.Called { source, subject, end: end.clone() }
             let _ = r.dispatch(mut app, openhub.state.hub.Msg.Form { msg }, now)
+        }
+        .Handoff(client) => {
+            let msg = openhub.state.handoff.Msg.Ended { client, end: end.clone() }
+            let _ = r.dispatch(mut app, openhub.state.hub.Msg.Handoff { msg }, now)
         }
         .Answer(request) => {
             if end is .Unavailable {
@@ -1276,6 +1290,28 @@ priv fn Runner.open_rows(mut r: Runner, job: Job, end: openhub.port.frame.End) {
     if !good { r.save_failed = true }
 }
 
+priv fn Runner.show_links(mut r: Runner, mut app: openhub.app.headless.App, end: openhub.port.frame.End, now: Clock) {
+    let wide: u64 = 7
+    if end is .Done(payload) && openhub.port.db.rows(payload) is .Some(rows) && rows.columns == wide {
+        let links: Vec<openhub.model.handoff.Link> = []
+        let i: u64 = 0
+        while i < rows.values.len() {
+            // One of a later version, or of a source that this build does not show, stays in the database.
+            if openhub.model.handoff.outcome_from(int_at(rows, i + 6) ?? -1i64) is .Some(outcome)
+                && r.kept_at(text_at(rows, i + 2)) is .Some(_) && r.kept_at(text_at(rows, i + 4)) is .Some(_) {
+                links.push(openhub.model.handoff.Link {
+                    at: int_at(rows, i) ?? 0i64, client: text_at(rows, i + 1), from_source: text_at(rows, i + 2), from_session: text_at(rows, i + 3)
+                    to_source: text_at(rows, i + 4), to_session: text_at(rows, i + 5), outcome
+                })
+            }
+            i += wide
+        }
+        let _ = r.dispatch(mut app, openhub.state.hub.Msg.Handoff { msg: openhub.state.handoff.Msg.Kept { links } }, now)
+        return
+    }
+    r.save_failed = true
+}
+
 /// The index that arrived before the row of its source was there.
 priv fn Runner.save_index(mut r: Runner, app: openhub.app.headless.App, source: str) {
     let projects: Vec<openhub.model.project.Project> = []
@@ -1416,6 +1452,7 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
     if r.kept.len() == 0 { return }
     let _ = r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.list_requests()), Job.Requests)
     let _ = r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.list_drafts()), Job.Drafts)
+    let _ = r.send(openhub.port.frame.DB_QUERY, openhub.port.db.one(openhub.store.queries.list_links(LINKS)), Job.Links)
 }
 
 /// Sources of the sample adapter, in a build that has it.

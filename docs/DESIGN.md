@@ -43,7 +43,7 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 | `island` | `#FFFFFF` | `#161616` | Content |
 | `well` | `#F5F5F5` | `#1A1A1A` | Field, code, nested tile |
 | `raised` | `#EEEEEE` | `#242424` | Own messages, paired action |
-| `line` | `#E0E0E0` | `#2E2E2E` | Hairline, rule between rows, bed of the ring |
+| `line` | `#E0E0E0` | `#2E2E2E` | Hairline, rule between rows |
 | `ink` | `#161616` | `#FAFAFA` | Text |
 | `on_raised` | `#161616` | `#FAFAFA` | Content on raised |
 | `quiet` | `#6B6B6B` | `#8F8F8F` | Secondary text |
@@ -74,7 +74,7 @@ Every neutral is a step of OpenCode's grey scale (D-32): pure grey, never tinted
 | Width | 480 for one column, a list or a form; 980 for two columns with their bar and composer |
 | Target | 48 minimum; 56 for Allow, Deny and Send |
 | Stroke | 2 for icons on a 24 grid; 1 for a hairline |
-| Ring | 132 wide; its bold piece 18 |
+| Donut | 148 square, hole 96 wide; slices with corners of 4 and gaps of 4. Tilted: 80% high with a side of 8 |
 
 ### 3.1 The user's colour
 
@@ -111,7 +111,7 @@ The tile is the one motif: something is docked, on its way, or asks for a place.
 | Failed | Outline with a cross | Bold; as a pill, outlined | Outline |
 
 - Fill is the strongest form and belongs to what needs the user. The main action has the same strength with the default accent, but it always has a verb or an arrow and sits where actions sit.
-- Groups of a chart differ by the weight and texture of their line, as on a printed map: bold, broken, plain, thin, faint. The legend shows a piece of the same line.
+- Groups of a chart differ by ink, edge and texture, as on a printed map: full, barred, grey, railed, dotted, faint. The legend shows a piece of the same filling. The numbers are always written.
 - A field with a wrong value has a strong line around it, and the words below say why.
 - **Waiting for something.** An action that cannot be used yet is an empty seat: `well`, a hairline and its word in `quiet`. It is never a faded copy of the filled button, because on a dark screen that is a large grey slab, brighter than what the user should do first. When it can be used, ink fills it.
 - **What is asked.** The filled tile of a request carries what it is about: a prompt for a command, a question mark for a question.
@@ -172,21 +172,37 @@ The mark of the product stands on a page once at most, and only where the produc
 
 ### 6.2 The character
 
-A face at a desk, made of a tile and a line. It is the same for every agent, because it stands for the work and not for a harness (I-6); the mark beside it says whose it is. Its geometry is in `core/ui/figure.blood`.
+Somebody at a desk, made of a body, two eyes and a line. It stands for the work of a session and not for a harness (I-6); the mark beside it says whose it is. The geometry is in `core/ui/figure.blood`, what is drawn in `core/ui/components/character.blood`.
+
+**What the source says** is told by the pose, the eyes and the desk, for every body in the same way.
 
 | The source says | It does | Moves |
 | --- | --- | --- |
-| Working | Looks down, and a line is written on the desk | The line, in 1.6 s, for one figure on a page |
+| Working | Leans over the desk and looks down, and a line is written | The line, in 1.6 s, for one figure on a page |
 | Queued | Looks up; three dots wait on the desk | No |
-| Needs you | Has risen and holds up a hand | No |
-| New reply | Smiles over a full line | No |
-| Failed | Only an outline, over a broken line | No |
-| Quiet | A quiet tile that sits low, with closed eyes | No |
-| Nobody can be heard | A quiet outline without a desk | No |
+| Needs you | Has risen, looks at the user and holds up a hand | No |
+| New reply | Smiles with its eyes over a full line | No |
+| Failed | Tilted, with crossed eyes, over a broken line | No |
+| Quiet | Sits low, with closed eyes | No |
+| Nobody can be heard | A broken outline without eyes and desk | No |
 
-- **Only what is known.** A session of a source that cannot be heard is never shown at work (I-10). A character has no name, no mood and no words of its own.
-- **Where.** At the end of a session row on the Hub, above its word; before the note in the title bar of a session; on the page of a source, one for each session in which something goes on, five at most, with the numbers in words. Nowhere else.
+**How it looks** says nothing. It is a face to recognise (D-108 to D-110).
+
+| Part | Choices | Without a choice |
+| --- | --- | --- |
+| Body | Cube, pill, hexagon, dome, drop, tile | From the id of the session |
+| Eyes | Dots, slanted, squares, lenses | From the id of the session |
+| Surface | Solid, soft, outline | Solid |
+| Colour | Any | White |
+| Name | Up to 24 characters | None |
+
+- **Colour never says a state.** Desk and hand are in `ink`. Below 3:1 a neutral line stands around the body.
+- **Size.** In a row the body is flat. From 64 dp on it has a side away from the light and a glint.
+- **Eyes stay inside the body** in every pose, with a margin. Tests check it.
+- **Only what is known.** A session of a source that cannot be heard is never shown at work (I-10). A character has no mood and no words of its own.
+- **Where.** At the end of a session row on the Hub, above its word; before the note in the title bar of a session; on the page of a source, one for each session in which something goes on, five at most, with the numbers in words; and on the screen Appearance. Nowhere else.
 - The hand and the direction of writing mirror in RTL. The word beside it is what TalkBack reads; where there is no such word, the figure has a label.
+- **Appearance.** The preview shows each state when it is pressed and says that it is not what happens now. The eyes of the large figure follow the finger, and go back when it is lifted.
 
 ## 7. Motion
 
@@ -197,10 +213,12 @@ A face at a desk, made of a tile and a line. It is the same for every agent, bec
 | Press | 90 ms | Scale to 0.97 |
 | Tile, chip or button change | 180 ms | Quartic ease-out |
 | Island to screen | 280 ms | Grows from its place; follows the Back gesture and can be reversed |
-| Dock or undock | 320 ms | Small overshoot; the only one in the product. A main tile waits at 84% of its size and docks when it gets something to do |
+| Dock or undock | 320 ms | Small overshoot; a chosen slice of the donut has the same, and nothing else has one. A main tile waits at 84% of its size and docks when it gets something to do |
 | Sheet | 220 ms in, 160 ms out | Follows the finger |
-| Screen opens | 420 ms | Its islands rise 16 dp, its sections dock one after the other from 94% size, the ink of the ring sweeps over its grey bed |
-| Figure change | 400 ms | The pieces of the ring grow and shrink in place |
+| Screen opens | 420 ms | Its islands rise 16 dp, its sections dock one after the other from 94% size, the slices of the donut arrive on their grey beds one after the other |
+| Figure change | 400 ms | The slices of the donut grow and shrink in place |
+| Slice of the donut chosen | 320 ms | Comes forward with the overshoot of docking |
+| Donut tilted | 420 ms | The disc leans back and gets a side |
 | Reduced motion | None | Everything goes straight to its end. Only the darkness behind a sheet still fades, in 120 ms |
 
 - Blood moves things with springs, not easing curves. `motion.blood` gives each moment a spring of that duration without overshoot; only docking bounces (D-40).
@@ -221,7 +239,7 @@ A face at a desk, made of a tile and a line. It is the same for every agent, bec
 
 The foundation is `core/ui/system/`: surfaces, states, lines, movement and page layout. Its [README](../core/ui/system/README.md) is the catalogue.
 
-`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Shares`, `ItemRow`, `Meter`, `Confirm`, `Character`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
+`Island`, `NotchIsland`, `DockTile`, `Cluster`, `Row`, `Chip`, `ActionPair`, `Field`, `Toggle`, `StateRing`, `Bars`, `HubMark`, `HarnessMark`, `MarkArt`, `StepGroup`, `Approval`, `Question`, `Bubble`, `CodeWell`, `Table`, `ImageBlock`, `Composer`, `Dock`, `Sheet`, `Notice`, `Skeleton`, `ColorPicker`, `Donut`, `ItemRow`, `Meter`, `Confirm`, `Character`, `PersonaChoice`. With the milestone that needs them: `DiffWell`, `TaskList`, `FileTile` (M2–M5), `TerminalGrid` (M5), `RemoteView`, `VoiceBar` (M7).
 
 Screens use only these. AGENTS §5 rule 7 lists what a component must have before it is added.
 
@@ -233,6 +251,8 @@ The command, its source and its folder share one well, because all three are wha
 
 **Colour picker.** The preview is the app itself: the Hub mark, a link, a chosen row and a main button. A slider is a row of seats, and its thumb a tile in the chosen colour; the value stands beside its name.
 
+**Donut.** How a real count is made up, never progress. The middle says the total, or the number and word of the slice that is chosen; that slice comes forward and the others step back. The legend is the way for TalkBack, 48 dp a line. A small button below tilts the disc or lays it down. With large text the legend goes under the disc, and a name that does not fit the hole stands below it (D-111).
+
 **Skeleton.** It has the anatomy of what will come, a list or a conversation, and stands still.
 
 **Composer.** One field, attach, microphone and one main tile that is Send, Queue, Steer or Stop. The tile's word is always available to TalkBack. Where the source has commands, a button inside the field opens them.
@@ -243,7 +263,7 @@ When the source cannot be heard, what is typed stays, Send and Stop are empty se
 
 **Confirm.** Deleting, archiving, compacting and removing a source ask once, in the place of the button that was pressed: one sentence that says what will happen, then Cancel and the action. It is not a request of an agent and never looks like one.
 
-**Item row.** One line that is read, opened, switched or chosen. The whole line is the target. Something that can only be changed on the computer has no switch, and a line below the island says so.
+**Item row.** One line that is read, opened, switched or chosen. A round sign means one of the list, a square with a tick any number of it. The whole line is the target. Something that can only be changed on the computer has no switch, and a line below the island says so.
 
 **Meter.** What the source reports, in numbers and as a bar. Without a reported limit there is no bar and no percentage.
 
@@ -266,7 +286,7 @@ Every page may have **one identity** (§6.1), **one main action**, filled and do
 - **Lines, from the edge of the screen.** 12 the edge of islands and of the title bar; 36 the words of islands, section labels, notes and answers; 92 the words of a row.
 - **Title bar.** One height at normal text on every page: a title in one line, or a title and a note. Buttons at its sides are seated, not framed.
 - **Rhythm.** 20 between groups, 8 from a label to its island, 6 inside a cluster.
-- **Say it once.** A state is a word where it is news. A quiet session shows its age instead. The ring of shares appears from five sessions on, and only when they differ. "Nothing needs you" is a quiet line and no headline.
+- **Say it once.** A state is a word where it is news. A quiet session shows its age instead. The donut appears from five sessions on, and only when they differ. "Nothing needs you" is a quiet line and no headline.
 - **Empty** is one island with one sentence. **Loading** is an outline of what will come. **A failure** says what happened and has one action.
 - **Bottom.** A page runs on below the navigation bar and leaves its height free.
 
@@ -296,17 +316,19 @@ Hub                                  Session
 | --- | --- |
 | First run | The mark, what is missing, one sentence, and the way in, docked. No tutorial |
 | Hub | Requests, sessions, sources. A row has the tile of its source, its title, and at its end the figure with its word. New session is docked in the sessions; without a source that can start one, Connect is docked in the sources |
+| Appearance | The preview with its states, then body, eyes, surface, colour and name, each in one island, and "Use default" at the end (§6.2) |
 | Scan | A camera picture in one island, one sentence, and one way back to typing (D-81). The frame stands around the picture and nothing lies on it or moves. A code that was read is shown as an address and waits for a press |
 | Sessions | Source chips, search, one island per project |
 | Session | Opens at its end, or at its top when a request waits there; a request that arrives brings the page to the top. Steps are grouped; errors and requests never fold. The title bar says what the agent does, with its figure |
 | New session | Source, if more than one can start a session; a folder known from its sessions, or the source's own choice; an optional name. Reached from Hub and from a source |
-| Session options | Model, agent and tools; work; history; context and limits; name; archive and delete. Only what the source can do |
+| Session options | Model, agent and tools; work; history; other sessions (D-112); context and limits; name; appearance; archive and delete. Only what the source can do |
 | Search, archived sessions | Reached from a source. An archived session opens, or comes back |
 | Go back or copy | The messages of the user are the points, the latest first. Going back asks once more and can be undone until it is kept, which asks again |
 | Related sessions | A question beside the session, its subagents, and where a copy came from |
 | Files, changes, move | Read from the computer. Nothing here writes a file or makes a commit |
 | Background work, permissions | A running job stops, and an allowed action is forgotten, with a second press |
 | Model, agent, commands | One list each. A long one has a search field. What is in use is marked |
+| Send to another agent | What it should do, what goes with it, and where. Then the whole text on a page of its own, and Send docked there. A line that looks like a secret stands out with its number, and Send asks once more. The end is said on the same page, with the way to the other session (D-112) |
 | Run a command | Its name, what it does, one optional text, Run |
 | Connect | One island with one step at a time under one heading, which says where the connection stands. Nothing on it moves. Each failure names the failed step and one action. Other ways in, such as a code, stand above the step (§9.3) |
 | Source | Its emblem, connection and age, version when reported, who is at work; new session or sign in docked there. Then work, this phone, the computer, and removing it last |

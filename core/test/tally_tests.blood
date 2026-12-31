@@ -1,0 +1,95 @@
+/// The groups of sessions behind the donut of the Hub: what is counted, what is chosen, and how the look is kept.
+namespace openhub.test.tally
+
+priv fn entry(source: str, id: str, move state: openhub.model.session.State) -> openhub.state.session.SessionEntry {
+    openhub.state.session.SessionEntry {
+        source: source.clone()
+        session: openhub.model.session.Session { id: id.clone(), project: .None, title: id.clone(), state, last_activity: .None }
+    }
+}
+
+priv fn hub(heard: openhub.model.source.State) -> openhub.state.hub.State {
+    openhub.state.hub.State {
+        sources: openhub.state.source.State { entries: [
+            openhub.state.source.Entry { id: "a", name: "A", adapter: "demo", state: .Live },
+            openhub.state.source.Entry { id: "b", name: "B", adapter: "demo", state: heard.clone() },
+        ] }
+        sessions: openhub.state.session.State { sessions: [
+            entry("a", "1", .NeedsYou), entry("a", "2", .Working), entry("a", "3", .Queued { count: 2 }), entry("a", "4", .Idle),
+            entry("b", "5", .Working), entry("b", "6", .Failed), entry("b", "7", .NewReply), entry("b", "8", .Queued { count: 0 }),
+        ] }
+    }
+}
+
+priv fn choose(mut s: openhub.state.hub.State, group: openhub.state.tally.Group) {
+    let _ = openhub.state.hub.on(mut s, .Tally { msg: .Choose { group } }, 1, 1)
+}
+
+test "every session is counted once, and one that cannot be heard is not at work" {
+    let all = hub(.Live).counts()
+    assert all.total() == 8 && all.working == 4 && all.away == 0
+    for lost in [openhub.model.source.State.Idle, .Connecting, .Stale { since: 1 }, .NeedsSignIn] {
+        let n = hub(lost).counts()
+        assert n.total() == 8 && n.working == 2 && n.away == 2
+        assert n.needs == 1 && n.failed == 1 && n.replies == 1 && n.idle == 1
+    }
+}
+
+test "the sum is told from five sessions on, and only when they differ" {
+    let n = openhub.state.tally.Counts { working: 4 }
+    assert !n.tells()
+    assert !openhub.state.tally.Counts { working: 5 }.tells() && !openhub.state.tally.Counts { working: 3, idle: 1 }.tells()
+    assert openhub.state.tally.Counts { working: 4, idle: 1 }.tells() && openhub.state.tally.Counts { working: 4, away: 1 }.tells()
+}
+
+test "a group is chosen, replaced, let go by a second press, and cleared" {
+    let s = hub(.Live)
+    let before = s.revision
+    choose(mut s, .Working)
+    assert s.tally.chosen == .Some(openhub.state.tally.Group.Working) && s.revision == before + 1
+    choose(mut s, .Failed)
+    assert s.tally.chosen == .Some(openhub.state.tally.Group.Failed)
+    choose(mut s, .Failed)
+    assert s.tally.chosen is .None
+    choose(mut s, .Idle)
+    let _ = openhub.state.hub.on(mut s, .Tally { msg: .Clear }, 1, 1)
+    assert s.tally.chosen is .None
+    let still = s.revision
+    let _ = openhub.state.hub.on(mut s, .Tally { msg: .Clear }, 1, 1)
+    // A group without sessions cannot be chosen: a tap may come after its last session has gone.
+    choose(mut s, .Away)
+    assert s.tally.chosen is .None && s.revision == still
+}
+
+test "a choice goes when its last session does, and stays when others change" {
+    let s = hub(.Live)
+    choose(mut s, .Failed)
+    put(mut s, "7", .Idle)
+    assert s.tally.chosen == .Some(openhub.state.tally.Group.Failed)
+    put(mut s, "6", .Working)
+    assert s.tally.chosen is .None
+    // The source goes, and with it all that the group had.
+    let t = hub(.Live)
+    choose(mut t, .Replies)
+    let _ = openhub.state.hub.on(mut t, .RemoveSource { source: "b" }, 1, 1)
+    assert t.tally.chosen is .None
+}
+
+priv fn put(mut s: openhub.state.hub.State, id: str, move state: openhub.model.session.State) {
+    let one = entry("b", id, move state)
+    let _ = openhub.state.hub.on(mut s, .Fact { source: "b", fact: .IndexDelta { projects: [], sessions: [one.session.clone()], removed: [] } }, 1, 1)
+}
+
+test "the donut is flat until the user tilts it, and that is kept" {
+    let s = openhub.state.settings.State {}
+    assert !s.depth && openhub.state.settings.on(mut s, .SetDepth { on: false }).len() == 0
+    let c = openhub.state.settings.on(mut s, .SetDepth { on: true })
+    assert s.depth && c.len() == 1 && c[0] == openhub.state.settings.Change.Depth { on: true }
+    let key = openhub.port.db.Value.Text { value: openhub.store.queries.META_DEPTH }
+    let kept = openhub.port.db.Rows { columns: 2, values: [key.clone(), openhub.port.db.Value.Text { value: openhub.state.settings.DEPTH_ON }] }
+    assert openhub.app.headless.restore_look(kept) is .Some(back) && back == s
+    // Something else in its place is damage, as for every other choice.
+    let odd = openhub.port.db.Rows { columns: 2, values: [key, openhub.port.db.Value.Text { value: "perhaps" }] }
+    assert openhub.app.headless.restore_look(odd) is .None
+    assert openhub.store.queries.read_look().args.len() == 5
+}

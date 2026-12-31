@@ -1,6 +1,6 @@
 # OpenBot parity: plan
 
-Status: **proposal, 2026-12-31**, epic #5. It changes no rule. Decisions D-90 to D-107 are proposals until they are in [DECISIONS.md](../DECISIONS.md). Milestones and their gates in [ROADMAP.md](../ROADMAP.md) stand: only the current milestone is implemented.
+Status: **plan, answered by the owner on 2026-12-31**, epic #5. In force are D-90 to D-93, D-100, D-101, D-106 and, for the handover only, D-107, all in [DECISIONS.md](../DECISIONS.md). D-94 to D-99 and D-102 to D-105 are still proposals. Milestones and their gates in [ROADMAP.md](../ROADMAP.md) stand: only the current milestone is implemented, with the two exceptions of AGENTS §7.
 
 Facts about OpenBot were read from its public site, documentation and source (v0.98.1). It was not run. Its licence is PolyForm Noncommercial, so only ideas were used.
 
@@ -24,7 +24,7 @@ Facts about OpenBot were read from its public site, documentation and source (v0
 4. **Beat OpenBot between computers:** narrow one-way grants, sealed messages that wait for a sleeping computer, results that arrive by themselves.
 5. **Claim parity only after the audit in M8** (D-25).
 
-Out of scope by proposal D-90: hosted servers, billing, CRM, app builder, wallet, own email client, own marketplace.
+Not part of the parity test, but not dropped (D-90): hosted servers, billing, CRM, app builder, wallet, email client, marketplace. They are free work for when nothing else is ready, under the label `priority/when-idle`.
 
 ## 3. Architecture
 
@@ -57,12 +57,12 @@ New code when its milestone comes: `core/model/{agent,mesh,flow}.blood`, `core/s
 | Phase | Milestone | Result | Exit check |
 | --- | --- | --- | --- |
 | 0 Truth | M0–M2 | DSH P0, merged UI and QR, S-4, S-6, true poses | Owner accepts M0; 0 frames when idle |
-| 1 Reach | M3 | Link mode, notifications, widgets, share, lock | Closed for an hour, an approval alerts within 10 s |
-| 2 Hand over | M2–M3, if D-101 is accepted | "Send to another agent" from the phone | A diff goes from OpenCode to DSH with one confirmed press; both show the origin |
-| 3 Gateway | M5; its texts and spikes earlier, if D-93 is accepted | Pairing, first connector, phone tools | ROADMAP §8 |
+| 1 Reach | M3 | Link mode, refresh job, notifications without buttons that decide, widgets, share, lock | Closed for an hour, an approval alerts within 10 s |
+| 2 Hand over | M2–M3 (D-101) | "Send to another agent" from the phone | A diff goes from OpenCode to DSH with one confirmed press; both show the origin |
+| 3 Gateway | M5; its texts and spikes now (D-93) | Pairing, first connector, phone tools | ROADMAP §8 |
 | 4 Mesh on one computer | M5 | Directory, grants, messages, limits | Two harnesses finish an ask and an answer; a loop pauses with a request |
 | 5 Flows | M6 | Durable runs, schedules, checks | A crash in any step gives the right state or "needs you" |
-| 6 Between computers | M6 instead of M8, if D-100 is accepted | Links, waiting messages, files, own relay | An ask to a sleeping computer is answered after it wakes |
+| 6 Between computers | M6 (D-100) | Links, waiting messages, files, own relay | An ask to a sleeping computer is answered after it wakes |
 | 7 Voice and screens | M7 | As in ROADMAP §10 | As there |
 | 8 Spaces | M8 | Tasks, notes, files, crew | A conflict is visible; a task always has one owner |
 | 9 Audit | M8 | Parity claim | The ten tasks below pass on a phone |
@@ -82,17 +82,19 @@ New code when its milestone comes: `core/model/{agent,mesh,flow}.blood`, `core/s
 9. Send a file or picture both ways.
 10. Speak a request in Persian or English.
 
-## 6. Owner answers needed
+## 6. The owner's answers
 
-| Question | Proposal | Without an answer |
+| Question | Answer, 2026-12-31 | Recorded |
 | --- | --- | --- |
-| What is out of scope? | D-90 | Parity cannot be declared |
-| May gateway texts and spikes start now? | D-93: yes | They wait for M5 |
-| Handover by the phone before M5? | D-101: yes | It waits |
-| Links between computers in M6? | D-100: yes | M8 |
-| Push route (Q-4)? | D-106: Link mode, then UnifiedPush | Link mode |
-| Different shapes and names for agents (Q-5)? | D-92: yes, no colour | One figure |
-| One moving figure per screen? | D-91: yes | DESIGN §7: one |
+| What is out of scope? | Nothing for ever. The parts outside the ten tasks are free work for quiet times, with issues and a label | D-90, [DEVELOPMENT](../DEVELOPMENT.md) §7 |
+| May gateway texts and spikes start now? | Yes. Product code waits for M5 | D-93, [OGP-V1](OGP-V1.md) |
+| Handover by the phone before M5? | Yes | D-101, D-112 |
+| Links between computers in M6? | Yes. OpenTunnel was studied as an optional path | D-100, D-113 |
+| Push route (Q-4)? | Link mode first, UnifiedPush as an option | D-106, D-114, D-115 |
+| Different shapes and names for agents (Q-5)? | Yes, **and a colour the user chooses, white at first** | D-92, D-108 to D-110 |
+| One moving figure per screen? | Unchanged | D-74, D-91 |
+
+Still open for the owner: grants (D-96, before M5), run rules of flows (D-102, before M6), remote video (D-105, before M7), and OpenTunnel in M5 (Q-8).
 
 ## 7. Limits that stay
 

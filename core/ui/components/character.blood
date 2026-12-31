@@ -1,17 +1,19 @@
-/// The one who does the work of a session: a face at a desk, drawn from the parts of the product, a tile and a line. It
-/// is the same figure for every agent, so it says nothing about whose agent it is; the mark beside it does that (I-6).
-/// What it does is what the source says about the session, and never more (I-10):
+/// The one who does the work of a session: a body with two eyes at a desk. All of them are of one family. The body, the
+/// eyes, the treatment and the colour say who it is, and are chosen by the user or come from the id of the session
+/// (core/model/persona.blood). None of them says whose agent it is; the mark beside it does that (I-6).
 ///
-///     Working   it looks down, and a line is written on the desk
+/// What it does is what the source says about the session, and never more (I-10). Every body shows it in the same way:
+///
+///     Working   it leans over the desk and looks at the line that is written there
 ///     Queued    it looks up, and three dots wait on the desk
-///     Needs     it has risen and holds up a hand
+///     Needs     it has risen, looks at the user with wide eyes and holds up a hand
 ///     Done      it smiles over a full line
-///     Failed    the tile is only a line, and what lies on the desk is broken
-///     Idle      a quiet tile that sits low, with closed eyes
-///     Away      nobody can be heard: an outline without a desk
+///     Failed    it has tipped over, its eyes are crosses, and the line is broken
+///     Idle      it has settled on the desk with closed eyes
+///     Away      nobody can be heard: an empty seat, a broken outline without eyes and without a desk
 ///
-/// Every state differs by its shape and not by a colour. Between two states the figure rises or sits down once. Only
-/// `Working` goes on, and only where a screen lets it (DESIGN §7).
+/// Every state differs by its form and not by a colour, in every treatment. Between two states the figure moves once.
+/// Only `Working` goes on, and only where a screen lets it (DESIGN §7).
 namespace openhub.ui.components.character
 
 /// One figure as a part of another component. Without a `label` it is decoration, for a place where a word beside it
@@ -19,8 +21,11 @@ namespace openhub.ui.components.character
 @derive(Eq)
 pub struct Figure {
     pub pose: openhub.ui.figure.Pose
+    pub persona: openhub.model.persona.Look = openhub.model.persona.Look {}
     pub moving: bool = false
     pub label: str = ""
+    /// Where the user holds the eyes, only where a figure can be touched.
+    pub held: Option<openhub.ui.figure.Gaze> = Option.None
 }
 
 /// `behind` is the colour under the figure.
@@ -31,29 +36,73 @@ pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figu
     let g = v.open_stack(key, ui.Box { style: flow, ..ui.Box.fixed(size, size) })
     if figure.label == "" { v.decorative() } else { v.describe_label(figure.label) }
     let dock = openhub.ui.motion.Moment.Dock
-    let rise = openhub.ui.system.moving.follow(look, mut v, "rise", openhub.ui.figure.height(pose), dock)
-    let hand = openhub.ui.system.moving.follow(look, mut v, "hand", if pose == openhub.ui.figure.Pose.Needs { 1.0 } else { 0.0 }, dock)
-    let body = openhub.ui.figure.body(size, rise, look.rtl)
-    let hollow = pose == openhub.ui.figure.Pose.Failed || pose == openhub.ui.figure.Pose.Away
-    let calm = pose == openhub.ui.figure.Pose.Idle || pose == openhub.ui.figure.Pose.Away
-    let ink = if calm { c.quiet } else { c.ink }
-    let face = if hollow {
-        openhub.ui.system.surface.outline(ink, body.face.corner)
-    } else {
-        openhub.ui.system.surface.solid(if calm { c.raised } else { ink }, body.face.corner)
+    let to = openhub.ui.figure.posture(pose)
+    let posture = openhub.ui.figure.Posture {
+        lift: openhub.ui.system.moving.follow(look, mut v, "lift", to.lift, dock)
+        tall: openhub.ui.system.moving.follow(look, mut v, "tall", to.tall, dock)
+        lean: openhub.ui.system.moving.follow(look, mut v, "lean", to.lean, dock)
+        hand: openhub.ui.system.moving.follow(look, mut v, "hand", to.hand, dock)
+        loose: openhub.ui.system.moving.follow(look, mut v, "loose", to.loose, dock)
     }
-    let style = v.style(face)
-    openhub.ui.system.surface.place(mut v, "face", body.face.x, body.face.y, body.face.wide, body.face.high, style)
-    v.decorative()
-    let gaze = if hollow || calm { ink } else { behind }
+    let own = openhub.ui.figure.gaze(pose)
+    let aim = figure.held ?? own
+    let gaze = openhub.ui.figure.Gaze {
+        x: openhub.ui.system.moving.follow(look, mut v, "gaze_x", aim.x, dock)
+        y: openhub.ui.system.moving.follow(look, mut v, "gaze_y", aim.y, dock)
+    }
+    let persona = figure.persona
+    let body = openhub.ui.figure.body(persona.shape, posture, size, look.rtl)
+    let color = persona.color ?? openhub.ui.tokens.PERSONA
+    let ink = openhub.ui.tokens.persona_ink(c, color, behind)
+    let away = pose == openhub.ui.figure.Pose.Away
+    let solid = persona.treatment == openhub.model.persona.Treatment.Solid
+    let outline = persona.treatment == openhub.model.persona.Treatment.Outline
+    let u = body.unit
+    // Where the colour itself can be told from what is behind it, it draws the line; otherwise a neutral one does.
+    let edge = ink.contour ?? color
+    let rich = size >= openhub.ui.tokens.MARK_LARGE
+    let bold = u * 1.5
+    let thin = if rich { u * 0.5 } else { u * 0.875 }
+    let filled = if solid { color } else { ink.soft }
+    let rim = !solid || ink.contour is .Some(_)
+    let inset = if rim { thin } else { 0.0 }
+    let deep = u * 0.875
+    let inner = smaller(body.corners, inset, 0.0, body)
+    let inner_tile = smaller(body.tile, inset, 0.0, body)
+    let front = if rich { smaller(inner, deep, 1.0, body) } else { inner.clone() }
+    let front_tile = if rich { smaller(inner_tile, deep / 2.0, 1.0, body) } else { inner_tile.clone() }
+    if !away && !outline && (rim || rich) {
+        // From the outside to the inside, and what comes later covers the middle of it.
+        v.canvas_static("back", ui.Size.new(size, size)) { mut p =>
+            if rim { shell(mut p, body, body.corners, body.tile, edge) }
+            // A step away from the light a large body shows its side.
+            if rich { shell(mut p, body, inner, inner_tile, if solid { ink.shade } else { ink.soft_shade }) }
+        }
+        v.decorative()
+    }
     v.canvas_static("lines", ui.Size.new(size, size)) { mut p =>
-        for each in openhub.ui.figure.eyes(body, pose) { stroke(mut p, body, each, gaze) }
-        for each in openhub.ui.figure.desk(body, pose) { stroke(mut p, body, each, ink) }
-        // The rest of the line that is being written.
-        if pose == openhub.ui.figure.Pose.Working { along(mut p, body, body.to, c.raised, ui.canvas.Drift.Still) }
-        if hand > 0.0 {
-            let up = openhub.ui.figure.Stroke { x1: body.arm, y1: body.elbow, x2: body.arm, y2: body.elbow - body.reach * hand, width: body.line }
-            stroke(mut p, body, up, ink)
+        if away {
+            dashes(mut p, body, openhub.ui.figure.skin(body.corners, u / 2.0), 11.0, u, edge)
+            if body.tile.len() > 0 { around(mut p, body, body.tile, u, u, edge) }
+        } else {
+            if outline {
+                around(mut p, body, body.corners, bold, bold, edge)
+                if body.tile.len() > 0 { around(mut p, body, body.tile, u, u, edge) }
+                // The colour stays to be seen inside the neutral line.
+                if ink.contour is .Some(_) { around(mut p, body, body.corners, bold, bold * 0.375, color) }
+            } else {
+                fill(mut p, body, front, front_tile, if rich { deep } else { 0.0 }, filled)
+                if rich { shine(mut p, body, front, if solid { ink.glint } else { edge }) }
+            }
+            let eyes = if outline { edge } else if solid { ink.eyes } else { ink.soft_eyes }
+            let glint = if outline { behind } else { filled }
+            for each in openhub.ui.figure.eyes(body, persona.eyes, pose, gaze) {
+                stroke(mut p, body, each, if each.glint { glint } else { eyes })
+            }
+            for each in openhub.ui.figure.desk(size, pose) { stroke(mut p, body, each, c.ink) }
+            // The rest of the line that is being written.
+            if pose == openhub.ui.figure.Pose.Working { along(mut p, look.rtl, size, 1.0, c.raised, ui.canvas.Drift.Still) }
+            if posture.hand > 0.0 { raise(mut p, body, openhub.ui.figure.arm(body, posture.hand), posture.hand, edge) }
         }
     }
     v.decorative()
@@ -62,9 +111,9 @@ pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figu
         // The toolkit writes the line, and nothing is built again. At rest a part of it is written.
         v.canvas("writing", ui.Size.new(size, size)) { mut p, _t =>
             if writes {
-                along(mut p, body, body.to, ink, ui.canvas.Drift.Fill { period_ns: openhub.ui.motion.WORKING_PERIOD_NS })
+                along(mut p, look.rtl, size, 1.0, c.ink, ui.canvas.Drift.Fill { period_ns: openhub.ui.motion.WORKING_PERIOD_NS })
             } else {
-                along(mut p, body, body.from + (body.to - body.from) * openhub.ui.figure.written(), ink, ui.canvas.Drift.Still)
+                along(mut p, look.rtl, size, openhub.ui.figure.written(), c.ink, ui.canvas.Drift.Still)
             }
         }
         v.decorative()
@@ -75,29 +124,192 @@ pub fn draw<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figu
 /// The most figures that stand side by side. The words beside them say how many there are.
 pub const CREW: u64 = 5
 
-/// Several figures in a row, the first ones of `poses`. They stand still, and they are decoration: whoever draws them
+/// Several figures in a row, the first ones of `figures`. They stand still, and they are decoration: whoever draws them
 /// says in words who they are.
-pub fn crew<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, poses: Vec<openhub.ui.figure.Pose>, behind: u32) {
+pub fn crew<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, figures: Vec<Figure>, behind: u32) {
     let flow = openhub.ui.look.flow(look, mut v)
     let g = v.open_row(key, ui.Box { w: .Hug, gap: openhub.ui.tokens.SPACE_4, style: flow })
     v.decorative()
-    for i in 0u64..std.num.min<u64>(poses.len(), CREW) {
-        draw(look, mut v, "one$i", Figure { pose: poses[i] }, openhub.ui.tokens.FIGURE, behind)
+    for i in 0u64..std.num.min<u64>(figures.len(), CREW) {
+        let still = Figure { pose: figures[i].pose, persona: figures[i].persona.clone() }
+        draw(look, mut v, "one$i", still, openhub.ui.tokens.FIGURE, behind)
     }
     v.end(move g)
 }
 
-priv fn stroke(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, each: openhub.ui.figure.Stroke, color: u32) {
-    let style = ui.canvas.StrokeStyle { width: each.width, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND }
-    let from = body.at(each.x1, each.y1)
-    let to = body.at(each.x2, each.y2)
-    // A line without a length would not be drawn, and its round ends are what a dot is made of.
-    let dot = each.x1 == each.x2 && each.y1 == each.y2
-    p.line(from, if dot { to.translate(0.01, 0.0) } else { to }, style)
+// --- The body
+
+// The outside of a body is made of thick lines, because the toolkit smooths their edges and those of a triangle not. Between two
+// corners of the same radius one line is both corners and the side.
+priv fn shell(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, corners: Vec<openhub.ui.figure.Corner>, tile: Vec<openhub.ui.figure.Corner>, color: u32) {
+    let ink = openhub.ui.look.paint(color)
+    let n = corners.len()
+    let deep = body.unit * 3.0
+    for s in openhub.ui.figure.skin(corners, deep / 2.0) {
+        // The inside of a corner that is pressed in.
+        if s.r > 0.0 && s.y2 < s.x2 { cut(mut p, body, s, 0.0, 1.0, ui.canvas.StrokeStyle { width: deep, ink }) }
+    }
+    let sides = openhub.ui.figure.skin(corners, 0.0)
+    let at: u64 = 0
+    for i in 0..n {
+        let c = corners[i]
+        let next = corners[(i + 1) % n]
+        let before = corners[(i + n - 1) % n]
+        while sides[at].r > 0.0 { at += 1 }
+        let s = sides[at]
+        at += 1
+        if c.r == next.r {
+            // Two corners have one line between them and not two.
+            if n > 2 || i == 0 { p.line(body.at(c.x, c.y), body.at(next.x, next.y), ui.canvas.StrokeStyle { width: c.r * 2.0, ink, caps: ui.CAP_ROUND }) }
+            continue
+        }
+        if c.r > 0.0 && before.r != c.r { dot(mut p, body, c.x, c.y, c.r * 2.0, color) }
+        // To the right of a side that runs clockwise is the inside.
+        let long = s.length()
+        if !(long > 0.0) { continue }
+        let x = -(s.y2 - s.y1) / long * deep / 2.0
+        let y = (s.x2 - s.x1) / long * deep / 2.0
+        p.line(body.at(s.x1 + x, s.y1 + y), body.at(s.x2 + x, s.y2 + y), ui.canvas.StrokeStyle { width: deep, ink })
+    }
+    if tile.len() == 0 { return }
+    for i in [0u64, 2u64] {
+        p.line(body.at(tile[i].x, tile[i].y), body.at(tile[i + 1].x, tile[i + 1].y), ui.canvas.StrokeStyle { width: tile[i].r * 2.0, ink, caps: ui.CAP_ROUND })
+    }
+    // Between its two sides.
+    let a = ui.canvas.Pt.new((tile[0].x + tile[3].x) / 2.0, (tile[0].y + tile[3].y) / 2.0)
+    let b = ui.canvas.Pt.new((tile[1].x + tile[2].x) / 2.0, (tile[1].y + tile[2].y) / 2.0)
+    let wide = ui.canvas.Pt.dist(ui.canvas.Pt.new(tile[0].x, tile[0].y), ui.canvas.Pt.new(tile[3].x, tile[3].y))
+    let past = tile[0].r / ui.canvas.Pt.dist(a, b)
+    let from = body.at(a.x + (a.x - b.x) * past, a.y + (a.y - b.y) * past)
+    let to = body.at(b.x + (b.x - a.x) * past, b.y + (b.y - a.y) * past)
+    p.line(from, to, ui.canvas.StrokeStyle { width: wide, ink })
 }
 
-// The line on the desk, up to `to`. It is written from the leading side.
-priv fn along(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, to: f32, color: u32, drift: ui.canvas.Drift) {
-    let style = ui.canvas.StrokeStyle { width: body.line, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND, drift }
-    p.line(body.at(body.from, body.desk), body.at(to, body.desk), style)
+priv fn fill(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, corners: Vec<openhub.ui.figure.Corner>, tile: Vec<openhub.ui.figure.Corner>, away: f32, color: u32) {
+    let (dx, dy) = light(body, away)
+    let n = body.inside.len()
+    for i in 2u64..std.num.max<u64>(n, 2) {
+        let a = body.inside[0]
+        let b = body.inside[i - 1]
+        let c = body.inside[i]
+        p.tri_solid(body.at(a.x + dx, a.y + dy), body.at(b.x + dx, b.y + dy), body.at(c.x + dx, c.y + dy), openhub.ui.look.paint(color), 0)
+    }
+    shell(mut p, body, corners, tile, color)
+}
+
+// The light comes from above the leading side.
+priv fn light(body: openhub.ui.figure.Body, far: f32) -> (f32, f32) { (-far * 0.6, -far * 0.8) }
+
+// The same body, `by` smaller. With `lit` it also moves to the light, and still nothing of it is outside.
+priv fn smaller(corners: Vec<openhub.ui.figure.Corner>, by: f32, lit: f32, body: openhub.ui.figure.Body) -> Vec<openhub.ui.figure.Corner> {
+    let (dx, dy) = light(body, by * lit)
+    let out: Vec<openhub.ui.figure.Corner> = []
+    // A round that would be gone stays as a point, and it is still a round.
+    let least = body.unit / 8.0
+    for c in corners {
+        let r = if c.r > 0.0 && c.r - by < least { least } else { c.r - by }
+        out.push(openhub.ui.figure.Corner { x: c.x + dx, y: c.y + dy, r })
+    }
+    out
+}
+
+// The glint inside the round that is nearest to the light.
+priv fn shine(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, corners: Vec<openhub.ui.figure.Corner>, color: u32) {
+    let c = corners[corners.len() - 1]
+    let r = c.r - body.unit * 1.125
+    let half = std.f32.atan2(0.0, -1.0)
+    if r > body.unit {
+        // From the leading side to the top, without its ends.
+        let s = openhub.ui.figure.Piece { x1: c.x, y1: c.y, x2: half * 1.125 + body.lean, y2: half * 1.375 + body.lean, r }
+        piece(mut p, body, s, 0.0, 1.0, body.unit * 0.75, color)
+    } else {
+        // A small corner has room for a stroke along the side below it.
+        let n = corners.len()
+        let from = corners[n - 1]
+        let to = corners[n - 2]
+        let x = from.x + body.unit * 0.25
+        let y = from.y + body.unit * 0.5
+        let s = openhub.ui.figure.Piece { x1: x, y1: y, x2: x + (to.x - from.x) * 0.5, y2: y + (to.y - from.y) * 0.5 }
+        piece(mut p, body, s, 0.0, 1.0, body.unit * 0.75, color)
+    }
+}
+
+priv fn raise(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, arm: [ui.canvas.Pt; 3], up: f32, color: u32) {
+    let style = ui.canvas.StrokeStyle { width: body.unit * 2.0, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND }
+    p.quad_bezier(body.at(arm[0].x, arm[0].y), body.at(arm[1].x, arm[1].y), body.at(arm[2].x, arm[2].y), style)
+    dot(mut p, body, arm[2].x, arm[2].y, body.unit * (2.0 + up), color)
+}
+
+// A line in the middle of a band of `band` along the inside of the edge.
+priv fn around(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, corners: Vec<openhub.ui.figure.Corner>, band: f32, width: f32, color: u32) {
+    for s in openhub.ui.figure.skin(corners, band / 2.0) { piece(mut p, body, s, 0.0, 1.0, width, color) }
+}
+
+// `count` dashes of the same length along the whole skin, also around its corners.
+priv fn dashes(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, skin: Vec<openhub.ui.figure.Piece>, count: f32, width: f32, color: u32) {
+    let whole: f32 = 0.0
+    for s in skin { whole += s.length() }
+    let step = whole / count
+    let from: f32 = 0.0
+    for s in skin {
+        let long = s.length()
+        if !(long > 0.0) { continue }
+        let n = std.f32.floor(from / step)
+        while n * step < from + long {
+            let a = std.num.max<f32>(n * step, from)
+            let b = std.num.min<f32>((n + 0.5) * step, from + long)
+            if b > a { piece(mut p, body, s, (a - from) / long, (b - from) / long, width, color) }
+            n += 1.0
+        }
+        from += long
+    }
+}
+
+// --- Strokes
+
+priv fn piece(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, s: openhub.ui.figure.Piece, from: f32, to: f32, width: f32, color: u32) {
+    cut(mut p, body, s, from, to, ui.canvas.StrokeStyle { width, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND })
+}
+
+// The part of a piece from share `from` to share `to`.
+priv fn cut(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, s: openhub.ui.figure.Piece, from: f32, to: f32, look: ui.canvas.StrokeStyle) {
+    let style = ui.canvas.StrokeStyle.sliced(look, from, to)
+    if s.r == 0.0 {
+        p.line(body.at(s.x1, s.y1), body.at(s.x2, s.y2), style)
+        return
+    }
+    let half = std.f32.atan2(0.0, -1.0)
+    let a = if body.rtl { half - s.x2 } else { s.x2 }
+    let b = if body.rtl { half - s.y2 } else { s.y2 }
+    p.arc(body.at(s.x1, s.y1), s.r, a, b, style)
+}
+
+// A line without a length would not be drawn, and its round ends are what a dot is made of.
+priv fn dot(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, x: f32, y: f32, width: f32, color: u32) {
+    let at = body.at(x, y)
+    p.line(at, at.translate(0.01, 0.0), ui.canvas.StrokeStyle { width, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND })
+}
+
+priv fn stroke(mut p: ui.canvas.Ctx, body: openhub.ui.figure.Body, each: openhub.ui.figure.Stroke, color: u32) {
+    if each.x1 == each.x2 && each.y1 == each.y2 {
+        dot(mut p, body, each.x1, each.y1, each.width, color)
+        return
+    }
+    let style = ui.canvas.StrokeStyle { width: each.width, ink: openhub.ui.look.paint(color), caps: if each.square { 0u32 } else { ui.CAP_ROUND } }
+    let from = body.at(each.x1, each.y1)
+    let to = body.at(each.x2, each.y2)
+    if each.bend == 0.0 {
+        p.line(from, to, style)
+    } else {
+        p.quad_bezier(from, ui.canvas.Pt.mid(from, to).translate(0.0, each.bend), to, style)
+    }
+}
+
+// The line on the desk, `share` of it. It is written from the leading side.
+priv fn along(mut p: ui.canvas.Ctx, rtl: bool, size: f32, share: f32, color: u32, drift: ui.canvas.Drift) {
+    let style = ui.canvas.StrokeStyle { width: size * 2.0 / 24.0, ink: openhub.ui.look.paint(color), caps: ui.CAP_ROUND, drift }
+    let y = openhub.ui.figure.desk_y(size)
+    let from = openhub.ui.figure.desk_from(size)
+    let to = from + (openhub.ui.figure.desk_to(size) - from) * share
+    p.line(openhub.ui.figure.side(size, rtl, from, y), openhub.ui.figure.side(size, rtl, to, y), style)
 }

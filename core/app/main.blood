@@ -103,6 +103,8 @@ pub struct Model {
     priv start_name: str = ""
     /// A command took the files of the draft along. They leave it when the source has them: how many, and whose.
     priv handed: Option<(str, str, u64)> = Option.None
+    /// The editor of a look, while it is open.
+    priv paint: openhub.screen.persona.Paint = openhub.screen.persona.Paint {}
     /// What this screen has already read.
     priv read: Vec<str> = []
     /// Something was changed, so what was read may be old.
@@ -274,6 +276,8 @@ priv fn Model.enter(mut s: Model) {
     }
     // Nobody looks at the terminal any more.
     if before is .Some(.Terminal { source, id, .. }) { s.act(source, openhub.adapter.contract.Command.LeaveTerminal(id.clone())) }
+    // A session above it leads back to it. Otherwise what was written there goes.
+    if before is .Some(old) && old is .Handoff { .. } && !s.app.route.screens().contains(old) { s.hand(.Close) }
     s.let_go()
     s.asked = openhub.screen.manage.Asked.Nothing
     s.shown_all = []
@@ -284,11 +288,14 @@ priv fn Model.enter(mut s: Model) {
     s.note = ""
     s.picked = ""
     s.with_files = true
+    s.paint = openhub.screen.persona.Paint {}
     s.against = openhub.model.change.Against.Commit
     s.unfolded = []
     s.pages = 1
     if screen is .Find { text, .. } { s.note = text.clone() }
     if screen is .Files { text, .. } { s.note = text.clone() }
+    if screen is .Persona { source, session } { s.note = s.app.hub.personas.own(source, session).name.clone() }
+    if screen is .Handoff { source, session } && s.app.hub.handoff.is_about(source, session) { s.note = s.app.hub.handoff.note.clone() }
     if screen is .Details { source, session } {
         if s.app.hub.sessions.find_session(source, session) is .Some(i) { s.note = s.app.hub.sessions.sessions[i].session.title.clone() }
     }
@@ -426,6 +433,9 @@ priv fn Model.leave(mut s: Model) {
 priv fn Model.read_screen(mut s: Model) {
     let (source, session) = s.subject()
     if source == "" { return }
+    if s.app.route.current() is .Handoff { .. } && !s.app.hub.handoff.is_about(source, session) && !s.app.hub.handoff.in_flight() {
+        s.hand(.Open { source: source.clone(), session: session.clone(), phrases: openhub.screen.handoff.phrases(s.words()) })
+    }
     if !s.app.hub.live(source) {
         s.read = []
         return
@@ -535,13 +545,38 @@ priv fn Model.read_once(mut s: Model, key: str, source: str, move command: openh
 priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: ui.Cmds<Msg>) {
     let (source, session) = s.subject()
     match msg {
-        .Back => s.go(openhub.app.route.Msg.Back)
+        .Back => {
+            if s.app.route.current() is .Handoff { .. } && s.app.hub.handoff.is_about(source, session) && s.asked != openhub.screen.manage.Asked.DropText {
+                let stage = s.app.hub.handoff.stage
+                if stage == openhub.state.handoff.Stage.Preview || stage == openhub.state.handoff.Stage.Sure {
+                    s.hand(.Change)
+                    return
+                }
+                if s.app.hub.handoff.has_draft() {
+                    s.asked = openhub.screen.manage.Asked.DropText
+                    return
+                }
+            }
+            s.go(openhub.app.route.Msg.Back)
+        }
         .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
         .Reload => {
             s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
             s.read = []
         }
         .Ask { what } => s.asked = what
+        .Persona { act } => s.on_persona(act, source, session)
+        .Handoff { msg } => {
+            let before = s.app.hub.handoff.stage
+            s.hand(msg.clone())
+            // The press that sends is answered at once.
+            if s.app.hub.handoff.in_flight() && s.app.hub.handoff.stage != before { s.emit(openhub.port.system.haptic(true)) }
+        }
+        .OpenOther { source: other, session: there } => {
+            // Nothing is left to do here once the text was sent.
+            if s.app.route.current() is .Handoff { .. } && s.app.hub.handoff.stage == openhub.state.handoff.Stage.Sent { s.go(openhub.app.route.Msg.Back) }
+            s.open_session(other, there)
+        }
         .Confirm { what } => s.confirmed(what, source, session)
         .OpenModels => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Models { source, session } })
         .OpenAgents => s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Agents { source, session } })
@@ -755,11 +790,57 @@ priv fn Model.ask_link(mut s: Model, source: str, address: str, move goal: openh
     }
 }
 
+/// How a session looks is known to this phone alone, so nothing of it goes to the source.
+priv fn Model.on_persona(mut s: Model, act: openhub.screen.persona.Act, source: str, session: str) {
+    match act {
+        .Shape { shape } => s.edit_persona(source, session, openhub.state.persona.Edit.Shape { shape })
+        .Eyes { eyes } => s.edit_persona(source, session, openhub.state.persona.Edit.Eyes { eyes })
+        .Treatment { treatment } => s.edit_persona(source, session, openhub.state.persona.Edit.Treatment { treatment })
+        .Color { action } => match action {
+            .Drag { color } => {
+                s.paint.hsv = .Some(color)
+                s.paint.drag = .Some(color.to_rgb())
+            }
+            .Commit { color } => {
+                s.paint.hsv = .Some(color)
+                s.paint.drag = .None
+                s.edit_persona(source, session, openhub.state.persona.Edit.Color { rgb: .Some(color.to_rgb()) })
+            }
+            .Reset => {
+                s.paint.hsv = .None
+                s.paint.drag = .None
+                s.edit_persona(source, session, openhub.state.persona.Edit.Color { rgb: .None })
+            }
+        }
+        .Show { pose } => s.paint.shown = pose
+        .Hold { gaze } => s.paint.held = gaze
+        .Default => {
+            s.paint.hsv = .None
+            s.paint.drag = .None
+            s.note = ""
+            s.edit_persona(source, session, openhub.state.persona.Edit.Clear)
+        }
+    }
+}
+
+priv fn Model.edit_persona(mut s: Model, source: str, session: str, move edit: openhub.state.persona.Edit) {
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Persona {
+        msg: openhub.state.persona.Msg.Edit { source: source.clone(), session: session.clone(), edit }
+    })
+}
+
+/// The colour in the editor: of the slider that is held, or of the look.
+priv fn Model.persona_color(s: Model) -> u32 {
+    let (source, session) = s.subject()
+    s.paint.drag ?? (s.app.hub.personas.look(source, session).color ?? openhub.ui.tokens.PERSONA)
+}
+
 priv fn goal_screen(to: openhub.screen.manage.Goal, source: str, session: str) -> openhub.app.route.Screen {
     let source = source.clone()
     let session = session.clone()
     match to {
         .Find => .Find { source, text: "" }
+        .Persona => .Persona { source, session }
         .Archived => .Archived { source }
         .Files { path } => .Files { source, session, path: path.clone(), text: "" }
         .File { path } => .File { source, session, path: path.clone() }
@@ -775,6 +856,7 @@ priv fn goal_screen(to: openhub.screen.manage.Goal, source: str, session: str) -
         .Shell => .Shell { source, session }
         .Picture { media, name } => .Picture { source, session, media: media.clone(), name: name.clone() }
         .Form { subject } => .Form { source, session, subject: subject.clone() }
+        .Handoff => .Handoff { source, session }
     }
 }
 
@@ -837,6 +919,10 @@ priv fn Model.confirmed(mut s: Model, what: openhub.screen.manage.Asked, source:
             s.run_command(true)
             return
         }
+        .DropText => {
+            s.go(openhub.app.route.Msg.Back)
+            return
+        }
         .Delete => {
             s.leaving = .Some((source.clone(), session.clone()))
             s.act(source, openhub.adapter.contract.Command.Delete(session.clone()))
@@ -870,6 +956,9 @@ priv fn Model.confirmed(mut s: Model, what: openhub.screen.manage.Asked, source:
     }
     s.emit(openhub.port.system.haptic(true))
 }
+
+/// Something about the text for another session.
+priv fn Model.hand(mut s: Model, move msg: openhub.state.handoff.Msg) { let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Handoff { msg }) }
 
 /// The command goes to the session, and so does the user, who sees there what it does.
 /// One that gives an agent other rights asks first. `sure` is the answer.
@@ -967,6 +1056,8 @@ priv fn Model.on_hub(mut s: Model, msg: openhub.screen.hub.Msg, mut cmds: ui.Cmd
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
         }
         .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .Tally { msg } => s.dispatch_hub(openhub.state.hub.Msg.Tally { msg }, mut cmds)
+        .Tilt { on } => s.dispatch_hub(openhub.state.hub.Msg.Settings { msg: openhub.state.settings.Msg.SetDepth { on } }, mut cmds)
         .Card { msg } => s.on_card(msg, mut cmds)
     }
 }
@@ -1341,6 +1432,13 @@ priv fn Model.sync_editors(mut s: Model, focused: ui.Id) {
         }
         .Hub => sync_slot(mut s.composer_slot, "".clone(), false)
         .Form { .. } => s.sync_form()
+        .Persona { .. } => {
+            let rgb = s.persona_color()
+            // Another colour than that of the sliders was typed or came back.
+            if s.paint.hsv is .None || s.paint.hsv is .Some(hsv) && hsv.to_rgb() != rgb { s.paint.hsv = .Some(openhub.ui.tokens.Hsv.from_rgb(rgb)) }
+            sync_slot(mut s.hex_slot, openhub.ui.tokens.hex(rgb), focused == openhub.screen.fields.persona_hex())
+            sync_slot(mut s.note_slot, s.note.clone(), focused == openhub.screen.fields.persona_name())
+        }
         _ => sync_slot(mut s.note_slot, s.note.clone(), !focused.is_none())
     }
     // What is written on the cards of the Hub and of a session.
@@ -1424,11 +1522,16 @@ priv fn Model.target_for(mut s: Model, id: ui.Id) -> Option<FieldTarget> {
             }
         }
         .Details { .. } => if id == openhub.screen.fields.session_name() { return .Some(FieldTarget.Note) }
+        .Persona { .. } => {
+            if id == openhub.screen.fields.persona_name() { return .Some(FieldTarget.Note) }
+            if id == openhub.screen.fields.persona_hex() { return .Some(FieldTarget.Hex) }
+        }
         .Models { .. } | .Agents { .. } => if id == openhub.screen.fields.choose_find() { return .Some(FieldTarget.Note) }
         .Run { .. } => if id == openhub.screen.fields.run_text() { return .Some(FieldTarget.Note) }
         .New { .. } => if id == openhub.screen.fields.new_name() { return .Some(FieldTarget.Note) }
         .Find { .. } | .Files { .. } => if id == openhub.screen.fields.search_text() { return .Some(FieldTarget.Note) }
         .Related { .. } => if id == openhub.screen.fields.beside_text() { return .Some(FieldTarget.Note) }
+        .Handoff { .. } => if id == openhub.screen.fields.handoff_text() { return .Some(FieldTarget.Note) }
         .Move { .. } => if id == openhub.screen.fields.move_folder() { return .Some(FieldTarget.Note) }
         .Terminal { .. } => if id == openhub.screen.fields.terminal_text() { return .Some(FieldTarget.Note) }
         .Shell { .. } => if id == openhub.screen.fields.run_text() { return .Some(FieldTarget.Note) }
@@ -1536,11 +1639,13 @@ priv fn Model.prepare_editor(mut s: Model, target: FieldTarget) {
         .Note => {
             match s.app.route.current() {
                 .Details { .. } => title = words.details_name.clone()
+                .Persona { .. } => title = words.persona_name.clone()
                 .Run { .. } => title = words.run_text.clone()
                 .New { .. } => title = words.new_name.clone()
                 .Find { .. } => { title = words.find_hint.clone(); action = ui.android.ReturnKey.Search }
                 .Files { .. } => { title = words.files_find.clone(); action = ui.android.ReturnKey.Search }
                 .Related { .. } => title = words.beside_hint.clone()
+                .Handoff { .. } => { title = words.hand_note.clone(); keyboard = ui.android.Keyboard.Message; action = ui.android.ReturnKey.Newline }
                 // Nothing is corrected in what a computer reads.
                 .Move { .. } => { style = code; keyboard = ui.android.Keyboard.Plain; title = words.move_other.clone() }
                 .Terminal { .. } => {
@@ -1824,6 +1929,14 @@ priv fn Model.editor_edit(mut s: Model, focus: ui.Id, ev: ui.engine.HostEvent, d
             let value = s.slot_value(target.clone())
             match target {
                 .Hex => {
+                    if s.app.route.current() is .Persona { source, session } {
+                        if openhub.ui.tokens.parse_hex(value.trim()) is .Some(rgb) {
+                            s.paint.drag = .None
+                            s.paint.hsv = .None
+                            s.edit_persona(source, session, openhub.state.persona.Edit.Color { rgb: .Some(rgb) })
+                        }
+                        return true
+                    }
                     let scheme = s.app.hub.settings.editing
                     let clean = value.trim()
                     match openhub.ui.tokens.parse_hex(clean) {
@@ -1845,7 +1958,13 @@ priv fn Model.editor_edit(mut s: Model, focus: ui.Id, ev: ui.engine.HostEvent, d
                 .Composer { source, session } => {
                     let _ = s.apply_hub_quiet(openhub.state.hub.Msg.ComposeSet { source, session, text: value })
                 }
-                .Note => s.note = value
+                .Note => {
+                    s.note = value
+                    if s.app.route.current() is .Persona { source, session } {
+                        s.edit_persona(source, session, openhub.state.persona.Edit.Name { text: s.note.clone() })
+                    }
+                    if s.app.route.current() is .Handoff { .. } { s.hand(.Note { text: s.note.clone() }) }
+                }
                 .Form { index, .. } => {
                     if s.app.hub.connect.step is .Some(.Form { fields }) && index < fields.len() {
                         let id = fields[index].id.clone()
@@ -2083,6 +2202,7 @@ pub fn Model.is_secret(s: Model) -> bool {
         }
         // The picture can hold the code of the computer.
         .Scan => true
+        .Handoff { .. } => s.app.hub.handoff.findings.len() > 0
         _ => false
     }
 }
@@ -2565,6 +2685,9 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         images: images_of(s)
         side: s.insets.left + s.insets.right
         lives: form_lives(s)
+        paint: openhub.screen.persona.Paint {
+            shown: s.paint.shown, held: s.paint.held, hsv: s.paint.hsv, drag: s.paint.drag, hex: s.live_of(s.hex_slot.clone(), "")
+        }
     }
     match screen {
         .Form { subject, .. } => openhub.screen.form.draw(look, mut sv, view, subject, words, lang)
@@ -2583,6 +2706,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         .Changes { .. } => openhub.screen.files.changes(look, mut sv, view, words, lang)
         .Move { .. } => openhub.screen.files.relocate(look, mut sv, view, words)
         .Related { .. } => openhub.screen.related.draw(look, mut sv, view, words, lang)
+        .Handoff { .. } => openhub.screen.handoff.draw(look, mut sv, view, words, lang)
         .Rewind { .. } => openhub.screen.rewind.draw(look, mut sv, view, words, lang)
         .Jobs { .. } => openhub.screen.jobs.draw(look, mut sv, view, words, lang)
         .Rules { .. } => openhub.screen.jobs.rules(look, mut sv, view, words, lang)
@@ -2592,6 +2716,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         .Shell { .. } => openhub.screen.terminal.shell(look, mut sv, view, words)
         .Output { .. } => openhub.screen.output.draw(look, mut sv, view, words)
         .Picture { .. } => openhub.screen.files.picture(look, mut sv, view, words)
+        .Persona { .. } => openhub.screen.persona.draw(look, mut sv, view, words, lang)
         .Link { .. } => openhub.screen.link.draw(look, mut sv, view, words)
         // These have a message of their own (`draw_app`).
         .Hub | .Connect | .Session { .. } | .Settings | .Scan => ()

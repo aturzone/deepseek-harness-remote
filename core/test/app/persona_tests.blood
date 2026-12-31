@@ -1,0 +1,151 @@
+/// The look of a session in the whole app: found, chosen, named, led with a finger, kept, and there again after a start.
+namespace openhub.test.app
+
+priv fn persona(p: Phone, session: str) -> openhub.model.persona.Look {
+    look(p, |s| s.model.app.hub.personas.look("s1", session)) ?? openhub.model.persona.Look { name: "no app" }
+}
+
+/// Brings a part of the page to where a finger reaches it.
+priv fn reach_look(mut p: Phone, id: ui.Id) needs { Host } {
+    scrolled(mut p, -END)
+    let r = seen(p, id).rect
+    if r.y + r.h > HEIGHT * 0.8 { scrolled(mut p, r.y - HEIGHT * 0.4) }
+}
+
+/// What the last frame says, all of it.
+priv fn said_look(p: Phone, what: str) -> bool {
+    (look(p, |s| str.from_utf8(s.surface.inner.window.slab.v.decl.bytes.clone()) ?? "") ?? "").contains(what)
+}
+
+/// The row that `read_look` answers for the look of a session, made of what is in the app.
+priv fn stored(p: Phone, session: str) -> str {
+    let own = look(p, |s| s.model.app.hub.personas.own("s1", session)) ?? openhub.model.persona.Own {}
+    let cut = openhub.store.queries.LOOK_CUT
+    let shape = if own.shape is .Some(s) { openhub.model.persona.shape_key(s) } else { "" }
+    let eyes = if own.eyes is .Some(e) { openhub.model.persona.eyes_key(e) } else { "" }
+    let treatment = if own.treatment is .Some(t) { openhub.model.persona.treatment_key(t) } else { "" }
+    let color = if own.color is .Some(rgb) { openhub.ui.tokens.hex(rgb) } else { "" }
+    let name = own.name
+    "s1$cut$session$cut$shape$cut$eyes$cut$treatment$cut$color$cut$name"
+}
+
+test "the look of a session is chosen, shown everywhere, and there again after a start" {
+    let main = deck().child("main")
+    let way = main.child("look").child("island").child("persona")
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .Details { source: "s1", session: "x" })
+        assert persona(p, "x") == openhub.model.persona.usual("x")
+        reach_look(mut p, way)
+        tap(mut p, way)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == (openhub.app.route.Screen.Persona { source: "s1", session: "x" })
+        assert shown(p, main.child("preview").child("island").child("stage").child("figure").child("it")) && rests(mut p)
+
+        let last = main.child("shape").child("island").child("list").child("line3").child("choice4")
+        reach_look(mut p, last)
+        tap(mut p, last)
+        let _ = run(mut p, SETTLED)
+        assert persona(p, "x").shape == .Drop && rests(mut p)
+        let soft = main.child("treatment").child("island").child("list").child("line0").child("choice1")
+        reach_look(mut p, soft)
+        tap(mut p, soft)
+        let _ = run(mut p, SETTLED)
+        assert persona(p, "x").treatment == .Soft && rests(mut p)
+
+        let field = openhub.screen.fields.persona_name()
+        reach_look(mut p, field)
+        write(mut p, field, "Ada")
+        assert persona(p, "x").name == "Ada" && look(p, |s| s.model.app.hub.personas.looks.len()) == .Some(1)
+        let kept = persona(p, "x")
+
+        // Nobody else looks like that, and the name stands where the session does.
+        assert persona(p, "y") == openhub.model.persona.usual("y")
+        open_screen(mut p, .Session { source: "s1", session: "x" })
+        assert said_look(p, "Ada · ")
+        open_screen(mut p, .Hub)
+        assert said_look(p, "Ada · Studio") && rests(mut p)
+
+        let row = stored(p, "x")
+        assert openhub.app.close(p.handle)
+        let again = phone(openhub.app.open([]), false)
+        let columns: Vec<str> = [openhub.store.queries.LOOKS.clone(), row]
+        change(again, |mut s| {
+            let rows = openhub.port.db.Rows { columns: 2, values: [] }
+            for each in columns { rows.values.push(.Text { value: each.clone() }) }
+            let _ = s.model.app.hub.restore_personas(openhub.app.headless.restore_personas(rows))
+        })
+        assert persona(again, "x") == kept
+        silent(again)
+        heard(mut again)
+        assert said_look(again, "Ada · Studio") && rests(mut again)
+        assert openhub.app.close(again.handle)
+    }
+}
+
+test "the large figure follows a finger and lets go of it, and everything rests" {
+    let figure = deck().child("main").child("preview").child("island").child("stage").child("figure")
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            silent(p)
+            open_screen(mut p, .Persona { source: "s1", session: "x" })
+            let r = seen(p, figure).rect
+            let x = r.x + r.w / 2.0
+            let y = r.y + r.h / 2.0
+            send(mut p, ui.engine.EV_DOWN, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32(), [])
+            for i in 1u64..6u64 {
+                p.now += FRAME_NS
+                send(mut p, ui.engine.EV_MOVE, 0u32, ((x + 8.0 * i.to_f32()) * 16.0).to_i32(), (y * 16.0).to_i32(), [])
+            }
+            assert look(p, |s| s.model.paint.held is .Some(g) && g.x > 0.5 && g.y.abs() < 0.2) == .Some(true)
+            // A finger that lies still costs nothing either.
+            let _ = run(mut p, SETTLED)
+            assert rests(mut p)
+            send(mut p, ui.engine.EV_UP, 0u32, ((x + 40.0) * 16.0).to_i32(), (y * 16.0).to_i32(), [])
+            let _ = run(mut p, SETTLED)
+            assert look(p, |s| s.model.paint.held is .None) == .Some(true) && rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "the look of a source is for all of its sessions, and can be taken back" {
+    let main = deck().child("main")
+    let way = main.child("look").child("island").child("persona")
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .Source { source: "s1" })
+        reach_look(mut p, way)
+        tap(mut p, way)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) == (openhub.app.route.Screen.Persona { source: "s1", session: "" })
+        // A colour that is not finished is not stored.
+        let hex = openhub.screen.fields.persona_hex()
+        reach_look(mut p, hex)
+        let before = persona(p, "x")
+        let used = main.child("default").child("go")
+        assert before == openhub.model.persona.usual("x") && !seen(p, used).pressable
+        tell(p, .Persona { msg: .Edit { source: "s1", session: "", edit: .Color { rgb: .Some(0x3366CCu32) } } })
+        heard(mut p)
+        assert persona(p, "x").color == .Some(0x3366CCu32) && persona(p, "y").color == .Some(0x3366CCu32)
+        scrolled(mut p, END)
+        tap(mut p, used)
+        let _ = run(mut p, SETTLED)
+        assert persona(p, "x") == before && look(p, |s| s.model.app.hub.personas.looks.len()) == .Some(0) && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the screen of a look survives a snapshot" {
+    for session in ["", "x"] {
+        let r = openhub.app.route.start()
+        let screen = openhub.app.route.Screen.Persona { source: "s1", session: session.clone() }
+        let _ = openhub.app.route.on(mut r, .Open { screen: screen.clone() })
+        let bytes = r.encode()
+        assert openhub.app.route.decode(bytes) is .Some(back) && back == r && back.current() == screen
+        assert openhub.app.route.decode(bytes[0..bytes.len() - 1]) is .None
+    }
+}

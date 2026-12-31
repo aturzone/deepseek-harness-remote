@@ -80,6 +80,8 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 
 **Safety.** A notification can open or deny. Allow-from-notification is off by default and has three conditions (SECURITY §7).
 
+**Changed 2026-12-31** by D-106, D-114 and D-115: Link comes first, push is an option from M4, and a notification answers nothing.
+
 ### D-07 Adapters are Blood modules; Java carries bytes
 
 **Decision.** Adapters live in `core/adapter/<id>/` and reach the network only through `core/port/net.blood`. Java's `net/` offers generic ops: HTTP request, WebSocket, SSE, with bytes in and out.
@@ -1348,16 +1350,209 @@ Verification of D-70 to D-76: see `reports/ui-ux/REPORT.md` beside this reposito
 ### D-84 Limits of scanning
 
 2026-12-31. No making of codes, no scanning from a saved picture, no other camera than the one at the back (or a plugged-in one), no zoom. The light is offered only when the camera has one and is off at first. None of this has been run on a phone yet: the camera, the question of the system, the orientation of the preview and the light need the owner's phone.
+### D-90 What parity with OpenBot includes, and what waits
+
+2026-12-31, owner's answer; changes the proposal of the same number. Parity means that the ten daily tasks of [OPENBOT-PARITY](plans/OPENBOT-PARITY.md) §5 work on a phone.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Parts outside that test | Hosted servers, billing, wallet, CRM, app builder, email client and marketplace are **not dropped**. They stay wanted work | Owner: "We keep them in development for free, but have a flow so they are not forgotten" |
+| Free | No paywall, paid tier, fee or advertising. OpenHub runs no paid cloud for them; D-25 stands | Owner |
+| Flow | An issue for each, with the label `priority/when-idle` and no milestone. One is picked when nothing else is ready ([DEVELOPMENT](DEVELOPMENT.md) §7) | They are visible, and hold nothing up |
+| Milestones | A recorded pick is the one narrow exception to "only the current milestone is implemented" (AGENTS §7). It covers that issue only | Otherwise the flow could never start |
+| Invariants | I-1 to I-16 hold. A part that cannot be built within them waits for a decision of its own | A label changes no rule |
+
+This refines O-3. The ten tasks, not the idle parts, decide whether parity is claimed after M8.
+
+### D-91 Figures show facts only
+
+2026-12-31. In force already through D-73 and D-74: a source that cannot be heard always gives "Away", and one figure on a page moves at most.
+
+### D-92 Agents differ, and the user shapes them
+
+2026-12-31, owner's answer; changes the proposal of the same number and D-73. Figures differ in shape by a stable hash, the user may choose another look and give a name, and **a figure may have a colour that the user chose**. The default is white. Details: D-108 to D-110. This answers Q-5 for agents; harness marks stay in one ink (D-43).
+
+### D-93 The gateway is designed now and built in M5
+
+2026-12-31, accepted by the owner. Agent messages, spaces, flows and links between computers will live in `openhubd`. Its specifications, threat model and throwaway spikes may be worked on before M4 is accepted. **No product code for the gateway before M5.** Spikes stay outside the repository. The draft protocol is [OGP-V1](plans/OGP-V1.md); D-118 says what the first spike showed. The exception to AGENTS §7 covers texts and spikes only.
+
+### D-94 to D-99, D-102 to D-105: still proposals
+
+They are worked out in [DECISION-PROPOSALS](research/openbot/DECISION-PROPOSALS.md) and are not in force. D-96 (grants), D-102 (run rules of flows) and D-105 (remote video) need the owner's word before their milestone; the others follow at the design gate of the gateway. The numbers are reserved.
+
+### D-100 Links between computers come in M6
+
+2026-12-31, accepted by the owner; moves the row from M8 to M6. Two gateways pair by a one-use code and comparison of a word code. Envelopes are sealed for the receiver on every path: direct, tunnel or relay. The user runs any relay; OpenHub runs none. Before release: test vectors, a second implementation in the tests, and a reading by a second person.
+
+### D-101 Handover by the phone before the gateway
+
+2026-12-31, accepted by the owner. The phone may put a text, chosen blocks and a diff of one session into a prompt for another. The user sees exactly what is sent and presses once per message. Nothing is sent later or by itself (D-46). What was built is D-112.
+
+### D-106 Link mode first, UnifiedPush as an option
+
+2026-12-31, accepted by the owner; answers Q-4. M3 ships Link mode; from M4 the user may add a UnifiedPush route. No Google service is required. Details: D-114 and D-115.
+
+### D-107 A message from another agent shows its origin
+
+2026-12-31, in force for the handover of D-101 only: the message begins with a line that names where it came from, and both sessions keep a link on the phone. `Author.Peer` and `via` wait for the gateway.
+
+### D-108 A family of characters
+
+2026-12-31, on the owner's order. It changes "One figure for all" and "No name" of D-73; the rest of D-73 and all of D-74 stay. The idea of simple bodies whose eyes follow something is from "Eye Tracker" by Bencho (MIT). Only the idea was used: bodies, eyes, poses, geometry and code are our own.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| The family | Six bodies (cube, pill, hexagon, dome, drop, tile), four kinds of eyes, three surfaces (solid, soft, outline) | Sessions can be told apart at the size of a row |
+| State | Said by pose, eyes and desk, and by the word beside it. Body, eyes, surface, colour and name never say it | I-10, DESIGN §3.3 |
+| What it claims | Nothing about the agent. No mood, no thoughts. A source that cannot be heard always gives "Away" | I-10 |
+| Where the eyes look | Down at the work, up while waiting, at the user when it needs them. In the preview they follow the finger | Something happens only for a reason |
+| Movement | Only what D-74 allows. The eyes have no loop of their own and do not blink | I-12 |
+| Untouched | Hub mark, launcher icon, marks of harnesses | They say whose, not what |
+
+A figure has at most 39 strokes and triangles in a row, and 48 from 64 dp on. The time of a frame with many of them was **not measured**.
+
+### D-109 The colour of a character
+
+2026-12-31, owner: the user may choose it, and white is the default.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Default | `#FFFFFF` in both modes | Owner |
+| Choice | Any sRGB colour, with the picker of the accent. It is never refused or altered | The rule of I-16 |
+| Contrast | Eyes are derived. A body below 3:1 on what is behind it gets a neutral line around it, and the screen says the ratio | White on a white island would be invisible |
+| Meaning | None. It never says a state, a harness or a source | I-10, I-16 |
+| Accent | Independent of it. Changing one does not change the other | One is for the app, one for a figure |
+
+### D-110 Whose look it is, and where it is kept
+
+2026-12-31.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Without a choice | Body and eyes come from a fixed hash of the id of the session; surface solid, colour white, no name | The same session has the same face after a restart and on another phone. The id of a source is not used, because each phone makes its own |
+| The hash | Never changes. Tests hold vectors | Known faces would change |
+| A choice | For one session, or for all from one source. Each part counts alone: session, then source, then hash | A colour for a source leaves the bodies different |
+| Name | Up to 24 characters, one line, without hidden signs and signs that turn the text. It stands before the source and never replaces the title | A name cannot pose as something else |
+| Where it is set | "Appearance", from the options of a session and the page of a source. Stored while it is changed; "Use default" forgets it | Nothing to save |
+| Kept | Table `looks`, schema 7, on this phone only. It goes with its source | No source has such a thing, and nothing is sent |
+
+### D-111 The donut of the Hub
+
+2026-12-31, on the owner's order. It replaces the square ring of D-71. The idea of soft slices, a flat and a deep view, and slices that come forward is from "Budget Donut" by Bencho (MIT). Only the idea was used: the geometry, the fillings, the movement and the code are our own.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Groups | Needs you, failed, new reply, working, offline, quiet, always in this order | Every session is in exactly one, so the numbers add up |
+| Offline | A session that was working or queued when its source was last heard counts as offline, not as working | I-10 |
+| Told apart by | Ink, edge and texture; never by a colour | I-16, DESIGN §3.3 |
+| Tiny slices | Drawn as at least 6% of the circle. The order and the printed numbers stay exact | Below that nobody can see or press them |
+| Choosing | A press on a slice or on its line in the legend. Again, or on the middle, lets go. It filters nothing | The rows below keep their order |
+| Depth | A button tilts the disc; kept on the phone as `hub.depth` in `meta`. Flat is the default | One taste, no state. No schema change |
+| When | From five sessions on, and only when they differ, as before | Otherwise the rows have said it |
+
+A legend line is 48 dp high, so six groups take about 336 dp. Whether that is too much, and whether a scroll that starts on the donut feels right, was **not seen on a phone**.
+
+### D-112 "Send to another agent" as built
+
+2026-12-31. Carries out D-101 with the commands `Prompt` and `Create` that every adapter has. No adapter and no screen knows the other harness.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Way in | Options of a session, "Between sessions". Absent when no session and no source could take a text now | I-10: no button that leads nowhere |
+| What can go | A text, and parts that this phone has loaded: messages, code, steps with their output, tables, task lists, and changed files after "Changes" was opened. Not pictures and files | They are bytes and need a way of their own |
+| Where to | A session of any connected source, or a new one where the source can start one. A session at work says whether it reads the text now or later | The words follow the capabilities |
+| Exact text | The whole message is shown, with its line of origin, and that text is sent. If a chosen part or the target changes meanwhile, the user goes back and looks again | I-8 in spirit: no difference between seen and sent |
+| One press | It sends once. A text that may hold a secret asks a second time, names the kind and the line, never the value | It is a help and misses some; the screen says so |
+| Never by itself | No outbox, no draft on disk, no second try. After a lost connection the end is "not known", and the user looks there first | D-46 |
+| Size | At most 65,536 bytes, refused and never cut | No source states a limit |
+| Foreign text | Each part is fenced so that nothing in it ends the fence. Names in the line of origin are one line without hidden signs. Hidden signs in the text are shown as codes | A session title or an answer may be written by somebody else |
+| Links | Both sessions show the other one. Table `links`, schema 8: where, when and how it ended, never the text. Kept as "not known" until the source has answered | One way back, also after a restart |
+
+A suspected secret also sets `FLAG_SECURE` for that screen. **Not run** against two real servers, and not on a phone.
+
+### D-113 OpenTunnel is an optional path, not a lock
+
+2026-12-31. Research on the source at `240657e`; nothing was run. The owner's report of the evidence is `reports/wave1/OPENTUNNEL.md` beside this repository.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Use | An optional way from the phone to `openhubd`, off until the user turns it on **at the computer**. Tried for links between computers in M6 | It needs no account and no OpenHub server, and the phone needs only an HTTPS address |
+| Never | The only path, or a reason to skip a check. Other addresses stay | Users reported outages on several days in December 2026 while the tunnel said "online" |
+| How | The external `opentunnel` program, run by `openhubd` as a child. Not bundled, not downloaded, no Rust library and no TypeScript SDK | D-12, I-2 |
+| Trust | The operator cannot read passively, but it controls the domain, so it **could get a second certificate** and stand in the middle | So the phone pins the key of the gateway at pairing, and OGP is sealed on every path. The tunnel is not offered before both exist |
+| Address | A random route only. It is visible in DNS and in the TLS greeting, and is no password | Every request needs a paired device |
+| Port | A loopback port for the tunnel alone, without anything that is meant for local programs | Tunnel traffic arrives from `127.0.0.1` with any `Host` |
+| Notice | Before it is turned on: the operator sees when, from where and how much | I-10 |
+
+An open question for the design gate: how `openhubd` makes outgoing TLS connections. Push and links between computers both need it.
+
+### D-114 How alerts reach a closed app
+
+2026-12-31. Settles D-106 in detail. Evidence: `reports/wave1/PUSH.md` beside this repository. Nothing was run on a phone and nothing is built yet.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Order | Changes D-06: Link first, a refresh job as the safety net, push as an option | Link works with every adapter and adds no party |
+| Service | D-11 stands: `specialUse`. The user turns it on while the app is visible | `dataSync` ends after 6 h in a day on Android 15 |
+| Milestones | M3: Link mode, refresh job, notifications. **M4: the UnifiedPush receiver**, moved from M3. M5: `openhubd` sends, with RFC 8291 and VAPID | A receiver without a sender would be an exported part that does nothing |
+| Library | None. The receiver is our own Java code | I-13 |
+| Google | Firebase is not built. A user may choose a distributor that uses it | It needs a third-party library and a relay of ours |
+| "Connected" | Needs an open stream **and** a finished comparison of the open requests. A gap is shown with its time | I-10 |
+| Promise | None that an alert always arrives. A push is a hint; the source is read before a decision is offered | The phone, its maker, the network and the computer can each prevent it |
+| Endpoint | One token, key pair and endpoint for a source. The sender takes `https` only, checks every resolved address, follows no redirect and refuses private addresses, unless the user made an exception at the computer | The phone gives the host an address to send to |
+| First step | A measurement of the battery with a throwaway app. DSH 0.4 sends a ping every 2 s, so P-12 may not hold | A budget nobody measured is no budget |
+| Now | No permission, receiver, service or setting is added | M0 is open, and an empty setting would be a lie |
+
+### D-115 A notification never decides
+
+2026-12-31. No notification has Allow, Deny or another control that answers a request, on the lock screen or anywhere else, and none contains a command, a path or an output. A tap opens the request in the app. Replaces "Allow from a notification" in SECURITY §7 and "can open or deny" in D-06.
+
+**Why.** I-8 asks for the exact action, source and folder. A notification can cut a text, and the settings of the phone decide what its lock screen shows. One rule is also easier to test than three conditions.
+
+### D-116 No secrets on a way that is not encrypted
+
+2026-12-31. The owner left this to the technical lead. **D-51 stays:** a key or password for a provider, a tool server or an account that is typed into a form is sent only over `https`, or to this phone itself.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| No "send anyway" | None is offered | On a shared Wi-Fi one device can read what another sends over `http`. A stolen provider key costs money long after, and nobody notices |
+| What still works on `http` | Everything else on a private address (D-17), with the mark "not encrypted" | The harm there ends with the connection; a key that leaks is used elsewhere |
+| The sign-in of the source itself | Unchanged: it travels with every request, also on a private `http` address | Without it such a source could not be used at all. This is a real weakness, so the mark stays and `https` is recommended |
+| Private overlays | Still refused for keys | Their addresses do not prove that they encrypt |
+| Ways out | An `https` address, a tunnel, an SSH forward, or typing it at the computer. The sentence in the form now says the reason in plain words | People should know what to do next |
+
+### D-117 Settings of DSH stay on the computer; Q-7 is closed
+
+2026-12-31. The owner left this to the technical lead. **D-60 stays.** The phone does not call `settings/describe`.
+
+- The answer holds every setting at once, also those of plugins, which may be keys. Hiding them on the screen would come too late: they would already have travelled, on some sources over `http`.
+- A list of safe names in the app cannot help, because the server chooses what it sends.
+- What people change often has methods of its own and works: rights, models, presets, plugins, keys and schedules (D-53, D-56 to D-59).
+- **When it opens again:** the server offers a method that returns named settings only, or `openhubd` reads them on the computer and passes on a fixed list, so that nothing else leaves it. The second is a candidate for M6, "Harness: settings". Either way the list holds names whose values cannot be a secret, and an unknown name is refused.
+
+### D-118 First spike for the gateway: Blood is enough so far
+
+2026-12-31. D-12 asks for proof before M5. A throwaway program outside the repository was run with Blood 0.0.25 on Linux. The evidence is `reports/wave1/GATEWAY-SPIKE.md` beside this repository.
+
+| Part | Result |
+| --- | --- |
+| Child process with pipes, ending its whole group | Works |
+| PTY | Works, but only through C, by `pkg/pty` of Blood |
+| Loopback socket, WebSocket, refusal of a wrong `Host` or any `Origin`, clean stop | Works |
+| Sealed handshake (Noise IK) | Works and matches a second program. Both are by the same author, and no published vectors were checked |
+| macOS, a run of 24 h, a real agent, a phone | **Not tried** |
+
+Nothing calls for the fallback to Rust. The design gate stays closed until the missing rows, the outgoing TLS connections and the open questions of [OGP-V1](plans/OGP-V1.md) are settled and the owner approves.
+
 ## 3. Open items for the owner
 
-None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
+None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
 
 | # | Item | Default |
 | --- | --- | --- |
 | Q-3 | Name conflict: "OpenHub" may already be used by an Android GitHub client and a code-statistics site (unverified) | Keep the name; check before any store listing. |
-| Q-4 | The owner's own UnifiedPush distributor or ntfy server for push alerts | Link mode until one is configured. |
-| Q-5 | Harness personality: D-04 limits it to mark, mark colour and hints | Confirm at M0 acceptance, when marks can be seen moving. |
-| Q-7 | Settings of DSH (D-60): may the phone read the whole answer of `settings/describe` and show only safe names, although other values travel with it? | No. Settings stay on the computer. |
+| Q-5 | Personality of a **harness**: D-04 limits it to mark and hints. For agents it is answered by D-92 | Confirm at M0 acceptance, when marks can be seen moving. |
+| Q-8 | OpenTunnel (D-113): may M5 include it as an optional path, once OGP is sealed and the key of the gateway is pinned? | Yes, off until the user turns it on. |
 
 ## 4. What these documents could not verify
 
@@ -1366,7 +1561,7 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | `/tmp/opencode/anomaly-research/*.md` | **Partly read, 2026-12-30.** Read: the five READMEs named at the top of this file. `README-opentunnel.md` and `README-browse.md` exist but are empty. The directory could not be listed, so other files may exist unread. READMEs are their authors' claims; nothing was run. |
 | OpenCode Mobile push | Contract v2 is **[V]** from the relay README. Open **[U]**: which pairing call a server version offers (`mobile-notifications.pair` or `PUT /api/experimental/push/device/:deviceID`), and delivery to a UnifiedPush endpoint (ADAPTERS §5.4). |
 | Console, Go, Zen | What the Console CLI sets up is **[V]**. It exports wire schemas, which were not read; a public API for a phone client is **[U]**. |
-| OpenTunnel | Use, address form and TLS ending at the client are **[V]** from the legacy research. The protocol is **[U]**; OpenHub needs only the HTTPS address. |
+| OpenTunnel | Protocol, trust boundary, limits and licence are **[V]** from its documents and source at `240657e` (D-113). Speed, uptime, what its operator logs, its certificate chain on Android 10 and hosting it oneself are **[U]**; no tunnel was run. |
 | OpenCode voice | The `opencode-voice` plugin is **[V]**: ElevenLabs speech played on macOS, not a realtime protocol. A voice WebSocket exists in OpenCode 2.6.7 **[V]**; its format is **[U]**. |
 | Browse, Terminal Control, Hex, tear | No document was read in this pass; purpose and tools are **[U]**. The MIT licence of Browse, Hex and tear comes from the inspection in D-22 and was not re-checked here; Terminal Control's licence is **[U]**. Each licence file is checked again before code is used. Rune UI and models.dev are **[I]**. |
 | Surfaces of each harness | The expectations in ECOSYSTEM §8 are **[U]** unless marked. Each inventory (D-24) settles them. |

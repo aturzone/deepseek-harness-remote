@@ -1,0 +1,254 @@
+/// How a session looks on this phone, or everyone from one source: body, eyes, surface, colour and name. The preview shows
+/// every state on request and says that it is a preview, because the real state is on the other screens (I-10). Nothing of
+/// this needs the source, so it works without a connection.
+namespace openhub.screen.persona
+
+/// What the user does here. The app turns it into messages for core/state/persona.blood.
+pub enum Act {
+    Shape { shape: openhub.model.persona.Shape }
+    Eyes { eyes: openhub.model.persona.Eyes }
+    Treatment { treatment: openhub.model.persona.Treatment }
+    Color { action: openhub.ui.components.color_picker.Action }
+    /// Another state in the preview.
+    Show { pose: openhub.ui.figure.Pose }
+    /// The eyes follow the finger; None when it is lifted.
+    Hold { gaze: Option<openhub.ui.figure.Gaze> }
+    Default
+}
+
+/// What only this screen knows.
+pub struct Paint {
+    /// The first one looks at the user, and its eyes can be led.
+    pub shown: openhub.ui.figure.Pose = openhub.ui.figure.Pose.Needs
+    pub held: Option<openhub.ui.figure.Gaze> = Option.None
+    /// Keeps the hue while the colour is grey.
+    pub hsv: Option<openhub.ui.tokens.Hsv> = Option.None
+    /// While a slider is held, before it is stored.
+    pub drag: Option<u32> = Option.None
+    pub hex: openhub.ui.components.field.Live = openhub.ui.components.field.Live {}
+}
+
+/// The look as the preview shows it.
+pub fn shown(view: openhub.screen.manage.View) -> openhub.model.persona.Look {
+    let look = view.hub.personas.look(view.source, view.session)
+    if view.paint.drag is .Some(rgb) { look.color = .Some(rgb) }
+    look
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Persona)
+    let frame = openhub.screen.manage.open(look, mut v, view, words.persona_title, "", words)
+    let persona = shown(view)
+    preview(look, mut v, view, persona, words, opened)
+    parts(look, mut v, view, persona, words, opened)
+    colour(look, mut v, view, persona, words, lang, opened)
+    name(look, mut v, view, words, lang, opened)
+    let away = openhub.ui.system.layout.group_open(mut v, "default", opened, 3)
+    let some = !view.hub.personas.own(view.source, view.session).is_empty()
+    openhub.ui.components.action.draw(
+        look, mut v, "go", words.persona_default, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+        if some { .Some(openhub.screen.manage.Msg.Persona { act: Act.Default }) } else { .None },
+    )
+    openhub.screen.manage.say(look, mut v, "note", if view.session == "" { words.persona_open_source } else { words.persona_open_session })
+    v.end(move away)
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn pose_word(pose: openhub.ui.figure.Pose, words: openhub.text.format.Words) -> str {
+    match pose {
+        .Idle => words.session_idle.clone()
+        .Working => words.session_working.clone()
+        .Queued => words.persona_queued.clone()
+        .Needs => words.session_needs_you.clone()
+        .Done => words.session_new_reply.clone()
+        .Failed => words.session_failed.clone()
+        .Away => words.source_idle.clone()
+    }
+}
+
+priv fn preview(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    persona: openhub.model.persona.Look, words: openhub.text.format.Words, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "preview", words.persona_preview, opened, 0)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let flow = openhub.ui.look.flow(look, mut v)
+        let g = v.open_col("stage", ui.Box { align: .Center, gap: openhub.ui.tokens.SPACE_8, style: flow })
+        stage(look, mut v, view, persona, words)
+        if persona.name != "" {
+            let ink = v.style(ui.Style {
+                color: .Some(openhub.ui.look.paint(look.colors.ink)), font: look.font(openhub.ui.typography.Style.Heading), text_align: .Some(.Center)
+            })
+            v.text_box("name", persona.name, .Fill, .Hug, ink)
+        }
+        // Whose look it is.
+        let about = if view.session == "" { view.source_name() } else { openhub.screen.common.brief(view.title(), words) }
+        let quiet = v.style(ui.Style {
+            color: .Some(openhub.ui.look.paint(look.colors.quiet)), font: look.font(openhub.ui.typography.Style.Note), text_align: .Some(.Center)
+        })
+        v.text_box("about", about, .Fill, .Hug, quiet)
+        v.end(move g)
+        let choices: Vec<openhub.ui.components.persona_choice.Choice> = []
+        for pose in openhub.ui.figure.POSES {
+            choices.push(openhub.ui.components.persona_choice.Choice {
+                word: pose_word(pose, words)
+                figure: openhub.ui.components.character.Figure { pose, persona: persona.clone() }
+                selected: pose == view.paint.shown
+            })
+        }
+        openhub.ui.components.persona_choice.draw(look, mut v, "states", choices, 3, |i| openhub.screen.manage.Msg.Persona {
+            act: Act.Show { pose: openhub.ui.figure.POSES[i] }
+        })
+        let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        v.text_box("note", words.persona_preview_note, .Fill, .Hug, note)
+    })
+    v.end(move section)
+}
+
+/// The large figure. Its eyes follow the finger and go back when it is lifted.
+priv fn stage(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    persona: openhub.model.persona.Look, words: openhub.text.format.Words,
+) {
+    let side = openhub.ui.tokens.MARK_HERO
+    let g = v.open_stack("figure", ui.Box.fixed(side, side))
+    openhub.ui.components.character.draw(look, mut v, "it", openhub.ui.components.character.Figure {
+        pose: view.paint.shown, persona: persona.clone(), held: view.paint.held
+        label: openhub.screen.common.named(words.persona_preview, pose_word(view.paint.shown, words), words)
+    }, side, look.colors.island)
+    v.spacer("touch", .Fill, .Fill)
+    v.decorative()
+    let rtl = look.rtl
+    let held = view.paint.held
+    v.on_drag(|ev: ui.DragEvent| -> Option<openhub.screen.manage.Msg> {
+        let gaze: Option<openhub.ui.figure.Gaze> = if ev.kind is .End || ev.kind is .Cancel { .None } else {
+            .Some(openhub.ui.figure.toward(ev.x - ev.rect.x - ev.rect.w / 2.0, ev.y - ev.rect.y - ev.rect.h / 2.0, ev.rect.w / 2.0, rtl))
+        }
+        if gaze == held { return .None }
+        .Some(openhub.screen.manage.Msg.Persona { act: Act.Hold { gaze } })
+    })
+    v.end(move g)
+}
+
+/// In the look of a source only what was chosen is marked, because the rest is open. A session has a look in any case.
+priv fn parts(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    persona: openhub.model.persona.Look, words: openhub.text.format.Words, opened: f32,
+) {
+    let own = view.hub.personas.own(view.source, view.session)
+    let all = view.session != ""
+    let w = words
+    let choices: Vec<openhub.ui.components.persona_choice.Choice> = []
+    let names = [w.persona_cube.clone(), w.persona_pill.clone(), w.persona_hexagon.clone(), w.persona_dome.clone(), w.persona_drop.clone(), w.persona_notch.clone()]
+    for i in 0..openhub.model.persona.SHAPES.len() {
+        let shape = openhub.model.persona.SHAPES[i]
+        let marked = if all { persona.shape == shape } else { own.shape is .Some(s) && s == shape }
+        choices.push(choice(names[i], openhub.model.persona.Look { shape, ..persona.clone() }, marked))
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "shape", words.persona_shape, opened, 1)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        openhub.ui.components.persona_choice.draw(look, mut v, "list", choices, 3, |i| openhub.screen.manage.Msg.Persona {
+            act: Act.Shape { shape: openhub.model.persona.SHAPES[i] }
+        })
+    })
+    v.end(move section)
+
+    let choices: Vec<openhub.ui.components.persona_choice.Choice> = []
+    let names = [w.persona_dots.clone(), w.persona_slant.clone(), w.persona_tiles.clone(), w.persona_lens.clone()]
+    for i in 0..openhub.model.persona.EYES.len() {
+        let eyes = openhub.model.persona.EYES[i]
+        let marked = if all { persona.eyes == eyes } else { own.eyes is .Some(e) && e == eyes }
+        choices.push(choice(names[i], openhub.model.persona.Look { eyes, ..persona.clone() }, marked))
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "eyes", words.persona_eyes, opened, 1)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        openhub.ui.components.persona_choice.draw(look, mut v, "list", choices, 4, |i| openhub.screen.manage.Msg.Persona {
+            act: Act.Eyes { eyes: openhub.model.persona.EYES[i] }
+        })
+    })
+    v.end(move section)
+
+    let choices: Vec<openhub.ui.components.persona_choice.Choice> = []
+    let names = [w.persona_solid.clone(), w.persona_soft.clone(), w.persona_outline.clone()]
+    for i in 0..openhub.model.persona.TREATMENTS.len() {
+        let treatment = openhub.model.persona.TREATMENTS[i]
+        let marked = if all { persona.treatment == treatment } else { own.treatment is .Some(t) && t == treatment }
+        choices.push(choice(names[i], openhub.model.persona.Look { treatment, ..persona.clone() }, marked))
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "treatment", words.persona_treatment, opened, 2)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        openhub.ui.components.persona_choice.draw(look, mut v, "list", choices, 3, |i| openhub.screen.manage.Msg.Persona {
+            act: Act.Treatment { treatment: openhub.model.persona.TREATMENTS[i] }
+        })
+    })
+    v.end(move section)
+}
+
+// They all look at the user, so only what is chosen differs.
+priv fn choice(word: str, move persona: openhub.model.persona.Look, selected: bool) -> openhub.ui.components.persona_choice.Choice {
+    openhub.ui.components.persona_choice.Choice {
+        word: word.clone()
+        figure: openhub.ui.components.character.Figure { pose: .Queued, persona, held: .Some(openhub.ui.figure.Gaze {}) }
+        selected
+    }
+}
+
+priv fn colour(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    persona: openhub.model.persona.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let rgb = persona.color ?? openhub.ui.tokens.PERSONA
+    let hsv = view.paint.hsv ?? openhub.ui.tokens.Hsv.from_rgb(rgb)
+    let live = view.paint.hex.clone()
+    let problem = if live.value.len() > 0 && openhub.ui.tokens.parse_hex(live.value) is .None { words.settings_hex_problem.clone() } else { "" }
+    let picker = openhub.ui.components.color_picker.Words {
+        title: ""
+        hex: words.settings_hex.clone()
+        hex_problem: problem
+        hue: words.settings_hue.clone()
+        saturation: words.settings_saturation.clone()
+        brightness: words.settings_brightness.clone()
+        hue_value: openhub.screen.settings.amount(words.settings_degrees, lang, hsv.hue)
+        saturation_value: openhub.screen.settings.amount(words.settings_percent, lang, hsv.saturation * 100.0)
+        brightness_value: openhub.screen.settings.amount(words.settings_percent, lang, hsv.brightness * 100.0)
+        reset: words.settings_default.clone()
+        preview_button: "", preview_link: "", preview_row: "", faint: "", unreadable: ""
+    }
+    let contrast = openhub.ui.tokens.contrast(rgb, look.colors.island)
+    let faint = contrast < openhub.ui.tokens.SHAPE_CONTRAST
+    let mode = openhub.screen.common.mode_word(lang, words, look.colors.mode == openhub.ui.tokens.Mode.Light)
+    let warning = openhub.text.format.fill(
+        openhub.text.format.fill(words.persona_faint, "{mode}", mode), "{ratio}", openhub.text.format.digits(lang, openhub.screen.settings.ratio(contrast)),
+    )
+    let edit = openhub.ui.components.color_picker.Edit { mode: look.colors.mode, accent: rgb, color: hsv, live, bare: true }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "colour", words.persona_colour, opened, 2)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(false))
+    if faint { openhub.ui.components.notice.draw(look, mut v, "faint", warning, openhub.ui.tokens.Signal.Needs, "", .None, true) }
+    openhub.ui.components.color_picker.draw(
+        look, mut v, "picker", picker, edit, { move action => openhub.screen.manage.Msg.Persona { act: Act.Color { action } } },
+    )
+    v.end(move body)
+    v.end(move island)
+    v.end(move section)
+}
+
+/// It is stored while it is typed, so there is nothing to save.
+priv fn name(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let section = openhub.ui.system.layout.section_open(look, mut v, "name", words.persona_name, opened, 3)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(false))
+    openhub.screen.manage.input(look, mut v, view, words.persona_name)
+    let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    let most = openhub.text.format.number(lang, openhub.model.persona.NAME_MOST)
+    v.text_box("note", openhub.text.format.fill(words.persona_name_note, "{n}", most), .Fill, .Hug, note)
+    v.end(move body)
+    v.end(move island)
+    v.end(move section)
+}

@@ -1,0 +1,186 @@
+/// The screen on which a session gets its look: it fits everywhere, says what it is, and each press sends what it shows.
+namespace openhub.test.ui.persona
+
+@derive(Copy)
+priv struct Setting { scale: f32 = 1.0, rtl: bool = false, light: bool = false, reduced: bool = false, w: f32 = 360.0, h: f32 = 4000.0 }
+
+priv fn look(s: Setting) -> openhub.ui.look.Look {
+    let mode = if s.light { openhub.ui.tokens.Mode.Light } else { openhub.ui.tokens.Mode.Dark }
+    let scale = s.scale
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale)
+        rtl: s.rtl
+        reduced: s.reduced
+    }
+}
+
+priv fn view(session: str) -> openhub.screen.manage.View {
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry { id: "s1", name: "Studio", adapter: "a", state: .Live })
+    h.sessions.sessions.push(openhub.state.session.SessionEntry {
+        source: "s1"
+        session: openhub.model.session.Session { id: "x", project: .None, title: "Weekly water report", state: .Working, last_activity: .Some(1) }
+    })
+    openhub.screen.manage.View {
+        hub: h, source: "s1", session: session.clone()
+        marks: openhub.screen.common.Marks { items: [] }
+    }
+}
+
+priv fn put(mut v: openhub.screen.manage.View, session: str, move edit: openhub.state.persona.Edit) {
+    let _ = openhub.state.persona.on(mut v.hub.personas, .Edit { source: "s1", session: session.clone(), edit })
+}
+
+priv struct Case { look: openhub.ui.look.Look, view: openhub.screen.manage.View, lang: openhub.text.format.Language }
+
+priv fn draw(c: Case, mut v: ui.View<openhub.screen.manage.Msg>) {
+    let words = openhub.text.format.words(c.lang)
+    let screen = v.open_col("screen", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(openhub.ui.tokens.SCREEN_MARGIN) })
+    v.scope("route", |move m| m, |mut sv: ui.View<openhub.screen.manage.Msg>| {
+        openhub.screen.persona.draw(c.look, mut sv, c.view, words, c.lang)
+    })
+    v.end(move screen)
+}
+
+priv fn at(s: Setting, move view: openhub.screen.manage.View) -> ui.Scene<openhub.screen.manage.Msg> {
+    let scene = ui.Scene.open<openhub.screen.manage.Msg>(256, s.w, s.h)
+    let shell = ui.FakeShell {}
+    let c = Case { look: look(s), view, lang: if s.rtl { .Persian } else { .English } }
+    let _ = scene.step_with(c, mut shell, ui.OutlineText { line: 22.0 * s.scale }, draw)
+    scene
+}
+
+priv fn node(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() { if d.id[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn has(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> bool { node(w, id) is .Some(_) }
+
+priv fn sent(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> Option<openhub.screen.persona.Act> {
+    let .Some(i) = node(w, id) else { return .None }
+    let .Some(m) = w.slab.v.decl.msg[i] else { return .None }
+    for b in w.bindings {
+        if m.to_u64() < b.msgs.len() && b.msgs[m.to_u64()] is .Persona { act } { return .Some(act.clone()) }
+    }
+    .None
+}
+
+priv fn text_at(w: ui.Scene<openhub.screen.manage.Msg>, id: ui.Id) -> str {
+    let .Some(i) = node(w, id) else { return "" }
+    let d = w.slab.v.decl
+    let out: Vec<u8> = []
+    for k in d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64() { out.push(d.bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
+
+priv fn top() -> ui.Id { ui.key("screen").child("route").child("scroll").child("page").child("deck").child("main") }
+
+priv fn tile(section: str, across: u64, i: u64) -> ui.Id {
+    let line = i / across * across
+    top().child(section).child("island").child("list").child("line$line").child("choice$i")
+}
+
+test "the screen fits and can be pressed, in every look and on each size" {
+    for s in [
+        Setting {}, Setting { light: true, rtl: true }, Setting { scale: 2.0 }, Setting { scale: 2.0, rtl: true, light: true }
+        Setting { reduced: true }, Setting { w: 800.0, h: 360.0 }, Setting { w: 1280.0, h: 800.0, light: true }, Setting { w: 320.0, scale: 2.0 }
+    ] {
+        for session in ["x", ""] {
+            let v = view(session)
+            put(mut v, session, .Color { rgb: .Some(0x777777u32) })
+            put(mut v, session, .Name { text: "Ada Lovelace of London" })
+            let w = at(s, move v)
+            let least = openhub.ui.tokens.TARGET - 0.01
+            for i in 0..w.slab.laid.target.len() {
+                let r = w.slab.laid.target[i]
+                assert r.x >= -0.01 && r.x + r.w <= s.w + 0.01
+                if w.slab.v.decl.msg[i] is .Some(_) { assert r.w >= least && r.h >= least }
+            }
+            for rec in w.slab.v.decl.canvases { assert rec.dropped == 0 }
+            // Even the one that works stands still here, because it is a picture of a state.
+            assert !w.slab.v.decl.drifting()
+        }
+    }
+}
+
+test "each picture sends what it shows, and the chosen one is marked" {
+    let w = at(Setting {}, view("x"))
+    let usual = openhub.model.persona.usual("x")
+    for i in 0u64..6u64 {
+        assert sent(w, tile("shape", 3, i)) is .Some(.Shape { shape }) && shape == openhub.model.persona.SHAPES[i]
+    }
+    for i in 0u64..4u64 {
+        assert sent(w, tile("eyes", 4, i)) is .Some(.Eyes { eyes }) && eyes == openhub.model.persona.EYES[i]
+    }
+    for i in 0u64..3u64 {
+        assert sent(w, tile("treatment", 3, i)) is .Some(.Treatment { treatment }) && treatment == openhub.model.persona.TREATMENTS[i]
+    }
+    for i in 0u64..7u64 {
+        let line = i / 3 * 3
+        let id = top().child("preview").child("island").child("states").child("line$line").child("choice$i")
+        assert sent(w, id) is .Some(.Show { pose }) && pose == openhub.ui.figure.POSES[i]
+        assert text_at(w, id.child("word")) != ""
+    }
+    // Nothing was chosen, so there is nothing to go back from.
+    assert has(w, top().child("default").child("go")) && sent(w, top().child("default").child("go")) is .None
+    let own = view("x")
+    put(mut own, "x", .Eyes { eyes: usual.eyes })
+    assert sent(at(Setting {}, move own), top().child("default").child("go")) is .Some(.Default)
+}
+
+test "the pictures of a line are of one height, also when one word needs two lines" {
+    for s in [Setting {}, Setting { scale: 2.0 }] {
+        let across: u64 = if s.scale > 1.0 { 2 } else { 3 }
+        let w = at(s, view("x"))
+        let states = top().child("preview").child("island").child("states")
+        let high: f32 = 0.0
+        for i in 0u64..7u64 {
+            let line = i / across * across
+            let .Some(n) = node(w, states.child("line$line").child("choice$i")) else {
+                assert s.scale < 0.0
+                continue
+            }
+            let r = w.slab.laid.target[n]
+            if i == line { high = r.h }
+            assert r.h == high
+            let .Some(word) = node(w, states.child("line$line").child("choice$i").child("word")) else { continue }
+            let t = w.slab.laid.target[word]
+            // And no word leaves its tile.
+            assert t.y + t.h <= r.y + r.h && t.x >= r.x && t.x + t.w <= r.x + r.w
+        }
+    }
+}
+
+test "the preview says that it is one, and whose look it is" {
+    let island = top().child("preview").child("island")
+    let v = view("x")
+    put(mut v, "x", .Name { text: "Ada" })
+    let w = at(Setting {}, v.clone())
+    assert text_at(w, island.child("stage").child("name")) == "Ada" && text_at(w, island.child("stage").child("about")) == "Weekly water report"
+    assert text_at(w, island.child("note")) == openhub.text.format.words(.English).persona_preview_note
+    let all = at(Setting {}, view(""))
+    assert !has(all, island.child("stage").child("name")) && text_at(all, island.child("stage").child("about")) == "Studio"
+}
+
+test "a colour that is hard to see is said, and stays as it was chosen" {
+    let faint = top().child("colour").child("island").child("body").child("faint")
+    for light in [false, true] {
+        for each in [(0x000000u32, !light), (0xFFFFFFu32, light), (0x777777u32, false)] {
+            let (rgb, want) = each
+            let v = view("x")
+            put(mut v, "x", .Color { rgb: .Some(rgb) })
+            assert openhub.screen.persona.shown(v).color == .Some(rgb)
+            assert has(at(Setting { light }, move v), faint) == want
+        }
+    }
+}
+
+test "the fields are where the native editor looks for them" {
+    for session in ["x", ""] {
+        let w = at(Setting {}, view(session))
+        assert has(w, openhub.screen.fields.persona_name()) && has(w, openhub.screen.fields.persona_hex())
+    }
+}

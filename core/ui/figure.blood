@@ -1,68 +1,270 @@
-/// Geometry of the character (DESIGN §6): proportions as plain numbers, like those in `shape`. The figure stands on a grid
-/// of 24 units. Positions are for left-to-right; `Desk.x` mirrors them.
+/// Geometry of the characters (DESIGN §6): proportions as plain numbers, like those in `shape`. A figure stands on a grid
+/// of 24 units. Everything is worked out for left-to-right; `Body.at` mirrors it.
+///
+/// All bodies have one grammar: a few round corners and a skin that is pulled around them. A corner has a place and a
+/// radius; one with a negative radius is pressed in from outside. So every body can be filled, drawn as a line, drawn
+/// smaller inside itself, tipped or pressed flat by the same few lines of code.
 namespace openhub.ui.figure
 
 /// What the one who works on a session does. The component `character` says how each of them looks.
 @derive(Copy, Eq)
 pub enum Pose { Idle, Working, Queued, Needs, Done, Failed, Away }
 
-/// The body without its state: the face, the desk below it and the arm beside it.
-@derive(Copy)
+pub const POSES: [Pose; 7] = [Pose.Idle, Pose.Working, Pose.Queued, Pose.Needs, Pose.Done, Pose.Failed, Pose.Away]
+
+/// How a body holds itself. All of it moves between two states.
+@derive(Copy, Eq)
+pub struct Posture {
+    /// Units between the body and the desk.
+    pub lift: f32 = 1.0
+    /// Its height as a share of the full one.
+    pub tall: f32 = 1.0
+    /// In radians, towards the end of the line.
+    pub lean: f32 = 0.0
+    /// How far the hand is up, from 0 to 1.
+    pub hand: f32 = 0.0
+    /// How far the small tile of the notched body is from its place, in steps. At 0 it is docked, as in the product mark.
+    pub loose: f32 = 1.0
+}
+
+pub fn posture(pose: Pose) -> Posture {
+    match pose {
+        // It rests on the desk, low.
+        .Idle => Posture { lift: 0.0, tall: 21.0 / 25.0 }
+        // Bent over the line.
+        .Working => Posture { lift: 1.0, tall: 24.0 / 25.0, lean: 0.1 }
+        // It has straightened up and waits.
+        .Queued => Posture { lift: 1.25, tall: 1.0 }
+        // On its toes.
+        .Needs => Posture { lift: 1.75, tall: 27.0 / 25.0, hand: 1.0, loose: 2.0 }
+        .Done => Posture { lift: 1.5, tall: 1.0, loose: 0.0 }
+        // Tipped over, on its corner.
+        .Failed => Posture { lift: 0.3125, tall: 23.0 / 25.0, lean: -0.3 }
+        // Only its outline is there, where it would sit.
+        .Away => Posture { lift: 0.5, tall: 24.0 / 25.0 }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Corner {
+    pub x: f32
+    pub y: f32
+    pub r: f32
+}
+
+/// A part of the skin: a straight line, or a part of a circle around `x1, y1` from angle `x2` to `y2`.
+@derive(Copy, Eq)
+pub struct Piece {
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+    /// 0 for a line.
+    pub r: f32 = 0.0
+}
+
+pub fn Piece.length(p: Piece) -> f32 {
+    if p.r > 0.0 { return p.r * (p.y2 - p.x2).abs() }
+    std.f32.sqrt((p.x2 - p.x1) * (p.x2 - p.x1) + (p.y2 - p.y1) * (p.y2 - p.y1))
+}
+
+/// One body in one posture, in the points of its square.
 pub struct Body {
     pub unit: f32
     pub size: f32
     pub rtl: bool
-    pub face: openhub.ui.shape.Part
-    /// Where the line on the desk starts and ends, and how low it lies.
-    pub from: f32
-    pub to: f32
-    pub desk: f32
-    /// The arm: its place, where it starts and how far it reaches when it is up.
-    pub arm: f32
-    pub elbow: f32
-    pub reach: f32
-    /// The weight of the desk and the arm, and that of the eyes.
-    pub line: f32
-    pub fine: f32
+    pub corners: Vec<Corner>
+    /// The small tile of the notched body.
+    pub tile: Vec<Corner>
+    /// Around it the body leans, and it is where the body meets the desk.
+    pub foot: ui.canvas.Pt
+    pub lean: f32
+    /// What the round corners and the sides leave open: triangles that all have the first point.
+    pub inside: Vec<ui.canvas.Pt>
+    /// Between the eyes when they look straight on, and from there to each of them.
+    pub face: ui.canvas.Pt
+    pub apart: f32
+    /// How far they can look to the sides, and up and down.
+    pub across: f32
+    pub travel: f32
+    /// From the middle to the side.
+    pub half: f32
 }
 
-/// `rise` is how high it sits, from `height`.
-pub fn body(size: f32, rise: f32, rtl: bool) -> Body {
-    let unit = size / 24.0
-    let top = rise * size
-    let face = openhub.ui.shape.Part { x: unit * 5.0, y: top, wide: unit * 14.0, high: unit * 12.0, corner: unit * 4.5 }
-    Body {
-        unit, size, rtl, face
-        from: unit * 4.0
-        to: unit * 20.0
-        desk: unit * 21.5
-        arm: unit * 21.75
-        elbow: top + unit * 10.0
-        reach: unit * 8.0
-        line: unit * 2.25
-        fine: unit * 1.75
-    }
-}
-
-/// The room above the head in each state, as a share of the size. Who needs the user rises; who rests sits low.
-pub fn height(pose: Pose) -> f32 {
-    let units = match pose {
-        .Needs => 2.0
-        .Done => 4.0
-        .Queued => 4.5
-        .Working => 5.5
-        .Failed => 6.0
-        .Idle | .Away => 7.0
-    }
-    units / 24.0
-}
+/// The desk: where the line on it starts and ends, and how low it lies.
+pub fn desk_from(size: f32) -> f32 { size * 4.0 / 24.0 }
+pub fn desk_to(size: f32) -> f32 { size * 20.0 / 24.0 }
+pub fn desk_y(size: f32) -> f32 { size * 21.75 / 24.0 }
 
 /// How much of the line is written when the figure works and stands still.
 pub fn written() -> f32 { 2.0 / 3.0 }
 
-pub fn Body.at(b: Body, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(if b.rtl { b.size - x } else { x }, y) }
+/// Mirrored for right-to-left.
+pub fn side(size: f32, rtl: bool, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(if rtl { size - x } else { x }, y) }
 
-/// A straight stroke. One without a length is a dot.
+pub fn Body.at(b: Body, x: f32, y: f32) -> ui.canvas.Pt { side(b.size, b.rtl, x, y) }
+
+// The corners of each body, clockwise, from its middle and up from its foot, in units.
+priv fn corners(shape: openhub.model.persona.Shape) -> Vec<Corner> {
+    match shape {
+        .Cube => square(7.0, 13.25, 3.5)
+        .Pill => [Corner { x: 2.75, y: 5.5, r: 5.5 }, Corner { x: -2.75, y: 5.5, r: 5.5 }]
+        .Hexagon => [
+            Corner { x: 3.5, y: 11.5, r: 1.75 }, Corner { x: 6.5, y: 6.625, r: 1.75 }, Corner { x: 3.5, y: 1.75, r: 1.75 },
+            Corner { x: -3.5, y: 1.75, r: 1.75 }, Corner { x: -6.5, y: 6.625, r: 1.75 }, Corner { x: -3.5, y: 11.5, r: 1.75 },
+        ]
+        .Dome => [
+            Corner { x: 0.75, y: 7.0, r: 6.25 }, Corner { x: 5.5, y: 1.5, r: 1.5 },
+            Corner { x: -5.5, y: 1.5, r: 1.5 }, Corner { x: -0.75, y: 7.0, r: 6.25 },
+        ]
+        .Drop => [Corner { x: 2.0, y: 14.0, r: 1.25 }, Corner { x: 0.0, y: 6.75, r: 6.75 }]
+        .Notch => [
+            Corner { x: 0.75, y: 12.5, r: 1.5 }, Corner { x: 3.25, y: 11.0, r: -1.0 }, Corner { x: 5.5, y: 8.5, r: 1.5 },
+            Corner { x: 3.75, y: 3.25, r: 3.25 }, Corner { x: -3.75, y: 3.25, r: 3.25 }, Corner { x: -3.75, y: 10.75, r: 3.25 },
+        ]
+    }
+}
+
+// The middle of each body. Its edge lies under the round corners and the sides, so it is never seen.
+priv fn middle(shape: openhub.model.persona.Shape) -> Vec<[f32; 2]> {
+    match shape {
+        .Cube => [[-3.5, 3.5], [-3.5, 9.75], [3.5, 9.75], [3.5, 3.5]]
+        // One line is all of it.
+        .Pill => []
+        .Hexagon => [[-3.5, 1.75], [-6.5, 6.625], [-3.5, 11.5], [3.5, 11.5], [6.5, 6.625], [3.5, 1.75]]
+        .Dome => [[-5.5, 1.5], [-0.75, 7.0], [0.75, 7.0], [5.5, 1.5]]
+        .Drop => [[2.0, 14.0], [3.5, 8.0], [-2.5, 9.5]]
+        .Notch => [[-3.75, 3.25], [-3.75, 10.75], [0.75, 12.5], [1.0, 8.75], [5.5, 8.5], [3.75, 3.25]]
+    }
+}
+
+priv fn square(half: f32, high: f32, r: f32) -> Vec<Corner> {
+    [
+        Corner { x: half - r, y: high - r, r }, Corner { x: half - r, y: r, r },
+        Corner { x: r - half, y: r, r }, Corner { x: r - half, y: high - r, r },
+    ]
+}
+
+/// The seat of the face, in units: its middle, from there to each eye, how far the eyes can look, and how wide the body
+/// is where the hand starts. Every body has its own, so that no eye comes near the edge in any state.
+@derive(Copy)
+priv struct Face {
+    middle: f32 = 0.0
+    level: f32
+    apart: f32
+    across: f32
+    travel: f32
+    half: f32
+}
+
+priv fn face(shape: openhub.model.persona.Shape) -> Face {
+    match shape {
+        .Cube => Face { level: 6.75, apart: 2.375, across: 0.625, travel: 2.0, half: 7.0 }
+        .Pill => Face { level: 5.5, apart: 2.75, across: 1.25, travel: 0.6875, half: 8.25 }
+        .Hexagon => Face { level: 6.625, apart: 2.25, across: 0.75, travel: 1.5, half: 7.5 }
+        .Dome => Face { level: 6.0, apart: 2.375, across: 0.625, travel: 1.75, half: 7.0 }
+        .Drop => Face { level: 6.625, apart: 2.0, across: 0.375, travel: 1.125, half: 6.5 }
+        .Notch => Face { middle: -0.25, level: 5.0, apart: 2.25, across: 0.5, travel: 0.6875, half: 7.0 }
+    }
+}
+
+pub fn body(shape: openhub.model.persona.Shape, posture: Posture, size: f32, rtl: bool) -> Body {
+    let unit = size / 24.0
+    // The big round of the drop cannot be pressed, and its tip would sink into it.
+    let posture = if shape == openhub.model.persona.Shape.Drop {
+        Posture { tall: (1.0 + posture.tall) / 2.0, ..posture }
+    } else {
+        posture
+    }
+    let foot = ui.canvas.Pt.new(size / 2.0, desk_y(size) - unit * (1.5 + posture.lift))
+    let placed: Vec<Corner> = []
+    for c in corners(shape) { placed.push(place(c, posture, foot, unit)) }
+    let inside: Vec<ui.canvas.Pt> = []
+    for c in middle(shape) { inside.push(turned(c[0], c[1] * posture.tall, posture, foot, unit)) }
+    let tile: Vec<Corner> = []
+    if shape == openhub.model.persona.Shape.Notch {
+        let step = posture.loose * 0.75
+        for c in square(1.75, 3.5, 1.25) {
+            tile.push(place(Corner { x: c.x + 4.5 + step, y: c.y + 10.25 + step, r: c.r }, posture, foot, unit))
+        }
+    }
+    let own = face(shape)
+    Body {
+        unit, size, rtl
+        corners: placed
+        inside, tile, foot
+        lean: posture.lean
+        face: turned(own.middle, own.level * posture.tall, posture, foot, unit)
+        apart: own.apart * unit
+        across: own.across * unit
+        travel: own.travel * unit
+        half: own.half * unit
+    }
+}
+
+// A corner of a body that is pressed flat keeps its radius: its outer edge moves, and nothing leaves the foot.
+priv fn place(c: Corner, posture: Posture, foot: ui.canvas.Pt, unit: f32) -> Corner {
+    let up = (c.y + c.r) * posture.tall - c.r
+    let at = turned(c.x, if up < c.r { c.r } else { up }, posture, foot, unit)
+    Corner { x: at.x, y: at.y, r: c.r * unit }
+}
+
+priv fn turned(x: f32, up: f32, posture: Posture, foot: ui.canvas.Pt, unit: f32) -> ui.canvas.Pt {
+    // It tips over the corner on which it stands, so that it does not sink into the desk.
+    let edge = if posture.lean < 0.0 { foot.x - unit * 3.0 } else { foot.x + unit * 3.0 }
+    ui.canvas.Pt.new(foot.x + x * unit, foot.y - up * unit).rotate(ui.canvas.Pt.new(edge, foot.y), posture.lean)
+}
+
+/// The skin of `corners`, drawn `inset` points inside its edge: for each corner its line to the next one and its round.
+/// The points where they meet are what the filling is made of.
+pub fn skin(corners: Vec<Corner>, inset: f32) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let n = corners.len()
+    let ways: Vec<f32> = []
+    for i in 0..n { ways.push(outward(corners[i], corners[(i + 1) % n])) }
+    for i in 0..n {
+        let c = corners[i]
+        let next = corners[(i + 1) % n]
+        let r = c.r - inset
+        let s = next.r - inset
+        let before = ways[(i + n - 1) % n]
+        let after = ways[i]
+        let turn = after - before
+        let full = 2.0 * half_turn()
+        // Clockwise around a corner, and against it around one that is pressed in.
+        if c.r > 0.0 {
+            while turn < 0.0 { turn += full }
+            while turn >= full { turn -= full }
+            // One that is smaller than the inset has become a point.
+            if r > 0.0 { out.push(Piece { x1: c.x, y1: c.y, x2: before, y2: before + turn, r }) }
+        } else {
+            while turn > 0.0 { turn -= full }
+            while turn <= -full { turn += full }
+            out.push(Piece { x1: c.x, y1: c.y, x2: before + half_turn(), y2: before + half_turn() + turn, r: -r })
+        }
+        out.push(Piece {
+            x1: c.x + r * std.f32.cos(after), y1: c.y + r * std.f32.sin(after)
+            x2: next.x + s * std.f32.cos(after), y2: next.y + s * std.f32.sin(after)
+        })
+    }
+    out
+}
+
+priv fn half_turn() -> f32 { std.f32.atan2(0.0, -1.0) }
+
+// The direction that points out of the body from the line between two corners.
+priv fn outward(a: Corner, b: Corner) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let along = (a.r - b.r) / far
+    let across = std.f32.sqrt(1.0 - along * along)
+    let x = dx / far * along + dy / far * across
+    let y = dy / far * along - dx / far * across
+    std.f32.atan2(y, x)
+}
+
+/// A straight or bent stroke of a face or a desk. One without a length is a dot.
 @derive(Copy, Eq)
 pub struct Stroke {
     pub x1: f32
@@ -70,53 +272,153 @@ pub struct Stroke {
     pub x2: f32
     pub y2: f32
     pub width: f32
+    /// How far its middle is pushed down.
+    pub bend: f32 = 0.0
+    /// Ends that are cut and not round.
+    pub square: bool = false
+    /// In the colour of the body and not in that of the eyes.
+    pub glint: bool = false
 }
 
-/// The two eyes. They are the only features of the face.
-pub fn eyes(b: Body, pose: Pose) -> Vec<Stroke> {
+/// Where open eyes look, at most 1 away from 0, 0, which is at the user. Closed ones, a smile and crosses look nowhere.
+@derive(Copy, Eq)
+pub struct Gaze {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn gaze(pose: Pose) -> Gaze {
+    match pose {
+        // At the end of the line that it writes.
+        .Working => Gaze { x: 0.5, y: 1.0 }
+        // Up, to whoever comes.
+        .Queued => Gaze { x: 0.0, y: -1.0 }
+        .Idle | .Needs | .Done | .Failed | .Away => Gaze {}
+    }
+}
+
+/// The two eyes. They are the only features of the face. Open ones have the form of their style; closed ones, a smile and
+/// two crosses are lines whose ends and bend come from the same style. Nobody looks out of a seat that is empty.
+pub fn eyes(b: Body, style: openhub.model.persona.Eyes, pose: Pose, look: Gaze) -> Vec<Stroke> {
     let out: Vec<Stroke> = []
     let u = b.unit
-    let middle = b.face.x + b.face.wide / 2.0
-    let level = b.face.y + b.face.high / 2.0
+    let open = pose == Pose.Working || pose == Pose.Queued || pose == Pose.Needs
+    let square = style == openhub.model.persona.Eyes.Tiles
+    let lens = style == openhub.model.persona.Eyes.Lens
+    let slant = style == openhub.model.persona.Eyes.Slant
+    let fine = if square { u * 1.25 } else { u * 1.375 }
     for side in [-1.0f32, 1.0f32] {
-        let x = middle + side * u * 3.0
+        let x = b.face.x + side * b.apart + (if open { look.x * b.across } else { 0.0 })
+        let y = b.face.y + (if open { look.y * b.travel } else if pose == Pose.Idle { b.travel / 4.0 } else { 0.0 })
         match pose {
-            // Closed.
-            .Idle | .Away => out.push(Stroke { x1: x - u * 1.25, y1: level, x2: x + u * 1.25, y2: level, width: b.fine })
-            // Down at the desk.
-            .Working => out.push(Stroke { x1: x, y1: level + u * 1.0, x2: x, y2: level + u * 2.5, width: b.fine })
-            // Up, to whoever comes.
-            .Queued => out.push(Stroke { x1: x, y1: level - u * 2.0, x2: x, y2: level - u * 1.0, width: b.fine })
-            // Wide open.
-            .Needs => out.push(Stroke { x1: x, y1: level - u * 1.25, x2: x, y2: level + u * 1.25, width: b.line })
-            // A smile.
-            .Done => {
-                out.push(Stroke { x1: x - u * 1.5, y1: level + u * 0.75, x2: x, y2: level - u * 0.75, width: b.fine })
-                out.push(Stroke { x1: x, y1: level - u * 0.75, x2: x + u * 1.5, y2: level + u * 0.75, width: b.fine })
+            .Away => {}
+            .Idle => {
+                let tilt = if slant { -u * 0.5 } else { 0.0 }
+                let bend = if square || slant { 0.0 } else { u * 1.75 }
+                let half = if lens { u * 1.375 } else { u * 1.25 }
+                out.push(Stroke { x1: x - half, y1: y - tilt, x2: x + half, y2: y + tilt, width: fine, bend, square })
             }
-            // Drawn down at the sides.
-            .Failed => out.push(Stroke { x1: x + side * u * 1.25, y1: level + u * 1.0, x2: x - side * u * 1.0, y2: level - u * 1.0, width: b.fine })
+            .Working | .Queued | .Needs => {
+                let wide = pose == Pose.Needs
+                let grow = if wide { 1.1875 } else { 1.0 }
+                match style {
+                    .Dots => out.push(Stroke { x1: x, y1: y, x2: x, y2: y, width: u * 3.0 * grow })
+                    .Slant => {
+                        // Both lean the same way, like italic letters.
+                        let high = u * 0.9375 * grow
+                        out.push(Stroke { x1: x + u * 0.5, y1: y - high, x2: x - u * 0.5, y2: y + high, width: u * 1.75 * grow })
+                    }
+                    .Tiles => {
+                        let half = u * 1.25 * grow
+                        out.push(Stroke { x1: x - half, y1: y, x2: x + half, y2: y, width: half * 2.0, square })
+                    }
+                    .Lens => {
+                        out.push(Stroke { x1: x, y1: y, x2: x, y2: y, width: u * 3.5 * (if wide { 1.125 } else { 1.0 }) })
+                        let gx = x + (if look.x == 0.0 && look.y == 0.0 { u * 0.5 } else { look.x * u * 0.625 })
+                        let gy = y + (if look.x == 0.0 && look.y == 0.0 { -u * 0.5 } else { look.y * u * 0.625 })
+                        out.push(Stroke { x1: gx, y1: gy, x2: gx, y2: gy, width: u * 1.25, glint: true })
+                    }
+                }
+            }
+            .Done => {
+                let half = if square { u * 1.75 } else if lens { u * 1.375 } else { u * 1.25 }
+                if square {
+                    // The outline of the upper half of a tile.
+                    let top = y - u * 0.5
+                    out.push(Stroke { x1: x - half, y1: top, x2: x + half, y2: top, width: fine, square })
+                    for foot in [-1.0f32, 1.0f32] {
+                        let at = x + foot * (half - fine / 2.0)
+                        out.push(Stroke { x1: at, y1: top, x2: at, y2: y + u * 1.5, width: fine, square })
+                    }
+                } else if slant {
+                    let top = y - u * 0.75
+                    let low = y + u * 0.5
+                    out.push(Stroke { x1: x - half, y1: low, x2: x, y2: top, width: fine })
+                    out.push(Stroke { x1: x, y1: top, x2: x + half, y2: low, width: fine })
+                } else {
+                    out.push(Stroke { x1: x - half, y1: y + u * 0.75, x2: x + half, y2: y + u * 0.75, width: fine, bend: -u * 2.25 })
+                }
+            }
+            .Failed => {
+                let half = if square { u * 1.25 } else { u * 1.0 }
+                if slant {
+                    out.push(Stroke { x1: x + side * half, y1: y - half, x2: x - side * half * 0.5, y2: y, width: fine })
+                    out.push(Stroke { x1: x - side * half * 0.5, y1: y, x2: x + side * half, y2: y + half, width: fine })
+                } else {
+                    out.push(Stroke { x1: x - half, y1: y - half, x2: x + half, y2: y + half, width: fine, square })
+                    out.push(Stroke { x1: x - half, y1: y + half, x2: x + half, y2: y - half, width: fine, square })
+                }
+            }
         }
     }
-    out
+    if b.lean == 0.0 { return out }
+    // The face leans with the body.
+    let turned: Vec<Stroke> = []
+    for s in out {
+        let p = ui.canvas.Pt.new(s.x1, s.y1).rotate(b.face, b.lean)
+        let q = ui.canvas.Pt.new(s.x2, s.y2).rotate(b.face, b.lean)
+        turned.push(Stroke { x1: p.x, y1: p.y, x2: q.x, y2: q.y, ..s })
+    }
+    turned
 }
 
 /// What lies on the desk. While it works the line itself is drawn apart, because it moves.
-pub fn desk(b: Body, pose: Pose) -> Vec<Stroke> {
+pub fn desk(size: f32, pose: Pose) -> Vec<Stroke> {
     let out: Vec<Stroke> = []
-    let u = b.unit
-    let middle = (b.from + b.to) / 2.0
+    let u = size / 24.0
+    let from = desk_from(size)
+    let to = desk_to(size)
+    let y = desk_y(size)
+    let middle = size / 2.0
+    let line = u * 2.0
     match pose {
         .Working | .Away => {}
         .Queued => for step in [-1.0f32, 0.0f32, 1.0f32] {
             let x = middle + step * u * 5.0
-            out.push(Stroke { x1: x, y1: b.desk, x2: x, y2: b.desk, width: b.line })
+            out.push(Stroke { x1: x, y1: y, x2: x, y2: y, width: u * 2.25 })
         }
         .Failed => {
-            out.push(Stroke { x1: b.from, y1: b.desk, x2: middle - u * 2.5, y2: b.desk, width: b.line })
-            out.push(Stroke { x1: middle + u * 2.5, y1: b.desk, x2: b.to, y2: b.desk, width: b.line })
+            out.push(Stroke { x1: from, y1: y, x2: middle - u * 1.0, y2: y, width: line })
+            out.push(Stroke { x1: middle + u * 4.0, y1: y - u * 0.75, x2: to, y2: y + u * 0.5, width: line })
         }
-        .Idle | .Needs | .Done => out.push(Stroke { x1: b.from, y1: b.desk, x2: b.to, y2: b.desk, width: b.line })
+        .Idle | .Needs | .Done => out.push(Stroke { x1: from, y1: y, x2: to, y2: y, width: line })
     }
     out
+}
+
+/// The arm that goes up beside the body, bent at the elbow. At 0 it is still inside the body.
+pub fn arm(b: Body, up: f32) -> [ui.canvas.Pt; 3] {
+    let u = b.unit
+    let from = ui.canvas.Pt.new(b.foot.x + b.half + u * 0.25, b.foot.y - u * 5.0)
+    let to = ui.canvas.Pt.new(from.x + (u * 22.25 - from.x) * up, from.y - u * 7.0 * up)
+    [from, ui.canvas.Pt.new(to.x, from.y), to]
+}
+
+/// The gaze towards a finger that is `x`, `y` from the middle of a figure. `far` away it is as wide as it can be.
+pub fn toward(x: f32, y: f32, far: f32, rtl: bool) -> Gaze {
+    let gx = (if rtl { -x } else { x }) / far
+    let gy = y / far
+    let long = std.f32.sqrt(gx * gx + gy * gy)
+    if !(long > 1.0) { return Gaze { x: gx, y: gy } }
+    Gaze { x: gx / long, y: gy / long }
 }

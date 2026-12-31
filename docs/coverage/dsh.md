@@ -30,6 +30,8 @@ Every Live word below comes from a host build of the app's own runner and adapte
 | C-9 | `workspaceFiles/*` | Live: folder, find by name, read text, read a picture, save any file up to 16 MiB. A file is read up to 5000 lines. There is no path for editing | Yes | phone |
 | C-10 | `workspaceFiles/changes`, `forgePanel/*`, `worktreeUi/*` (0.4) | The changes of a step are part of C-2. `forgePanel` and `worktreeUi` answer 404 on both servers as shipped, so they are absent (D-55). `workspaceFiles/changes` only says that a file changed and is not followed | No | not offered by the server as shipped |
 
+Text from another session (D-112) uses the prompt and the start of a session above; nothing new is asked of the server. **Not tried** between two real servers.
+
 ## Tools and extensions
 
 | Row | Server | Adapter | Screen | Outcome |
@@ -76,7 +78,7 @@ Every Live word below comes from a host build of the app's own runner and adapte
 | C-41 | `llm/listConfigurableProviders`, `credentials/*` | Live 0.3: see C-17. A key goes only over https or to this phone itself (D-57) | Yes | phone |
 | C-42 | `account/getState`, `/getBalance`, `/signOut` | Live 0.3: signed out. Tests: name, balance, signing out. Signing in returns to a loopback address of the computer | Yes | phone; signing in **computer** |
 | C-43 | `session/projections`, the command `/compact` | Live. Recorded. Live 0.3: tokens and context. DSH knows no price, so none is shown | Yes | phone |
-| C-44 | The page of the server, `settings/*` | Live: version. `settings/describe` returns every setting at once, also those that may hold keys, so it is never read (D-60, open item Q-7) | Yes. Version in Source | phone; settings **computer** |
+| C-44 | The page of the server, `settings/*` | Live: version. `settings/describe` returns every setting at once, also those that may hold keys, so it is never read (D-60, D-117) | Yes. Version in Source | phone; settings **computer** |
 | C-46 | `accountNotifications/*` are messages of the vendor, not alerts for a phone | Off. The server sends no push | No | open: Link mode, or the gateway's watcher, M4–M5 |
 | C-48 | One address with any path before it, and others beside it | Live 0.3: a second address by its own sign-in link; a wrong token and another server are refused. Tests: a path, taking over, a stranger at the old address (D-61) | Yes | phone |
 | C-49 | `pairing/*`, `?token=`, `?login=qr`, `deviceHub/list`, `/requestLogout`, `remoteConnection/*` | Live: pairing with yes and no, token, link. Live 0.3: the list of devices, signing one out, letting another one in. Tests: the QR ticket, because a server on a loopback address refuses to make one | Yes | phone |

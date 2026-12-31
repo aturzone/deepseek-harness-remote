@@ -1,0 +1,169 @@
+/// How the one who works on a session looks: a body, eyes, a treatment, a colour and a name. Only this phone knows it.
+///
+/// The source does not say which agent runs a session, so nothing here claims to know. Without a word of the user a face
+/// comes from the id of the session: always the same one for the same session, also on another phone of the user, and it
+/// means nothing more.
+namespace openhub.model.persona
+
+@derive(Copy, Eq)
+pub enum Shape { Cube, Pill, Hexagon, Dome, Drop, Notch }
+
+@derive(Copy, Eq)
+pub enum Eyes { Dots, Slant, Tiles, Lens }
+
+@derive(Copy, Eq)
+pub enum Treatment { Solid, Soft, Outline }
+
+/// In the order in which they are offered. The places also carry the hash, so nothing may be moved or put in between.
+pub const SHAPES: [Shape; 6] = [Shape.Cube, Shape.Pill, Shape.Hexagon, Shape.Dome, Shape.Drop, Shape.Notch]
+pub const EYES: [Eyes; 4] = [Eyes.Dots, Eyes.Slant, Eyes.Tiles, Eyes.Lens]
+pub const TREATMENTS: [Treatment; 3] = [Treatment.Solid, Treatment.Soft, Treatment.Outline]
+
+/// All that is drawn and said. `color` is 0xRRGGBB; None means the default of core/ui/tokens.blood.
+@derive(Eq)
+pub struct Look {
+    pub shape: Shape = Shape.Cube
+    pub eyes: Eyes = Eyes.Dots
+    pub treatment: Treatment = Treatment.Solid
+    pub color: Option<u32> = Option.None
+    /// Given by the user. Empty when they gave none; then nobody has a name.
+    pub name: str = ""
+}
+
+/// What the user has set for one session, or for everyone from one source. What is None is left open.
+@derive(Eq)
+pub struct Own {
+    pub shape: Option<Shape> = Option.None
+    pub eyes: Option<Eyes> = Option.None
+    pub treatment: Option<Treatment> = Option.None
+    pub color: Option<u32> = Option.None
+    pub name: str = ""
+}
+
+pub fn Own.is_empty(o: Own) -> bool {
+    o.shape is .None && o.eyes is .None && o.treatment is .None && o.color is .None && o.name == ""
+}
+
+/// `look` with everything that `own` says.
+pub fn over(look: Look, own: Own) -> Look {
+    Look {
+        shape: own.shape ?? look.shape
+        eyes: own.eyes ?? look.eyes
+        treatment: own.treatment ?? look.treatment
+        color: if own.color is .Some(_) { own.color } else { look.color }
+        name: if own.name != "" { own.name.clone() } else { look.name.clone() }
+    }
+}
+
+// --- The default face
+
+/// FNV-1a over the bytes of the id of a session, and then the last step of MurmurHash3, so that ids that differ in one
+/// digit get different faces. All of it in 32 bits. It must never change: the faces that people know would change with it.
+/// core/test/persona_tests.blood has vectors. The id of the source is not in it, because every phone makes its own.
+pub fn hash(session: str) -> u32 {
+    let h: u64 = 0x811C9DC5u64
+    for i in 0..session.len() { h = ((h ^ session.byte(i).to_u64()) * 0x01000193u64) & LOW }
+    h = h ^ (h >> 16u64)
+    h = (h * 0x85EBCA6Bu64) & LOW
+    h = h ^ (h >> 13u64)
+    h = (h * 0xC2B2AE35u64) & LOW
+    h = h ^ (h >> 16u64)
+    h.to_u32()
+}
+
+priv const LOW: u64 = 0xFFFFFFFFu64
+
+/// The face of a session for which the user has set nothing. The treatment is always the first one, because the others are
+/// a choice and no chance.
+pub fn usual(session: str) -> Look {
+    let n = hash(session).to_u64()
+    Look { shape: SHAPES[n % SHAPES.len()], eyes: EYES[n / SHAPES.len() % EYES.len()] }
+}
+
+// --- The name
+
+/// Signs that a name can have.
+pub const NAME_MOST: u64 = 24
+
+/// A name on one line, without anything that is not seen or that turns the text around it. Empty when nothing is left.
+pub fn clean_name(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    let some = false
+    for c in text.chars() {
+        let space = c == 32 || (c >= 9 && c <= 13) || c == 0xA0
+        if space {
+            gap = some
+            continue
+        }
+        if is_hidden(c) { continue }
+        // The joiners belong to a word of Persian or to an emoji, and are nothing without one.
+        let joins = c == 0x200C || c == 0x200D
+        if joins && (!some || gap) { continue }
+        if n + (if gap { 2u64 } else { 1u64 }) > NAME_MOST { break }
+        if gap {
+            out.push(" ")
+            n += 1
+            gap = false
+        }
+        out.push_scalar(c)
+        n += 1
+        some = true
+    }
+    out
+}
+
+/// Controls, line breaks of any kind, marks and overrides of the direction, and signs without a shape.
+priv fn is_hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x061C || c == 0x180E || c == 0x200B || c == 0x200E || c == 0x200F
+        || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB)
+        || (c >= 0xE0000 && c <= 0xE007F)
+}
+
+// --- Stored text
+
+/// Stable names in the database. They are not user-facing words.
+pub fn shape_key(s: Shape) -> str {
+    match s {
+        .Cube => "cube"
+        .Pill => "pill"
+        .Hexagon => "hexagon"
+        .Dome => "dome"
+        .Drop => "drop"
+        .Notch => "notch"
+    }
+}
+
+pub fn eyes_key(e: Eyes) -> str {
+    match e {
+        .Dots => "dots"
+        .Slant => "slant"
+        .Tiles => "tiles"
+        .Lens => "lens"
+    }
+}
+
+pub fn treatment_key(t: Treatment) -> str {
+    match t {
+        .Solid => "solid"
+        .Soft => "soft"
+        .Outline => "outline"
+    }
+}
+
+/// None for a name that this version does not know. Then it is as if the user had left it open.
+pub fn shape_of(key: str) -> Option<Shape> {
+    for each in SHAPES { if shape_key(each) == key { return .Some(each) } }
+    .None
+}
+
+pub fn eyes_of(key: str) -> Option<Eyes> {
+    for each in EYES { if eyes_key(each) == key { return .Some(each) } }
+    .None
+}
+
+pub fn treatment_of(key: str) -> Option<Treatment> {
+    for each in TREATMENTS { if treatment_key(each) == key { return .Some(each) } }
+    .None
+}

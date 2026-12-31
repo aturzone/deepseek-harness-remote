@@ -1,0 +1,472 @@
+/// A part of one session for another one (D-101): what to say, what goes with it, and where. Then the exact text, and one
+/// press that sends it. How it ended is said here, and both sessions keep a line that leads to the other.
+namespace openhub.screen.handoff
+
+/// Parts that are listed at once, newest first.
+pub const PARTS: u64 = 8
+/// Sessions that are listed at once.
+pub const TARGETS: u64 = 6
+/// Links that are listed at once.
+pub const LINKS: u64 = 4
+
+/// Lines that the user has opened.
+pub const ALL_TARGETS: str = "hand_targets"
+priv const ALL_LINKS: str = "hand_links"
+
+/// The words that go into the message, in the language of the app.
+pub fn phrases(words: openhub.text.format.Words) -> openhub.model.handoff.Phrases {
+    openhub.model.handoff.Phrases {
+        origin: words.hand_say_origin.clone(), unnamed: words.hand_say_unnamed.clone(), own: words.hand_say_own.clone()
+        agent: words.hand_say_agent.clone(), code: words.hand_say_code.clone(), step: words.hand_say_step.clone()
+        other: words.hand_say_other.clone(), changes: words.hand_say_changes.clone(), no_output: words.hand_say_no_output.clone()
+        cut: words.hand_say_cut.clone()
+    }
+}
+
+/// Whether the options of a session have something to say about other sessions.
+pub fn has(hub: openhub.state.hub.State, source: str, session: str) -> bool {
+    hub.handoff.is_about(source, session) || hub.handoff.links_of(source, session).len() > 0 || hub.hands_over(source, session)
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+) {
+    let opened = openhub.screen.common.opening(look, mut v, .Handoff)
+    // The source of this session need not be heard: what this phone has of it can still go.
+    let frame = openhub.screen.manage.open(look, mut v, view, words.hand_title, if view.live() { view.title() } else { "" }, words)
+    let h = view.hub.handoff
+    if !h.is_about(view.source, view.session) {
+        if h.in_flight() { openhub.ui.components.notice.draw(look, mut v, "other", words.hand_other_way, openhub.ui.tokens.Signal.Live, "", .None) }
+    } else if view.asked == openhub.screen.manage.Asked.DropText {
+        // It stands alone, so that it is seen wherever the page was scrolled to.
+        let said = openhub.ui.components.confirm.Words { ask: words.hand_drop.clone(), cancel: words.action_cancel.clone(), go: words.hand_drop_go.clone() }
+        openhub.ui.components.confirm.draw(
+            look, mut v, "leave", said, .Ask { what: openhub.screen.manage.Asked.Nothing }, .Some(.Confirm { what: openhub.screen.manage.Asked.DropText }),
+        )
+    } else {
+        match h.stage {
+            .Writing => writing(look, mut v, view, words, lang, opened)
+            .Preview | .Sure | .Creating | .Sending => preview(look, mut v, view, words, lang, opened)
+            .Sent | .Refused | .Unknown => ended(look, mut v, view, words)
+            .Closed => ()
+        }
+    }
+    openhub.screen.manage.close(mut v, move frame)
+}
+
+priv fn tell(move msg: openhub.state.handoff.Msg) -> openhub.screen.manage.Msg { openhub.screen.manage.Msg.Handoff { msg } }
+
+priv fn name_of(hub: openhub.state.hub.State, source: str) -> str {
+    match hub.sources.entry(source) {
+        .Some(entry) => entry.name.clone()
+        .None => source.clone()
+    }
+}
+
+priv fn title_of(hub: openhub.state.hub.State, source: str, session: str, words: openhub.text.format.Words) -> str {
+    match hub.session_of(source, session) {
+        .Some(own) => openhub.screen.common.brief(own.title, words)
+        .None => words.hand_unlisted.clone()
+    }
+}
+
+// --- Writing
+
+priv fn writing(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let h = view.hub.handoff
+    let around = view.hub.handing()
+    if h.changed { openhub.ui.components.notice.draw(look, mut v, "changed", words.hand_changed, openhub.ui.tokens.Signal.Needs, "", .None) }
+    let first = openhub.ui.system.layout.group_open(mut v, "hand", opened, 0)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let g = v.open_col("text", ui.Box {})
+        openhub.ui.components.field.input_long(look, mut v, "input", words.hand_note, view.text, .Some(look.colors.well), false, false)
+        v.end(move g)
+    })
+    v.end(move first)
+    parts(look, mut v, view, around.pieces, words, opened)
+    if view.caps().changes && !has_changes(around.pieces) { openhub.screen.manage.say(look, mut v, "changes_hint", words.hand_changes_hint) }
+    targets(look, mut v, view, words, opened)
+    let text = h.message(around)
+    let last = openhub.ui.system.layout.group_open(mut v, "go", opened, 3)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+    let size = openhub.screen.parts.size(text.len(), words, lang)
+    let most = openhub.screen.parts.size(openhub.model.handoff.MOST, words, lang)
+    let large = text.len() > openhub.model.handoff.MOST
+    let biggest = largest(around.pieces, h.picked)
+    let line = if !large { words.hand_size.clone() } else if biggest is .Some(_) { words.hand_too_large_part.clone() } else { words.hand_too_large.clone() }
+    line = openhub.text.format.fill(openhub.text.format.fill(line, "{size}", size), "{most}", most)
+    // Last, because a part can hold anything.
+    if biggest is .Some(piece) { line = openhub.text.format.fill(line, "{part}", openhub.screen.common.brief(piece.text, words)) }
+    let style = openhub.ui.system.signal.text(look, mut v, openhub.ui.typography.Style.Note, if large { .Failed } else { .Quiet })
+    v.text_box("size", line, .Fill, .Hug, style)
+    if large { v.describe_live_polite() }
+    v.end(move body)
+    openhub.ui.components.notch_island.dock(
+        look, mut v, words.hand_look, words.hand_look, openhub.ui.icon.Icon.Open, opened, if h.can_look(around, text) { .Some(tell(.Look)) } else { .None },
+    )
+    v.end(move island)
+    v.end(move last)
+}
+
+priv fn has_changes(pieces: Vec<openhub.model.handoff.Piece>) -> bool {
+    for each in pieces { if each.kind == openhub.model.handoff.Kind.Changes { return true } }
+    false
+}
+
+priv fn largest(pieces: Vec<openhub.model.handoff.Piece>, picked: Vec<str>) -> Option<openhub.model.handoff.Piece> {
+    let best: Option<openhub.model.handoff.Piece> = .None
+    for each in pieces {
+        if !picked.contains(each.id) || (best is .Some(b) && b.text.len() >= each.text.len()) { continue }
+        best = .Some(each.clone())
+    }
+    best
+}
+
+/// The newest first, and one that is chosen always, wherever it stands.
+priv fn parts(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    pieces: Vec<openhub.model.handoff.Piece>, words: openhub.text.format.Words, opened: f32,
+) {
+    let picked = view.hub.handoff.picked
+    let section = openhub.ui.system.layout.section_open(look, mut v, "parts", words.hand_parts, opened, 1)
+    if pieces.len() == 0 { openhub.screen.manage.empty(look, mut v, "none", words.hand_parts_none) } else {
+        let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+        let some = false
+        let n: u64 = 0
+        let left = false
+        let i = pieces.len()
+        while i > 0 {
+            i -= 1
+            n += 1
+            let chosen = picked.contains(pieces[i].id)
+            if n > PARTS * view.pages && !chosen {
+                left = true
+                continue
+            }
+            let key = pieces[i].id.clone()
+            if some { openhub.ui.components.row.rule(look, mut v, "rule.$key") }
+            some = true
+            let (title, icon) = kind_word(pieces[i].kind, words)
+            let said = openhub.ui.components.item_row.Words {
+                title, note: openhub.screen.common.brief(pieces[i].text, words), value: if pieces[i].partial { words.hand_partial.clone() } else { "" }
+            }
+            openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon }, .Pick { chosen }, .Some(tell(.Pick { id: pieces[i].id.clone() })))
+        }
+        v.end(move panel)
+        if left {
+            openhub.ui.components.action.draw(
+                look, mut v, "more", words.hand_parts_more, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION, .Some(.MoreText),
+            )
+        }
+    }
+    v.end(move section)
+}
+
+priv fn kind_word(kind: openhub.model.handoff.Kind, words: openhub.text.format.Words) -> (str, openhub.ui.icon.Icon) {
+    match kind {
+        .Own => (words.hand_own.clone(), .Sessions)
+        .Agent => (words.hand_agent.clone(), .Agent)
+        .Code => (words.hand_code.clone(), .Command)
+        .Step => (words.hand_step.clone(), .Tools)
+        .Other => (words.hand_other.clone(), .File)
+        .Changes => (words.hand_changes.clone(), .Changes)
+    }
+}
+
+/// New sessions first, then those that are there. One that cannot take a text says why; a source that cannot be heard is
+/// one line below the list.
+priv fn targets(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let h = view.hub.handoff
+    let section = openhub.ui.system.layout.section_open(look, mut v, "to", words.hand_to, opened, 2)
+    if !view.hub.hands_over(view.source, view.session) {
+        openhub.screen.manage.empty(look, mut v, "none", words.hand_targets_none)
+    } else {
+        let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+        let some = false
+        for each in openhub.screen.start.able(view.hub) {
+            let chosen = h.target is .Some(.New { source, .. }) && source == each.id
+            let folders = openhub.screen.start.folders(view.hub, each.id)
+            let target = openhub.state.handoff.Target.New { source: each.id.clone(), folder: if folders.len() > 0 { folders[0].id.clone() } else { "" } }
+            if some { openhub.ui.components.row.rule(look, mut v, "rule.new.${each.id}") }
+            some = true
+            let said = openhub.ui.components.item_row.Words { title: openhub.text.format.fill(words.hand_new_on, "{source}", each.name) }
+            line(look, mut v, view, "new.${each.id}", each.id, said, chosen, if chosen { .None } else { .Some(target) }, true)
+        }
+        let all = view.unfolded.contains(ALL_TARGETS)
+        let left = false
+        let n: u64 = 0
+        for each in view.hub.sessions.ordered() {
+            let id = each.session.id.clone()
+            let target = openhub.state.handoff.Target.Session { source: each.source.clone(), session: id.clone() }
+            let reach = view.hub.reach(target, view.source, view.session)
+            if reach is .Never || reach is .Away { continue }
+            let chosen = h.target is .Some(own) && own == target
+            n += 1
+            if n > TARGETS && !all && !chosen {
+                left = true
+                continue
+            }
+            let value = match reach {
+                .Can { mode } => match mode {
+                    .Send => ""
+                    .Queue => words.hand_waits.clone()
+                    .Steer => words.hand_steers.clone()
+                }
+                _ => words.hand_busy.clone()
+            }
+            if some { openhub.ui.components.row.rule(look, mut v, "rule.${each.source}.$id") }
+            some = true
+            let said = openhub.ui.components.item_row.Words {
+                title: openhub.screen.common.brief(each.session.title, words), note: name_of(view.hub, each.source), value
+            }
+            let can = reach is .Can { .. }
+            line(look, mut v, view, "session.${each.source}.$id", each.source, said, chosen, if can { .Some(target) } else { .None }, can)
+        }
+        v.end(move panel)
+        if left {
+            openhub.ui.components.action.draw(
+                look, mut v, "more", words.hand_targets_more, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+                .Some(.Unfold { key: ALL_TARGETS.clone() }),
+            )
+        }
+    }
+    for each in view.hub.sources.entries {
+        if each.state is .Live || each.id == view.source { continue }
+        openhub.screen.manage.say(look, mut v, "away.${each.id}", openhub.text.format.fill(words.hand_away, "{source}", each.name))
+    }
+    v.end(move section)
+    if h.target is .Some(.New { source, folder }) { where_new(look, mut v, view, source, folder, words, opened) }
+}
+
+/// A line that is chosen already has no target to give, and is still no disabled one.
+priv fn line(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, key: str, source: str,
+    said: openhub.ui.components.item_row.Words, chosen: bool, target: Option<openhub.state.handoff.Target>, can: bool,
+) {
+    let aim: Option<openhub.state.handoff.Target> = if target is .Some(t) { .Some(t.clone()) } else if can { view.hub.handoff.target.clone() } else { .None }
+    let msg: Option<openhub.screen.manage.Msg> = if aim is .Some(t) { .Some(tell(.Aim { target: t.clone() })) } else { .None }
+    let act = openhub.ui.components.item_row.Act.Choice { chosen }
+    match view.marks.find(source) {
+        .Some(m) => openhub.ui.components.item_row.draw_mark(look, mut v, key, said, m.mark, act, move msg)
+        .None => openhub.ui.components.item_row.draw(look, mut v, key, said, .Icon { icon: .Device }, act, move msg)
+    }
+}
+
+priv fn where_new(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, source: str, folder: str,
+    words: openhub.text.format.Words, opened: f32,
+) {
+    let folders = openhub.screen.start.folders(view.hub, source)
+    if folders.len() < 2 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "folder", words.hand_folder, opened, 2)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let i: u64 = 0
+    for each in folders {
+        if i == openhub.screen.start.MOST { break }
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let said = openhub.ui.components.item_row.Words { title: each.title.clone(), note: if each.id == each.title { "" } else { each.id.clone() }, exact: true }
+        let target = openhub.state.handoff.Target.New { source: source.clone(), folder: each.id.clone() }
+        openhub.ui.components.item_row.draw(look, mut v, "row$i", said, .Icon { icon: .Folder }, .Choice { chosen: each.id == folder }, .Some(tell(.Aim { target })))
+        i += 1
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
+// --- The exact text
+
+priv fn preview(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let h = view.hub.handoff
+    let name = if h.target is .Some(target) { name_of(view.hub, target.source()) } else { "" }
+    let goes = match h.target {
+        .Some(.Session { source, session }) => openhub.text.format.fill(openhub.text.format.fill(words.hand_goes, "{source}", name), "{session}", title_of(view.hub, source, session, words))
+        _ => openhub.text.format.fill(words.hand_goes_new, "{source}", name)
+    }
+    openhub.screen.manage.say(look, mut v, "goes", goes)
+    if openhub.model.handoff.hidden(h.text) > 0 {
+        openhub.ui.components.notice.draw(look, mut v, "hidden", words.hand_hidden, openhub.ui.tokens.Signal.Needs, "", .None)
+    }
+    if h.findings.len() > 0 {
+        openhub.ui.components.notice.draw(look, mut v, "found", found_text(h.findings, words, lang), openhub.ui.tokens.Signal.Needs, "", .None)
+        openhub.screen.manage.say(look, mut v, "found_note", words.hand_found_note)
+    }
+    whole(look, mut v, h, words, lang)
+    let sending = h.in_flight()
+    if h.stage == openhub.state.handoff.Stage.Sure {
+        let said = openhub.ui.components.confirm.Words {
+            ask: openhub.text.format.fill(words.hand_sure, "{source}", name), cancel: words.hand_edit.clone(), go: words.hand_anyway.clone()
+        }
+        openhub.ui.components.confirm.draw(look, mut v, "sure", said, tell(.Change), .Some(tell(.SendAnyway)))
+        return
+    }
+    openhub.ui.components.action.draw(
+        look, mut v, "edit", words.hand_edit, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+        if sending { .None } else { .Some(tell(.Change)) },
+    )
+    let last = openhub.ui.system.layout.group_open(mut v, "go", opened, 3)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("body", openhub.ui.components.notch_island.inside(true))
+    let size = openhub.text.format.fill(words.hand_size, "{size}", openhub.screen.parts.size(h.text.len(), words, lang))
+    let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    v.text_box("size", openhub.text.format.fill(size, "{most}", openhub.screen.parts.size(openhub.model.handoff.MOST, words, lang)), .Fill, .Hug, quiet)
+    v.end(move body)
+    let word = if sending { words.request_sending.clone() } else { words.action_send.clone() }
+    openhub.ui.components.notch_island.dock(
+        look, mut v, word, word, openhub.ui.icon.Icon.Send, opened, if sending { .None } else { .Some(tell(.Send)) },
+    )
+    v.end(move island)
+    v.end(move last)
+}
+
+/// One line for each kind, with the numbers of its lines. Never the value (I-9).
+priv fn found_text(findings: Vec<openhub.model.handoff.Finding>, words: openhub.text.format.Words, lang: openhub.text.format.Language) -> str {
+    let out: Vec<str> = []
+    let kinds: Vec<(openhub.model.handoff.Secret, str)> = [
+        (.Key, words.hand_found_key.clone()), (.Token, words.hand_found_token.clone()), (.Header, words.hand_found_header.clone())
+        (.Setting, words.hand_found_setting.clone()), (.Password, words.hand_found_password.clone())
+    ]
+    for each in kinds {
+        let (kind, line) = each
+        let lines: Vec<str> = []
+        for found in findings { if found.secret == kind { lines.push(openhub.text.format.number(lang, found.line)) } }
+        if lines.len() > 0 { out.push(openhub.text.format.fill(line, "{lines}", std.text.join(lines, ", "))) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// All of the text, in parts so that a line with a finding stands out.
+priv fn whole(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, h: openhub.state.handoff.State, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language,
+) {
+    let well = v.style(openhub.ui.system.surface.recess(look, openhub.ui.tokens.RADIUS_TILE, openhub.ui.tokens.SPACE_16))
+    let g = v.open_col("whole", ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style: well })
+    let i: u64 = 0
+    for each in openhub.model.handoff.parts(h.text, h.findings) {
+        if each.found {
+            let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+            v.text_box("line$i", openhub.text.format.fill(words.hand_line, "{n}", openhub.text.format.number(lang, each.line)), .Fill, .Hug, quiet)
+        }
+        let rtl = openhub.screen.common.rtl_text(each.text)
+        let style = v.style(ui.Style {
+            direction: if rtl { .RightToLeft } else { .LeftToRight }
+            color: .Some(openhub.ui.look.paint(if each.found { look.colors.on_raised } else { look.colors.ink }))
+            bg: .Some(if each.found { openhub.ui.look.paint(look.colors.raised) } else { ui.Color.clear() })
+            radius: openhub.ui.tokens.RADIUS_SMALL
+            squircle: true
+            font: look.font(openhub.ui.typography.Style.Code)
+        })
+        v.text_box("part$i", openhub.model.handoff.visible(each.text), .Fill, .Hug, style)
+        i += 1
+    }
+    v.end(move g)
+}
+
+// --- How it ended
+
+priv fn ended(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View, words: openhub.text.format.Words,
+) {
+    let h = view.hub.handoff
+    let there: Option<(str, str)> = if h.target is .Some(.Session { source, session }) { .Some((source.clone(), session.clone())) } else { .None }
+    let text = match h.stage {
+        .Sent => if there is .Some((source, session)) {
+            openhub.text.format.fill(openhub.text.format.fill(words.hand_sent, "{source}", name_of(view.hub, source)), "{session}", title_of(view.hub, source, session, words))
+        } else { "" }
+        .Refused => if h.made != "" { words.hand_made.clone() } else { words.hand_refused.clone() }
+        _ => if there is .None { words.hand_unknown_new.clone() } else { words.hand_unknown.clone() }
+    }
+    let signal = match h.stage {
+        .Sent => openhub.ui.tokens.Signal.Done
+        .Refused => openhub.ui.tokens.Signal.Failed
+        _ => openhub.ui.tokens.Signal.Needs
+    }
+    openhub.ui.components.notice.draw(look, mut v, "ended", text, signal, "", .None)
+    if h.stage == openhub.state.handoff.Stage.Refused && h.trouble is .Some(end) && h.target is .Some(target) {
+        let problem = openhub.state.catalog.Problem { source: target.source(), end: end.clone() }
+        openhub.screen.manage.say(look, mut v, "why", openhub.screen.common.problem_text(view.hub, problem, words))
+    }
+    if there is .Some((source, session)) && (h.stage != openhub.state.handoff.Stage.Refused || h.made != "") {
+        openhub.ui.components.action.draw(
+            look, mut v, "open", words.action_open_session, openhub.ui.components.action.Tone.Raised, openhub.ui.tokens.TARGET_DECISION,
+            .Some(.OpenOther { source: source.clone(), session: session.clone() }),
+        )
+    }
+    if h.stage == openhub.state.handoff.Stage.Sent { return }
+    openhub.ui.components.action.draw(
+        look, mut v, "edit", words.hand_edit, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION, .Some(tell(.Change)),
+    )
+}
+
+// --- In the options of a session
+
+/// The way to this screen, and the sessions that a text went to or came from.
+pub fn entry(
+    look: openhub.ui.look.Look, mut v: ui.View<openhub.screen.manage.Msg>, view: openhub.screen.manage.View,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, opened: f32,
+) {
+    let h = view.hub.handoff
+    let own = h.is_about(view.source, view.session)
+    let can = own || view.hub.hands_over(view.source, view.session)
+    let links = h.links_of(view.source, view.session)
+    if !can && links.len() == 0 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "hand", words.hand_section, opened, 1)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    if can {
+        // It was left while a text was on its way.
+        let (note, signal): (str, openhub.ui.tokens.Signal) = if !own { ("", .Quiet) } else {
+            match h.stage {
+                .Creating | .Sending => (words.request_sending.clone(), .Live)
+                .Refused => (if h.made != "" { words.hand_made.clone() } else { words.hand_refused.clone() }, .Failed)
+                .Unknown => (words.hand_link_unknown.clone(), .Needs)
+                _ => ("", .Quiet)
+            }
+        }
+        let said = openhub.ui.components.item_row.Words { title: words.hand_title.clone(), value: note, signal }
+        openhub.ui.components.item_row.draw(look, mut v, "go", said, .Icon { icon: .Send }, .Open, .Some(.Go { to: openhub.screen.manage.Goal.Handoff }))
+    }
+    let all = view.unfolded.contains(ALL_LINKS)
+    for i in 0..links.len() {
+        if i == LINKS && !all { break }
+        if i > 0 || can { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let l = links[i].clone()
+        let out = l.from_source == view.source && l.from_session == view.session
+        let source = if out { l.to_source.clone() } else { l.from_source.clone() }
+        let session = if out { l.to_session.clone() } else { l.from_session.clone() }
+        let name = title_of(view.hub, source, session, words)
+        let (value, signal): (str, openhub.ui.tokens.Signal) = match l.outcome {
+            .Sent => ("", .Quiet)
+            .Unknown => (words.hand_link_unknown.clone(), .Needs)
+            .Empty => (words.hand_link_empty.clone(), .Failed)
+        }
+        let said = openhub.ui.components.item_row.Words {
+            title: openhub.text.format.fill(if out { words.hand_sent_to } else { words.hand_came_from }, "{session}", name)
+            note: openhub.text.format.fill(openhub.text.format.fill(words.source_line, "{source}", name_of(view.hub, source)), "{state}", openhub.text.format.age(lang, view.now - l.at))
+            value, signal
+        }
+        let msg: openhub.screen.manage.Msg = .OpenOther { source: source.clone(), session: session.clone() }
+        match view.marks.find(source) {
+            .Some(m) => openhub.ui.components.item_row.draw_mark(look, mut v, "link$i", said, m.mark, .Open, .Some(move msg))
+            .None => openhub.ui.components.item_row.draw(look, mut v, "link$i", said, .Icon { icon: .Sessions }, .Open, .Some(move msg))
+        }
+    }
+    v.end(move panel)
+    if links.len() > LINKS && !all {
+        openhub.ui.components.action.draw(
+            look, mut v, "more", words.hand_links_more, openhub.ui.components.action.Tone.Line, openhub.ui.tokens.TARGET_DECISION,
+            .Some(.Unfold { key: ALL_LINKS.clone() }),
+        )
+    }
+    v.end(move section)
+}

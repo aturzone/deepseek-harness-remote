@@ -447,6 +447,23 @@ test "removing a source closes, deletes and destroys its key" {
     assert p.source("s7") is .None && p.next(openhub.port.frame.NET_HTTP) is .None
 }
 
+test "a look is saved on this phone and the source hears nothing of it" {
+    let p = live()
+    p.collect()
+    p.sent = []
+    p.paint(.Name { text: "Ada" })
+    p.paint(.Color { rgb: .Some(0x3366CCu32) })
+    assert p.next(openhub.port.frame.DB_TX) is .Some(first) && has(first.payload, "INTO looks") && has(first.payload, "Ada")
+    assert p.next(openhub.port.frame.DB_TX) is .Some(second) && has(second.payload, "#3366CC") && has(second.payload, "Ada")
+    p.paint(.Clear)
+    assert p.next(openhub.port.frame.DB_TX) is .Some(gone) && has(gone.payload, "DELETE FROM looks")
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+}
+
+priv fn Phone.paint(mut p: Phone, move edit: openhub.state.persona.Edit) {
+    let _ = p.hub(openhub.state.hub.Msg.Persona { msg: .Edit { source: "s7", session: "ses_a", edit } })
+}
+
 test "a command that fails is told, and one that works clears it" {
     let p = live()
     let rename = openhub.adapter.contract.Command.Rename { session: "ses_a", title: "New" }
@@ -978,3 +995,59 @@ test "a source that learns another address stays the same one" {
     assert p.runner.same_source("connect", "opencode", ["http://10.0.0.9:1"]) == "" && p.runner.same_source("connect", "other", [HOME.clone()]) == ""
     // Also when the other address belongs to one that is kept by itself: nothing of that one is touched.
     assert p.runner.same_source("s7", "opencode", [HOME.clone(), "http://10.0.0.3:4096"]) == "s7"}
+
+// --- Text for another session
+
+/// Up to the press that sends a text from `ses_b` to `ses_a`. Returns the text that was shown.
+priv fn Phone.hand_over(mut p: Phone) -> str {
+    let other = openhub.model.session.Session { id: "ses_b", project: .None, title: "Other", state: .Idle, last_activity: .Some(1) }
+    let _ = p.hub(openhub.state.hub.Msg.Fact { source: "s7", fact: openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions: [other], removed: [] } })
+    p.collect()
+    p.sent = []
+    let msgs: Vec<openhub.state.handoff.Msg> = [
+        .Open { source: "s7", session: "ses_b", phrases: openhub.model.handoff.Phrases { origin: "From {session}" } }
+        .Note { text: "Only this" }, .Aim { target: .Session { source: "s7", session: "ses_a" } }, .Look, .Send
+    ]
+    let shown = ""
+    for each in msgs {
+        p.now = openhub.app.runner.Clock { wall: p.now.wall + 1000, mono: p.now.mono + 1000 }
+        let _ = p.hub(openhub.state.hub.Msg.Handoff { msg: each.clone() })
+        if each is .Look { shown = p.app.hub.handoff.text.clone() }
+    }
+    shown
+}
+
+test "a text for another session is sent as it was shown, and its link is saved without the text" {
+    let p = live()
+    assert p.hand_over() == "From Other\n\nOnly this"
+    let first = p.sql(openhub.port.frame.DB_TX, "INSERT OR REPLACE INTO links")
+    assert first is .Some(tx) && has(tx.payload, "ses_b") && !has(tx.payload, "Only this")
+    p.collect()
+    let sent: Vec<u8> = []
+    for each in p.sent { if each.op == openhub.port.frame.NET_HTTP { sent = each.payload.clone() } }
+    assert has(sent, "From Other\\n\\nOnly this")
+    p.answer("POST $HOME/api/session/ses_a/prompt", 200, "{\"data\":{\"id\":\"m\"}}")
+    assert p.app.hub.handoff.stage == openhub.state.handoff.Stage.Sent
+    assert p.sql(openhub.port.frame.DB_TX, "INSERT OR REPLACE INTO links") is .Some(_)
+}
+
+test "a text for another session that was refused stays there, and never becomes a draft" {
+    let p = live()
+    let _ = p.hand_over()
+    p.answer("POST $HOME/api/session/ses_a/prompt", 404, "{\"_tag\":\"SessionNotFoundError\"}")
+    assert p.app.hub.handoff.stage == openhub.state.handoff.Stage.Refused && p.app.hub.handoff.note == "Only this"
+    assert p.app.hub.compose.draft("s7", "ses_a") == "" && p.app.hub.handoff.links.len() == 0
+    assert p.sql(openhub.port.frame.DB_TX, "DELETE FROM links") is .Some(_)
+}
+
+test "links of the last time come back, and a damaged one is left out" {
+    let p = known()
+    let ask = p.sql_id(openhub.port.frame.DB_QUERY, "FROM links")
+    p.done(ask, rows(7, [
+        int(5), text("c1"), text("s7"), text("ses_b"), text("s7"), text("ses_a"), int(1)
+        int(6), text("c2"), text("s7"), text("ses_b"), text("s7"), text("ses_c"), int(77)
+    ]))
+    let links = p.app.hub.handoff.links_of("s7", "ses_a")
+    assert p.app.hub.handoff.links.len() == 1 && links.len() == 1 && links[0].from_session == "ses_b" && links[0].at == 5
+    assert links[0].outcome == openhub.model.handoff.Outcome.Sent
+}

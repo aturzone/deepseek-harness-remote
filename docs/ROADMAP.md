@@ -21,11 +21,13 @@ Current milestone: **M0, blocked by spikes S-6 and S-4 and not accepted.** On 20
 | M3 Everywhere | Alerts, widgets, share, lock, tablet; first public release | M2 |
 | M4 Second harness | OpenCode with no screen change | M3 |
 | M5 Gateway | Claude Code, Codex and ACP agents | M4 and its own design gate |
-| M6 Tools and automations | Everything around the agents, managed from the phone | M5 and its design gate |
+| M6 Tools and automations | Everything around the agents, managed from the phone; links between computers | M5 and its design gate |
 | M7 Voice and screens | Talk to agents; see and steer browser and desktop | M6 and its design gate |
 | M8 Together | Channels, meetings, remaining sources; parity audit | M7 and its design gate |
 
 Which surface arrives when is fixed row by row in [ECOSYSTEM.md](ECOSYSTEM.md) §7. A milestone's scope includes every row that names it. If a row cannot be met, a decision record moves it; it is never dropped.
+
+Issues with the label `priority/when-idle` are in no milestone. They gate nothing and are not in the audit of M8 (D-90, [DEVELOPMENT.md](DEVELOPMENT.md) §7).
 
 ## 3. M0 — Design on the phone
 
@@ -131,13 +133,13 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 ## 6. M3 — Everywhere
 
-**Scope.** Link mode, refresh job, notifications, three widgets, share target, screenshot questions, app lock, app shortcuts, tablet layouts, complete Persian, accessibility pass. Push receiving is built and tested against a fake sender; the first real sender is M4.
+**Scope.** Link mode, refresh job, notifications, three widgets, share target, screenshot questions, app lock, app shortcuts, tablet layouts, complete Persian, accessibility pass. Push receiving comes with its first sender in M4 (D-114).
 
 ### Acceptance
 
 - [ ] With the app closed and the screen off for an hour, a new approval alerts within 10 s in Link mode.
 - [ ] A request answered on the computer removes its notification.
-- [ ] Allow-from-notification follows SECURITY §7 in every failing case.
+- [ ] No notification has a control that answers a request, and none shows a command, path or output (D-115).
 - [ ] Widgets show true data with its time and never approve.
 - [ ] The five journeys pass with TalkBack, at 200% text and with reduced motion.
 - [ ] Tablet and landscape layouts pass on a device, or the record says they were not run on one.
@@ -150,7 +152,7 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 **Scope, in this order.**
 
 1. **Shared surfaces**, built against `demo` and DSH before the new adapter: the `Item` contract (ADAPTERS §13), the Source and Tools screens, command picker, diffs, nested subagent steps, account and usage view, spoken replies.
-2. **OpenCode adapter:** pairing link and QR, password, several addresses, OpenTunnel address, sessions, stream, permissions, forms, models, push v2, live-voice spike, and its tools: MCP, plugins, skills, commands, agents.
+2. **OpenCode adapter:** pairing link and QR, password, several addresses, OpenTunnel address, sessions, stream, permissions, forms, models, a UnifiedPush receiver with push v2, live-voice spike, and its tools: MCP, plugins, skills, commands, agents.
 
 **Engineering path.** Detailed ordered slices, checklists and done criteria: [OPENCODE-REMOTE.md](OPENCODE-REMOTE.md).
 
@@ -169,7 +171,7 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 ## 8. M5 — Gateway
 
-**Design gate.** Before code: OGP v1 specification, threat model, verified ACP and native-stream facts, proof that Blood can run processes, PTYs and sockets on the host (otherwise Rust, D-12), and the owner's approval.
+**Design gate.** Before code: OGP v1 specification, threat model, verified ACP and native-stream facts, proof that Blood can run processes, PTYs and sockets on the host (otherwise Rust, D-12), and the owner's approval. Its texts and throwaway spikes may be worked on now (D-93): the draft is [OGP-V1](plans/OGP-V1.md). Product code may not.
 
 **Scope.** `openhubd` with pairing, Claude Code, Codex and one ACP agent; then further connectors, PTY, the MCP server, push sender, DSH watcher, connector and plugin manifests, basic follow-ups, agent definitions, subagent control, background tasks, agent messages, files sent to the phone, browser steps.
 
@@ -198,6 +200,7 @@ The order of M6–M8 and its reasons are in D-25. OpenBot parity (O-3) is not re
 - **Harness:** providers and custom endpoints, accounts, settings, updates, diagnosis.
 - **Computer:** file browsing and transfer, vault notes, git and worktree actions, harness terminals, previews.
 - **Connectors:** Grok CLI, Pi, OpenClaw.
+- **Links between computers** (D-100, moved from M8): two gateways pair, and sealed messages of agents wait for a computer that sleeps. The path is direct, a tunnel or a relay that the user runs.
 
 ### Acceptance
 
@@ -207,6 +210,7 @@ The order of M6–M8 and its reasons are in D-25. OpenBot parity (O-3) is not re
 - [ ] A file goes both ways; a path outside the allowed folders is refused.
 - [ ] A terminal is off until enabled on the computer, and closes when revoked.
 - [ ] No provider key is found in the phone's storage or logs.
+- [ ] A question to an agent on a sleeping computer is answered after it wakes, once, and neither a tunnel nor a relay learns what it says (D-100).
 
 ## 10. M7 — Voice and screens
 

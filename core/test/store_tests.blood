@@ -16,23 +16,23 @@ test "a new file gets every step and the version" {
 
 test "a phone of the first version gets only what is new" {
     let plan = openhub.store.migrate.plan(1)
-    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(1).len() + openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + 1
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(1).len() + openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + openhub.store.schema.step(6).len() + openhub.store.schema.step(7).len() + 1
     for sql in openhub.store.schema.step(1) { assert !sql.starts_with("CREATE TABLE sources") }
 }
 
 test "a phone of the second version keeps its rows and gets only the new tables" {
     let plan = openhub.store.migrate.plan(2)
-    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + 1
+    assert plan is .Migrate(statements) && statements.len() == openhub.store.schema.step(2).len() + openhub.store.schema.step(3).len() + openhub.store.schema.step(4).len() + openhub.store.schema.step(5).len() + openhub.store.schema.step(6).len() + openhub.store.schema.step(7).len() + 1
     for sql in openhub.store.schema.step(2) { assert sql.starts_with("CREATE ") }
 }
 
 test "a phone of the fourth version gets the table of allowed changes, empty, and nothing else changes" {
-    assert openhub.store.schema.VERSION == 6 && openhub.store.schema.step(3).len() == 1 && openhub.store.schema.step(4).len() == 1
+    assert openhub.store.schema.VERSION == 8 && openhub.store.schema.step(3).len() == 1 && openhub.store.schema.step(4).len() == 1
     assert openhub.store.schema.step(3)[0].starts_with("CREATE TABLE terminal_access ")
     assert openhub.store.schema.step(4)[0].starts_with("CREATE TABLE change_access ")
     let plan = openhub.store.migrate.plan(4)
-    assert plan is .Migrate(statements) && statements.len() == 5
-        && statements[0].sql == openhub.store.schema.step(4)[0] && statements[4].sql.starts_with("INSERT OR REPLACE INTO meta ")
+    assert plan is .Migrate(statements) && statements.len() == 7
+        && statements[0].sql == openhub.store.schema.step(4)[0] && statements[6].sql.starts_with("INSERT OR REPLACE INTO meta ")
 }
 
 test "allowing changes binds the source and never fails for one that is not saved" {
@@ -94,4 +94,27 @@ test "a phone of the fifth version keeps its sessions and learns where they work
         assert each.args.len() == 10 && each.args[5] is .Text(folder) && folder == "/work" && each.args[6] is .Text(parent) && parent == "p"
         assert each.args[7] is .Null && each.args[9] is .Text(id) && id == "x"
     }
+}
+
+priv fn link(outcome: openhub.model.handoff.Outcome) -> openhub.model.handoff.Link {
+    openhub.model.handoff.Link { from_source: "s1", from_session: "x", to_source: "s2", to_session: "y", client: "c3", at: 77, outcome }
+}
+
+test "a phone of the seventh version gets the table of links, and nothing else changes" {
+    let steps = openhub.store.schema.step(7)
+    assert steps.len() == 1 && steps[0].starts_with("CREATE TABLE links ")
+    // A link goes with either of its sources.
+    assert steps[0].split("REFERENCES sources (id) ON DELETE CASCADE").len() == 3
+    let plan = openhub.store.migrate.plan(7)
+    assert plan is .Migrate(statements) && statements.len() == 2 && statements[0].sql == steps[0]
+}
+
+test "a link is written only for sources that are saved, and dropped by its key" {
+    let put = openhub.store.queries.put_link(link(.Sent))
+    assert put.sql.contains("WHERE a.id = ? AND b.id = ?") && put.args.len() == 7
+    assert put.args[0] is .Int(at) && at == 77 && put.args[4] is .Int(outcome) && outcome == 1 && put.args[6] is .Text(to) && to == "s2"
+    let drop = openhub.store.queries.drop_link(link(.Unknown))
+    assert drop.args.len() == 2 && drop.args[1] is .Text(client) && client == "c3"
+    for outcome in [openhub.model.handoff.Outcome.Sent, .Unknown, .Empty] { assert openhub.model.handoff.outcome_from(outcome.number()) == .Some(outcome) }
+    assert openhub.model.handoff.outcome_from(9) is .None
 }

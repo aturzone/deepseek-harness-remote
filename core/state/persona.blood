@@ -1,0 +1,81 @@
+/// The looks that the user has given to their sessions, on this phone only. A source never learns of them.
+///
+/// For one session its own look counts first, then that of its source, and what both leave open comes from the id of the
+/// session (core/model/persona.blood).
+namespace openhub.state.persona
+
+/// `session` is empty for the look of everyone from the source.
+@derive(Eq)
+pub struct Entry {
+    pub source: str
+    pub session: str
+    pub own: openhub.model.persona.Own
+}
+
+@derive(Eq)
+pub struct State {
+    pub looks: Vec<Entry> = []
+}
+
+@derive(Eq)
+pub enum Edit {
+    Shape { shape: openhub.model.persona.Shape }
+    Eyes { eyes: openhub.model.persona.Eyes }
+    Treatment { treatment: openhub.model.persona.Treatment }
+    /// None: the usual colour again.
+    Color { rgb: Option<u32> }
+    /// As it was typed. An empty one takes the name away.
+    Name { text: str }
+    /// Forgets all of it.
+    Clear
+}
+
+@derive(Eq)
+pub enum Msg {
+    Edit { source: str, session: str, edit: Edit }
+    RemoveSource { source: str }
+}
+
+pub fn State.own(s: State, source: str, session: str) -> openhub.model.persona.Own {
+    for each in s.looks { if each.source == source && each.session == session { return each.own.clone() } }
+    openhub.model.persona.Own {}
+}
+
+/// With an empty `session` it is the look of a new one from the source.
+pub fn State.look(s: State, source: str, session: str) -> openhub.model.persona.Look {
+    let look = openhub.model.persona.over(openhub.model.persona.usual(session), s.own(source, ""))
+    if session == "" { look } else { openhub.model.persona.over(look, s.own(source, session)) }
+}
+
+/// Returns the entry that has to be stored; one without a look has to go. None when nothing is different.
+pub fn on(mut s: State, msg: Msg) -> Option<Entry> {
+    match msg {
+        .Edit { source, session, edit } => {
+            let own = s.own(source, session)
+            let before = own.clone()
+            match edit {
+                .Shape { shape } => own.shape = .Some(shape)
+                .Eyes { eyes } => own.eyes = .Some(eyes)
+                .Treatment { treatment } => own.treatment = .Some(treatment)
+                .Color { rgb } => own.color = match rgb { .Some(c) => .Some((c << 8u32) >> 8u32), .None => .None }
+                .Name { text } => own.name = openhub.model.persona.clean_name(text)
+                .Clear => own = openhub.model.persona.Own {}
+            }
+            if own == before { return .None }
+            let entry = Entry { source: source.clone(), session: session.clone(), own }
+            s.put(entry)
+            .Some(entry)
+        }
+        .RemoveSource { source } => {
+            // Its rows in the database go with it.
+            s.looks.retain { each => each.source != source }
+            .None
+        }
+    }
+}
+
+/// Takes the place of what was there for the same session.
+pub fn State.put(mut s: State, entry: Entry) {
+    s.looks.retain { each => each.source != entry.source || each.session != entry.session }
+    if !entry.own.is_empty() { s.looks.push(entry.clone()) }
+}

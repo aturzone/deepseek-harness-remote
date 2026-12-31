@@ -1,0 +1,207 @@
+/// Sending from one session to another one in the whole app, with the sample adapter answering as it does for a user.
+namespace openhub.test.app
+
+priv struct Pair { source: str, session: str, to_source: str, to: str }
+
+/// The first session, and another one that can take a text at once.
+priv fn pair(p: Phone) -> Pair {
+    look(p, |s| {
+        let h = s.model.app.hub
+        let out = Pair { source: "", session: "", to_source: "", to: "" }
+        for a in h.sessions.sessions {
+            for b in h.sessions.sessions {
+                let target = openhub.state.handoff.Target.Session { source: b.source.clone(), session: b.session.id.clone() }
+                if out.to == "" && h.reach(target, a.source, a.session.id) is .Can { mode: .Send } {
+                    out = Pair { source: a.source.clone(), session: a.session.id.clone(), to_source: b.source.clone(), to: b.session.id.clone() }
+                }
+            }
+        }
+        out
+    }) ?? Pair { source: "", session: "", to_source: "", to: "" }
+}
+
+/// Opens the session, so that its parts are loaded, and then this screen from its options.
+priv fn begin(mut p: Phone, own: Pair) needs { Host } {
+    open_screen(mut p, .Session { source: own.source.clone(), session: own.session.clone() })
+    open_screen(mut p, .Details { source: own.source.clone(), session: own.session.clone() })
+    let go = deck().child("main").child("hand").child("island").child("go")
+    reach(mut p, go)
+    tap(mut p, go)
+    let _ = run(mut p, SETTLED)
+    assert now_at(p) == (openhub.app.route.Screen.Handoff { source: own.source.clone(), session: own.session.clone() })
+}
+
+/// Scrolls until a node is well on the screen.
+priv fn reach(mut p: Phone, id: ui.Id) needs { Host } {
+    let r = seen(p, id).rect
+    assert r.w > 0.0
+    scrolled(mut p, r.y + r.h / 2.0 - HEIGHT / 2.0)
+}
+
+priv fn handoff_stage(p: Phone) -> openhub.state.handoff.Stage { look(p, |s| s.model.app.hub.handoff.stage) ?? openhub.state.handoff.Stage.Closed }
+
+priv fn handed(p: Phone, move msg: openhub.state.handoff.Msg) { tell(p, .Handoff { msg }) }
+
+priv fn press(mut p: Phone, id: ui.Id) needs { Host } {
+    reach(mut p, id)
+    tap(mut p, id)
+    let _ = run(mut p, SETTLED)
+}
+
+/// The texts of the user in a transcript.
+priv fn said(p: Phone, source: str, session: str) -> Vec<str> {
+    look(p, |s| {
+        let out: Vec<str> = []
+        if s.model.app.hub.sessions.transcript(source, session) is .Some(t) {
+            for each in t.blocks { if each.author == openhub.model.block.Author.User && each.body is .Text(text) { out.push(text.clone()) } }
+        }
+        out
+    }) ?? []
+}
+
+priv fn times(all: Vec<str>, text: str) -> u64 {
+    let n: u64 = 0
+    for each in all { if each == text { n += 1 } }
+    n
+}
+
+test "a text goes from one sample session to another, exactly as it was shown, and both know it" {
+    provide { Host } {
+        for reduced in [false, true] {
+            let p = phone(openhub.app.open([]), reduced)
+            let _ = run(mut p, SETTLED)
+            let own = pair(p)
+            assert own.to != ""
+            begin(mut p, own)
+            let main = deck().child("main")
+            write(mut p, openhub.screen.fields.handoff_text(), "Check this for me")
+            assert look(p, |s| s.model.app.hub.handoff.note.clone()) == .Some("Check this for me")
+            // No sample session has a text of its own yet.
+            let block = openhub.model.block.Block { id: "b1", author: .Agent, at: .None, body: .Text("Rain for a week.") }
+            tell(p, .Fact { source: own.source.clone(), fact: .SessionSnapshot { session: own.session.clone(), blocks: [block], earlier: .None, running: false, queue: [] } })
+            heard(mut p)
+            press(mut p, main.child("parts").child("island").child("block:b1"))
+            press(mut p, main.child("to").child("island").child("session.${own.to_source}.${own.to}"))
+            scrolled(mut p, END)
+            tap(mut p, docked(main.child("go").child("island")))
+            let _ = run(mut p, SETTLED)
+            assert handoff_stage(p) == openhub.state.handoff.Stage.Preview && rests(mut p)
+            let text = look(p, |s| s.model.app.hub.handoff.text.clone()) ?? ""
+            assert text.contains("Check this for me") && text.contains("Rain for a week.")
+            scrolled(mut p, END)
+            let send_it = docked(main.child("go").child("island"))
+            tap(mut p, send_it)
+            tap(mut p, send_it)
+            // The sample adapter takes its time.
+            let _ = run(mut p, 1200)
+            assert handoff_stage(p) == openhub.state.handoff.Stage.Sent && shown(p, main.child("ended"))
+            press(mut p, main.child("open"))
+            let _ = run(mut p, 1200)
+            assert now_at(p) == (openhub.app.route.Screen.Session { source: own.to_source.clone(), session: own.to.clone() })
+            assert times(said(p, own.to_source, own.to), text) == 1
+            let link = main.child("hand").child("island").child("link0")
+            open_screen(mut p, .Details { source: own.to_source.clone(), session: own.to.clone() })
+            assert seen(p, link).rect.w > 0.0
+            press(mut p, link)
+            assert now_at(p) == (openhub.app.route.Screen.Session { source: own.source.clone(), session: own.session.clone() })
+            open_screen(mut p, .Details { source: own.source.clone(), session: own.session.clone() })
+            assert seen(p, link).rect.w > 0.0
+            // Whatever the sample turn still does, it ends, and then nothing runs.
+            let _ = run(mut p, 6000)
+            assert rests(mut p)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "a text starts a new sample session" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        let own = pair(p)
+        begin(mut p, own)
+        let main = deck().child("main")
+        write(mut p, openhub.screen.fields.handoff_text(), "Begin here")
+        press(mut p, main.child("to").child("island").child("new.${own.to_source}"))
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("go").child("island")))
+        let _ = run(mut p, SETTLED)
+        let text = look(p, |s| s.model.app.hub.handoff.text.clone()) ?? ""
+        let before = look(p, |s| s.model.app.hub.sessions.sessions.len()) ?? 0u64
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("go").child("island")))
+        let _ = run(mut p, 1200)
+        assert handoff_stage(p) == openhub.state.handoff.Stage.Sent && now_at(p) is .Handoff { .. }
+        assert look(p, |s| s.model.app.hub.sessions.sessions.len()) == .Some(before + 1)
+        let made = look(p, |s| s.model.app.hub.handoff.made.clone()) ?? ""
+        press(mut p, main.child("open"))
+        let _ = run(mut p, 1200)
+        assert now_at(p) == (openhub.app.route.Screen.Session { source: own.to_source.clone(), session: made.clone() })
+        assert times(said(p, own.to_source, made), text) == 1
+        open_screen(mut p, .Details { source: own.to_source.clone(), session: made })
+        assert seen(p, main.child("hand").child("island").child("link0")).rect.w > 0.0
+        let _ = run(mut p, 6000)
+        assert rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "leaving asks when something was written, and then drops it" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        let own = pair(p)
+        let main = deck().child("main")
+        let back = ui.key("screen").child("route").child("head").child("back")
+        begin(mut p, own)
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Details { .. } && handoff_stage(p) == openhub.state.handoff.Stage.Closed
+        open_screen(mut p, .Handoff { source: own.source.clone(), session: own.session.clone() })
+        write(mut p, openhub.screen.fields.handoff_text(), "Not yet")
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Handoff { .. } && shown(p, main.child("leave")) && rests(mut p)
+        tap(mut p, main.child("leave").child("answers").child("first"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.handoff.note.clone()) == .Some("Not yet") && !shown(p, main.child("leave"))
+        tap(mut p, back)
+        let _ = run(mut p, SETTLED)
+        tap(mut p, main.child("leave").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert now_at(p) is .Details { .. } && handoff_stage(p) == openhub.state.handoff.Stage.Closed
+        assert look(p, |s| s.model.app.hub.handoff.note.clone()) == .Some("") && rests(mut p)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the largest text with the shortest lines is all on the screen" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        let own = pair(p)
+        begin(mut p, own)
+        let note = ""
+        for i in 0..12000 { note.push(if i % 2 == 0 { "ab\n" } else { "c\n" }) }
+        note.push("the end")
+        handed(p, .Note { text: note })
+        handed(p, .Aim { target: .Session { source: own.to_source.clone(), session: own.to.clone() } })
+        handed(p, .Look)
+        assert handoff_stage(p) == openhub.state.handoff.Stage.Preview
+        heard(mut p)
+        scrolled(mut p, 10000000.0)
+        assert seen(p, docked(deck().child("main").child("go").child("island")).child("press")).pressable
+        let whole = deck().child("main").child("whole")
+        let count = openhub.model.handoff.parts(look(p, |s| s.model.app.hub.handoff.text.clone()) ?? "", []).len()
+        let last = count - 1
+        assert shown(p, whole.child("part$last")) && shown(p, whole.child("part0"))
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the screen survives a snapshot by its place only, never with a text" {
+    let r = openhub.app.route.start()
+    let screen = openhub.app.route.Screen.Handoff { source: "s1", session: "x" }
+    let _ = openhub.app.route.on(mut r, .Open { screen: screen.clone() })
+    assert openhub.app.route.decode(r.encode()) is .Some(back) && back.current() == screen
+}

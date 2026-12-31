@@ -2,6 +2,11 @@
 
 Epic: `aturzone/openhub#5`. Research date for every source: **2026-12-31**.
 Baseline: OpenHub `bfb31ce`, version 0.0.14. OpenBot v0.98.1, repository commit `c316b40`.
+> **Status, 2026-12-31.** The owner has answered some proposals. The accepted text is in [DECISIONS.md](../../DECISIONS.md) and wins over this report.
+> **D-90 changed:** the parts called out of scope here are not in the parity test, but they are not dropped. They stay wanted, free, as issues with `priority/when-idle` ([DEVELOPMENT.md](../../DEVELOPMENT.md) §7).
+> **D-92 changed:** an agent may also have a colour that the user chooses, white by default. Colour never shows a state.
+> **D-93, D-100, D-101 and D-106 are accepted.** The findings below are unchanged.
+
 Companion files: [ISSUES.md](ISSUES.md) (backlog), [DECISION-PROPOSALS.md](DECISION-PROPOSALS.md) (D-90 to D-107), and `docs/plans/OPENBOT-PARITY.md` in the research copy (the short plan to merge).
 
 **Evidence marks**
@@ -292,8 +297,8 @@ This was the critical question. Main sources: `docs/architecture/agents.md` from
 | Usage | C | done, part for DSH | DSH P2-5 | One view for all sources | P2 | M | A | HUB-10 |
 | Slack, Discord, Telegram, WhatsApp | C | none | – | Host connector; research first | P3 | M | C | HUB-21 |
 | Roles and team members | C | none | – | One owner per phone today; research first | P3 | M | C | HUB-22 |
-| Hosted servers, billing | M | none | §14 | Recommend out of scope | – | – | C | DOC-02 |
-| CRM, App Studio, wallet, email client | C | none | §14 | Recommend out of scope | – | – | C | DOC-02 |
+| Hosted servers, billing | M | none | §14, D-90 | Not in the parity test; idle backlog | when-idle | – | C | DOC-02 |
+| CRM, App Studio, wallet, email client | C | none | §14, D-90 | Not in the parity test; idle backlog | when-idle | – | C | DOC-02 |
 | Custom look and animated agents | C | in work | D-70.. | §8 | P1 | M | A | PER-01..07 |
 | Languages | C | 2, one absent there | – | More, reviewed by speakers | P3 | M | A | HUB-23 |
 
@@ -370,7 +375,7 @@ Presence {
 
 ### 8.4 Identity
 
-- Shape only: head outline, eye spacing, one of a few desk objects. Chosen by a stable hash of the agent id, so two phones show the same figure. The user can pick another. No colour, because state and identity must not use colour (I-16).
+- Shape only: head outline, eye spacing, one of a few desk objects. Chosen by a stable hash of the agent id, so two phones show the same figure. The user can pick another. No colour, because state and identity must not use colour (I-16). *Changed by the owner: a colour chosen by the user is allowed, white by default; state still never uses colour.*
 - A **name given by the user** is stored on the phone. Without one, the title of the agent or session is shown. OpenHub invents no names, ages or moods (I-10).
 - The harness mark stays the identity of the harness. The figure is the agent. A row shows one of them large, never both.
 
@@ -848,8 +853,8 @@ Parity is claimed only after the M8 audit (D-25). I propose these ten daily task
 | 2 | Push (Q-4): Link mode, own ntfy/UnifiedPush, or both? | Link mode first; UnifiedPush as an option | Link mode |
 | 3 | Is phase 0 allowed before M5? | Yes; it uses only existing commands | Waits |
 | 4 | Move work across computers from M8 to M6? | Yes. It is the clearest advantage | M8 |
-| 5 | Out of scope: hosted servers, billing, CRM, App Studio, wallet, own email client | Yes, all out | O-3 reads as "all capabilities", so parity can never be declared |
-| 6 | May agents differ in shape, and may the user name them (D-04, Q-5)? | Yes, shape and given name only | One figure for all |
+| 5 | Out of scope: hosted servers, billing, CRM, App Studio, wallet, own email client | Yes, all out. *Answered: out of the parity test only; kept as `priority/when-idle`* | O-3 reads as "all capabilities", so parity can never be declared |
+| 6 | May agents differ in shape, and may the user name them (D-04, Q-5)? | Yes, shape and given name only. *Answered: also a chosen colour, white by default* | One figure for all |
 | 7 | One moving figure per screen, or all working rows? | One, until measured on the phone | DESIGN §7: one |
 | 8 | Relay: run by the user only? | Yes; OpenHub runs no service | No relay |
 | 9 | Default rights of messages between agents | `Reading` across computers, `Asking` on one | No mesh |

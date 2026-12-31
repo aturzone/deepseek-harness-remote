@@ -69,7 +69,7 @@ Scrolling, streaming and animation may not allocate beyond this:
 
 - No polling in the foreground. Ages ("3 min") update on the minute only while visible.
 - Hidden screens and stopped widgets schedule nothing.
-- Link mode sends the longest heartbeat the connection survives, aligned across sources.
+- Link mode sends the longest heartbeat the connection survives, aligned across sources. A server may set a shorter one: DSH 0.4 sends a ping every 2 s, so P-12 is measured before Link mode is built (D-114).
 - The speech model is unloaded after use and on memory pressure.
 - Under memory pressure, drop images, then transcript pages, then layout caches. Never drop drafts or the outbox.
 

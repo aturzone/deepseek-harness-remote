@@ -18,7 +18,7 @@ Every issue has one `type/*`, at least one `area/*` and one `priority/*`. Status
 | Group | Labels | Use |
 | --- | --- | --- |
 | Type | `type/epic`, `type/feature`, `type/bug`, `type/design`, `type/research`, `type/spec`, `type/chore`, `type/docs` | What kind of work it is |
-| Priority | `priority/p0` ... `priority/p3` | P0 truth/safety/blocker; P1 current core; P2 comfort; P3 later or externally blocked |
+| Priority | `priority/p0` ... `priority/p3`, `priority/when-idle` | P0 truth/safety/blocker; P1 current core; P2 comfort; P3 later or externally blocked; when-idle is below P3: wanted, free, in no milestone, taken only when nothing else is ready (§7) |
 | Area | `area/opencode`, `area/dsh`, `area/adapters`, `area/ui-ux`, `area/design-system`, `area/qr-scan`, `area/agent-mesh`, `area/agent-persona`, `area/flows`, `area/gateway`, `area/security`, `area/performance`, `area/accessibility`, `area/i18n`, `area/release`, `area/research` | Where the work lives |
 | Status | `status/audit`, `status/in-progress`, `status/blocked`, `status/needs-decision`, `status/phone-qa` | Where the work stands |
 
@@ -72,3 +72,29 @@ A host check is not proof a screen looks right or feels fast. Every UI issue als
 - Triage new issues within the current workstream: confirm labels, priority, duplicates, missing reproduction/acceptance and `status/needs-decision`.
 - A second reader reviews P0/P1 changes, security-sensitive work, schema migrations and design-system changes. For solo work, the reviewer role is filled by a fresh audit/review pass that reads the diff and tries to break the acceptance criteria.
 - Audits produce counts (methods, events, screens, issues) and an explicit contradiction list against the previous run. Counts in docs must be updated from the code, not from memory.
+
+## 7. The idle backlog
+
+Some wanted work belongs to no milestone. The first entries are the parts of OpenBot that D-90 leaves out of the parity test: hosted servers, billing, CRM, an app builder, a wallet, an email client and a marketplace. They are not rejected. They are built for free, without a paywall, when nothing else is ready. The label `priority/when-idle` keeps them visible.
+
+**The label.** It replaces `priority/p0` ... `priority/p3`; an issue has exactly one priority. Such an issue has no GitHub milestone. Work that a milestone in `docs/ROADMAP.md` or a row in `docs/ECOSYSTEM.md` names never gets this label.
+
+**When one may be picked.** Both must be true:
+
+1. The current milestone has no open P0 to P3 issue that is ready (§2) and not blocked. An issue in `status/phone-qa` that only waits for the phone does not count. A defect found there does.
+2. No specification or spike that a decision allows early, such as the gateway design gate (D-93), is ready.
+
+**How one is picked.**
+
+1. The lead picks one issue at a time. A comment records the date, why nothing else was ready, and who works on it. Without this comment the work does not start.
+2. The issue is scoped again until it meets §2. Old facts about other products are read again.
+3. It is checked against I-1 to I-16. On a conflict it gets `status/needs-decision`, and no code is written before the answer is in `docs/DECISIONS.md`.
+4. Licences are checked. OpenBot gives ideas only: no code, text or art.
+5. Its dependencies must be closed. A pick does not open a later milestone. A part that needs `openhubd` can get a specification before M5, but no product code.
+6. It gets `status/in-progress` and keeps `priority/when-idle`. §3 to §5 apply in full.
+
+**Relation to "only the current milestone is implemented" (AGENTS §7).** A recorded pick is the one narrow exception, and it rests on D-90. It covers that issue only. It never delays, blocks or gates a milestone, and it is not part of a milestone's acceptance or of the parity audit. It lands only when finished. The owner accepts it on the phone before it is in a release.
+
+**How it goes back.** When a P0 to P3 issue becomes ready, idle work stops at the next point where the tree builds. The branch stays unmerged. A comment says what is done, what is next and what was learned. `status/in-progress` becomes `status/audit`, or `status/needs-decision` if a question is open.
+
+**So that nothing is forgotten.** The lead reads the whole idle list at every milestone acceptance, and at least every three months. Each issue gets a dated comment: still wanted, changed, or ready to move into a milestone. A move needs a decision record and a normal priority. Age is no reason to close an issue. Only the owner drops one, with the reason recorded.

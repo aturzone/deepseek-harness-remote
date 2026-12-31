@@ -1,0 +1,520 @@
+/// A message that hands a part of one session to another (D-101): which parts can go, the exact text, and what in it looks
+/// like a secret. All of it is plain text. The words of the message itself come from outside, in the language of the user.
+namespace openhub.model.handoff
+
+/// Bytes of the whole message. No source states a limit, so this one is ours: as much as a form of this app edits, and far
+/// below what the bridge carries. More is refused and never cut.
+pub const MOST: u64 = 65536
+
+/// Characters of a name in the line about the origin.
+pub const NAME: u64 = 80
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// What the user wrote there.
+    Own
+    Agent
+    Code
+    /// The name of a step, and what it wrote as far as this phone has it.
+    Step
+    /// A table, a list of tasks or a notice.
+    Other
+    Changes
+}
+
+/// Something that the user can choose.
+@derive(Eq)
+pub struct Piece {
+    pub id: str
+    pub kind: Kind
+    pub text: str
+    pub language: str = ""
+    /// More belongs to it than this phone has. The text says so too.
+    pub partial: bool = false
+}
+
+/// Words of the message. `{session}` and `{source}` stand in the first one.
+@derive(Eq)
+pub struct Phrases {
+    pub origin: str = ""
+    pub unnamed: str = ""
+    pub own: str = ""
+    pub agent: str = ""
+    pub code: str = ""
+    pub step: str = ""
+    pub other: str = ""
+    pub changes: str = ""
+    /// Below a step whose output is not on this phone.
+    pub no_output: str = ""
+    /// Below a patch that is only a beginning.
+    pub cut: str = ""
+}
+
+/// Two sessions of this phone, and what became of the message between them.
+@derive(Eq)
+pub struct Link {
+    pub from_source: str
+    pub from_session: str
+    pub to_source: str
+    pub to_session: str
+    pub client: str
+    /// Unix milliseconds.
+    pub at: i64
+    pub outcome: Outcome
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Sent
+    /// The connection was lost on the way.
+    Unknown
+    /// The session was started for it, and the text was refused.
+    Empty
+}
+
+/// The number in the `outcome` column of `links`. Stored on phones: never give a number a new meaning.
+pub fn Outcome.number(o: Outcome) -> i64 {
+    match o {
+        .Unknown => 0
+        .Sent => 1
+        .Empty => 2
+    }
+}
+
+/// None for a number that this version does not know.
+pub fn outcome_from(number: i64) -> Option<Outcome> {
+    if number == 0 { return .Some(Outcome.Unknown) }
+    if number == 1 { return .Some(Outcome.Sent) }
+    if number == 2 { return .Some(Outcome.Empty) }
+    .None
+}
+
+// --- What can be chosen
+
+/// A block as a piece. None for what is no text: pictures, files, requests and other sessions. `output` is the full text of
+/// a step, when this phone has read it.
+pub fn piece(block: openhub.model.block.Block, output: Option<str>, phrases: Phrases) -> Option<Piece> {
+    let id = "block:${block.id}"
+    let made = match block.body {
+        .Text(markdown) => Piece { id, kind: if block.author == openhub.model.block.Author.User { .Own } else { .Agent }, text: markdown.clone() }
+        .Code { language, text } => Piece { id, kind: .Code, text: text.clone(), language: language.clone() }
+        .Step { title, output: named, .. } => match output {
+            .Some(text) => Piece { id, kind: .Step, text: "${title}\n\n${text}" }
+            .None => {
+                let more = named is .Some(_)
+                Piece { id, kind: .Step, text: if more { "${title}\n\n${phrases.no_output}" } else { title.clone() }, partial: more }
+            }
+        }
+        .Notice { text, .. } => Piece { id, kind: .Other, text: text.clone() }
+        .Table { columns, rows } => {
+            let lines: Vec<str> = [std.text.join(columns, " | ")]
+            for row in rows { lines.push(std.text.join(row, " | ")) }
+            Piece { id, kind: .Other, text: std.text.join(lines, "\n") }
+        }
+        .Tasks { tasks, .. } => {
+            let lines: Vec<str> = []
+            for task in tasks { lines.push(if task.state == openhub.model.block.TaskState.Done { "[x] ${task.text}" } else { "[ ] ${task.text}" }) }
+            Piece { id, kind: .Other, text: std.text.join(lines, "\n") }
+        }
+        .Diff { files, .. } => changes(id, files, phrases)
+        _ => return .None
+    }
+    if made.text.trim() == "" { return .None }
+    .Some(made)
+}
+
+/// The files of a diff as one piece. A patch that is only a beginning says so.
+pub fn changes(id: str, files: Vec<openhub.model.change.FileChange>, phrases: Phrases) -> Piece {
+    let parts: Vec<str> = []
+    let partial = false
+    for file in files {
+        let part = "${file.path} +${file.added} -${file.removed}"
+        if file.patch != "" {
+            part.push("\n")
+            part.push(file.patch)
+        }
+        if file.cut {
+            partial = true
+            part.push("\n")
+            part.push(phrases.cut)
+        }
+        parts.push(part)
+    }
+    Piece { id: id.clone(), kind: .Changes, text: std.text.join(parts, "\n\n"), language: "diff", partial }
+}
+
+// --- The text
+
+/// The whole message: where it comes from, what the user wrote, and the chosen parts, each fenced.
+pub fn assemble(phrases: Phrases, session: str, source: str, note: str, pieces: Vec<Piece>) -> str {
+    let out = origin(phrases, session, source)
+    let own = note.trim()
+    if own != "" {
+        out.push("\n\n")
+        out.push(own)
+    }
+    for each in pieces {
+        out.push("\n\n")
+        out.push(match each.kind {
+            .Own => phrases.own.clone()
+            .Agent => phrases.agent.clone()
+            .Code => phrases.code.clone()
+            .Step => phrases.step.clone()
+            .Other => phrases.other.clone()
+            .Changes => phrases.changes.clone()
+        })
+        out.push("\n")
+        out.push(fenced(each.text, each.language))
+    }
+    out
+}
+
+/// One line, whatever the names hold. Both are filled in at once, so that a name cannot stand in for the other one.
+pub fn origin(phrases: Phrases, session: str, source: str) -> str {
+    let named = clean(session)
+    let first = phrases.origin.replace("{source}", HOLD)
+    let line = first.replace("{session}", if named == "" { phrases.unnamed } else { named })
+    line.replace(HOLD, clean(source))
+}
+
+// No name keeps a control character.
+priv const HOLD: str = "\u{1}"
+
+/// A name that somebody else may have written: one line, nothing that turns or hides text, and no quotation mark that would
+/// end the quotation it stands in.
+pub fn clean(name: str) -> str {
+    let out = ""
+    let gap = false
+    let n: u64 = 0
+    for c in name.chars() {
+        if is_space(c) {
+            gap = true
+            continue
+        }
+        if is_hidden(c) { continue }
+        if n >= NAME {
+            out.push("…")
+            return out
+        }
+        if gap && n > 0 {
+            out.push(" ")
+            n += 1
+        }
+        gap = false
+        if is_quote(c) { out.push("'") } else { out.push_scalar(c) }
+        n += 1
+    }
+    out
+}
+
+/// The text between two lines of back quotes, longer than any row of them inside, so that nothing in it ends the fence.
+pub fn fenced(text: str, language: str) -> str {
+    let body = text.replace("\r\n", "\n")
+    let most: u64 = 0
+    let row: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == '`' { row += 1 } else { row = 0 }
+        if row > most { most = row }
+    }
+    let fence = ""
+    for _ in 0..(if most < FENCE { FENCE } else { most + 1 }) { fence.push("`") }
+    let out = fence.clone()
+    for i in 0..language.len() {
+        let c = language.byte(i)
+        if is_word(c) || c == '+' || c == '#' || c == '-' { out.push(language[i..i + 1]) } else { break }
+    }
+    out.push("\n")
+    out.push(body)
+    if !body.ends_with("\n") { out.push("\n") }
+    out.push(fence)
+    out
+}
+
+priv const FENCE: u64 = 3
+
+priv fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn is_quote(c: u32) -> bool {
+    c == 0x22 || c == 0x60 || c == 0xAB || c == 0xBB || (c >= 0x201C && c <= 0x201F) || c == 0x2039 || c == 0x203A
+}
+
+/// Controls, and marks that hide or turn text. The joiners are part of Persian words and of emoji.
+pub fn is_hidden(c: u32) -> bool {
+    if c == 9 || c == 10 { return false }
+    c < 32 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x180E || c == 0x200B
+        || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || c == 0xFEFF
+        || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// Characters that nobody would see in the text.
+pub fn hidden(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { if is_hidden(c) { n += 1 } }
+    n
+}
+
+// --- What looks like a secret
+
+@derive(Copy, Eq)
+pub enum Secret { Key, Token, Header, Setting, Password }
+
+/// Never holds the value itself (I-9).
+@derive(Copy, Eq)
+pub struct Finding {
+    pub secret: Secret
+    /// From 1, in the whole message.
+    pub line: u64
+}
+
+/// Lines with a common form of a secret, at most one finding for each. It is a help: it misses some, and is wrong at times.
+pub fn secrets(text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        if secret_in(line) is .Some(secret) { out.push(Finding { secret, line: n }) }
+    }
+    out
+}
+
+priv fn secret_in(line: str) -> Option<Secret> {
+    if (line.contains("-----BEGIN ") && line.contains("PRIVATE KEY")) || line.contains("PuTTY-User-Key-File") { return .Some(Secret.Key) }
+    if has_token(line) { return .Some(Secret.Token) }
+    let low = lower(line)
+    if has_header(low) { return .Some(Secret.Header) }
+    if is_setting(line) { return .Some(Secret.Setting) }
+    if has_password(line, low) { return .Some(Secret.Password) }
+    .None
+}
+
+/// How tokens of well-known services begin, and how many characters follow at least.
+priv fn prefixes() -> Vec<(str, u64)> {
+    [("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20), ("glpat-", 16), ("sk-", 20), ("sk_live_", 16)
+     ("rk_live_", 16), ("sk_test_", 16), ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("xoxs-", 10), ("xapp-", 10), ("AKIA", 16), ("ASIA", 16)
+     ("AIza", 30), ("ya29.", 20), ("npm_", 30), ("hf_", 30), ("dop_v1_", 20)]
+}
+
+priv fn has_token(line: str) -> bool {
+    for each in prefixes() {
+        let (prefix, least) = each
+        let from: u64 = 0
+        while find(line, prefix, from) is .Some(at) {
+            from = at + prefix.len()
+            if at > 0 && is_word(line.byte(at - 1)) { continue }
+            let (length, digits) = run(line, from)
+            // Names of packages and files are words with dashes. A token has digits.
+            if length >= least && digits { return true }
+        }
+    }
+    // A signed token: two parts that begin with `{"` in base64.
+    let from: u64 = 0
+    while find(line, "eyJ", from) is .Some(at) {
+        from = at + 3
+        let (first, _) = run(line, from)
+        let next = from + first
+        if first >= 10 && stands_at(line, ".eyJ", next) { return true }
+    }
+    false
+}
+
+priv fn has_header(low: str) -> bool {
+    let from: u64 = 0
+    while find(low, "bearer ", from) is .Some(at) {
+        from = at + 7
+        let (length, digits) = run(low, from)
+        if length >= 12 && digits { return true }
+    }
+    for name in ["authorization: basic ", "x-api-key: ", "set-cookie: ", "cookie: "] {
+        if find(low, name, 0) is .Some(at) && is_value(value_at(low, at + name.len())) { return true }
+    }
+    false
+}
+
+/// A line of an `.env` file whose name says that it is secret. The sign of a diff can stand before it.
+priv fn is_setting(line: str) -> bool {
+    let text = line.trim()
+    if text.starts_with("+") || text.starts_with("-") { text = text[1..text.len()].trim() }
+    if text.starts_with("export ") { text = text[7..text.len()].trim() }
+    let .Some(at) = find(text, "=", 0) else { return false }
+    if at == 0 { return false }
+    for i in 0..at {
+        let c = text.byte(i)
+        if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_' { return false }
+    }
+    let named = false
+    let name = text[0..at].clone()
+    for part in name.split("_") {
+        if part == "PUBLIC" { return false }
+        for word in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "PASSWD", "PWD", "CREDENTIAL", "CREDENTIALS"] { if part == word { named = true } }
+    }
+    let value = value_at(text, at + 1)
+    named && value.len() >= 6 && is_value(value)
+}
+
+/// A name for a secret, a sign, and something that looks like a value and not like code. Also a password in an address.
+priv fn has_password(line: str, low: str) -> bool {
+    for name in ["password", "passwd", "passphrase", "pwd", "secret", "api_key", "apikey", "api-key", "access_key", "access_token", "auth_token"] {
+        let from: u64 = 0
+        while find(low, name, from) is .Some(at) {
+            from = at + name.len()
+            let i = from
+            if i < low.len() && (low.byte(i) == '"' || low.byte(i) == 39u8) { i += 1 }
+            let tight = i < low.len() && low.byte(i) == '='
+            while i < low.len() && low.byte(i) == ' ' { i += 1 }
+            if i >= low.len() || (low.byte(i) != '=' && low.byte(i) != ':') { continue }
+            i += 1
+            if i < low.len() && (low.byte(i) == '=' || low.byte(i) == '>') { continue }
+            while i < low.len() && low.byte(i) == ' ' { i += 1 }
+            if i >= low.len() { continue }
+            let quoted = low.byte(i) == '"' || low.byte(i) == 39u8
+            let value = value_at(line, i)
+            if value.len() < 4 || !is_value(value) { continue }
+            if quoted || tight || has_digit(value) { return true }
+        }
+    }
+    let .Some(at) = find(line, "://", 0) else { return false }
+    let colon: Option<u64> = .None
+    for i in at + 3..line.len() {
+        let c = line.byte(i)
+        if c == '/' || c == ' ' || c == '"' { return false }
+        if c == ':' && colon is .None { colon = .Some(i) }
+        if c == '@' { return colon is .Some(from) && from + 1 < i && is_value(line[from + 1..i]) }
+    }
+    false
+}
+
+/// From `at` to the end of the word, or of the quotation when one begins there.
+priv fn value_at(text: str, at: u64) -> str {
+    if at >= text.len() { return "" }
+    let first = text.byte(at)
+    let quoted = first == '"' || first == 39u8
+    let from = if quoted { at + 1 } else { at }
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if quoted && c == first { return text[from..i].clone() }
+        if !quoted && (c == ' ' || c == ',' || c == ';' || c == '"' || c == 9u8 || c == 13u8) { return text[from..i].clone() }
+    }
+    text[from..text.len()].clone()
+}
+
+/// Not a stand-in, a variable or a call.
+priv fn is_value(value: str) -> bool {
+    if value == "" || value.contains("(") || value.contains("...") || value.contains("…") { return false }
+    let first = value.byte(0)
+    if first == '$' || first == '<' || first == '{' || first == '%' || first == '*' || first == '[' { return false }
+    let low = lower(value)
+    for word in ["none", "null", "true", "false", "undefined", "changeme", "redacted", "required", "optional", "string"] { if low == word { return false } }
+    for start in ["your", "xxxx", "process.", "os.", "env.", "self.", "this.", "config."] { if low.starts_with(start) { return false } }
+    true
+}
+
+priv fn has_digit(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= '0' && text.byte(i) <= '9' { return true } }
+    false
+}
+
+/// Characters of a token from `at` on: how many, and whether a digit is among them.
+priv fn run(text: str, at: u64) -> (u64, bool) {
+    let digits = false
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if !is_word(c) && c != '-' && !(c == '/' || c == '+') { break }
+        if c >= '0' && c <= '9' { digits = true }
+        i += 1
+    }
+    (i - at, digits)
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Byte by byte, because a part of the text may end in the middle of a character.
+priv fn stands_at(text: str, what: str, at: u64) -> bool {
+    if at + what.len() > text.len() { return false }
+    for i in 0..what.len() { if text.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+priv fn find(text: str, what: str, from: u64) -> Option<u64> {
+    let size = what.len()
+    let i = from
+    while i + size <= text.len() {
+        if stands_at(text, what, i) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Only the letters of ASCII; every other byte stays, so places in both texts are the same.
+priv fn lower(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    str.from_utf8(out) ?? ""
+}
+
+// --- The text on the screen
+
+/// Lines of the message that are drawn together. Joined by line breaks, all of them are the message.
+@derive(Eq)
+pub struct Part {
+    /// Number of the first line, from 1.
+    pub line: u64
+    pub text: str
+    /// It looks like a secret, and stands alone.
+    pub found: bool = false
+}
+
+priv const TOGETHER: u64 = 40
+
+pub fn parts(text: str, findings: Vec<Finding>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let held: Vec<str> = []
+    let first: u64 = 1
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        let found = false
+        for each in findings { if each.line == n { found = true } }
+        if (found || held.len() == TOGETHER) && held.len() > 0 {
+            out.push(Part { line: first, text: std.text.join(held, "\n") })
+            held = []
+        }
+        if held.len() == 0 { first = n }
+        if found { out.push(Part { line: n, text: line.clone(), found }) } else { held.push(line.clone()) }
+    }
+    if held.len() > 0 { out.push(Part { line: first, text: std.text.join(held, "\n") }) }
+    out
+}
+
+/// The text with a code in the place of every character that nobody would see. Without one it is the text itself.
+pub fn visible(text: str) -> str {
+    if hidden(text) == 0 { return text.clone() }
+    let out = ""
+    for c in text.chars() {
+        if !is_hidden(c) {
+            out.push_scalar(c)
+            continue
+        }
+        out.push("⟨U+")
+        let digits: str = "0123456789ABCDEF"
+        let shift: u32 = 20
+        let some = false
+        loop {
+            let digit = ((c >> shift) & 0xFu32).to_u64()
+            if shift < 16 || some || digit > 0 {
+                some = true
+                out.push(digits[digit..digit + 1])
+            }
+            if shift == 0 { break }
+            shift -= 4
+        }
+        out.push("⟩")
+    }
+    out
+}

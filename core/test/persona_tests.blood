@@ -1,0 +1,128 @@
+/// How sessions look: the default face, what the user sets, names, and what is stored of it.
+namespace openhub.test.persona
+
+test "the default face never changes" {
+    // Worked out by hand from the same steps in another language. A change here gives everybody another face.
+    let vectors: [(str, u32); 6] = [
+        ("".clone(), 0xAB3E7C0Bu32)
+        ("a".clone(), 0x1A80B1B3u32)
+        ("x".clone(), 0x2F5CF62Cu32)
+        ("ses_01".clone(), 0xA87CACA4u32)
+        ("ses_02".clone(), 0xC01D43EAu32)
+        ("گفتگو".clone(), 0x7B5750B6u32)
+    ]
+    for each in vectors {
+        let (id, want) = each
+        assert openhub.model.persona.hash(id) == want
+    }
+}
+
+test "every face is dealt out, and evenly" {
+    let seen: Vec<u64> = []
+    for _ in 0u64..24u64 { seen.push(0u64) }
+    for i in 0u64..2400u64 {
+        let look = openhub.model.persona.usual("ses_$i")
+        assert look.treatment == .Solid && look.color is .None && look.name == ""
+        for s in 0u64..6u64 { for e in 0u64..4u64 {
+            if openhub.model.persona.SHAPES[s] == look.shape && openhub.model.persona.EYES[e] == look.eyes { seen[s * 4 + e] += 1 }
+        } }
+    }
+    for n in seen { assert n > 60 && n < 150 }
+}
+
+priv fn clean(t: str) -> str { openhub.model.persona.clean_name(t) }
+
+test "a name is one line of what can be seen" {
+    assert clean("  Ada   Lovelace \n") == "Ada Lovelace"
+    assert clean("a\u{202E}b\u{200F}c\u{2066}d\u{7}e\u{FEFF}") == "abcde"
+    assert clean("\u{200B}\u{200C} \t") == ""
+    // The joiner belongs to Persian words, and only inside of them.
+    assert clean("می\u{200C}رود") == "می\u{200C}رود"
+    let long = ""
+    for _ in 0u64..40u64 { long.push("ن") }
+    let cut: u64 = 0
+    for _ in clean(long).chars() { cut += 1 }
+    assert cut == openhub.model.persona.NAME_MOST
+    // A gap is not left at the end where a word no longer fits.
+    assert clean("aaaaaaaaaaaaaaaaaaaaaaaa b") == "aaaaaaaaaaaaaaaaaaaaaaaa" && clean("aaaaaaaaaaaaaaaaaaaaaaa b") == "aaaaaaaaaaaaaaaaaaaaaaa"
+    assert clean(clean("  x  y ")) == "x y"
+}
+
+test "stored words come back, and unknown ones are left open" {
+    for s in openhub.model.persona.SHAPES { assert openhub.model.persona.shape_of(openhub.model.persona.shape_key(s)) == .Some(s) }
+    for e in openhub.model.persona.EYES { assert openhub.model.persona.eyes_of(openhub.model.persona.eyes_key(e)) == .Some(e) }
+    for t in openhub.model.persona.TREATMENTS { assert openhub.model.persona.treatment_of(openhub.model.persona.treatment_key(t)) == .Some(t) }
+    assert openhub.model.persona.shape_of("star") is .None && openhub.model.persona.eyes_of("") is .None
+}
+
+priv fn edit(mut s: openhub.state.persona.State, session: str, move edit: openhub.state.persona.Edit) -> Option<openhub.state.persona.Entry> {
+    openhub.state.persona.on(mut s, openhub.state.persona.Msg.Edit { source: "a", session: session.clone(), edit })
+}
+
+test "a session counts first, then its source, then its id" {
+    let s = openhub.state.persona.State {}
+    let usual = openhub.model.persona.usual("x")
+    assert s.look("a", "x") == usual
+    // The same agent has the same face on another phone, whose source has another id.
+    assert s.look("b", "x") == usual
+
+    assert edit(mut s, "", .Color { rgb: .Some(0x3366CCu32) }) is .Some(_)
+    let all = s.look("a", "x")
+    assert all.color == .Some(0x3366CCu32) && all.shape == usual.shape && all.eyes == usual.eyes
+    assert s.look("b", "x") == usual
+
+    assert edit(mut s, "x", .Treatment { treatment: .Outline }) is .Some(_)
+    let own = s.look("a", "x")
+    assert own.treatment == .Outline && own.color == .Some(0x3366CCu32) && s.look("a", "y").treatment == .Solid
+
+    assert edit(mut s, "x", .Name { text: " Ada\n" }) is .Some(entry) && entry.own.name == "Ada"
+    // What changes nothing is not stored again.
+    assert edit(mut s, "x", .Name { text: "Ada  " }) is .None
+    assert edit(mut s, "x", .Clear) is .Some(gone) && gone.own.is_empty()
+    assert s.look("a", "x") == all && s.looks.len() == 1 && edit(mut s, "x", .Clear) is .None
+
+    let _ = openhub.state.persona.on(mut s, .RemoveSource { source: "a" })
+    assert s.looks.len() == 0
+}
+
+priv fn hub() -> openhub.state.hub.State { openhub.state.hub.State {} }
+
+test "a look is stored on this phone, and nothing goes to the source" {
+    let h = hub()
+    let before = h.revision
+    let out = openhub.state.hub.on(mut h, .Persona { msg: .Edit { source: "a", session: "x", edit: .Shape { shape: .Drop } } }, 5, 5)
+    assert out.len() == 1 && out[0] is .Setting { change } && change is .Persona { source, session, own }
+        && source == "a" && session == "x" && own.shape == .Some(.Drop)
+    assert h.revision == before + 1
+    assert openhub.state.hub.on(mut h, .Persona { msg: .Edit { source: "a", session: "x", edit: .Shape { shape: .Drop } } }, 6, 6).len() == 0
+    assert h.revision == before + 1
+}
+
+test "looks are read from the rows of the first query, and a damaged one is left out" {
+    let cut = openhub.store.queries.LOOK_CUT
+    let rows = openhub.port.db.Rows { columns: 2, values: [] }
+    for value in [
+        "a${cut}x${cut}drop${cut}${cut}soft${cut}#3366CC${cut}Ada", "a${cut}${cut}${cut}lens${cut}${cut}${cut}",
+        "a${cut}y${cut}star${cut}${cut}${cut}blue${cut}", "a${cut}z",
+    ] {
+        rows.values.push(.Text { value: openhub.store.queries.LOOKS.clone() })
+        rows.values.push(.Text { value: value.clone() })
+    }
+    let s = openhub.app.headless.restore_personas(rows)
+    assert s.looks.len() == 2
+    assert s.look("a", "x") == openhub.model.persona.Look { shape: .Drop, eyes: .Lens, treatment: .Soft, color: .Some(0x3366CCu32), name: "Ada" }
+    // The settings do not stumble over them.
+    assert openhub.app.headless.restore_look(rows) == .Some(openhub.state.settings.State {})
+}
+
+test "a phone of the sixth version gets the tables of looks and links and keeps all else" {
+    let plan = openhub.store.migrate.plan(6)
+    assert plan is .Migrate(statements) && statements.len() == 3 && statements[0].sql.starts_with("CREATE TABLE looks ")
+        && statements[1].sql.starts_with("CREATE TABLE links ")
+        && statements[0].sql.contains("ON DELETE CASCADE")
+    let put = openhub.store.queries.put_look("a", "x", "drop", "", "", "", "Ada")
+    assert put.sql.contains("FROM sources WHERE id = ?") && put.args.len() == 7 && put.args[0] is .Text(session) && session == "x"
+        && put.args[6] is .Text(source) && source == "a"
+    let gone = openhub.store.queries.remove_look("a", "x")
+    assert gone.sql.starts_with("DELETE FROM looks ") && gone.args.len() == 2
+}

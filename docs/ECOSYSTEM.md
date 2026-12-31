@@ -15,7 +15,7 @@ Sources: README files of OpenBot, OpenCode Console CLI, OpenCode Mobile, its not
 
 OpenHub covers harnesses, agents **and the tools on and around them** (O-11). §2 is measured against OpenBot, §7 against every kind of surface, §8 against each harness.
 
-"Accepts and exceeds" (O-3) means every row in §2 is in scope, with an owner and a milestone. The last rows ship in M8; parity is claimed only after the audit there.
+"Accepts and exceeds" (O-3) means every row in §2 is in scope, with an owner and a milestone. The last rows ship in M8; parity is claimed only after the audit there, by the ten daily tasks of [OPENBOT-PARITY](plans/OPENBOT-PARITY.md) §5 (D-90). Hosted servers, billing, a wallet, CRM, an app builder, an email client and a marketplace are kept as free work for quiet times, outside this matrix ([DEVELOPMENT.md](DEVELOPMENT.md) §7).
 
 ## 2. OpenBot parity matrix
 
@@ -40,7 +40,7 @@ All OpenBot entries are **[V]** from its README unless marked. **Phone**: OpenHu
 | Screen questions | Mark an area, ask about it | Share a screenshot from Android, crop or hide parts, ask. Host screen by `screen_view` | Phone / host | M3 phone; host M7 |
 | Voice conversation, Smart Turn | Open microphone with end-of-turn detection | M2: on-device dictation. Then live voice through the source (§4.5). On-device end-of-turn detection needs a model choice | Phone + host | M2 dictation, M4 source voice (spike), M7 live voice and Smart Turn |
 | Per-agent state | Model, reasoning, profile, notification, browser, panel | Per-session and per-source model, draft, scroll and alert level | Phone | M2–M3 |
-| Notifications | Private alerts; phone alerts while away from the computer | Push, Link or Refresh; answered requests are removed | Phone | M3 Link, M4 push |
+| Notifications | Private alerts; phone alerts while away from the computer | Link, Refresh, or push as an option (D-114); answered requests are removed | Phone | M3 Link, M4 push |
 | Widgets, share, app lock | Present in its mobile app **[V, legacy review]** | Attention, Hub and New widgets; share target; app lock | Phone | M3 |
 | Remote access, relay | WebRTC, coturn, end-to-end encrypted WebSocket relay | Any HTTPS address, private overlay, OpenTunnel. No WebRTC: it needs a third-party library (I-13) | Phone | M1, tunnel M4 |
 | Remote desktop | Sunshine-based | View and control the host screen. The video path is settled at the M7 design gate without a third-party library (I-13) | Phone + host | M7 |
@@ -71,7 +71,7 @@ Items 1, 2, 8 and 9 are design commitments, not measured advantages. OpenBot alr
 | --- | --- | --- | --- |
 | OpenCode server | Direct source | **[V]** | M4 |
 | Pairing | Link, QR, password | **[V]** | M4 |
-| OpenTunnel | Reachable HTTPS address | **[V]** use, **[U]** protocol | M4 |
+| OpenTunnel | Reachable HTTPS address | **[V]** from its documents and source; not run | M4; for `openhubd` M5 (D-113) |
 | OpenCode Mobile push contract | Sealed closed-app alerts | **[V]** | M4 |
 | Console, Go, Zen | Models, policies and event watches inside the harness; later a direct source | **[V]** CLI, **[U]** API | M4 display, M8 direct |
 | opencode-voice | Spoken notices on the computer | **[V]** | None needed |
@@ -108,11 +108,11 @@ What this means:
 
 ### 4.3 Remote, Pairing and OpenTunnel
 
-- `opencode pair --remote` creates `<route>.<id>.opentunnel.xyz`. TLS ends at the client, so the relay does not see plaintext **[V]**. The route name is not authentication **[V]**.
+- `opencode pair --remote` creates `<route>.<id>.opentunnel.xyz`. TLS ends at the client, so the relay does not see plaintext **[V]**. The route name is not authentication **[V]**, and it is visible in DNS and in the TLS greeting **[I]**. The operator controls the domain, so it could obtain a second certificate **[I]**; a TLS check proves the name, not the computer.
 - To the phone it is a normal HTTPS source. The app shows "Through a tunnel" and keeps LAN addresses as candidates.
 - The tunnel is started and consented to on the computer. The phone does not expose a computer to the internet.
 - `OPENTUNNEL_API` selects a self-hosted relay **[V]**; nothing changes on the phone.
-- For DSH and `openhubd`, an OpenTunnel client on the host may work the same way **[U]**.
+- For `openhubd` it is an optional path from M5, after sealing and key pinning (D-113). For DSH it may work the same way **[U]**.
 
 ### 4.4 OpenCode Mobile push
 

@@ -1,8 +1,18 @@
 # Decision proposals D-90 to D-107
 
-Written 2026-12-31 for epic `aturzone/openhub#5`. **None of these is in force.** `docs/DECISIONS.md` was not changed. An accepted proposal is copied there with its date (issue DOC-04). Section numbers refer to [REPORT.md](REPORT.md).
+> **Status, 2026-12-31.** The owner answered some of these. The accepted text is in [DECISIONS.md](../../DECISIONS.md); the text below is the proposal as it was written.
+>
+> | Proposal | Answer |
+> | --- | --- |
+> | D-90 | Changed. The listed parts are not in the parity test but stay wanted, free, with the label `priority/when-idle` |
+> | D-92 | Changed. An agent may also have a colour that the user chooses, white by default |
+> | D-93, D-100, D-101, D-106 | Accepted |
+>
+> For every other proposal, look in DECISIONS.md. If it is not there, it is not in force.
 
-**The owner must answer:** D-90, D-91, D-92, D-93, D-96, D-100, D-101, D-102, D-105, D-106. The others are engineering and follow from them.
+Written 2026-12-31 for epic `aturzone/openhub#5`. An accepted proposal is copied to `docs/DECISIONS.md` with its date (issue DOC-04). Section numbers refer to [REPORT.md](REPORT.md).
+
+**The owner had to answer:** D-90, D-91, D-92, D-93, D-96, D-100, D-101, D-102, D-105, D-106. The others are engineering and follow from them.
 
 | Id | In one line | First needed |
 | --- | --- | --- |
@@ -29,6 +39,8 @@ Written 2026-12-31 for epic `aturzone/openhub#5`. **None of these is in force.**
 
 ### D-90 What parity with OpenBot includes
 
+*Changed by the owner, 2026-12-31: "out of scope" below now means "not in the parity test". The parts are kept in the idle backlog ([DEVELOPMENT.md](../../DEVELOPMENT.md) §7).*
+
 **Proposal.** Parity means that the ten daily tasks of §13.1 work on a phone. Out of scope: hosted servers, billing, CRM, an app builder, a wallet, an own email client, an own marketplace. If a harness has one of these, OpenHub shows what the harness reports.
 
 **Why.** O-3 says "all OpenBot capabilities". Read literally, it includes a hosting business. Parity could then never be declared, and work would go to things that do not help control agents.
@@ -48,6 +60,8 @@ Written 2026-12-31 for epic `aturzone/openhub#5`. **None of these is in force.**
 **Effect.** Clarifies DESIGN §7. Coordinate with D-70 to D-79.
 
 ### D-92 Agents differ by shape; the user names them
+
+*Changed by the owner, 2026-12-31: "No colour" below no longer holds. The user may choose a colour; the default is white, and colour never shows a state.*
 
 **Proposal.** A stable hash of the agent id picks head, eyes and desk object. The user may choose another and give a name; both stay on the phone. No colour, invented name or character trait.
 

@@ -1,7 +1,10 @@
 # Issue backlog for OpenBot parity
 
 Written 2026-12-31 for epic `aturzone/openhub#5`. Reasons and architecture are in [REPORT.md](REPORT.md), decisions in [DECISION-PROPOSALS.md](DECISION-PROPOSALS.md).
-**Nothing was created on GitHub.** The ids here (`MESH-04`) are local; replace them with issue numbers when filing.
+The ids here (`MESH-04`) are local. The 120 issues were filed afterwards as #12 to #131, with new epics #6 to #11; each title starts with its local id.
+
+> **Status, 2026-12-31.** The owner changed D-90 and D-92 and accepted D-93, D-100, D-101 and D-106; the text is in [DECISIONS.md](../../DECISIONS.md). DOC-02, DOC-03, PER-04, GW-01, MESH-02, MESH-12 and HUB-03 below follow these answers.
+> The OpenBot parts that D-90 keeps for later are not among the 120. They get their own issues with `priority/when-idle` ([DEVELOPMENT.md](../../DEVELOPMENT.md) §7) and are not counted here.
 
 | Group | Issues | P0 | P1 | P2 | P3 |
 | --- | --- | --- | --- | --- | --- |
@@ -40,6 +43,7 @@ If they are not wanted, use `area/ui-ux`, `area/flows` or `area/adapters`. An is
 | P1 | Needed for the ten daily tasks (REPORT §13.1) |
 | P2 | Comfort and depth |
 | P3 | Later, or blocked from outside |
+| when-idle | In no milestone; taken only when nothing else is ready (DEVELOPMENT §7) |
 
 | Size | Here it means |
 | --- | --- |
@@ -89,7 +93,7 @@ An issue is ready when it meets DEVELOPMENT §2 **and** its milestone is the cur
 
 ## 3. Suggested first order
 
-1. **Owner answers:** DOC-02, SEC-01, then DOC-04. PER-03 and MESH-02 need one short answer each.
+1. **Owner answers:** DOC-02 (answered), SEC-01, then DOC-04. PER-03 needs one short answer; MESH-02 is answered.
 2. **Unblock M0:** REL-01, UX-02, UX-03, UX-04, UX-05, UX-06, then REL-02.
 3. **Text and spikes in parallel:** GW-01, GW-02, MESH-01, FLOW-01.
 4. **First visible steps:** PER-01, PER-02, PER-05, HUB-12, MESH-02.
@@ -115,11 +119,12 @@ Parent: a new epic "Release and acceptance". These unblock the others.
 
 ### DOC-02 · Decide what parity with OpenBot includes
 
-- **Labels:** `type/spec` `area/research` `priority/p1` `status/needs-decision`
+- **Labels:** `type/spec` `area/research` `priority/p1`
 - **Milestone:** M0 · **Size:** S · **Depends on:** nothing
-- **Why:** O-3 says all OpenBot capabilities. That includes hosting, billing, CRM, an app builder, a wallet and an email client. Proposal D-90 leaves them out.
+- **Why:** O-3 says all OpenBot capabilities. That includes hosting, billing, CRM, an app builder, a wallet, an email client and a marketplace. The owner answered on 2026-12-31: they are not in the parity test, and they are kept for idle time, free.
 - **Accepted when:**
-  - [ ] The owner accepts or changes D-90
+  - [x] The owner accepts or changes D-90
+  - [ ] Each of these parts has an issue with `priority/when-idle`
   - [ ] The ten daily tasks of REPORT §13.1 are the written parity test
 - **Files:** `docs/DECISIONS.md`, `docs/ECOSYSTEM.md`
 
@@ -130,13 +135,13 @@ Parent: a new epic "Release and acceptance". These unblock the others.
 - **Why:** The milestone is the gate for starting work, and GitHub has none yet.
 - **Accepted when:**
   - [ ] Nine milestones exist
-  - [ ] Each open issue has one
+  - [ ] Each open issue has one, except those with `priority/when-idle`
   - [ ] Issues of later milestones have `status/blocked`
 - **Files:** GitHub only
 
 ### DOC-04 · Record the accepted decisions D-90 and later
 
-- **Labels:** `type/docs` `area/research` `priority/p1` `status/needs-decision`
+- **Labels:** `type/docs` `area/research` `priority/p1`
 - **Milestone:** M0 · **Size:** S · **Depends on:** DOC-02
 - **Why:** The proposals become rules only in `docs/DECISIONS.md`.
 - **Accepted when:**
@@ -182,7 +187,8 @@ Parent: a new epic "Release and acceptance". These unblock the others.
 
 ### SEC-01 · Confirm that secrets stay off plain LAN addresses
 
-- **Labels:** `type/spec` `area/security` `priority/p1` `status/needs-decision`
+- **Labels:** `type/spec` `area/security` `priority/p1`
+- **Decided 2026-12-31:** D-51 stays (D-116). The owner left it to the technical lead.
 - **Milestone:** M0 · **Size:** S · **Depends on:** nothing
 - **Why:** D-51 stops typing keys on an `http` LAN address. Users will ask for it. The safe answer is an encrypted path.
 - **Accepted when:**
@@ -327,15 +333,16 @@ Parent: #3, with links to #5. Extends the UI team's figure (REPORT §8).
 
 ### PER-04 · Let agents differ in shape and let the user name them
 
-- **Labels:** `type/feature` `area/agent-persona` `priority/p2` `status/needs-decision`
+- **Labels:** `type/feature` `area/agent-persona` `priority/p2`
 - **Milestone:** M2 · **Size:** M · **Depends on:** PER-02
-- **Why:** People recognise a colleague by a constant look. Shape only; no invented names.
+- **Why:** People recognise a colleague by a constant look. Shape, and a colour the user may choose; no invented names.
 - **Accepted when:**
   - [ ] The same agent looks the same on two phones
   - [ ] A chosen shape and name survive a restart
-  - [ ] No colour is used
+  - [ ] The colour is white until the user chooses one, and it never shows a state
   - [ ] Clearing the name shows the reported title
-- **Files:** `core/model/agent.blood`, `core/store/schema.blood`, `core/screen/details.blood`
+- **Status, 2026-12-31:** built for sessions (D-108 to D-110), because no source reports an agent. Not seen on a phone.
+- **Files:** `core/model/persona.blood`, `core/store/schema.blood`, `core/screen/persona.blood`
 
 ### PER-05 · Say the work in one sentence
 
@@ -560,7 +567,8 @@ Parent: #2. In work by the DSH team. Brackets hold the backlog id and `PAR-nn` t
 
 ### DSH-19 · A fixed list of safe settings [P2-6]
 
-- **Labels:** `type/feature` `area/dsh` `priority/p2`
+- **Labels:** `type/feature` `area/dsh` `priority/p3` `status/blocked`
+- **Decided 2026-12-31:** settings stay on the computer (D-60, D-117). Blocked until DSH offers a method that returns named settings only, or `openhubd` filters them on the computer (M6).
 - **Milestone:** M4 · **Size:** M · **Depends on:** DSH-03
 - **Why:** Settings change only on the computer.
 - **Accepted when:**
@@ -765,7 +773,7 @@ Parent: a new sub-epic "Everywhere" of #5.
 
 ### HUB-03 · Push through a route the user chooses
 
-- **Labels:** `type/feature` `area/notifications` `priority/p1` `status/needs-decision`
+- **Labels:** `type/feature` `area/notifications` `priority/p1` `status/blocked`
 - **Milestone:** M4 · **Size:** L · **Depends on:** HUB-02
 - **Why:** Q-4. OpenBot needs Google's service; its users ask for another way (#27890).
 - **Accepted when:**
@@ -1022,11 +1030,11 @@ Parent: a new sub-epic "Everywhere" of #5.
 
 ## Gateway
 
-Parent: a new sub-epic "Gateway openhubd" of #5. Product code waits for M5. GW-01 and GW-02 are spike and text and may start if the owner agrees (D-93).
+Parent: a new sub-epic "Gateway openhubd" of #5. Product code waits for M5. GW-01 and GW-02 are spike and text and may start now (D-93, accepted).
 
 ### GW-01 · Prove that Blood can run the gateway
 
-- **Labels:** `type/research` `area/gateway` `priority/p1` `status/needs-decision`
+- **Labels:** `type/research` `area/gateway` `priority/p1`
 - **Milestone:** M5 · **Size:** M · **Depends on:** nothing
 - **Why:** D-12 chooses Blood if processes, PTYs and sockets work, else Rust. The packages exist; processes and PTYs were not run.
 - **Accepted when:**
@@ -1173,7 +1181,7 @@ Parent: a new sub-epic "Agent mesh" of #5.
 
 ### MESH-02 · Send work to another agent from the phone
 
-- **Labels:** `type/feature` `area/agent-mesh` `priority/p1` `status/needs-decision`
+- **Labels:** `type/feature` `area/agent-mesh` `priority/p1`
 - **Milestone:** M2 · **Size:** M · **Depends on:** REL-01
 - **Why:** Phase 0. Uses the existing `Prompt` and `Create`; no gateway. First version includes "Ask for a second opinion" on a diff.
 - **Accepted when:**
@@ -1183,6 +1191,7 @@ Parent: a new sub-epic "Agent mesh" of #5.
   - [ ] Text that looks like a secret is named first
   - [ ] Lost connection gives a true result, never a second prompt
   - [ ] OpenCode to DSH and back was tried on a phone
+- **Status, 2026-12-31:** built (D-112), all but the last criterion. The short way from a diff is not built.
 - **Files:** `core/state/handoff.blood`, `core/screen/handoff.blood`, `core/app/route.blood`, `core/store/schema.blood`
 
 ### MESH-03 · Agent directory
@@ -1303,7 +1312,7 @@ Parent: a new sub-epic "Agent mesh" of #5.
 
 ### MESH-12 · Blind relay that the user runs
 
-- **Labels:** `type/feature` `area/agent-mesh` `area/security` `priority/p2` `status/needs-decision`
+- **Labels:** `type/feature` `area/agent-mesh` `area/security` `priority/p2` `status/blocked`
 - **Milestone:** M6 · **Size:** L · **Depends on:** MESH-09
 - **Why:** For two computers without a common network. OpenHub runs no service.
 - **Accepted when:**
