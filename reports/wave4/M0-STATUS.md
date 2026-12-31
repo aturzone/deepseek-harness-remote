@@ -1,0 +1,207 @@
+# M0 status
+
+State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 phone rows and the logo were run on the phone on 2027-01-01 (see `docs/acceptance/2027-01-01-wave4-qa.md`); S-1/S-3/P-3/P-5/P-7, the Attention widget and the owner's acceptance are still open. Only the owner accepts M0.
+
+## 1. Acceptance criteria (ROADMAP §3)
+
+| Criterion | State | Proof, or what is missing |
+| --- | --- | --- |
+| `tools/build` from a clean clone; `tools/check`; guards fail on their examples | **Done on the host** | Fresh clone of `main` at `d1dc08a`: `tools/build sample` + `release`, full `tools/check` RC 0 (`clean-clone/` logs). All guard self-tests passed. Image goldens did not run |
+| No WebView, JavaScript, DSH identity, Java library | **Done on the host** | `_apk.py` passes on release, sample and the three probe APKs. Repeat on the final APK |
+| Hub, Connect, Session with approval, Settings and the Attention widget on the phone | **Open: widget in progress (wave 5), screens seen** | The four screens were seen on the phone in earlier waves (`docs/acceptance/`). Widget: §2; wave 5 is building B7 |
+| Owner has seen light, dark, English, Persian and approves | **Open: owner** | |
+| New install is dark; Light and System apply at once and survive a restart | **Open: phone run** | Logic has host tests. The run on a phone set to light, with the process killed between choices, is not recorded |
+| Accent: neutral default, custom per mode, live, survives, resets | **Open: phone run; the widget part is blocked** | As above; the widget is part of this criterion |
+| A cut approval keeps Allow disabled | **Host tests; phone run open** | Cases `approval_cut` and `approval_cut_unavailable`, §4.6 |
+| Harness marks move in all states; Q-5 | **Open: owner** | Q-5 is still open for harness marks |
+| P-3, P-5, P-7, P-9 | **P-9 met on the host. P-3, P-5, P-7: not measured** | §3 and §4 |
+| Six spikes recorded | **Open** | §1.1 |
+| Record names the phone and its rates | **Open** | Phone: Xiaomi 2209116AG (sweet), 60 and 120 Hz (D-23, D-33). `docs/acceptance/M0.md` does not exist |
+
+### 1.1 Spikes
+
+| Spike | State |
+| --- | --- |
+| S-1 Notch | **Built, never run.** The still images are not blocked. The animation gate of ≤ 1% may be blocked by D-33 |
+| S-2 Headless | Passed (D-37). Widget text measurement is open |
+| S-3 Threads | **Built, never run.** With fills off it can be measured now. Its pass criterion is S-6 (b), so a pass waits for D-33 |
+| S-4 Text | Failed (D-34); see below |
+| S-5 Accessibility | Native path passed (D-36). TalkBack by a person is open |
+| S-6 Frame pacing | Failed (D-33); see below |
+
+### S-6 / D-33
+
+**S-6b run on the phone 2027-01-01; gate still missed.** At 60 Hz (median GPU µs / missed %): as-is 30,049 / 50.18; ground triangle (D-127 product) 18,390 / 2.71; ground + cards triangles 8,757 / 0.98; upstream short-shader patch 9,197 / 1.01; no cards 4,067 / 1.32; box ground no cards 12,347 / 0.39. At 120 Hz: 30,053 / 75.03; 18,417 / 57.56; 7,310 / 22.25; 7,658 / 7.17; 4,046 / 6.90; 12,342 / 49.63. Details and caveats in `docs/acceptance/2027-01-01-wave4-qa.md`.
+
+D-127 stays (clear gain, same pixels), but the workaround does not pass P-5 alone. Cards as triangles and the upstream patch cut GPU time to about 8–9 ms; at 120 Hz even the no-cards triangle variant misses 6.9% (median interval 8.408 ms > 8.333 ms, `wait_us` 4.96 ms), so a further floor remains on this phone. Upstream issue + patch: `D-33/upstream-issue.md` (owner posts). Next: decide cards/rate/upstream path; P-5 with the product has not run. D-33 stays open.
+
+### S-4 / D-34
+
+**Rows 2, 3, 7 verified on the phone 2027-01-01; input checks still open.** Since D-130 every word that can start a line carries unseen direction marks; what is copied, sent and read aloud stays the original. Host: 0 wrong in 99,971 random texts vs ICU. Phone QA (dark/light, English/Persian, 100% and 200%): A/B/C and row-3 strings match Android/ICU order, no boxes or extra gaps; hidden-character approval shows `⟨U+202E⟩`, `⏎`, `⟨U+200B⟩` and Allow closes it. The un-isolated path can show Android's own neutral order (`Workspace//~`); row 3 with isolates keeps `~/Workspace/` intact. Details: `docs/acceptance/2027-01-01-wave4-qa.md`, `D-34/phone-plan.md`.
+
+Open: S-4 input checks (caret, selection, IME typing in both languages), copy B/paste, TalkBack reading, light + 200% together. The marks do not cover words wider than a line, `@` links, numbers broken behind `/`, or text with its own embeddings/isolates (#175). D-34 rows pass; S-4 is not formally accepted until the input checks and owner decision.
+
+## 2. Files of ROADMAP §3 that do not exist
+
+| File | Consequence |
+| --- | --- |
+| `core/surface/displaylist.blood`, `core/surface/attention.blood` | No Attention widget yet; wave 5 is building B7 |
+| `android/.../surface/WidgetHost.java`, `WidgetPainter.java` | As above; B7 in progress (#171) |
+| `docs/acceptance/M0.md` | Written with the owner's run |
+| Images in `fixtures/golden/` | Only its README. `tools/check` prints "NOT RUN: image goldens" |
+
+The widget alone keeps M0 from being complete, also if S-6 and S-4 pass.
+
+## 3. P-9, APK size: within target
+
+| Part | Release | Sample |
+| --- | ---: | ---: |
+| Native code | 4,591,128 | 4,711,592 |
+| Fonts | 491,768 | 491,768 |
+| Dex | 117,517 | 117,517 |
+| Resources | 4,280 | 4,280 |
+| Other files | 3,208 | 3,208 |
+| Signature, index and padding | 11,538 | 13,954 |
+| **Total, bytes** | **5,219,439** | **5,342,319** |
+
+Limit 6,000,000 bytes each. SHA-256 from the clean clone of `d1dc08a`: release `a0d040bd0c0798c4c3c9c814c33a98dd6b40d48ca19bbbf50d6195df06556166`, sample `40eb4d2172b7ed631e2570f0996f8c7baa801035d30d25c44abb6a5d7c61f6ec` (debug 11,195,503 bytes, `8cea7225d2639d978bd42305075197cf6f045e20fcc7208512183584a94ff2a8`).
+
+Built from a snapshot of the working tree while other work was going on. Repeat on the final APKs: `tools/measure/size` (no phone).
+
+## 4. Phone commands
+
+### 4.0 S-6b, slow filled cards (run this first)
+
+One APK, no taps, about two and a half minutes per rate. Set the display to the rate first (`settings put secure miui_refresh_rate 120` on this phone) and check the `start` log line reports `hz:120.00001`; both the first 60 Hz run and the true 120 Hz run were recorded on 2027-01-01 (`docs/acceptance/2027-01-01-wave4-qa.md`). What the numbers mean: `D-33/PHONE.md`.
+
+```bash
+AP="node /home/atur/Workspace/agent-phone/bin/agent-phone.mjs"
+P=ir.aturzone.openhub.spike.s6b
+$AP packages install /home/atur/Workspace/openhub-teams/reports/wave4/spikes/S-6b/s6b.apk --json
+for hz in 60 120; do
+  $AP intent force-stop $P --json; $AP logs logcat --clear --json
+  $AP intent start --component $P/.SpikeActivity --extra-int hz=$hz --json
+  sleep 200; $AP logs logcat --tag S6B --lines 40 --json | tee /home/atur/Workspace/openhub-tmp/s6b-$hz.json
+done
+$AP packages uninstall $P --json
+```
+
+The log must end with `S6B: done`; without it the run does not count.
+
+### 4.1 Prepare
+
+The probe APKs in `dist/measure/` and `reports/wave4/measure/` are built from the final tree of wave 4. Build them again only if the tree changed. If MIUI refuses a new package with `INSTALL_FAILED_USER_RESTRICTED` (it did for S-6b), push the APK to `/sdcard/Download/` and install it through the MIUI file manager / package installer UI instead of `$AP packages install`; upgrades of the same `ir.aturzone.openhub` package install normally.
+
+```bash
+cd /home/atur/Workspace/openhub-teams/lead-wave4
+AP="node /home/atur/Workspace/agent-phone/bin/agent-phone.mjs"
+tools/measure/build needs_you && tools/measure/build session_1000 && tools/measure/build calm
+$AP doctor --json && $AP device info --json
+```
+
+- The probe APK **replaces the installed app** (same id and throwaway key) and shares its data. Install the normal release again at the end.
+- Valid run: battery above 50%, not charging, saver off, cool. The tools check this and list what failed as "provisional". Agent Phone over USB charges the phone, so such a run is provisional.
+- Rates: measure at 60 and at 120 Hz. Set the rate in the phone's display settings. Every report states the rate that was in force (`refresh_hz`); trust that and not the setting.
+- Do not touch the phone during a run. Exit code: 0 within target, 1 over, 2 not measured. Reports: `reports/measure/*.json`.
+
+Install and open one case:
+
+```bash
+probe() { $AP packages install "dist/measure/openhub-0.0.15-$1-probe.apk" --reinstall --json &&
+  $AP intent force-stop ir.aturzone.openhub --json && $AP logs logcat --clear --json &&
+  $AP intent start --component ir.aturzone.openhub/.HubActivity --json; }
+```
+
+### 4.2 P-5, scrolling (≤ 1% over budget)
+
+```bash
+probe session_1000          # then open the long session by hand or with: $AP observe --json, $AP tap ...
+for n in 1 2 3 4 5; do tools/measure/frames scroll; done     # once at 60 Hz, once at 120 Hz
+```
+
+Read `over_pct`; `missed_pct` is the part that cannot count a frame twice. All five runs must pass.
+
+### 4.3 P-7, idle (0 frames in 10 s)
+
+```bash
+probe calm
+tools/measure/frames idle   # repeat with Hub, Connect, a session and Settings in front
+```
+
+`frames` must be 0 on all four. More than 0 names a real defect: something moves while nothing changes.
+
+### 4.4 P-3, taps (median ≤ 50 ms)
+
+```bash
+probe needs_you
+$AP observe --json                                            # gives the bounds; use the middle of the target
+tools/measure/frames tap --at X Y --count 20 --back           # a Hub row, and Back
+tools/measure/frames tap --at X Y --count 20                  # a toggle in Settings
+```
+
+Allow closes its request, so it can be tapped once per start. Do this 20 times and take the median of the 20 reports:
+
+```bash
+$AP intent force-stop ir.aturzone.openhub --json; $AP intent start --component ir.aturzone.openhub/.HubActivity --json
+sleep 4; tools/measure/frames tap --at X Y --count 1
+```
+
+- If the request stays closed after a restart, reinstall instead, or write "not measured" for Allow.
+- The number ends when the frame is handed to the display. The panel shows it up to two refresh periods later: about 33 ms at 60 Hz, 17 ms at 120 Hz. Report both.
+- If something is already moving, the next frame counts as the answer. Tap only when the screen is still.
+
+### 4.5 P-1, start (information only until M1)
+
+```bash
+tools/measure/start --runs 10
+```
+
+It gives process start to the first frame of any kind, not to a cached Hub.
+
+### 4.6 Cut approval
+
+`tools/measure/build approval_cut`, install as above. Allow must stay disabled until the end of the text was on the screen. `approval_cut_unavailable`: only Deny.
+
+### 4.7 S-3 threads
+
+```bash
+P=ir.aturzone.openhub.spike.s3; A=$P/ir.aturzone.openhub.spike.SpikeActivity
+$AP packages install ../reports/wave4/spikes/S-3.apk --json
+s3() { $AP intent force-stop $P --json; $AP logs logcat --clear --json; $AP intent start --component $A "$@" --json; sleep 4
+  tools/measure/frames --package $P scroll --flings "${FLINGS:-10}"; $AP logs logcat --tag OpenHubSpike --lines 1 --json; }
+s3 --extra codes=20,10                                        # nothing beside drawing
+s3 --extra codes=21,10 --extra every=100 --extra beat=3       # one thread
+s3 --extra codes=22,10 --extra core=100                       # two threads
+s3 --extra codes=23,10 --extra every=10 --extra beat=2        # one thread, slices of 2 ms
+FLINGS=150 s3 --extra codes=22,10 --extra core=100            # more than 10 minutes
+```
+
+`codes=…,10` draws no fills, so that D-33 does not hide the result. The gate itself needs `11` (fills) instead of `10`.
+
+Pass: two threads with `over_pct` ≤ 1 at both rates; in the long run no crash, `torn=0`, `backwards=0`, and `revision` that grew. `busy` counts harmless collisions. If two threads fail and slices pass, ARCHITECTURE §6 already has the fallback.
+
+The spike also answers a question of its record: the pinned Blood documents sharing between threads (`docs/guide/concurrency.md`, shared boxes in `std.hot`).
+
+### 4.8 S-1 notch
+
+```bash
+P=ir.aturzone.openhub.spike.s1; A=$P/ir.aturzone.openhub.spike.SpikeActivity
+$AP packages install ../reports/wave4/spikes/S-1.apk --json
+s1() { $AP intent force-stop $P --json; $AP logs logcat --clear --json; $AP intent start --component $A "$@" --json; sleep 3; }
+for v in 30 31 32; do for m in 10 11; do for d in 20 21; do   # 12 images
+  s1 --extra codes=$v,$m,$d; $AP screenshot --out /home/atur/Workspace/openhub-tmp/s1-$v-$m-$d.png --json; done; done; done
+s1 --extra codes=30,10,20 --extra every=800 --extra beat=40   # docks and undocks by itself
+tools/measure/frames --package $P motion --seconds 20         # at rest
+tools/measure/frames --package $P scroll                      # while the list scrolls, as M0-EXECUTION asks
+```
+
+Codes: 30 the product's notch, 31 a ring in the ground colour, 32 a plain island. 10 dark, 11 light. 20 left to right, 21 right to left.
+
+Pass for 30: enlarge each PNG 4× without smoothing; no seam, halo or gap, and right-to-left is the mirror image; `over_pct` ≤ 1 in both runs at both rates. Otherwise judge 31, then 32. The system setting "remove animations" must be off. Layers per island are not counted by the spike.
+
+### 4.9 Clean up
+
+```bash
+$AP packages uninstall ir.aturzone.openhub.spike.s1 --json; $AP packages uninstall ir.aturzone.openhub.spike.s3 --json
+$AP packages install dist/openhub-0.0.15-release.apk --reinstall --json
+```
