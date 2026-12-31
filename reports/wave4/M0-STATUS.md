@@ -22,7 +22,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 
 | Spike | State |
 | --- | --- |
-| S-1 Notch | **Built, never run.** The still images are not blocked. The animation gate of ≤ 1% may be blocked by D-33 |
+| S-1 Notch | **Partial phone run 2027-01-01.** Code 30 stills clean at 4x in dark/light and mirrored RTL; code 31/32 captured. Motion 63.0% over, scroll 63.35% over at 60 Hz (provisional, cable+warm; boxes not triangle ground, D-33). 120 Hz not run; animation gate not passed |
 | S-2 Headless | Passed (D-37). Widget text measurement is open |
 | S-3 Threads | **Built, never run.** With fills off it can be measured now. Its pass criterion is S-6 (b), so a pass waits for D-33 |
 | S-4 Text | Failed (D-34); see below |

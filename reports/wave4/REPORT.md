@@ -43,7 +43,7 @@ During the review one new fault was found and fixed: the allocation change compa
 
 ## 4. What still keeps M0 open
 
-- S-6 and S-4 until they pass on the phone, S-1 and S-3, and the input checks of S-4.
+- S-6/D-33 until P-5 passes on the phone; S-4 input checks; S-3; S-1 animation gate (stills clean, motion 63% over provisional at 60 Hz); and the Attention widget (wave 5).
 - **The Attention widget does not exist.** It is the largest missing piece and does not depend on the two blockers.
 - Build from a clean clone, `docs/acceptance/M0.md`, image goldens, and your acceptance.
 
