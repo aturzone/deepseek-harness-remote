@@ -1,6 +1,6 @@
 # M0 status
 
-State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 phone rows and the logo were run on the phone on 2027-01-01 (see `docs/acceptance/2027-01-01-wave4-qa.md`); S-1/S-3/P-3/P-5/P-7, the Attention widget and the owner's acceptance are still open. Only the owner accepts M0.
+State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 phone rows, P-3/P-7 (provisional) and the logo were run on the phone; the Attention widget was built in wave 5 and got a partial real-launcher check (`docs/acceptance/2027-01-01-wave5-qa.md`). S-6/D-33, S-4 inputs, S-1/S-3, the rest of the widget checklist and the owner's acceptance are still open. Only the owner accepts M0.
 
 ## 1. Acceptance criteria (ROADMAP §3)
 
@@ -8,7 +8,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 | --- | --- | --- |
 | `tools/build` from a clean clone; `tools/check`; guards fail on their examples | **Done on the host** | Fresh clone of `main` at `d1dc08a`: `tools/build sample` + `release`, full `tools/check` RC 0 (`clean-clone/` logs). All guard self-tests passed. Image goldens did not run |
 | No WebView, JavaScript, DSH identity, Java library | **Done on the host** | `_apk.py` passes on release, sample and the three probe APKs. Repeat on the final APK |
-| Hub, Connect, Session with approval, Settings and the Attention widget on the phone | **Open: widget in progress (wave 5), screens seen** | The four screens were seen on the phone in earlier waves (`docs/acceptance/`). Widget: §2; wave 5 is building B7 |
+| Hub, Connect, Session with approval, Settings and the Attention widget on the phone | **Partially checked; widget exists (B7) and was seen on the phone 2027-01-01** | Four screens seen earlier; Attention widget checked in dark/light/en/fa, needs-you, tap head/row, empty release (`docs/acceptance/2027-01-01-wave5-qa.md`); calm/stale/System/accent/resize/200%/TalkBack/P-13 checklist open |
 | Owner has seen light, dark, English, Persian and approves | **Open: owner** | |
 | New install is dark; Light and System apply at once and survive a restart | **Open: phone run** | Logic has host tests. The run on a phone set to light, with the process killed between choices, is not recorded |
 | Accent: neutral default, custom per mode, live, survives, resets | **Open: phone run; the widget part is blocked** | As above; the widget is part of this criterion |
@@ -45,12 +45,10 @@ Open: S-4 input checks (caret, selection, IME typing in both languages), copy B/
 
 | File | Consequence |
 | --- | --- |
-| `core/surface/displaylist.blood`, `core/surface/attention.blood` | No Attention widget yet; wave 5 is building B7 |
-| `android/.../surface/WidgetHost.java`, `WidgetPainter.java` | As above; B7 in progress (#171) |
 | `docs/acceptance/M0.md` | Written with the owner's run |
 | Images in `fixtures/golden/` | Only its README. `tools/check` prints "NOT RUN: image goldens" |
 
-The widget alone keeps M0 from being complete, also if S-6 and S-4 pass.
+The Attention widget now exists (`core/surface/`, `WidgetHost`/`WidgetPainter`, D-131) and passed a partial real-launcher phone run; its remaining checklist is open. M0 stays incomplete because of S-6/D-33, S-4 input checks, S-1/S-3, the rest of the widget check and the owner's acceptance.
 
 ## 3. P-9, APK size: within target
 

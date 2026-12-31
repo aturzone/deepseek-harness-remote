@@ -44,7 +44,7 @@ During the review one new fault was found and fixed: the allocation change compa
 ## 4. What still keeps M0 open
 
 - S-6/D-33 until P-5 passes on the phone; S-4 input checks; S-3; S-1 animation gate (stills clean, motion 63% over provisional at 60 Hz); and the Attention widget (wave 5).
-- **The Attention widget does not exist.** It is the largest missing piece and does not depend on the two blockers.
+- The Attention widget was built in wave 5 (D-131) and got a partial real-launcher phone check on 2027-01-01 (`docs/acceptance/2027-01-01-wave5-qa.md`); its remaining checklist (calm/stale, System/accent, resize, 200%, TalkBack, P-13) stays open. M0 is still blocked by S-6/D-33, S-4 inputs, S-1/S-3 and the owner's acceptance.
 - Build from a clean clone, `docs/acceptance/M0.md`, image goldens, and your acceptance.
 
 ## 5. For you to decide

@@ -1707,6 +1707,8 @@ Not taken over: the lines that the block says when it is poked, and its glances 
 | Upstream | A patch with a short shader for plain fills (3.4 → 1.9 ms off screen, equal pixels) and an issue are drafted, not sent. `vendor/` is unchanged | I-14 |
 | Next | Spike S-6b: one APK, six variants, GPU timestamps. **Built, not run** | It tells which of these is right |
 
+**Phone S-6b, 2027-01-01.** True 60 Hz (`hz=60.000004`) and 120 Hz (`hz=120.00001`): median GPU µs / missed % — 60 Hz: as-is 30,049/50.18, ground triangle 18,390/2.71, cards triangles 8,757/0.98, upstream patch 9,197/1.01, no cards 4,067/1.32; 120 Hz: 30,053/75.03, 18,417/57.56, 7,310/22.25, 7,658/7.17, 4,046/6.90. The ground triangle is a real gain and stays, but P-5 still misses; at 120 Hz even no cards misses 6.90% (interval 8.408 ms vs 8.333 ms, wait 4.96 ms). Full table and caveats: `docs/acceptance/2027-01-01-wave4-qa.md`; S-6/D-33 remains open.
+
 ### D-128 Small debts of wave 3
 
 | Topic | Decision | Reason |
@@ -1779,6 +1781,8 @@ In a Persian paragraph a link now breaks only behind "/" or "?", which differs a
 
 **Not proven.** Nothing ran on a phone. That the marks have no width and draw nothing in Vazirmatn and the system monospace is inferred from their Unicode class. TalkBack was tested only as the label that is handed over.
 
+**Phone, 2027-01-01.** In a QA sample build (dark/light, English/Persian, 100% and 200%) rows 2, 3 and 7 matched Android/ICU order: no boxes, no extra gaps, letters joined; row 3 with U+2066/U+2069 kept `~/Workspace/` intact, and the un-isolated row 2 showed Android's own neutral order (`/~`, `Workspace//~`); hidden-character approval showed `⟨U+202E⟩`, `⏎`, `⟨U+200B⟩` and Allow closed it. Input checks (caret, selection, IME) and copy/TalkBack remain open. Details: `docs/acceptance/2027-01-01-wave4-qa.md`.
+
 ### D-131 The Attention widget: one way to paint, measured by the phone
 
 **Decision.** 2027-01-01, lead of wave 5, for #171. A widget is always painted by a headless run of Blood, whether the app is open or not. The app saves what the widget may know; the run reads it, has its words measured by Java in the real fonts, and hands over display lists, which Java rasterises. Built and tested on the host. **It has not run on a phone.** Payloads: ARCHITECTURE §5.7.
@@ -1808,6 +1812,8 @@ In a Persian paragraph a link now breaks only behind "/" or "?", which differs a
 - Two threads of Blood, that of the view and that of the widget, are only covered by the clean batch of S-2; S-3 owns the question.
 
 **Upstream need.** Blood without a window should measure text with the platform's fonts (`text_metrics` with handle 0). Then `widget.measure` can go.
+
+**Phone, 2027-01-01.** Partial real-launcher run on Xiaomi 2209116AG: added through MIUI's widget picker; fresh install unknown state; sample needs-you dark/light with count, time, Sample-data badge and rows; head opens Hub; row opens its session and Back returns Hub; Persian mirrored with Persian digits/date/badge; release over sample repainted to clean empty state; no crash. Remaining checklist items (calm/stale, System/accent, resize, 200%, TalkBack, P-13, S-3) open. Details: `docs/acceptance/2027-01-01-wave5-qa.md`.
 
 ## 3. Open items for the owner
 

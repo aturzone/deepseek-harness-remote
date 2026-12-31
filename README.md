@@ -10,7 +10,7 @@ OpenHub is an independent project. It is not built by, affiliated with or endors
 
 ## What it does
 
-This is the whole product. Alerts, speech and connectors do not exist yet. One widget, Attention, is built and has not been seen on a phone yet.
+This is the whole product. Alerts, speech and connectors do not exist yet. One widget, Attention, is built and was checked on the phone in dark/light and English/Persian; the full widget checklist is open.
 
 | | |
 | --- | --- |
