@@ -7,6 +7,7 @@ namespace openhub.adapter.registry
 pub fn descriptors() -> Vec<openhub.adapter.contract.Descriptor> {
     let all: Vec<openhub.adapter.contract.Descriptor> = []
     openhub.adapter.opencode.about.describe(mut all)
+    openhub.adapter.dsh.about.describe(mut all)
     openhub.adapter.demo.about.describe(mut all) // demo only
     all
 }
@@ -19,11 +20,16 @@ pub fn find(id: str) -> Option<openhub.adapter.contract.Descriptor> {
     .None
 }
 
-/// Ids of the adapters that know this link, code or address. With two of them, the user decides.
+/// Ids of the adapters that know this link, code or address, in the order in which they are asked. A plain address
+/// does not say what answers there, so every adapter knows it, and the first one that finds its server has it.
 pub fn recognise(text: str) -> Vec<str> {
     let ids: Vec<str> = []
     if openhub.adapter.demo.about.recognise(text) { ids.push("demo"); return ids } // demo only
+    // A link with a token or a code belongs to one kind of server and is shown to no other.
+    if openhub.adapter.dsh.about.is_certain(text) { ids.push(openhub.adapter.dsh.about.ID.clone()); return ids }
     if openhub.adapter.opencode.about.recognise(text) { ids.push(openhub.adapter.opencode.about.ID.clone()) }
+    if openhub.adapter.opencode.about.is_certain(text) { return ids }
+    if openhub.adapter.dsh.about.recognise(text) { ids.push(openhub.adapter.dsh.about.ID.clone()) }
     ids
 }
 
@@ -135,24 +141,51 @@ priv fn plain(id: str) -> str {
 pub struct Runtime {
     /// Id of the descriptor.
     pub adapter: str
+    priv source: str = ""
     priv opencode: Option<openhub.adapter.opencode.State> = Option.None
+    priv dsh: Option<openhub.adapter.dsh.State> = Option.None
+    /// While an address is looked at: the adapters that have not been asked yet, the address, and the call.
+    priv others: Vec<str> = []
+    priv address: str = ""
+    priv probe: u64 = 0
+    /// One of those asked before met a sign-in that it does not know.
+    priv gateway: bool = false
     priv demo: Option<openhub.adapter.demo.State> = Option.None // demo only
 }
 
 /// Opens a source that was connected before. None when this build has no such adapter.
 pub fn open(adapter: str, source: str, setup: openhub.adapter.contract.Setup) -> Option<Runtime> {
-    if adapter != openhub.adapter.opencode.about.ID { return .None }
-    let r = Runtime { adapter: adapter.clone() }
-    r.opencode = .Some(openhub.adapter.opencode.open(source, setup))
+    let r = Runtime { adapter: adapter.clone(), source: source.clone() }
+    if !r.enter(adapter, setup) { return .None }
     .Some(move r)
 }
 
-/// Opens the adapter that knows this link, code or address, to connect it. None when nobody does.
+/// Puts a fresh adapter into the runtime. False when this build has no such adapter.
+priv fn Runtime.enter(mut r: Runtime, adapter: str, setup: openhub.adapter.contract.Setup) -> bool {
+    r.opencode = .None
+    r.dsh = .None
+    if adapter == openhub.adapter.opencode.about.ID {
+        r.opencode = .Some(openhub.adapter.opencode.open(r.source, setup))
+    } else if adapter == openhub.adapter.dsh.about.ID {
+        r.dsh = .Some(openhub.adapter.dsh.open(r.source, setup))
+    } else {
+        return false
+    }
+    r.adapter = adapter.clone()
+    true
+}
+
+priv fn no_setup() -> openhub.adapter.contract.Setup { openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" } }
+
+/// Opens the adapters that know this link, code or address, to connect it. None when nobody does.
 pub fn connect(text: str, source: str) -> Option<Runtime> {
     let ids = recognise(text)
     if ids.len() == 0 { return .None }
     if ids[0] == "demo" { return .Some(runtime(if text.contains("/") { "connect_failures" } else { "connect_steps" }, source)) } // demo only
-    open(ids[0], source, openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let first = ids.remove(0) catch { NotFound {} => return .None }
+    let .Some(r) = open(first, source, no_setup()) else { return .None }
+    r.others = ids
+    .Some(move r)
 }
 
 /// The fixture the sample screens show, or empty when this build has no sample adapter.
@@ -180,11 +213,23 @@ pub fn runtime(fixture: str, source: str) -> Runtime {
 }
 
 pub fn Runtime.run(mut r: Runtime, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
-    if r.opencode is .Some(_) {
-        let state = std.mem.replace(mut r.opencode, .None)
-        let .Some(held) = move state else { return nothing() }
+    if command is .Probe(address) && r.others.len() > 0 {
+        r.address = address.clone()
+        r.probe = call
+    }
+    let reply = r.pass(call, move command, now)
+    r.settle(move reply, now)
+}
+
+priv fn Runtime.pass(mut r: Runtime, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
+    if std.mem.replace(mut r.opencode, .None) is .Some(held) {
         let reply = openhub.adapter.contract.Adapter.run(mut held, call, move command, now)
         r.opencode = .Some(move held)
+        return reply
+    }
+    if std.mem.replace(mut r.dsh, .None) is .Some(held) {
+        let reply = openhub.adapter.contract.Adapter.run(mut held, call, move command, now)
+        r.dsh = .Some(move held)
         return reply
     }
     let result = nothing()
@@ -194,11 +239,14 @@ pub fn Runtime.run(mut r: Runtime, call: u64, move command: openhub.adapter.cont
 }
 
 pub fn Runtime.wake(mut r: Runtime, now: i64) -> openhub.adapter.contract.Reply {
-    if r.opencode is .Some(_) {
-        let state = std.mem.replace(mut r.opencode, .None)
-        let .Some(held) = move state else { return nothing() }
+    if std.mem.replace(mut r.opencode, .None) is .Some(held) {
         let reply = openhub.adapter.contract.Adapter.wake(mut held, now)
         r.opencode = .Some(move held)
+        return reply
+    }
+    if std.mem.replace(mut r.dsh, .None) is .Some(held) {
+        let reply = openhub.adapter.contract.Adapter.wake(mut held, now)
+        r.dsh = .Some(move held)
         return reply
     }
     let result = nothing()
@@ -209,11 +257,52 @@ pub fn Runtime.wake(mut r: Runtime, now: i64) -> openhub.adapter.contract.Reply 
 
 /// Something arrived for an exchange that the adapter asked for. The sample adapter never asks.
 pub fn Runtime.receive(mut r: Runtime, id: u64, move event: openhub.model.wire.Event, now: i64) -> openhub.adapter.contract.Reply {
-    let state = std.mem.replace(mut r.opencode, .None)
-    let .Some(held) = move state else { return nothing() }
-    let reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
-    r.opencode = .Some(move held)
-    reply
+    let reply = nothing()
+    if std.mem.replace(mut r.opencode, .None) is .Some(held) {
+        reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
+        r.opencode = .Some(move held)
+    } else if std.mem.replace(mut r.dsh, .None) is .Some(held) {
+        reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
+        r.dsh = .Some(move held)
+    }
+    r.settle(move reply, now)
+}
+
+/// When the adapter has not found its server at a plain address, the next one looks. The call goes on until one has
+/// found its own or all have looked. Another failure, such as no answer at all, would be the same for all.
+priv fn Runtime.settle(mut r: Runtime, move reply: openhub.adapter.contract.Reply, now: i64) -> openhub.adapter.contract.Reply {
+    if r.probe == 0 { return reply }
+    let out: openhub.adapter.contract.Reply = move reply
+    for i in 0..out.events.len() {
+        let .Ended { call, end } = out.events[i].fact.clone() else { continue }
+        if call != r.probe { continue }
+        let gateway = end is .Failed(.GatewaySignIn { .. })
+        if !gateway && !(end is .Failed(.NotThisServer)) {
+            r.probe = 0
+            r.others = []
+            return out
+        }
+        if r.others.len() == 0 {
+            // A sign-in that nobody knows says more than "not this server".
+            if r.gateway && !gateway {
+                out.events[i].fact = openhub.adapter.contract.Fact.Ended {
+                    call, end: openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.GatewaySignIn(false))
+                }
+            }
+            r.probe = 0
+            return out
+        }
+        r.gateway = r.gateway || gateway
+        let next = r.others.remove(0) catch { NotFound {} => return out }
+        let _ = out.events.remove(i) catch { NotFound {} => return out }
+        if !r.enter(next, no_setup()) { return out }
+        let more = r.pass(call, openhub.adapter.contract.Command.Probe(r.address.clone()), now)
+        for event in more.events { out.events.push(event.clone()) }
+        for need in move std.mem.take(mut more.needs) { out.needs.push(move need) }
+        out.wake_in = more.wake_in
+        return r.settle(move out, now)
+    }
+    out
 }
 
 priv fn nothing() -> openhub.adapter.contract.Reply { openhub.adapter.contract.Reply { events: [], wake_in: .None } }

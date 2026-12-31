@@ -104,7 +104,7 @@ fixtures/<id>/<case>/
 | `java_scope` | Harness names, colours, dimensions, endpoint paths, user-facing text in Java | I-4 |
 | `c_scope` | New C files outside the bridge; allocation that outlives a call | I-5 |
 | `harness_names` | Harness ids in `core/ui`, `core/screen`, `core/state`, `core/surface` | I-6 |
-| `brand` | DSH identity outside its adapter; vendor logos | I-7 |
+| `brand` | DSH identity outside its adapter, the registry and the adapter's own test file; vendor logos | I-7 |
 | `secrets` | Keys, tokens, key files, unredacted fixtures | I-9 |
 | `tokens` | Raw colour, size, radius, duration or font outside the three token files. The user's accent passes as a value from settings, never as a literal | I-11 |
 | `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |

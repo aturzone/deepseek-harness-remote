@@ -1,0 +1,166 @@
+/// Where a server is, from what a person can give: the link that the server prints or copies, the content of its
+/// sign-in code, or an address typed by hand. The text is untrusted.
+///
+/// A server can stand below a path, so the path is kept. It is a part of the address and can itself be a secret
+/// of the owner: it is never logged.
+namespace openhub.adapter.dsh.reach
+
+pub struct Reach {
+    /// Without a slash at the end.
+    pub address: str
+    /// The token of `?token=`, or empty.
+    pub token: str = ""
+    /// What a sign-in code holds, or empty. It works once, so it is sent once.
+    pub ticket: str = ""
+}
+
+priv const MAX_TEXT: u64 = 4096
+/// 32 bytes as base64url without padding.
+priv const SECRET: u64 = 43
+
+/// Whether the text can be a token or ticket of this server.
+pub fn is_secret(text: str) -> bool {
+    if text.len() != SECRET { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn parse(text: str) -> Option<Reach> {
+    let clean = text.trim().clone()
+    if clean.len() == 0 || clean.len() > MAX_TEXT || clean.byte(0) == '{' { return .None }
+    parse_address(clean)
+}
+
+/// The value of one part of a query, or empty.
+priv fn part(query: str, name: str) -> str {
+    for each in query.split("&") {
+        if each.starts_with("$name=") { return each[name.len() + 1..each.len()].clone() }
+    }
+    ""
+}
+
+priv fn parse_address(text: str) -> Option<Reach> {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c >= 127 || c == 92 || c == 34 { return .None }
+    }
+    let secure = true
+    let rest = ""
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("https://") {
+        rest = text[8..text.len()].clone()
+    } else if lower.starts_with("http://") {
+        secure = false
+        rest = text[7..text.len()].clone()
+    } else if text.contains("://") {
+        return .None
+    } else {
+        rest = text.clone()
+        secure = !is_near(rest)
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].clone()
+    // A name and password in an address would be a secret in a place that is shown.
+    if !is_authority(authority) { return .None }
+    let path = rest[end..rest.len()].clone()
+    let fragment = ""
+    let hash = path.find("#") catch { NotFound {} => path.len() }
+    if hash < path.len() {
+        fragment = path[hash + 1..path.len()].clone()
+        path = path[0..hash].clone()
+    }
+    let query = ""
+    let ask = path.find("?") catch { NotFound {} => path.len() }
+    if ask < path.len() {
+        query = path[ask + 1..path.len()].clone()
+        path = path[0..ask].clone()
+    }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    let scheme = if secure { "https://" } else { "http://" }
+    let host = std.text.ascii_lower_str(authority)
+    let out = Reach { address: "$scheme$host$path" }
+    let token = part(query, "token")
+    if is_secret(token) { out.token = token }
+    if part(query, "login") == "qr" && is_secret(fragment) { out.ticket = fragment }
+    .Some(out)
+}
+
+/// host, host:port or [v6]:port.
+priv fn is_authority(text: str) -> bool {
+    if text.len() == 0 || text.contains("@") { return false }
+    let host = text.clone()
+    let port = ""
+    if text.byte(0) == '[' {
+        let close = std.text.find(text, "]") catch { NotFound {} => return false }
+        if close < 3 { return false }
+        host = "v6"
+        let after = text[close + 1..text.len()].clone()
+        if after.len() > 0 {
+            if after.byte(0) != ':' { return false }
+            port = after[1..after.len()].clone()
+            if port.len() == 0 { return false }
+        }
+    } else {
+        let colon = std.text.find(text, ":") catch { NotFound {} => text.len() }
+        if colon < text.len() {
+            host = text[0..colon].clone()
+            port = text[colon + 1..text.len()].clone()
+            if port.len() == 0 { return false }
+        }
+    }
+    if host.len() == 0 { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+        if !ok { return false }
+    }
+    if port.len() == 0 { return true }
+    let number = std.text.parse_u64(port) catch { _ => return false }
+    number > 0 && number < 65536
+}
+
+/// A name without a scheme is taken for a computer nearby when it can only be one. Then it is cleartext, and
+/// the transport refuses that again when the name turns out to be public (D-17).
+priv fn is_near(rest: str) -> bool {
+    let host = std.text.ascii_lower_str(rest)
+    if host.starts_with("[") { return true }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == ':' || c == '/' || c == '?' || c == '#' {
+            host = host[0..i].clone()
+            break
+        }
+    }
+    if !host.contains(".") { return true }
+    if host.ends_with(".local") || host.ends_with(".lan") || host.ends_with(".internal") { return true }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.') { return false }
+    }
+    true
+}
+
+/// How a source is called until the user renames it: the host without its port.
+pub fn name_of(address: str) -> str {
+    let at = std.text.find(address, "://") catch { NotFound {} => return address.clone() }
+    let host = address[at + 3..address.len()].clone()
+    if host.starts_with("[") {
+        let close = std.text.find(host, "]") catch { NotFound {} => return host }
+        return host[1..close].clone()
+    }
+    for i in 0..host.len() {
+        if host.byte(i) == ':' || host.byte(i) == '/' { return host[0..i].clone() }
+    }
+    host
+}

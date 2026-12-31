@@ -33,6 +33,7 @@ public final class VaultCodec {
         }
     }
 
+    private static final int MOST_RANDOM = 64;
     private static final int VERSION = 1;
     private static final int NONCE = 12;
     private static final int KEY = 32;
@@ -40,6 +41,14 @@ public final class VaultCodec {
     private static final int HEAD = 1 + NONCE + KEY + TAG + NONCE;
 
     private VaultCodec() {}
+
+    /** The payload of VAULT_RANDOM: how many bytes are wanted. */
+    public static int random(byte[] payload) {
+        if (payload.length != 4) throw new IllegalArgumentException("random");
+        int size = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        if (size < 1 || size > MOST_RANDOM) throw new IllegalArgumentException("size");
+        return size;
+    }
 
     public static Call call(byte[] payload) {
         ByteBuffer in = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);

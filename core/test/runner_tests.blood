@@ -340,12 +340,69 @@ test "each failure of the network reaches the screen as its own class" {
         p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
         let id = p.id_of(openhub.port.frame.NET_HTTP)
         p.fail(id, each.0)
+        // At something that is no HTTP server of one kind, the adapters of the other kinds look too.
+        if each.1 is .NotThisServer {
+            assert p.app.hub.connect.failure is .None && p.app.hub.connect.busy
+            let second = p.id_of(openhub.port.frame.NET_HTTP)
+            p.fail(second, each.0)
+        }
         assert p.app.hub.connect.failure == .Some(each.1.clone())
     }
     let p = fresh()
     p.connect(openhub.state.connect.Msg.Edit { text: "not an address" })
     p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
     assert p.app.hub.connect.failure is .Some(.NotThisServer) && !p.app.hub.connect.busy
+}
+
+test "the adapter that finds its server at a plain address signs in to it" {
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: "10.0.0.2:4096" })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    p.answer("GET $HOME/api/info", 401, "unauthorized")
+    assert p.app.hub.connect.busy && p.app.hub.connect.failure is .None
+    p.answer("GET $HOME/", 401, "<form id=\"token-form\"></form>")
+    assert p.app.hub.connect.failure is .None
+    // The secret of a pairing comes from the phone's own source of random bytes.
+    let .Some(want) = p.next(openhub.port.frame.VAULT_RANDOM) else {
+        assert HOME == ""
+        return
+    }
+    assert want.payload.len() == 4 && std.bytes.load_u32_le(want.payload, 0) == 48
+    p.done(want.id, Vec.filled<u8>(48, 7u8))
+    p.answer("POST $HOME/pairing/request", 200, "{\"code\":\"ABCD2345\",\"expiresInMs\":300000,\"pollIntervalMs\":2000}")
+    assert p.app.hub.connect.step is .Some(.Code { display, other, .. }) && display == "ABCD2345" && other
+    assert p.app.hub.connect.has_other_way()
+    p.connect(openhub.state.connect.Msg.SignIn { source: "connect", answer: openhub.adapter.contract.SignInAnswer.Other })
+    assert p.app.hub.connect.step is .Some(.Form { .. }) && !p.app.hub.connect.has_other_way()
+}
+
+test "a phone without random bytes says so" {
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: "10.0.0.2:4096" })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    p.answer("GET $HOME/api/info", 401, "unauthorized")
+    p.answer("GET $HOME/", 401, "<form id=\"token-form\"></form>")
+    let id = p.id_of(openhub.port.frame.VAULT_RANDOM)
+    p.fail(id, openhub.port.frame.FAIL_INTERNAL)
+    assert p.app.hub.connect.failure is .Some(.Protocol { .. })
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+}
+
+test "a server that nobody knows is asked by every adapter once" {
+    let p = fresh()
+    p.connect(openhub.state.connect.Msg.Edit { text: "10.0.0.2:4096" })
+    p.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    p.answer("GET $HOME/api/info", 200, "<html></html>")
+    p.answer("GET $HOME/", 200, "<html></html>")
+    assert p.app.hub.connect.failure is .Some(.NotThisServer) && !p.app.hub.connect.busy
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+    // A gateway in front of both says more than that.
+    let q = fresh()
+    q.connect(openhub.state.connect.Msg.Edit { text: "10.0.0.2:4096" })
+    q.connect(openhub.state.connect.Msg.Probe { source: "connect" })
+    q.answer("GET $HOME/api/info", 302, "")
+    q.answer("GET $HOME/", 302, "")
+    assert q.app.hub.connect.failure is .Some(.GatewaySignIn { .. })
 }
 
 priv fn live() -> Phone {

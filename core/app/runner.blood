@@ -65,6 +65,7 @@ priv enum Job {
     Decode { source: str, media: str }
     Save { source: str, session: str }
     Net { source: str, id: u64 }
+    Random { source: str, id: u64 }
 }
 
 priv struct Waiting {
@@ -334,6 +335,12 @@ pub fn Runner.accept(mut r: Runner, mut app: openhub.app.headless.App, bytes: Ve
             }
             let _ = r.dispatch(mut app, openhub.state.hub.Msg.Saved { source: source.clone(), session: session.clone(), how }, now)
         }
+        .Random { source, id: own } => {
+            if end is .Done(payload) {
+                r.deliver(mut app, source, own, openhub.model.wire.Event.Chunk(payload.clone()), now)
+                r.deliver(mut app, source, own, openhub.model.wire.Event.Done, now)
+            } else { r.deliver(mut app, source, own, openhub.model.wire.Event.Failed(openhub.model.wire.Why.Internal), now) }
+        }
         .Net { source, id: own } => {
             let event = match end {
                 .Done(_) => openhub.model.wire.Event.Done
@@ -526,6 +533,9 @@ priv fn Runner.take_reply(mut r: Runner, mut app: openhub.app.headless.App, sour
             }
             .Send { id, text, bytes } => r.tell_socket(source, id, text, bytes)
             .Stop(id) => r.stop(source, id)
+            .Random { id, size } => {
+                if !r.send(openhub.port.frame.VAULT_RANDOM, openhub.port.vault.random(size.to_u32()), Job.Random { source: source.clone(), id }) { unsent.push(id) }
+            }
             .Keep { .. } => ()
         }
     }
@@ -648,6 +658,7 @@ priv fn Runner.close(mut r: Runner, source: str) {
     let ids: Vec<u64> = []
     for each in r.waiting {
         if each.job is .Net { source: owner, .. } && owner == source { ids.push(each.id) }
+        if each.job is .Random { source: owner, .. } && owner == source { ids.push(each.id) }
     }
     for id in ids {
         r.outbox.push(openhub.port.frame.cancel(id))

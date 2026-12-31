@@ -56,6 +56,12 @@ public final class VaultCodecTest {
             }
             closed(() -> VaultCodec.open(key, "a", new byte[0]));
         });
+        test("random bytes come in small numbers", () -> {
+            equal("48", String.valueOf(VaultCodec.random(unhex("30000000"))));
+            for (String bad : new String[] {"", "30", "00000000", "41000000", "ffffffff", "3000000000"}) {
+                refused(() -> VaultCodec.random(unhex(bad)));
+            }
+        });
         test("a key name cannot leave its form", () -> refused(() -> VaultCodec.call(unhex("010000002f0000000000000000"))));
     }
 

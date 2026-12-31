@@ -59,6 +59,8 @@ public final class Ops {
     public static final int VAULT_OPEN = 49;
     /** Destroys a key and with it everything it sealed. Done: empty. */
     public static final int VAULT_FORGET = 50;
+    /** Bytes that nobody can guess. Payload: how many, u32, at most 64. Done: the bytes. */
+    public static final int VAULT_RANDOM = 51;
 
     /** The user chooses one file. Payload: the most bytes, u32. Done: name, type and bytes, or nothing. */
     public static final int FILE_PICK = 64;

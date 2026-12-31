@@ -43,7 +43,8 @@ public final class Vault implements Router.Worker {
     }
 
     @Override public boolean start(Message message, Requests.Request request) {
-        if (message.op != Ops.VAULT_SEAL && message.op != Ops.VAULT_OPEN && message.op != Ops.VAULT_FORGET) return false;
+        if (message.op != Ops.VAULT_SEAL && message.op != Ops.VAULT_OPEN && message.op != Ops.VAULT_FORGET
+                && message.op != Ops.VAULT_RANDOM) return false;
         thread.execute(() -> {
             try {
                 if (request.cancelled()) request.fail(Failures.CANCELLED);
@@ -61,6 +62,11 @@ public final class Vault implements Router.Worker {
     }
 
     private byte[] answer(Message message) throws GeneralSecurityException, IOException {
+        if (message.op == Ops.VAULT_RANDOM) {
+            byte[] fresh = new byte[VaultCodec.random(message.payload)];
+            random.nextBytes(fresh);
+            return fresh;
+        }
         VaultCodec.Call call = VaultCodec.call(message.payload);
         Arrays.fill(message.payload, (byte) 0);
         KeyStore store = KeyStore.getInstance(STORE);

@@ -99,6 +99,8 @@ Files not in this list arrive with the milestone that uses them. `net.blood` and
 
 **Scope.** DSH adapter, native QR, pairing and sign-in, several sources at once, session list, transcript with text, code and grouped steps, history, streaming, prompt, stop, approvals, questions, store with sealed secrets, drafts and outbox.
 
+**State, 2026-12-31.** The DSH adapter and its inventory exist ([coverage/dsh.md](coverage/dsh.md), D-49), proven against isolated servers of 0.3.0-rc.1 and 0.4.1-alpha.1. Nothing below is ticked: the owner's own server and a phone have not been tried.
+
 **First task.** Check pairing, history, approvals and prompt de-duplication against the owner's deployed DSH, with permission, and record fixtures. Write the DSH inventory (D-24), covering its tools as well as its sessions.
 
 ### Acceptance

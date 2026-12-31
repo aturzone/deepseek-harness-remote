@@ -1,0 +1,320 @@
+/// The picture of a terminal, drawn from the bytes that its program prints. The server sends the output of a terminal
+/// and no picture, so this reads the control sequences of a common terminal: the cursor, erasing, scrolling, and the
+/// second screen. Colours and everything a phone does not show are read and left out.
+namespace openhub.adapter.dsh.grid
+
+/// What a server may ask for at most.
+priv const MOST_COLUMNS: u64 = 500
+priv const MOST_ROWS: u64 = 200
+/// A sequence longer than this is damaged.
+priv const LONGEST: u64 = 4096
+
+pub struct Grid {
+    pub columns: u64
+    pub rows: u64
+    /// Code points, line by line. 0 is the second half of a wide character.
+    priv cells: Vec<u32>
+    /// The first screen, while a program uses the second one.
+    priv other: Vec<u32> = []
+    priv x: u64 = 0
+    priv y: u64 = 0
+    /// The last column is written, and the next character starts a new line.
+    priv full: bool = false
+    priv top: u64 = 0
+    /// The last line that scrolls.
+    priv bottom: u64
+    priv kept_x: u64 = 0
+    priv kept_y: u64 = 0
+    /// The beginning of a sequence whose end has not arrived.
+    priv open: str = ""
+}
+
+pub fn grid(columns: i64, rows: i64) -> Grid {
+    let c = within(columns, MOST_COLUMNS, 80)
+    let r = within(rows, MOST_ROWS, 24)
+    Grid { columns: c, rows: r, cells: Vec.filled<u32>(c * r, 32u32), bottom: r - 1 }
+}
+
+priv fn within(value: i64, most: u64, usual: u64) -> u64 {
+    if value <= 0 { return usual }
+    if value.to_u64() > most { most } else { value.to_u64() }
+}
+
+pub fn Grid.screen(g: Grid) -> openhub.model.terminal.Screen {
+    let out: Vec<u8> = []
+    for y in 0..g.rows {
+        if y > 0 { out.push(10u8) }
+        let end = g.columns
+        while end > 0 && g.cells[y * g.columns + end - 1] == 32 { end -= 1 }
+        for x in 0..end {
+            let c = g.cells[y * g.columns + x]
+            if c != 0 { push(mut out, c) }
+        }
+    }
+    openhub.model.terminal.Screen {
+        text: std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+        columns: g.columns, rows: g.rows, cursor_x: g.x, cursor_y: g.y
+    }
+}
+
+priv fn push(mut out: Vec<u8>, c: u32) {
+    if c < 128 {
+        out.push(c.to_u8())
+    } else if c < 2048 {
+        out.push((192 + c / 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        out.push((224 + c / 4096).to_u8())
+        out.push((128 + c / 64 % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    } else {
+        out.push((240 + c / 262144).to_u8())
+        out.push((128 + c / 4096 % 64).to_u8())
+        out.push((128 + c / 64 % 64).to_u8())
+        out.push((128 + c % 64).to_u8())
+    }
+}
+
+/// Cells that a character takes: 0 for a mark on the one before, 2 for the wide ones of East Asia and for pictures.
+priv fn width(c: u32) -> u64 {
+    if (c >= 0x300 && c < 0x370) || (c >= 0x200b && c <= 0x200f) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x64b && c <= 0x65f) || c == 0xfeff {
+        return 0
+    }
+    let wide = (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f900 && c <= 0x1f9ff)
+        || (c >= 0x20000 && c <= 0x3fffd)
+    if wide { 2 } else { 1 }
+}
+
+pub fn Grid.feed(mut g: Grid, data: str) {
+    let text = "${g.open}$data"
+    g.open = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 27 {
+            let end = sequence_end(text, i)
+            if end == 0 {
+                if text.len() - i < LONGEST { g.open = text[i..text.len()].clone() }
+                return
+            }
+            g.sequence(text[i + 1..end].clone())
+            i = end
+            continue
+        }
+        if b < 32 || b == 127 {
+            g.control(b)
+            i += 1
+            continue
+        }
+        let size: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        if i + size > text.len() { return }
+        let c = b.to_u32()
+        if size == 2 { c = (c - 192) * 64 + text.byte(i + 1).to_u32() % 64 }
+        if size == 3 { c = (c - 224) * 4096 + text.byte(i + 1).to_u32() % 64 * 64 + text.byte(i + 2).to_u32() % 64 }
+        if size == 4 {
+            c = (c - 240) * 262144 + text.byte(i + 1).to_u32() % 64 * 4096 + text.byte(i + 2).to_u32() % 64 * 64 + text.byte(i + 3).to_u32() % 64
+        }
+        g.write(c)
+        i += size
+    }
+}
+
+/// The place behind the sequence that begins at `from`, or 0 when its end is missing.
+priv fn sequence_end(text: str, from: u64) -> u64 {
+    if from + 1 >= text.len() { return 0 }
+    let kind = text.byte(from + 1)
+    let i = from + 2
+    if kind == '[' {
+        while i < text.len() {
+            if text.byte(i) >= 64 && text.byte(i) <= 126 { return i + 1 }
+            i += 1
+        }
+        return 0
+    }
+    if kind == ']' || kind == 'P' || kind == '_' || kind == '^' || kind == 'X' {
+        while i < text.len() {
+            if text.byte(i) == 7 { return i + 1 }
+            if text.byte(i) == 27 { return if i + 1 < text.len() { i + 2 } else { 0 } }
+            i += 1
+        }
+        return 0
+    }
+    if kind == '(' || kind == ')' || kind == '*' || kind == '+' || kind == '#' || kind == '%' || kind == ' ' {
+        return if i < text.len() { i + 1 } else { 0 }
+    }
+    i
+}
+
+priv fn Grid.write(mut g: Grid, c: u32) {
+    let size = width(c)
+    // A mark has no cell of its own here.
+    if size == 0 || size > g.columns { return }
+    if g.full || g.x + size > g.columns {
+        g.x = 0
+        g.line_down()
+    }
+    g.full = false
+    let at = g.y * g.columns + g.x
+    g.cells[at] = c
+    if size == 2 { g.cells[at + 1] = 0u32 }
+    g.x += size
+    if g.x >= g.columns {
+        g.x = g.columns - 1
+        g.full = true
+    }
+}
+
+priv fn Grid.control(mut g: Grid, b: u8) {
+    if b == 13 {
+        g.x = 0
+        g.full = false
+    } else if b == 10 || b == 11 || b == 12 {
+        g.line_down()
+    } else if b == 8 {
+        if g.x > 0 && !g.full { g.x -= 1 }
+        g.full = false
+    } else if b == 9 {
+        g.x = (g.x / 8 + 1) * 8
+        if g.x >= g.columns { g.x = g.columns - 1 }
+    }
+}
+
+priv fn Grid.line_down(mut g: Grid) {
+    if g.y == g.bottom { g.scroll(g.top, 1, true) } else if g.y + 1 < g.rows { g.y += 1 }
+}
+
+/// Moves the lines from `from` to the last one that scrolls. `up`: the first ones go, and empty ones come at the end.
+priv fn Grid.scroll(mut g: Grid, from: u64, count: u64, up: bool) {
+    if from > g.bottom { return }
+    let size = g.bottom + 1 - from
+    let by = if count > size { size } else { count }
+    for k in 0..size {
+        let y = if up { from + k } else { g.bottom - k }
+        for x in 0..g.columns {
+            let c = 32u32
+            if up && y + by <= g.bottom { c = g.cells[(y + by) * g.columns + x] }
+            if !up && y >= from + by { c = g.cells[(y - by) * g.columns + x] }
+            g.cells[y * g.columns + x] = c
+        }
+    }
+}
+
+priv fn Grid.blank(mut g: Grid, from: u64, to: u64) {
+    for i in from..to {
+        if i < g.cells.len() { g.cells[i] = 32u32 }
+    }
+}
+
+priv fn Grid.place(mut g: Grid, x: u64, y: u64) {
+    g.x = if x < g.columns { x } else { g.columns - 1 }
+    g.y = if y < g.rows { y } else { g.rows - 1 }
+    g.full = false
+}
+
+/// The first or the second screen. The second one starts empty.
+priv fn Grid.swap(mut g: Grid, second: bool) {
+    if second == (g.other.len() > 0) { return }
+    if second {
+        g.other = std.mem.replace(mut g.cells, Vec.filled<u32>(g.columns * g.rows, 32u32))
+    } else {
+        g.cells = std.mem.take(mut g.other)
+    }
+}
+
+/// `s` is a whole sequence without its first byte.
+priv fn Grid.sequence(mut g: Grid, s: str) {
+    let kind = s.byte(0)
+    if kind == '7' {
+        g.kept_x = g.x
+        g.kept_y = g.y
+    } else if kind == '8' {
+        g.place(g.kept_x, g.kept_y)
+    } else if kind == 'D' {
+        g.line_down()
+    } else if kind == 'E' {
+        g.x = 0
+        g.line_down()
+    } else if kind == 'M' {
+        if g.y == g.top { g.scroll(g.top, 1, false) } else if g.y > 0 { g.y -= 1 }
+    } else if kind == 'c' {
+        g = grid(g.columns.to_i64(), g.rows.to_i64())
+    }
+    if kind != '[' { return }
+    let end = s.byte(s.len() - 1)
+    let inner = s[1..s.len() - 1].clone()
+    let own = inner.starts_with("?")
+    if own { inner = inner[1..inner.len()].clone() }
+    // Other marks belong to questions and settings of the terminal.
+    if inner.len() > 0 && !(inner.byte(0) == ';' || (inner.byte(0) >= '0' && inner.byte(0) <= '9')) { return }
+    let numbers: Vec<u64> = []
+    for part in inner.split(";") { numbers.push(std.text.parse_u64(part) catch { _ => 0u64 }) }
+    if own {
+        if end == 'h' || end == 'l' {
+            for n in numbers {
+                if n == 47 || n == 1047 { g.swap(end == 'h') }
+                if n == 1049 {
+                    if end == 'h' {
+                        g.kept_x = g.x
+                        g.kept_y = g.y
+                        g.swap(true)
+                    } else {
+                        g.swap(false)
+                        g.place(g.kept_x, g.kept_y)
+                    }
+                }
+            }
+        }
+        return
+    }
+    let first = numbers[0]
+    let n = if first == 0 { 1 } else if first > 1000 { 1000 } else { first }
+    let second = if numbers.len() > 1 && numbers[1] > 0 { numbers[1] } else { 1 }
+    let here = g.y * g.columns + g.x
+    let line = g.y * g.columns
+    if end == 'A' || end == 'F' {
+        g.place(if end == 'F' { 0 } else { g.x }, if g.y > n { g.y - n } else { 0 })
+    } else if end == 'B' || end == 'e' || end == 'E' {
+        g.place(if end == 'E' { 0 } else { g.x }, g.y + n)
+    } else if end == 'C' || end == 'a' {
+        g.place(g.x + n, g.y)
+    } else if end == 'D' {
+        g.place(if g.x > n { g.x - n } else { 0 }, g.y)
+    } else if end == 'G' || end == '`' {
+        g.place(n - 1, g.y)
+    } else if end == 'd' {
+        g.place(g.x, n - 1)
+    } else if end == 'H' || end == 'f' {
+        g.place(second - 1, n - 1)
+    } else if end == 'J' {
+        if first == 0 { g.blank(here, g.cells.len()) } else if first == 1 { g.blank(0, here + 1) } else if first == 2 { g.blank(0, g.cells.len()) }
+    } else if end == 'K' {
+        if first == 0 { g.blank(here, line + g.columns) } else if first == 1 { g.blank(line, here + 1) } else if first == 2 { g.blank(line, line + g.columns) }
+    } else if end == 'X' {
+        g.blank(here, if g.x + n < g.columns { here + n } else { line + g.columns })
+    } else if end == 'P' || end == '@' {
+        for k in 0..g.columns - g.x {
+            let x = if end == 'P' { g.x + k } else { g.columns - 1 - k }
+            let c = 32u32
+            if end == 'P' && x + n < g.columns { c = g.cells[line + x + n] }
+            if end == '@' && x >= g.x + n { c = g.cells[line + x - n] }
+            g.cells[line + x] = c
+        }
+    } else if end == 'L' || end == 'M' {
+        if g.y >= g.top && g.y <= g.bottom { g.scroll(g.y, n, end == 'M') }
+    } else if end == 'S' || end == 'T' {
+        g.scroll(g.top, n, end == 'S')
+    } else if end == 'r' {
+        let last = if numbers.len() > 1 && numbers[1] > 0 && numbers[1] <= g.rows { numbers[1] } else { g.rows }
+        if n < last {
+            g.top = n - 1
+            g.bottom = last - 1
+            g.place(0, 0)
+        }
+    } else if end == 's' {
+        g.kept_x = g.x
+        g.kept_y = g.y
+    } else if end == 'u' {
+        g.place(g.kept_x, g.kept_y)
+    }
+}

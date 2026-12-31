@@ -1,0 +1,215 @@
+/// The requests of the DeepSeek Harness server that this adapter uses: the sign-in routes, the remote calls below
+/// `api/`, and the messages of the one socket that carries every stream. Checked against running servers of
+/// 0.3.0-rc.1 and 0.4.1-alpha.1 (docs/ADAPTERS.md §4).
+namespace openhub.adapter.dsh.api
+
+/// The server pings every 2 seconds unless it is set up differently, so this much silence is a dead connection.
+priv const SOCKET_SILENCE: u32 = 30000
+/// Some commands answer only when a model has.
+priv const COMMAND_SILENCE: u32 = 300000
+
+pub struct Door {
+    pub address: str
+    /// The cookie, `name=value`. Empty before signing in.
+    pub credential: str
+}
+
+pub fn build(door: Door, method: str, path: str, kind: str, body: str) -> openhub.model.wire.Request {
+    let headers: Vec<openhub.model.wire.Header> = []
+    headers.push(openhub.model.wire.Header { name: "Accept", value: "*/*" })
+    if door.credential != "" { headers.push(openhub.model.wire.Header { name: "Cookie", value: door.credential.clone() }) }
+    let bytes: Vec<u8> = []
+    if body.len() > 0 {
+        headers.push(openhub.model.wire.Header { name: "Content-Type", value: kind.clone() })
+        bytes.push_bytes(body)
+    }
+    openhub.model.wire.Request { method: method.clone(), url: "${door.address}/$path", headers, body: bytes }
+}
+
+/// The page of the server. It says what answers there, and whether the cookie works.
+pub fn page(door: Door) -> openhub.model.wire.Request { build(door, "GET", "", "", "") }
+
+pub fn by_token(door: Door, token: str) -> openhub.model.wire.Request { build(door, "GET", "?token=${escape(token)}", "", "") }
+
+pub fn by_ticket(door: Door, ticket: str) -> openhub.model.wire.Request { build(door, "POST", "?login=qr", "text/plain", ticket) }
+
+/// `verb` is request, status or cancel. All three take the same body.
+pub fn pairing(door: Door, verb: str, id: str, secret: str) -> openhub.model.wire.Request {
+    build(door, "POST", "pairing/$verb", "application/json", "{\"id\":${quote(id)},\"secret\":${quote(secret)}}")
+}
+
+/// One remote call. `args` is a JSON object and must have exactly the fields that the method names.
+pub fn call(door: Door, method: str, args: str, id: u64) -> openhub.model.wire.Request {
+    let request = build(
+        door, "POST", "api/$method", "application/json",
+        "{\"type\":\"client-request\",\"rpcId\":\"oh-$id\",\"method\":${quote(method)},\"payload\":{\"args\":$args}}",
+    )
+    if method == "commands/execute" { request.silence = COMMAND_SILENCE }
+    request
+}
+
+pub fn socket(door: Door) -> openhub.model.wire.Request {
+    let request = build(door, "GET", "api/remote.mux", "", "")
+    // http becomes ws, and https becomes wss.
+    if request.url.starts_with("http") { request.url = "ws${request.url[4..request.url.len()]}" }
+    request.socket = true
+    request.silence = SOCKET_SILENCE
+    request
+}
+
+// --- Messages of the socket
+
+pub fn open_stream(id: u64, method: str, args: str) -> str {
+    "{\"type\":\"open\",\"streamId\":\"$id\",\"endpoint\":${quote(method)},\"payload\":{\"args\":$args}}"
+}
+
+pub fn stream_item(id: u64, value: str) -> str { "{\"type\":\"item\",\"streamId\":\"$id\",\"value\":$value}" }
+
+pub fn cancel_stream(id: u64) -> str { "{\"type\":\"cancel\",\"streamId\":\"$id\"}" }
+
+// --- Text
+
+/// Text inside a path or a query. Everything but letters, digits and `-._~` is escaped.
+pub fn escape(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(digits.byte((c / 16).to_u64()))
+            out.push(digits.byte((c % 16).to_u64()))
+        }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// A JSON string with its quotes.
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+pub fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled<u8>(std.enc.base64_encoded_len(bytes.len(), std.enc.Base64.Standard), 0u8)
+    let _ = std.enc.base64_encode_into(bytes, std.enc.Base64.Standard, mut out)
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// Base64 as it stands in a link: without padding, and with `-` and `_`.
+pub fn base64_url(bytes: [u8]) -> str {
+    let text = base64(bytes).replace("+", "-").replace("/", "_")
+    while text.ends_with("=") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
+/// A UUID of version 4 made of 16 bytes.
+pub fn uuid(bytes: [u8]) -> str {
+    if bytes.len() < 16 { return "" }
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..16 {
+        let b = bytes[i]
+        if i == 6 { b = b % 16 + 64 }
+        if i == 8 { b = b % 64 + 128 }
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push('-') }
+        out.push(digits.byte((b / 16).to_u64()))
+        out.push(digits.byte((b % 16).to_u64()))
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// A UUID that only has to be new, not secret.
+pub fn plain_uuid(now: i64, count: u64) -> str {
+    let bytes: Vec<u8> = []
+    let left = now.to_u64()
+    for _ in 0..8 {
+        bytes.push((left % 256).to_u8())
+        left = left / 256
+    }
+    left = count
+    for _ in 0..8 {
+        bytes.push((left % 256).to_u8())
+        left = left / 256
+    }
+    uuid(bytes)
+}
+
+// --- Refusals
+
+/// The page or the text with which this server asks for a sign-in.
+pub fn asks_sign_in(status: u32, body: str) -> bool {
+    status == 401 && (body.trim() == "unauthorized" || is_login(body))
+}
+
+pub fn is_login(body: str) -> bool { body.contains("<dsh-device-pairing") || body.contains("id=\"token-form\"") }
+
+/// Why a request was refused, for the statuses that every operation shares. None for one that depends on
+/// the operation.
+pub fn refusal(status: u32, headers: Vec<openhub.model.wire.Header>, body: str, now: i64) -> Option<openhub.model.failure.Failure> {
+    if status == 401 {
+        // An outer gateway answers 401 too, but not in the words of this server.
+        if asks_sign_in(status, body) { return .Some(openhub.model.failure.Failure.ExpiredSignIn) }
+        return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
+    }
+    if status == 403 { return .Some(openhub.model.failure.Failure.Forbidden) }
+    if status == 408 || status >= 500 { return .Some(openhub.model.failure.Failure.Unreachable) }
+    if status == 429 {
+        let wait = std.text.parse_u64(openhub.model.wire.header(headers, "retry-after")) catch { _ => 0u64 }
+        let until: Option<i64> = if wait > 0 && wait < 86400 { .Some(now + wait.to_i64() * 1000) } else { .None }
+        return .Some(openhub.model.failure.Failure.RateLimited(until))
+    }
+    if status >= 300 && status < 400 {
+        // This server redirects only after a token, so somebody stands in front of it.
+        return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
+    }
+    .None
+}
+
+/// The end of a call that the server refused in its own words. The code names the reason and holds no content.
+pub fn refused(code: str) -> openhub.adapter.contract.End {
+    let low = std.text.ascii_lower_str(code)
+    for word in ["not-found", "missing", "unknown", "gone", "locked", "busy", "outside", "exited", "closed", "conflict", "not-text"] {
+        if low.contains(word) { return openhub.adapter.contract.End.Unavailable }
+    }
+    for word in ["unsupported", "disabled", "not-available", "unavailable"] {
+        if low.contains(word) { return openhub.adapter.contract.End.Unsupported }
+    }
+    openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Protocol(if code == "" { "error" } else { code.clone() }))
+}
+
+pub fn broken(why: openhub.model.wire.Why) -> openhub.model.failure.Failure {
+    match why {
+        .Insecure => openhub.model.failure.Failure.Insecure
+        .Certificate => openhub.model.failure.Failure.Certificate("untrusted, or for another name")
+        .NotHttp => openhub.model.failure.Failure.NotThisServer
+        .TooLarge => openhub.model.failure.Failure.Protocol("size")
+        .Internal => openhub.model.failure.Failure.Protocol("phone")
+        .Cancelled | .Unreachable => openhub.model.failure.Failure.Unreachable
+    }
+}
+
+/// The cookie of a sign-in, `name=value`. Empty when the answer sets none.
+pub fn cookie(headers: Vec<openhub.model.wire.Header>) -> str {
+    for header in headers {
+        if header.name != "set-cookie" { continue }
+        let end = header.value.find(";") catch { NotFound {} => header.value.len() }
+        let pair = header.value[0..end].trim().clone()
+        let ours = pair.starts_with("dsh-auth-") || pair.starts_with("dsh-remote-")
+        if ours && pair.contains("=") && !pair.ends_with("=") && is_plain(pair) { return pair }
+    }
+    ""
+}
+
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= 32 || c >= 127 || c == ',' || c == ';' { return false }
+    }
+    true
+}

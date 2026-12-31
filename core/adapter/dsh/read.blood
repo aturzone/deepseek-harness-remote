@@ -1,0 +1,701 @@
+/// Reads what the server sends: its answers, the index, and the log of a session as blocks. Everything here is
+/// untrusted: a part that cannot be read fails alone, and an event of a kind that is not known but belongs to the
+/// conversation becomes a readable `Unknown`.
+namespace openhub.adapter.dsh.read
+
+/// One session as the server lists it. Times are Unix milliseconds, 0 when missing.
+@derive(Eq)
+pub struct Info {
+    pub id: str
+    pub title: str = ""
+    pub folder: str = ""
+    pub updated: i64 = 0
+    /// Nothing was asked in it yet.
+    pub blank: bool = false
+    /// The session it works for, and how the server names that way of working.
+    pub parent: str = ""
+    pub mode: str = ""
+    pub label: str = ""
+    /// `provider/model`, with `#effort`.
+    pub model: str = ""
+    pub preset: str = ""
+    /// The preset can still be changed.
+    pub open: bool = false
+}
+
+/// What a remote call answered.
+pub struct Result {
+    pub ok: bool
+    /// The value as it was sent. Empty when there is none.
+    pub value: str = ""
+    pub code: str = ""
+}
+
+// --- Pieces
+
+pub fn text(c: std.json.Cursor, key: str) -> str {
+    try { c.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn number(c: std.json.Cursor, key: str) -> i64 {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return 0 }
+        if value.kind()? != std.json.Kind.Number { return 0 }
+        let n = value.as_f64()?
+        if n < 0.0 || n > 9000000000000000.0 { return 0 }
+        n.to_i64()
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+pub fn child(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return .None }
+        if value.kind()? == std.json.Kind.Null { return .None }
+        .Some(value)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn flag(c: std.json.Cursor, key: str) -> bool {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+/// The elements of an array. A damaged end is not reported; what could be read counts.
+pub fn elements(c: std.json.Cursor, key: str) -> Vec<str> {
+    let .Some(list) = child(c, key) else { return [] }
+    items(list)
+}
+
+pub fn items(list: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let walk = list.clone()
+        while walk.next_elem()? is .Some(each) { out.push(raw(each)) }
+        out
+    } catch { std.json.Bad { .. } => out }
+}
+
+pub fn texts(list: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    for each in items(list) { out.push(plain(std.json.Cursor.new(each))) }
+    out
+}
+
+/// A value as it was sent.
+pub fn raw(c: std.json.Cursor) -> str {
+    try { std.text.from_utf8_slice(c.raw()?)? } catch { _ => "" }
+}
+
+/// Whether the text is one whole JSON value. The readers above are quiet, so this is asked first.
+pub fn is_json(body: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(body)
+        c.raw()?.len() == body.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// A string as itself, anything else as it was sent.
+pub fn plain(c: std.json.Cursor) -> str {
+    let kind = c.kind() catch { std.json.Bad { .. } => return "" }
+    if kind == std.json.Kind.Str { return c.as_str() catch { std.json.Bad { .. } => "" } }
+    raw(c)
+}
+
+/// The first line, at most `size` bytes, never cut inside a character.
+pub fn short(text: str, size: u64) -> str {
+    let end = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == 10 || text.byte(i) == 13 {
+            end = i
+            break
+        }
+    }
+    let line = head(text, end)
+    if line.len() <= size { return line }
+    "${head(line, size)}…"
+}
+
+/// At most `size` bytes, never cut inside a character.
+pub fn head(text: str, size: u64) -> str {
+    if text.len() <= size { return text.clone() }
+    let end = size
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The last part of a path.
+pub fn base(path: str) -> str {
+    let clean = path.clone()
+    while clean.len() > 1 && (clean.ends_with("/") || clean.ends_with("\\")) { clean = clean[0..clean.len() - 1].clone() }
+    let at: u64 = 0
+    for i in 0..clean.len() {
+        if (clean.byte(i) == '/' || clean.byte(i) == 92) && i + 1 < clean.len() { at = i + 1 }
+    }
+    clean[at..clean.len()].clone()
+}
+
+/// A path below `folder` as people read it. Any other stays whole.
+pub fn below(path: str, folder: str) -> str {
+    if folder != "" && path.len() > folder.len() + 1 && path.starts_with(folder) && (path.byte(folder.len()) == '/' || path.byte(folder.len()) == 92) {
+        return path[folder.len() + 1..path.len()].clone()
+    }
+    path.clone()
+}
+
+// --- Answers
+
+/// None when the body is not an answer of a remote call.
+pub fn result(body: str) -> Option<Result> {
+    if !is_json(body) { return .None }
+    let .Some(r) = child(std.json.Cursor.new(body), "result") else { return .None }
+    if flag(r, "ok") { return .Some(Result { ok: true, value: if child(r, "value") is .Some(v) { raw(v) } else { "" } }) }
+    let code = if child(r, "error") is .Some(e) { text(e, "code") } else { "" }
+    .Some(Result { ok: false, code })
+}
+
+/// The version in the page of a signed-in client. Empty when it is another page.
+pub fn version(page: str) -> str {
+    let boot = page.find("__DSH_BOOT__") catch { NotFound {} => return "" }
+    let rest = page[boot..page.len()]
+    let at = rest.find("\"release\":{\"version\":\"") catch { NotFound {} => return "" }
+    let from = at + 22
+    let end = from
+    while end < rest.len() && rest.byte(end) != '"' && end - from < 64 { end += 1 }
+    rest[from..end].clone()
+}
+
+// --- Index
+
+pub fn info(c: std.json.Cursor) -> Option<Info> {
+    let id = text(c, "sessionId")
+    if id == "" { return .None }
+    let out = Info { id }
+    out.folder = text(c, "cwd")
+    out.updated = number(c, "updatedAt")
+    out.blank = flag(c, "blank")
+    if text(c, "origin") == "subagent" { out.parent = text(c, "parentSessionId") }
+    if child(c, "projections") is .Some(p) { facts(p, mut out) }
+    .Some(out)
+}
+
+/// What the server derives from the log: `{values: {…}}`.
+pub fn facts(p: std.json.Cursor, mut out: Info) {
+    let .Some(v) = child(p, "values") else { return }
+    let title = text(v, "title")
+    if title != "" { out.title = title }
+    out.preset = text(v, "agentPreset")
+    out.open = flag(v, "agentPresetSelectable")
+    if child(v, "subagent") is .Some(s) {
+        out.mode = text(s, "mode")
+        out.label = text(s, "label")
+    }
+    if child(v, "modelSelection") is .Some(m) {
+        let used = child(m, "next")
+        if used is .None { used = child(m, "lastUsed") }
+        if used is .Some(chosen) { out.model = model_id(chosen) }
+    }
+}
+
+/// `provider/model`, with `#effort` when there is one. A provider id has no slash.
+priv fn model_id(c: std.json.Cursor) -> str {
+    let model = text(c, "model")
+    if model == "" { return "" }
+    let effort = text(c, "reasoningEffort")
+    "${text(c, "provider")}/$model${if effort == "" { "" } else { "#$effort" }}"
+}
+
+/// The fields of a selection made by `model_id`, without braces. Empty when the text is not one.
+pub fn model_fields(id: str) -> str {
+    let slash = id.find("/") catch { NotFound {} => return "" }
+    let provider = id[0..slash].clone()
+    let model = id[slash + 1..id.len()].clone()
+    let effort = ""
+    let hash = std.text.rfind(model, "#") catch { NotFound {} => model.len() }
+    if hash < model.len() {
+        effort = model[hash + 1..model.len()].clone()
+        model = model[0..hash].clone()
+    }
+    if provider == "" || model == "" { return "" }
+    let more = if effort == "" { "" } else { ",\"reasoningEffort\":${openhub.adapter.dsh.api.quote(effort)}" }
+    "\"provider\":${openhub.adapter.dsh.api.quote(provider)},\"model\":${openhub.adapter.dsh.api.quote(model)}$more"
+}
+
+/// One prompt that waits. The places in the list count, so those that are not from a person are kept too.
+@derive(Eq)
+pub struct Wait {
+    pub id: str
+    /// The id that the sender gave it, or empty.
+    pub request: str
+    pub text: str
+    pub person: bool
+}
+
+pub fn wait(c: std.json.Cursor) -> Wait {
+    let request = ""
+    let person = false
+    if child(c, "source") is .Some(source) {
+        request = text(source, "rpcId")
+        person = text(source, "kind") == "user"
+    }
+    Wait { id: text(c, "id"), request, text: said(c), person }
+}
+
+/// The text parts of a message.
+pub fn said(c: std.json.Cursor) -> str {
+    let out: Vec<str> = []
+    for each in elements(c, "content") {
+        let part = std.json.Cursor.new(each)
+        if text(part, "type") == "text" { out.push(text(part, "text")) }
+    }
+    std.text.join(out, "\n")
+}
+
+// --- The log of a session as blocks
+
+pub struct Change {
+    pub id: str
+    pub added: bool
+}
+
+/// The blocks of one session or of one page of it. Events are applied in the order of the log, once each.
+pub struct Fold {
+    pub session: str
+    pub folder: str
+    pub blocks: Vec<openhub.model.block.Block> = []
+    /// What the last events did, in order.
+    pub changed: Vec<Change> = []
+    /// Where each message of the user stands in the log.
+    pub places: Map<str, i64> = []
+    /// Results whose call is in an older page.
+    pub loose: Vec<str> = []
+    /// The input of a tool that writes a file, until its result says whether the file is new.
+    priv writes: Map<str, str> = []
+}
+
+pub fn fold(session: str, folder: str) -> Fold { Fold { session: session.clone(), folder: folder.clone() } }
+
+pub fn Fold.set(mut f: Fold, id: str, author: openhub.model.block.Author, at: i64, body: openhub.model.block.Body) {
+    if openhub.model.block.position(f.blocks, id) is .Some(i) {
+        if f.blocks[i].body == body { return }
+        f.blocks[i].body = body.clone()
+        f.changed.push(Change { id: id.clone(), added: false })
+        return
+    }
+    f.blocks.push(openhub.model.block.Block { id: id.clone(), author, at: if at > 0 { .Some(at) } else { .None }, body: body.clone() })
+    f.changed.push(Change { id: id.clone(), added: true })
+}
+
+priv fn Fold.agent(mut f: Fold, id: str, at: i64, body: openhub.model.block.Body) { f.set(id, openhub.model.block.Author.Agent, at, body) }
+
+priv fn Fold.notice(mut f: Fold, id: str, at: i64, words: str, failed: bool) {
+    if words.trim().len() > 0 { f.agent(id, at, openhub.model.block.Body.Notice { text: words.clone(), failed }) }
+}
+
+pub fn text_id(turn: i64, step: i64, index: i64) -> str { "a$turn.$step/$index" }
+priv fn call_id(call: str) -> str { "c/$call" }
+
+pub fn Fold.apply(mut f: Fold, e: std.json.Cursor) {
+    let kind = text(e, "type")
+    let at = number(e, "time")
+    let seq = number(e, "seq")
+    let .Some(d) = child(e, "data") else { return }
+    if kind == "assistant/message" {
+        f.assistant(d, at, seq)
+    } else if kind == "user/message" {
+        f.user(d, at, seq)
+    } else if kind == "tool/call" {
+        let input = text(d, "arguments")
+        f.called(text(d, "callId"), .None, text(d, "name"), input, at)
+    } else if kind == "tool/result" {
+        let .Some(message) = child(d, "message") else { return }
+        f.returned(text(message, "toolCallId"), message, d, at, seq, e)
+    } else if kind == "tool/ptc-dispatch-start" {
+        // A tool that the code of another tool calls.
+        let input = if child(d, "arguments") is .Some(a) { raw(a) } else { "" }
+        f.called(text(d, "subCallId"), .Some(call_id(text(d, "parentCallId"))), text(d, "name"), input, at)
+    } else if kind == "tool/ptc-dispatch" {
+        f.returned(text(d, "subCallId"), d, d, at, seq, e)
+    } else if kind == "todo/write" {
+        f.tasks(d, at, seq)
+    } else if kind == "subagent/catalog" {
+        let id = text(d, "childId")
+        if id == "" { return }
+        let title = text(d, "label")
+        if title == "" { title = text(d, "name") }
+        f.agent("s/$id", at, openhub.model.block.Body.Child { session: id, title, state: openhub.model.block.StepState.Running, step: f.running_step() })
+    } else if kind == "turn/end" {
+        let turn = number(d, "turn")
+        f.stop_steps()
+        let .Some(reason) = child(d, "reason") else { return }
+        let why = text(reason, "kind")
+        // How a turn ended is the state of the session. Only a reason is worth a line.
+        if why == "error" || why == "blocked" || why == "max-tokens" {
+            let words = if child(reason, "error") is .Some(error) { text(error, "message") } else { text(reason, "message") }
+            f.notice("e$turn", at, if words == "" { why } else { words }, true)
+        }
+    } else if kind == "llm/retry" {
+        let words = if child(d, "failure") is .Some(failure) { text(failure, "message") } else { "" }
+        f.notice("w${number(d, "turn")}.${number(d, "step")}", at, "$words (${number(d, "retry")}/${number(d, "maxRetries")})", false)
+    } else if kind == "compaction/summary" {
+        let words: Vec<str> = []
+        for each in elements(d, "summary") { words.push(text(std.json.Cursor.new(each), "text")) }
+        f.notice("z/${text(d, "compactionId")}", at, std.text.join(words, "\n"), false)
+    } else if kind == "compaction/end" {
+        if child(d, "error") is .Some(error) {
+            let words = text(error, "message")
+            f.notice("z/${text(d, "compactionId")}/e", at, if words == "" { plain(error) } else { words }, true)
+        }
+    } else if kind == "command/run" {
+        f.agent("m/${text(d, "commandId")}", at, openhub.model.block.Body.Step {
+            title: "/${text(d, "name")}${short(text(d, "args"), 200)}", kind: openhub.model.block.StepKind.Tool, state: openhub.model.block.StepState.Running
+            origin: .None, parent: .None, started: .Some(at), duration: .None, output: .None
+        })
+    } else if kind == "command/done" {
+        let id = "m/${text(d, "commandId")}"
+        let failed = text(d, "kind") == "error"
+        f.finish(id, at, failed, "")
+        f.notice("$id/t", at, text(d, "text"), failed)
+    } else if text(e, "surfaceOp") == "append" && !is_silent(kind) {
+        f.agent("u$seq", at, openhub.model.block.Body.Unknown(kind))
+    }
+}
+
+/// Written for the model and never shown by the server itself.
+priv fn is_silent(kind: str) -> bool { kind == "system/message" || kind == "assistant/attempt" || kind.starts_with("request/") }
+
+/// The step that runs now: what an event between a call and its result belongs to.
+priv fn Fold.running_step(f: Fold) -> Option<str> {
+    let i = f.blocks.len()
+    while i > 0 {
+        i -= 1
+        if f.blocks[i].body is .Step { state, .. } && state == openhub.model.block.StepState.Running && f.blocks[i].id.starts_with("c/") {
+            return .Some(f.blocks[i].id.clone())
+        }
+    }
+    .None
+}
+
+/// A turn that has ended runs nothing. A call without a result was cut off.
+pub fn Fold.stop_steps(mut f: Fold) {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id.starts_with("c/") && f.blocks[i].body is .Step { state, .. } && state == openhub.model.block.StepState.Running {
+            let id = f.blocks[i].id.clone()
+            f.finish(id, 0, true, "")
+        }
+    }
+}
+
+priv fn Fold.finish(mut f: Fold, id: str, at: i64, failed: bool, output: str) {
+    let .Some(i) = openhub.model.block.position(f.blocks, id) else { return }
+    let .Step { title, kind, origin, parent, started, .. } = f.blocks[i].body.clone() else { return }
+    let duration: Option<u64> = .None
+    if started is .Some(from) && at >= from && from > 0 { duration = .Some((at - from).to_u64()) }
+    f.agent(id, at, openhub.model.block.Body.Step {
+        title, kind, state: if failed { openhub.model.block.StepState.Failed } else { openhub.model.block.StepState.Done }
+        origin, parent, started, duration, output: if output == "" { .None } else { .Some(output.clone()) }
+    })
+}
+
+priv fn Fold.user(mut f: Fold, d: std.json.Cursor, at: i64, seq: i64) {
+    let id = text(d, "id")
+    if id == "" { return }
+    if child(d, "source") is .Some(source) {
+        let kind = text(source, "kind")
+        if kind != "user" && kind != "retry" && kind != "" {
+            // The rest is context for the model. A notice has a line for people, and what another agent says stands
+            // in the first two parts, before a hint for the model.
+            if text(source, "form") == "notice" { f.notice(id, at, text(source, "summary"), false) }
+            else if kind == "agent-message" {
+                let words = ""
+                let parts = elements(d, "content")
+                for i in 0..(if parts.len() < 2 { parts.len() } else { 2 }) { words.push(text(std.json.Cursor.new(parts[i]), "text")) }
+                f.notice(id, at, words, false)
+            }
+            return
+        }
+    }
+    let _ = f.places.insert(id.clone(), seq)
+    let words = said(d)
+    if words != "" { f.set(id, openhub.model.block.Author.User, at, openhub.model.block.Body.Text(words)) }
+    f.files(d, id, openhub.model.block.Author.User, .None, at)
+}
+
+/// Pictures and files of a message. The server gives out the bytes of a picture, and not those of a file.
+priv fn Fold.files(mut f: Fold, d: std.json.Cursor, id: str, author: openhub.model.block.Author, step: Option<str>, at: i64) {
+    let i: u64 = 0
+    for each in elements(d, "content") {
+        let part = std.json.Cursor.new(each)
+        let kind = text(part, "type")
+        if (kind == "image" || kind == "file") && child(part, "attachment") is .Some(a) {
+            let name = text(a, "name")
+            let shown = if name == "" { kind.clone() } else { name }
+            f.set("$id/f$i", author, at, if kind == "image" {
+                openhub.model.block.Body.Image { name: shown, mime: text(a, "mediaType"), media: .Some("i|${f.session}||${raw(a)}"), step: step.clone() }
+            } else {
+                openhub.model.block.Body.File { name: shown, mime: text(a, "mediaType"), media: .None, step: step.clone() }
+            })
+        }
+        i += 1
+    }
+}
+
+priv fn Fold.assistant(mut f: Fold, d: std.json.Cursor, at: i64, seq: i64) {
+    let .Some(message) = child(d, "message") else { return }
+    let turn = number(d, "turn")
+    let step = number(d, "step")
+    let i: i64 = 0
+    for each in elements(message, "content") {
+        let part = std.json.Cursor.new(each)
+        let kind = text(part, "type")
+        let id = text_id(turn, step, i)
+        if kind == "text" {
+            let words = text(part, "text")
+            if words.trim().len() > 0 || openhub.model.block.position(f.blocks, id) is .Some(_) { f.agent(id, at, openhub.model.block.Body.Text(words)) }
+        } else if kind == "reasoning" {
+            let words = text(part, "text")
+            if words.trim().len() > 0 { f.agent(id, at, thought(words, "r|${f.session}|$seq|$i")) }
+        } else if kind == "tool-call" {
+            f.called(text(part, "id"), .None, text(part, "name"), text(part, "arguments"), at)
+        } else {
+            f.agent(id, at, openhub.model.block.Body.Unknown(kind))
+        }
+        i += 1
+    }
+}
+
+/// Thinking is a step: its first line, and the rest on request. Without `output` it still runs.
+pub fn thought(words: str, output: str) -> openhub.model.block.Body {
+    openhub.model.block.Body.Step {
+        title: short(words.trim().clone(), 200)
+        kind: openhub.model.block.StepKind.Other
+        state: if output == "" { openhub.model.block.StepState.Running } else { openhub.model.block.StepState.Done }
+        origin: .None, parent: .None, started: .None, duration: .None
+        output: if output == "" { .None } else { .Some(output.clone()) }
+    }
+}
+
+/// `input` is JSON, or a part of it while it still arrives.
+pub fn Fold.called(mut f: Fold, call: str, parent: Option<str>, name: str, input: str, at: i64) {
+    if call == "" { return }
+    let id = call_id(call)
+    if name == "write" { let _ = f.writes.insert(call.clone(), input.clone()) }
+    // A repeated event does not start a finished step again.
+    if openhub.model.block.position(f.blocks, id) is .Some(i) && f.blocks[i].body is .Step { state, .. } && state != openhub.model.block.StepState.Running { return }
+    let origin: Option<str> = .None
+    let shown = name.clone()
+    if name.starts_with("mcp__") {
+        let rest = name[5..name.len()].clone()
+        let cut = rest.find("__") catch { NotFound {} => rest.len() }
+        if cut < rest.len() {
+            origin = .Some(rest[0..cut].clone())
+            shown = rest[cut + 2..rest.len()].clone()
+        }
+    }
+    f.agent(id, at, openhub.model.block.Body.Step {
+        title: tool_title(shown, input, f.folder), kind: tool_kind(name), state: openhub.model.block.StepState.Running
+        origin, parent: parent.clone(), started: .Some(at), duration: .None, output: .None
+    })
+}
+
+/// `c` has `content` and `isError`; `d` has `meta`.
+priv fn Fold.returned(mut f: Fold, call: str, c: std.json.Cursor, d: std.json.Cursor, at: i64, seq: i64, e: std.json.Cursor) {
+    if call == "" { return }
+    let id = call_id(call)
+    if openhub.model.block.position(f.blocks, id) is .None {
+        f.loose.push(raw(e))
+        return
+    }
+    f.finish(id, at, flag(c, "isError"), if said(c) == "" { "" } else { "c|${f.session}|$seq|" })
+    if child(d, "meta") is .Some(meta) {
+        let files = openhub.adapter.dsh.extra.changes(meta, f.folder)
+        if files.len() == 0 && text(meta, "operation") == "create" {
+            files = openhub.adapter.dsh.extra.created(text(meta, "path"), f.folder, f.writes.get(call) ?? "")
+        }
+        if files.len() > 0 { f.agent("d/$call", at, openhub.model.block.Body.Diff { files, step: .Some(id.clone()) }) }
+    }
+    f.files(c, "o/$call", openhub.model.block.Author.Agent, .Some(id), at)
+}
+
+priv fn Fold.tasks(mut f: Fold, d: std.json.Cursor, at: i64, seq: i64) {
+    let tasks: Vec<openhub.model.block.Task> = []
+    for each in elements(d, "todos") {
+        let t = std.json.Cursor.new(each)
+        let words = text(t, "content")
+        if words == "" { continue }
+        let status = text(t, "status")
+        tasks.push(openhub.model.block.Task { text: words, state: if status == "completed" {
+            openhub.model.block.TaskState.Done
+        } else if status == "in_progress" {
+            openhub.model.block.TaskState.Running
+        } else if status == "cancelled" {
+            openhub.model.block.TaskState.Dropped
+        } else {
+            openhub.model.block.TaskState.Waiting
+        } })
+    }
+    f.agent("k/$seq", at, openhub.model.block.Body.Tasks { tasks, step: f.running_step() })
+}
+
+pub fn tool_kind(name: str) -> openhub.model.block.StepKind {
+    if name == "bash" || name == "pwsh" || name == "run_code" || name.starts_with("terminal_") { return openhub.model.block.StepKind.Run }
+    if name == "read" || name == "read_image" { return openhub.model.block.StepKind.Read }
+    if name == "edit" || name == "write" || name == "apply_patch" || name == "str_replace_editor" { return openhub.model.block.StepKind.Edit }
+    if name == "grep" || name == "glob" { return openhub.model.block.StepKind.Search }
+    if name == "web_fetch" || name == "web_search" { return openhub.model.block.StepKind.Web }
+    if name == "skill" { return openhub.model.block.StepKind.Skill }
+    if name == "subagent" || name == "subagent_fork" || name == "wait_agent" || name == "send_message" { return openhub.model.block.StepKind.Agent }
+    openhub.model.block.StepKind.Tool
+}
+
+/// The name of the tool and the one part of its input that says most.
+priv fn tool_title(name: str, input: str, folder: str) -> str {
+    if !is_json(input) { return name.clone() }
+    let c = std.json.Cursor.new(input)
+    let kind = c.kind() catch { std.json.Bad { .. } => return name.clone() }
+    if kind != std.json.Kind.Object { return name.clone() }
+    for key in ["command", "file_path", "path", "pattern", "url", "query", "name", "label", "description"] {
+        let value = text(c, key)
+        if value != "" { return "$name: ${short(below(value, folder), 200)}" }
+    }
+    name.clone()
+}
+
+// --- Results on request
+
+/// One event of a page, or the last one. `seq` is what the block remembers.
+pub fn event_at(page: str, seq: str) -> Option<str> {
+    for each in elements(std.json.Cursor.new(page), "records") {
+        let .Some(e) = child(std.json.Cursor.new(each), "event") else { continue }
+        if "${number(e, "seq")}" == seq { return .Some(raw(e)) }
+    }
+    .None
+}
+
+/// The readable result of a step. `kind` is `c` for a tool and `r` for a thought, whose place is `index`.
+pub fn output(event: str, kind: str, index: str) -> Option<str> {
+    let .Some(d) = child(std.json.Cursor.new(event), "data") else { return .None }
+    let message = child(d, "message") ?? d
+    if kind == "c" { return .Some(said(message)) }
+    let at = std.text.parse_u64(index) catch { _ => return .None }
+    let parts = elements(message, "content")
+    if at >= parts.len() { return .None }
+    .Some(text(std.json.Cursor.new(parts[at]), "text"))
+}
+
+/// The exact input of a tool call in a page. None when the page does not have the call.
+pub fn input_of(page: str, call: str) -> Option<str> {
+    for each in elements(std.json.Cursor.new(page), "records") {
+        let .Some(e) = child(std.json.Cursor.new(each), "event") else { continue }
+        let .Some(d) = child(e, "data") else { continue }
+        let kind = text(e, "type")
+        if kind == "tool/call" && text(d, "callId") == call { return .Some(text(d, "arguments")) }
+        if kind == "tool/ptc-dispatch-start" && text(d, "subCallId") == call {
+            return if child(d, "arguments") is .Some(a) { .Some(raw(a)) } else { .None }
+        }
+    }
+    .None
+}
+
+// --- Requests
+
+/// What the user approves (I-8): the tool, its input as it was logged, and the reason that the server gives.
+pub fn action_text(tool: str, input: str, reason: str) -> str {
+    let out = tool.clone()
+    if input != "" {
+        if is_json(input) { lines(std.json.Cursor.new(input), mut out) } else {
+            out.push("\n")
+            out.push(input)
+        }
+    }
+    if reason != "" {
+        out.push("\n")
+        out.push(reason)
+    }
+    out
+}
+
+/// One line for each field. The value of `command` stands alone, because it is the action itself.
+priv fn lines(c: std.json.Cursor, mut out: str) {
+    try {
+        if c.kind()? != std.json.Kind.Object {
+            out.push("\n")
+            out.push(plain(c))
+            return
+        }
+        let rest = c
+        while rest.next_field()? is .Some(field) {
+            let key = std.text.from_utf8_slice(field.key_raw)?
+            out.push("\n")
+            if key != "command" {
+                out.push(key)
+                out.push(": ")
+            }
+            out.push(plain(field.value))
+        }
+    } catch { _ => () }
+}
+
+@derive(Eq)
+pub struct Question {
+    pub id: str
+    /// What the user sees, and what the server wants for it, at the same position. Empty for free text.
+    pub shown: Vec<str>
+    pub values: Vec<str>
+}
+
+/// The fields that the user sees, and what the server wants for them.
+pub struct Form {
+    pub questions: Vec<Question>
+    pub fields: Vec<openhub.model.request.Field>
+}
+
+/// None when there is nothing to answer.
+pub fn form(request: std.json.Cursor) -> Option<Form> {
+    let questions: Vec<Question> = []
+    let fields: Vec<openhub.model.request.Field> = []
+    for each in elements(request, "questions") {
+        let q = std.json.Cursor.new(each)
+        let id = text(q, "id")
+        let label = text(q, "question")
+        let more = text(q, "detail")
+        if more != "" { label = "$label\n$more" }
+        let shown: Vec<str> = []
+        let values: Vec<str> = []
+        for one in elements(q, "options") {
+            let option = std.json.Cursor.new(one)
+            let value = text(option, "label")
+            let note = text(option, "description")
+            shown.push(if note == "" { value.clone() } else { "$value: $note" })
+            values.push(value)
+        }
+        let kind = if values.len() == 0 { openhub.model.request.FieldKind.Text } else if flag(q, "multiSelect") { openhub.model.request.FieldKind.Choices } else { openhub.model.request.FieldKind.Choice }
+        fields.push(openhub.model.request.Field { id: id.clone(), label, kind, options: shown.clone() })
+        questions.push(Question { id, shown, values })
+    }
+    if fields.len() == 0 { return .None }
+    .Some(Form { questions, fields })
+}
+
+pub fn form_answer(questions: Vec<Question>, answers: Vec<openhub.model.request.Answer>) -> str {
+    let out: Vec<str> = []
+    for q in questions {
+        let chosen: Vec<str> = []
+        let typed: Vec<str> = []
+        for answer in answers {
+            if answer.field != q.id { continue }
+            for value in answer.values {
+                let known = false
+                for i in 0..q.shown.len() {
+                    if q.shown[i] == value {
+                        chosen.push(openhub.adapter.dsh.api.quote(q.values[i]))
+                        known = true
+                        break
+                    }
+                }
+                if !known { typed.push(value.clone()) }
+            }
+        }
+        let custom = if typed.len() == 0 { "" } else { ",\"custom\":${openhub.adapter.dsh.api.quote(std.text.join(typed, "\n"))}" }
+        out.push("{\"id\":${openhub.adapter.dsh.api.quote(q.id)},\"selected\":[${std.text.join(chosen, ",")}]$custom}")
+    }
+    "{\"answers\":[${std.text.join(out, ",")}]}"
+}

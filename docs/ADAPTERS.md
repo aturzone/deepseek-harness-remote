@@ -21,7 +21,7 @@ Reply { events, needs, wake_in }
 
 - `call` is an id chosen by the app. Every call gets exactly one `Ended(call, end)`, after its results. `end` is `Done`, `Cancelled`, `Unsupported`, `Unavailable` or `Failed(failure)`. `abort(call)` gives up on one.
 - `wake_in` asks for one `wake` after that time. Without it no timer runs (I-12).
-- `needs` is what the adapter asks of the app, in order (D-44): `Start(id, request)` begins an HTTP exchange, an event stream or a WebSocket, `Send(id, text, bytes)` puts one message on an open WebSocket, `Stop(id)` gives up on one, and `Keep(setup)` says that signing in succeeded. What arrives comes back through `receive`: `Head`, then `Chunk`, `Events` or `Message`, then one `Done` or `Failed(why)`. `core/model/wire.blood` holds these types.
+- `needs` is what the adapter asks of the app, in order (D-44): `Start(id, request)` begins an HTTP exchange, an event stream or a WebSocket, `Send(id, text, bytes)` puts one message on an open WebSocket, `Stop(id)` gives up on one, `Random(id, size)` asks for random bytes for a secret of a pairing (D-49), and `Keep(setup)` says that signing in succeeded. What arrives comes back through `receive`: `Head`, then `Chunk`, `Events` or `Message`, then one `Done` or `Failed(why)`. `core/model/wire.blood` holds these types.
 - `Setup` is name, addresses (the one that worked first), credential and last contact. The runner seals the credential before it is stored. An adapter gets it back when the source is opened and never puts it into an event.
 - A command or event enters the code together with the first adapter that implements it. `core/adapter/contract.blood` is the exact list. With OpenCode came `steer`, `Create`, `Rename`, `Archive`, `Delete`, `Unqueue`, `ReadChoices`, `SetModel`, `SetAgent`, `ReadItems`, `SetItem`, `RunCommand`, `Compact`, `ReadUsage`, `Pause` and `Resume`; other names in the table below are reserved. D-46 added what surrounds a session; the table after this one lists it. `recognise` is a plain function that the registry calls.
 - `Pause` and `Resume` say whether somebody looks. While paused, an adapter lets go of its stream after a short while.
@@ -54,7 +54,7 @@ Commands of D-46. Each needs its capability, and `contract.allows` refuses it wi
 | `children`, `beside` | `FindSessions(Children, Beside)`, `AskBeside`; `OpenSession` works for these sessions too | `Sessions`, `Created` |
 | `fork`, `revert`, `relocate` | `Fork`, `Revert`, `Unrevert`, `KeepRevert`, `Move` | `Created`, `Reverted` |
 | `steer` | `SendNow` | `QueueState` |
-| `jobs` | `ReadJobs`, `StopJob`, `Detach` | `Jobs` |
+| `jobs` | `ReadJobs`, `StopJob`; `Detach` needs `detach` | `Jobs` |
 | `shell`, `skills` | `RunShell`, `RunSkill` | Blocks |
 | `uploads` | `files` of `Prompt`: bytes of the phone, or a path below the session's folder | – |
 | `files`, `media` | `FindFiles(Folder, Name)`, `ReadFile`, `ReadMedia` | `Files`, `FileRead`, `MediaRead` |
@@ -62,7 +62,7 @@ Commands of D-46. Each needs its capability, and `contract.allows` refuses it wi
 | `export` | `ExportSession` | `Exported` with a name, a type and the bytes, at most 16 MiB on a phone |
 | `changes`, `worktrees` | `ReadChanges(Commit, Branch, Session)`, `ReadWorktrees` | `Changes`, `Worktrees` |
 | `terminals` | `ReadTerminals`, `NewTerminal`, `WatchTerminal`, `LeaveTerminal`, `Type`, `EndTerminal` | `Terminals`, `TerminalShown`, `TerminalEnded` |
-| `details`, `rules`, `instructions`, `limits` | `ReadDetail`, `CheckItems`, `ReadRules`, `ForgetRule`, `ReadInstructions`, `ReadLimits` | `Detail`, `Rules`, `Instructions`, `Limits` |
+| `details`, `rules`, `instructions`, `limits` | `ReadDetail`, `CheckItems` (needs `updates`), `ReadRules`, `ForgetRule`, `ReadInstructions`, `ReadLimits` | `Detail`, `Rules`, `Instructions`, `Limits` |
 
 A result that a screen looked up goes to `core/state/workspace.blood`, which forgets it with its session or source.
 
@@ -76,7 +76,7 @@ Events in M0: `SourceState`, `Found(version, capabilities)`, `CapabilityChanged`
 
 ### Sign-in steps
 
-`Address · Form(fields) · Code(display, expires) · Waiting(cancel) · Done`. One Connect screen renders all of them. Field types are `text`, `user`, `secret` and `code`; an adapter cannot add a control.
+`Address · Form(fields) · Code(display, expires, other) · Waiting(cancel) · Done`. One Connect screen renders all of them. Field types are `text`, `user`, `secret` and `code`; an adapter cannot add a control. `other` says that the source has a second way; the screen then offers "Sign in another way", which sends `Other`.
 
 ### Descriptor
 
@@ -106,23 +106,41 @@ Slots and keys, rather than values, let a descriptor follow D-04 without breakin
 
 ## 4. DSH (M1)
 
-Taken from the legacy plan, which read DSH source **[V, 0.4.1-alpha.1]**. The deployed 0.3.0-rc.1 may differ **[U]** and is checked first in M1.
+Read in the source of 0.4.1-alpha.1 (`c66d095128`) and in the package of 0.3.0-rc.1, and checked on 2026-12-31 against isolated servers of both versions with a scripted model **[V]**. What differs is named; what was only read is marked **[I]**. What the adapter covers is in [coverage/dsh.md](coverage/dsh.md).
+
+### 4.1 Sign-in
 
 | Topic | Fact |
 | --- | --- |
-| Calls | `POST <base>api/<ns>/<method>`, JSON envelope `client-request`; reply `result.ok` with `value` or `error` |
-| Streams | One WebSocket `<base>api/remote.mux`; `open` by `streamId` and `endpoint`; frames `item`, `error`, `end` |
-| Sign-in | HttpOnly cookie from a token link or from QR/pairing (`pairing/request`, `status`, `cancel`); an outer gateway may add its own form |
-| QR ticket | One use, about 2 minutes by default. Redeem at once; never retry a used ticket |
-| Index | `session/list`, `workspace/follow`, `sessionStatus/follow` |
-| Session | `session/follow` for snapshot and stream; `session/events` for history |
-| Prompt | `session/prompt` with `requestId`. De-duplication by `requestId` is **[U]**: no automatic resend until proven |
-| Requests | `session/state` drives badges passively. `$events` is opened only by a client able to answer; answer through `$events/result` |
-| Search | `session/search` (0.3) or `session/searchStream` (0.4) |
+| Which server | `GET <base>` without a cookie answers `401` with a page that has `id="token-form"` and, where pairing is on, `<dsh-device-pairing>`. With a cookie the page names the version in `__DSH_BOOT__` |
+| Token link | `<base>?token=<43 characters>` answers `303` and sets a cookie for 30 days. A wrong token is `401`. Nothing renews the cookie |
+| Pairing | `POST <base>pairing/request`, `status`, `cancel`. The phone makes the secret, so the adapter asks for random bytes (`Random`). A code lives 5 minutes; asking more often than every 2 seconds is `429`. A signed-in client decides with `remoteConnection/decidePairing` |
+| QR ticket | `<root>/?login=qr#<43 characters>`; the ticket goes as text to `POST ?login=qr`, which answers `204` with the cookie. `403`, `410` and `503` refuse it. One use, so it is never sent twice **[I]**: a server on a loopback address does not make one |
+| The cookie | Belongs to scheme and host. It is kept in the vault, and only a cookie whose name begins with `dsh-` is taken |
 
-Cookies are kept in the vault and bound to scheme and host. An unrecognised sign-in page is named and refused; there is no browser fallback, because a browser sign-in cannot be shared with the app.
+There is no browser fallback, because a browser sign-in cannot be shared with the app. A gateway in front that asks for its own sign-in is refused as another server.
+
+### 4.2 Calls, streams and state
+
+| Topic | Fact |
+| --- | --- |
+| Calls | `POST <base>api/<ns>/<method>` with the envelope `client-request`; the reply has `result.ok` with `value` or `error`. An unknown method is `404`; without a cookie the answer is `401` |
+| Streams | One WebSocket `<base>api/remote.mux`: `open`, `item`, `error`, `end`, `cancel`. 0.4 pings every 2 seconds; for 0.3 this was not found. A stream that a server does not have ends with `gateway/invocation-unavailable` |
+| Index | `session/list`, `workspace/follow`, `sessionStatus/follow`. `api-session/removed` means only that the session left the memory of the server; the list still has it |
+| Session | `session/follow` begins with a snapshot and goes on live; `session/events` reads older pages by a cursor. One message can be larger than the 1 MiB that the phone takes; the adapter then reads pages |
+| Prompt | `session/prompt` with `requestId` and `mode`. The same `requestId` is accepted again and starts one turn. A subagent is prompted with `subagents/prompt` |
+| Queue | `session/updateQueue`. A stop leaves what waits; only 0.4 has `session/resumeQueue` |
+| Requests | `$events` sends approvals and questions and repeats the open ones on a new connection. Answers go to `$events/result`: `allowed-once`, `rejected`, or `{answers: [{id, selected, custom?}]}`. `$events` is opened only while the app can answer |
+| Nested calls | A call made by code has the id `<parent>:ptc:<n>`; its input is in the log |
+| Files | `workspaceFiles/list`, `search`, `read`, `readBytes`. 0.3 names a file by `path`, 0.4 by `location: {path}`. `readBytes` without a range gives the whole file |
+| Search | 0.4 `session/searchStream` searches titles and text. For 0.3 the app searches the titles that it has |
+| Copy | `session/fork` with `atSeq`, the place before the prompt that the copy must not have |
+| Terminals | `terminal/list`, `create`, `attach`, `close`. The stream carries raw codes, which the adapter draws into a grid |
+| Schedules | `schedule/catalog`, `run`, and `edit` with `action: "update"` and `patch: {active}` |
 
 DSH sends no push itself. Closed-app alerts use Link mode, or the gateway's watcher from M5.
+
+**[U]**: a QR ticket against a server that is reachable from outside, a server behind the owner's proxy, MCP servers and connectors with content, and everything that coverage/dsh.md calls *Tests*.
 
 ## 5. OpenCode (M4)
 
@@ -279,7 +297,7 @@ Phone-side plugins are data (D-13): a signed-in source may offer a manifest with
 | Harness | `providers`, `accounts`, `harness_settings` |
 | Platform | `push`, `voice_out`, `voice_live` |
 
-Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
+Capabilities come from `probe` and can change while connected. The names above are reserved so that documents agree. In `core/model/capability.blood` some are one flag for now: `models` for `set_model`, `agents` for `agents_list` and choosing one, `items` for the lists of MCP servers, plugins, skills, commands and agents, `usage` for `context_usage`, and `delete`. D-46 added `search`, `fork`, `revert` (for `rewind`), `relocate`, `beside`, `children` (for `subagents`), `jobs` (for `background`), `shell`, `skills`, `files`, `media`, `uploads` (for `attach_image` and `attach_file`), `changes` (for `diffs` and reading `vcs`), `worktrees`, `terminals`, `details`, `rules`, `instructions` and `limits`. D-49 added `detach` (sending a running step to the background) and `updates` (asking whether plugins have a newer version). A flag enters the code only together with the first adapter that implements it. Flags in the Tools, Agents, Computer and Harness groups carry a level: `view`, `toggle`, `run` or `manage`. ECOSYSTEM §7 maps each flag to its surface and milestone.
 
 ## 11. Failures
 
@@ -315,8 +333,8 @@ Failures keep the source, its cache and its drafts.
 | Line | Meaning |
 | --- | --- |
 | `{"do": …}` | A command of the app |
-| `{"answer": "GET /path", "status": n, "body": …}` | The server's answer to that open request. Without `body` a stream has opened |
-| `{"event": …}` | One event of the live stream |
+| `{"answer": "GET /path", "status": n, "body": …}` | The server's answer to that open request. Without `body` a stream has opened. A `body` that is a string is the text of a page |
+| `{"event": …}` | One event of the live stream, or one message of the socket |
 | `{"lost": …}` | The connection broke |
 | `{"wait": ms}` | Time passes |
 

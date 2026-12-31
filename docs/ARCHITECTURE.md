@@ -113,7 +113,7 @@ One versioned frame format in both directions:
 | --- | --- |
 | net | `net.http`, `net.head`, `net.chunk`, `net.events`, `net.taken`, `net.socket`, `net.send`, `net.message` (§5.3) |
 | db | `db.exec`, `db.query`, `db.tx`, `db.migrate`, `db.discard` |
-| vault | `vault.seal`, `vault.open`, `vault.forget` (§5.4); `vault.random` and `vault.agree` with push |
+| vault | `vault.seal`, `vault.open`, `vault.forget`, `vault.random` (§5.4); `vault.agree` with push |
 | notify | `notify.post`, `notify.cancel`, `notify.permission` |
 | surface | `widget.paint`, `widget.size` |
 | service | `link.start`, `link.stop`, `push.register`, `push.message`, `job.run` |
@@ -181,7 +181,7 @@ Settled in D-38. The payload version of every op is 1 today.
 | `net.http`, `net.socket` | 32, 37 | Request to Java: one exchange, or one WebSocket |
 | `net.head`, `net.chunk`, `net.events`, `net.message` | 33, 34, 35, 39 | To Blood, with the id of the request, before its end |
 | `net.taken`, `net.send` | 36, 38 | To Java, with the id of an open request. No answer of their own |
-| `vault.seal`, `vault.open`, `vault.forget` | 48, 49, 50 | Request to Java |
+| `vault.seal`, `vault.open`, `vault.forget`, `vault.random` | 48, 49, 50, 51 | Request to Java |
 
 Font scale (`EV_TEXT_SCALE`), insets (`EV_EDGES`) and the platform text editor events (`EV_EDIT`, `EV_SUBMIT`, `EV_EDITOR_HEIGHT`, `EV_ACCESS`, `EV_ACCESS_ACTION`) arrive through `blood_android_event`; `core/port/system.blood` decodes the first two into typed values and `core/app/main.blood` owns the editor and reader projections.
 
@@ -220,13 +220,14 @@ An exchange is `net.head`, then `net.chunk` or `net.events`, then `system.done` 
 
 ### 5.4 Payloads of the VAULT ops
 
-`core/port/vault.blood` and `vault/VaultCodec.java`. All three have the same layout: key name, place, value.
+`core/port/vault.blood` and `vault/VaultCodec.java`. The first three have the same layout: key name, place, value.
 
 | Op | Request | Result |
 | --- | --- | --- |
 | `vault.seal` | Key name (the source id), place `table.column.row`, plain bytes | Sealed bytes |
 | `vault.open` | The same with sealed bytes | Plain bytes, or `CORRUPT` |
 | `vault.forget` | Key name; place and value empty | Empty; what the key sealed can never be opened again |
+| `vault.random` | No common layout: 4 bytes, little endian, how many bytes are wanted, 1 to 64 | That many bytes from the secure generator of the system |
 
 ### 5.5 Payloads of the FILE ops
 

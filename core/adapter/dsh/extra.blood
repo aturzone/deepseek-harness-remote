@@ -1,0 +1,394 @@
+/// Reads what surrounds a transcript: changes of files, files, jobs, terminals, models, and the things around the
+/// agents. Everything here is untrusted, as in `read`.
+namespace openhub.adapter.dsh.extra
+
+/// Of one patch, and of all patches of one step.
+priv const PATCH: u64 = 65536
+priv const PATCHES: u64 = 1048576
+priv const LISTED: u64 = 1000
+/// Lines on both sides, multiplied. Larger texts are shown as one block that is replaced.
+priv const COMPARED: u64 = 250000
+/// Unchanged lines around a change.
+priv const AROUND: u64 = 3
+
+// --- Changes
+
+/// `diffs` of a tool: the old and the new text of each place.
+pub fn changes(meta: std.json.Cursor, folder: str) -> Vec<openhub.model.change.FileChange> {
+    let out: Vec<openhub.model.change.FileChange> = []
+    let room = PATCHES
+    for each in openhub.adapter.dsh.read.elements(meta, "diffs") {
+        let c = std.json.Cursor.new(each)
+        let path = openhub.adapter.dsh.read.text(c, "path")
+        if path == "" { continue }
+        let change = compare(openhub.adapter.dsh.read.below(path, folder), openhub.adapter.dsh.read.text(c, "oldText"), openhub.adapter.dsh.read.text(c, "newText"), room)
+        if openhub.adapter.dsh.read.child(c, "oldText") is .None { change.kind = openhub.model.change.Kind.Added }
+        room -= change.patch.len()
+        out.push(change)
+    }
+    out
+}
+
+/// A new file. The result names it and the input of the call has its text.
+pub fn created(path: str, folder: str, input: str) -> Vec<openhub.model.change.FileChange> {
+    let out: Vec<openhub.model.change.FileChange> = []
+    if path == "" || !openhub.adapter.dsh.read.is_json(input) { return out }
+    let change = compare(openhub.adapter.dsh.read.below(path, folder), "", openhub.adapter.dsh.read.text(std.json.Cursor.new(input), "content"), PATCHES)
+    change.kind = openhub.model.change.Kind.Added
+    out.push(change)
+    out
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text == "" { return out }
+    for line in text.split("\n") { out.push(line.clone()) }
+    if text.ends_with("\n") { let _ = out.pop() catch { NotFound {} => "" } }
+    out
+}
+
+/// The server sends both texts and no diff, and it does not say where in the file they stand. So the patch has no
+/// line numbers.
+priv fn compare(path: str, before: str, after: str, room: u64) -> openhub.model.change.FileChange {
+    let a = lines_of(before)
+    let b = lines_of(after)
+    let first: u64 = 0
+    while first < a.len() && first < b.len() && a[first] == b[first] { first += 1 }
+    let same_end: u64 = 0
+    while same_end < a.len() - first && same_end < b.len() - first && a[a.len() - 1 - same_end] == b[b.len() - 1 - same_end] { same_end += 1 }
+    let a_end = a.len() - same_end
+    let b_end = b.len() - same_end
+    let rows = a_end - first
+    let columns = b_end - first
+    let patch = "@@"
+    let added: u64 = 0
+    let removed: u64 = 0
+    let i = if first > AROUND { first - AROUND } else { 0 }
+    while i < first {
+        patch.push("\n ")
+        patch.push(a[i])
+        i += 1
+    }
+    if rows == 0 || columns == 0 || rows * columns > COMPARED {
+        for x in first..a_end {
+            patch.push("\n-")
+            patch.push(a[x])
+            removed += 1
+        }
+        for y in first..b_end {
+            patch.push("\n+")
+            patch.push(b[y])
+            added += 1
+        }
+    } else {
+        // The longest common part of what follows each pair of places.
+        let wide = columns + 1
+        let common: Vec<u32> = Vec.filled<u32>((rows + 1) * wide, 0u32)
+        let x = rows
+        while x > 0 {
+            x -= 1
+            let y = columns
+            while y > 0 {
+                y -= 1
+                common[x * wide + y] = if a[first + x] == b[first + y] {
+                    common[(x + 1) * wide + y + 1] + 1
+                } else if common[(x + 1) * wide + y] >= common[x * wide + y + 1] {
+                    common[(x + 1) * wide + y]
+                } else {
+                    common[x * wide + y + 1]
+                }
+            }
+        }
+        let y: u64 = 0
+        x = 0
+        while x < rows || y < columns {
+            if x < rows && y < columns && a[first + x] == b[first + y] {
+                patch.push("\n ")
+                patch.push(a[first + x])
+                x += 1
+                y += 1
+            } else if x < rows && (y == columns || common[(x + 1) * wide + y] >= common[x * wide + y + 1]) {
+                patch.push("\n-")
+                patch.push(a[first + x])
+                removed += 1
+                x += 1
+            } else {
+                patch.push("\n+")
+                patch.push(b[first + y])
+                added += 1
+                y += 1
+            }
+        }
+    }
+    let last = if a_end + AROUND < a.len() { a_end + AROUND } else { a.len() }
+    for z in a_end..last {
+        patch.push("\n ")
+        patch.push(a[z])
+    }
+    let kept = openhub.adapter.dsh.read.head(patch, if room < PATCH { room } else { PATCH })
+    openhub.model.change.FileChange {
+        path: path.clone(), kind: openhub.model.change.Kind.Changed, added, removed, cut: kept.len() < patch.len(), patch: kept
+    }
+}
+
+// --- Files
+
+/// A listing of `folder`, which is below the folder of the session or empty.
+pub fn entries(value: str, folder: str) -> Vec<openhub.model.file.Entry> {
+    let out: Vec<openhub.model.file.Entry> = []
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "entries") {
+        let c = std.json.Cursor.new(row)
+        let name = openhub.adapter.dsh.read.text(c, "name")
+        let path = if folder == "" { name.clone() } else { "$folder/$name" }
+        push_entry(mut out, path, openhub.adapter.dsh.read.text(c, "type"))
+    }
+    out
+}
+
+pub fn found(value: str) -> Vec<openhub.model.file.Entry> {
+    let out: Vec<openhub.model.file.Entry> = []
+    for row in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "matches") {
+        let c = std.json.Cursor.new(row)
+        push_entry(mut out, openhub.adapter.dsh.read.text(c, "path"), openhub.adapter.dsh.read.text(c, "type"))
+    }
+    out
+}
+
+priv fn push_entry(mut out: Vec<openhub.model.file.Entry>, path: str, kind: str) {
+    if path == "" || path == "." || !openhub.model.file.is_below(path) || out.len() >= LISTED { return }
+    out.push(openhub.model.file.Entry { path: path.clone(), name: openhub.adapter.dsh.read.base(path), folder: kind == "directory" })
+}
+
+/// The bytes in an answer of two parts: first the bytes, then the JSON that describes them. None when it is not
+/// such an answer.
+pub fn first_part(body: Vec<u8>) -> Option<Vec<u8>> {
+    if body.len() < 4 || body[0] != '-' || body[1] != '-' { return .None }
+    let edge: u64 = 0
+    while edge < body.len() && body[edge] != 13 { edge += 1 }
+    let from = edge
+    while from + 4 <= body.len() && !(body[from] == 13 && body[from + 1] == 10 && body[from + 2] == 13 && body[from + 3] == 10) { from += 1 }
+    from += 4
+    // The description is short and stands behind the bytes, so its start is looked for from the end.
+    let seen: u64 = 0
+    let at = body.len()
+    while at > from {
+        at -= 1
+        if body[at] != 13 || at + 2 + edge > body.len() || body[at + 1] != 10 { continue }
+        let same = true
+        for i in 0..edge {
+            if body[at + 2 + i] != body[i] {
+                same = false
+                break
+            }
+        }
+        if !same { continue }
+        seen += 1
+        if seen == 2 {
+            let out: Vec<u8> = []
+            out.push_bytes(body[from..at])
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+// --- Work in the background
+
+/// `rows` of the stream.
+pub fn jobs(value: std.json.Cursor, session: str) -> Vec<openhub.model.item.Job> {
+    let out: Vec<openhub.model.item.Job> = []
+    for each in openhub.adapter.dsh.read.elements(value, "jobs") {
+        let c = std.json.Cursor.new(each)
+        let id = openhub.adapter.dsh.read.text(c, "id")
+        if id == "" { continue }
+        let status = openhub.adapter.dsh.read.text(c, "status")
+        let started = openhub.adapter.dsh.read.number(c, "startedAt")
+        let owner = openhub.adapter.dsh.read.text(c, "owner")
+        out.push(openhub.model.item.Job {
+            id
+            session: if owner == "" { session.clone() } else { owner }
+            title: openhub.adapter.dsh.read.text(c, "label")
+            kind: openhub.adapter.dsh.read.text(c, "kind")
+            state: if status == "running" {
+                openhub.model.item.JobState.Running
+            } else if status == "completed" {
+                openhub.model.item.JobState.Done
+            } else if status == "killed" || status == "cancelled" {
+                openhub.model.item.JobState.Stopped
+            } else {
+                openhub.model.item.JobState.Failed
+            }
+            started: if started > 0 { .Some(started) } else { .None }
+        })
+    }
+    out
+}
+
+// --- Terminals
+
+pub fn terminals(value: str) -> Vec<openhub.model.terminal.Terminal> {
+    let out: Vec<openhub.model.terminal.Terminal> = []
+    for each in openhub.adapter.dsh.read.items(std.json.Cursor.new(value)) {
+        let c = std.json.Cursor.new(each)
+        let id = openhub.adapter.dsh.read.text(c, "id")
+        if id == "" { continue }
+        out.push(openhub.model.terminal.Terminal {
+            id
+            title: openhub.adapter.dsh.read.text(c, "title")
+            folder: openhub.adapter.dsh.read.text(c, "cwd")
+            program: if openhub.adapter.dsh.read.child(c, "shell") is .Some(shell) { openhub.adapter.dsh.read.text(shell, "name") } else { "" }
+            running: openhub.adapter.dsh.read.text(c, "state") == "running"
+        })
+    }
+    out
+}
+
+// --- Models and presets
+
+/// Every model, and every model with each of its efforts.
+pub fn models(value: str) -> Vec<openhub.model.item.Choice> {
+    let out: Vec<openhub.model.item.Choice> = []
+    for each in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "groups") {
+        let group = std.json.Cursor.new(each)
+        let provider = openhub.adapter.dsh.read.text(group, "id")
+        let by = openhub.adapter.dsh.read.text(group, "name")
+        if by == "" { by = provider.clone() }
+        for one in openhub.adapter.dsh.read.elements(group, "models") {
+            let c = std.json.Cursor.new(one)
+            let id = "$provider/${openhub.adapter.dsh.read.text(c, "id")}"
+            let name = openhub.adapter.dsh.read.text(c, "name")
+            if name == "" { name = openhub.adapter.dsh.read.text(c, "id") }
+            out.push(openhub.model.item.Choice { id: id.clone(), name: name.clone(), group: by.clone() })
+            let .Some(reasoning) = openhub.adapter.dsh.read.child(c, "reasoning") else { continue }
+            for step in openhub.adapter.dsh.read.elements(reasoning, "efforts") {
+                let effort = std.json.Cursor.new(step)
+                let key = openhub.adapter.dsh.read.text(effort, "id")
+                if key != "" { out.push(openhub.model.item.Choice { id: "$id#$key", name: "$name (${openhub.adapter.dsh.read.text(effort, "name")})", group: by.clone() }) }
+            }
+        }
+    }
+    out
+}
+
+pub fn presets(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for each in openhub.adapter.dsh.read.elements(std.json.Cursor.new(value), "presets") {
+        let id = openhub.adapter.dsh.read.text(std.json.Cursor.new(each), "id")
+        if id != "" { out.push(id) }
+    }
+    out
+}
+
+// --- Things around the agents
+
+/// An item with everything there is to read about it.
+pub struct Known {
+    pub item: openhub.model.item.Item
+    pub detail: openhub.model.item.Detail
+}
+
+/// The word in the language of the server, or the English one of a table.
+priv fn label(c: std.json.Cursor, key: str) -> str {
+    let .Some(value) = openhub.adapter.dsh.read.child(c, key) else { return "" }
+    let kind = value.kind() catch { std.json.Bad { .. } => return "" }
+    if kind == std.json.Kind.Object { openhub.adapter.dsh.read.text(value, "en") } else { openhub.adapter.dsh.read.plain(value) }
+}
+
+priv fn line(mut out: Vec<openhub.model.item.Line>, name: str, value: str) {
+    if value != "" { out.push(openhub.model.item.Line { name: name.clone(), value: value.clone() }) }
+}
+
+priv fn known(kind: openhub.model.item.Kind, id: str, name: str, detail: str, state: openhub.model.item.State, lines: Vec<openhub.model.item.Line>, text: str) -> Known {
+    Known {
+        item: openhub.model.item.Item { kind, id: id.clone(), name: name.clone(), detail: detail.clone(), state }
+        detail: openhub.model.item.Detail { kind, id: id.clone(), lines: lines.clone(), text: text.clone() }
+    }
+}
+
+/// `value` is the list of the server for this kind. An address, header or environment value of a server is never
+/// copied (I-9).
+pub fn items(kind: openhub.model.item.Kind, value: str) -> Vec<Known> {
+    let out: Vec<Known> = []
+    let c = std.json.Cursor.new(value)
+    let rows = match kind {
+        .Skill => openhub.adapter.dsh.read.elements(c, "skills")
+        .Agent => openhub.adapter.dsh.read.elements(c, "presets")
+        _ => openhub.adapter.dsh.read.items(c)
+    }
+    for row in rows {
+        let r = std.json.Cursor.new(row)
+        let lines: Vec<openhub.model.item.Line> = []
+        let name = openhub.adapter.dsh.read.text(r, "name")
+        match kind {
+            .Mcp => {
+                if name == "" { continue }
+                let status = openhub.adapter.dsh.read.child(r, "status") ?? std.json.Cursor.new("{}")
+                let word = openhub.adapter.dsh.read.text(status, "state")
+                let error = openhub.adapter.dsh.read.text(status, "lastError")
+                line(mut lines, "state", word)
+                line(mut lines, "reason", openhub.adapter.dsh.read.text(status, "reason"))
+                if openhub.adapter.dsh.read.child(status, "toolCount") is .Some(count) { line(mut lines, "tools", openhub.adapter.dsh.read.raw(count)) }
+                out.push(known(kind, name, name, error, mcp_state(word), lines, error))
+            }
+            .Skill => {
+                if name == "" { continue }
+                line(mut lines, "path", openhub.adapter.dsh.read.text(r, "path"))
+                let words = openhub.adapter.dsh.read.text(r, "description")
+                out.push(known(kind, name, name, words, openhub.model.item.State.On, lines, words))
+            }
+            .Command => {
+                if name == "" { continue }
+                if openhub.adapter.dsh.read.child(r, "input") is .Some(input) { line(mut lines, "input", openhub.adapter.dsh.read.text(input, "hint")) }
+                let words = label(r, "description")
+                out.push(known(kind, name, name, words, openhub.model.item.State.On, lines, words))
+            }
+            .Agent => {
+                let id = openhub.adapter.dsh.read.text(r, "id")
+                if id != "" { out.push(known(kind, id, id, "", openhub.model.item.State.On, lines, "")) }
+            }
+            .Provider => {
+                let id = openhub.adapter.dsh.read.text(r, "id")
+                if id != "" { out.push(known(kind, id, if name == "" { id } else { name }, "", openhub.model.item.State.On, lines, "")) }
+            }
+            .Plugin => {
+                if name == "" { continue }
+                line(mut lines, "version", openhub.adapter.dsh.read.text(r, "version"))
+                line(mut lines, "availability", openhub.adapter.dsh.read.text(r, "availability"))
+                let shown = ""
+                let words = openhub.adapter.dsh.read.text(r, "description")
+                if openhub.adapter.dsh.read.child(r, "meta") is .Some(meta) {
+                    shown = label(meta, "title")
+                    let better = label(meta, "description")
+                    if better != "" { words = better }
+                }
+                let state = if openhub.adapter.dsh.read.flag(r, "enabled") { openhub.model.item.State.On } else { openhub.model.item.State.Off }
+                out.push(known(kind, name, if shown == "" { name } else { shown }, words, state, lines, words))
+            }
+            .Automation => {
+                let id = openhub.adapter.dsh.read.text(r, "id")
+                if id == "" { continue }
+                let title = openhub.adapter.dsh.read.text(r, "title")
+                if title == "" { title = name.clone() }
+                if title == "" { title = openhub.adapter.dsh.read.short(openhub.adapter.dsh.read.text(r, "prompt"), 80) }
+                if title == "" { title = id.clone() }
+                let status = openhub.adapter.dsh.read.text(r, "status")
+                for key in ["status", "kind", "expression", "time", "everySeconds", "timeZone", "scheduledAt"] {
+                    if openhub.adapter.dsh.read.child(r, key) is .Some(value) { line(mut lines, key, openhub.adapter.dsh.read.plain(value)) }
+                }
+                let one = known(kind, id, title, status, if status == "active" { openhub.model.item.State.On } else { openhub.model.item.State.Off }, lines, openhub.adapter.dsh.read.text(r, "prompt"))
+                one.item.runnable = status != "ended"
+                one.item.switchable = status != "ended"
+                out.push(one)
+            }
+        }
+    }
+    out
+}
+
+priv fn mcp_state(word: str) -> openhub.model.item.State {
+    if word == "connected" { return openhub.model.item.State.On }
+    if word == "connecting" || word == "reconnecting" { return openhub.model.item.State.Starting }
+    if word == "disabled" || word == "closed" { return openhub.model.item.State.Off }
+    if word.starts_with("waiting-") { return openhub.model.item.State.NeedsSignIn }
+    openhub.model.item.State.Failed
+}

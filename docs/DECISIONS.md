@@ -1061,6 +1061,27 @@ The reducer must also refuse a disabled action, because the flag only describes 
 
 Verification: guards, Java 108/108, Blood 259/259, component frames 114/114, app frames 27/27, SQL 51 statements, debug, sample and release builds. Against an isolated OpenCode 2.7.0: the export of an empty session, and running an automation the server does not know. Phone (Xiaomi `sweet`, Android 13, release APK): fresh start with no demo data, password sign-in to real server through ADB reverse, real sessions listed/opened, new session created, Files view decoded and displayed a real PNG through the Java/Blood image pipeline, Session options/Files/Changes/Related/Terminal screens opened, terminal opt-in and terminal creation verified. Still untested on phone: the system file chooser, TalkBack on pictures/steps, image-heavy scrolling, image zoom (not implemented), and frame-time/perf measurements.
 
+### D-49 DeepSeek Harness as the second real adapter
+
+2026-12-31. `core/adapter/dsh/` with its fixtures. Changes the contract and the bridge a little, for all adapters. What is covered is in `docs/coverage/dsh.md`, the facts are in ADAPTERS §4.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Which adapter answers an address | A link with a secret goes only to the adapter that makes such links. A plain address is asked by each adapter in turn, and the one that recognises its server takes over the sign-in | A plain address does not say what lives there, and a user should not have to choose. A secret must not reach an adapter that did not make it |
+| Random bytes | A new need `Random` and the op `vault.random` (51), at most 64 bytes | The phone makes the secret of a pairing. An adapter has no I/O, and a guess from the clock would be no secret |
+| Second way to sign in | `Code` carries `other`, and `SignInAnswer` has `Other`. One neutral button | Pairing comes first because nothing has to be typed. The token stays for a server that nobody sits at |
+| Two flags split off | `detach` from `jobs`, `updates` from `details` | DSH has background work and details, but neither of these two (I-10) |
+| A prompt with a lost answer | Sent once more with the same `requestId`, only after a connection that broke. Then the app says that it does not know | Both versions start one turn for the same id; this was tried on both |
+| Large sessions | A stream whose first message is larger than 1 MiB is replaced by reading pages | Java refuses such a message, and a larger limit would fill the memory of the phone |
+| Approvals | Once or no. The input comes from the log, also for a call made by code. Without it Allow stays off | The server has no other scope (I-8) |
+| Plugins | Shown, not switched | The connection of the phone is made of plugins, and one press could cut it off |
+| Schedules | Pause, resume and run now with the controls that exist | They change nothing that the server cannot take back, apart from the run that is asked for |
+| Terminals | Drawn in the adapter from raw codes to plain text; the opt-in of D-47 applies | The server has no picture of the screen to ask for |
+| Versions | 0.3 and 0.4. Another one is refused with both versions shown | Method names and arguments differ between the two already |
+| Guard `brand` | `core/test/dsh_tests.blood` is exempt beside the adapter and the registry | Its recorded answers have the server's own names. No other test or screen may |
+
+Verification: guards, Java 109/109, Blood 320/320 (58 of them for this adapter, 9 of those are replays of recorded traffic), component frames 114/114, app frames 27/27, SQL 51 statements, debug, sample and release builds. Image goldens were not run, because this host has no renderer for them. Against isolated servers of 0.3.0-rc.1 and 0.4.1-alpha.1 with a scripted model: what `docs/coverage/dsh.md` calls Live. **Not run on a phone**, and not against the owner's server.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25; their numbers are not reused.
@@ -1089,4 +1110,4 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Blood on Android: notch rendering | Unproven; the M0 spike S-1 decides (ROADMAP §3). |
 | Blood on Android: frame pacing | Measured 2026-12-30 and failed; the root cause is **[U]** (D-33). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |
-| DSH protocol facts | Taken from the legacy plan, which read DSH source. The deployed DSH (0.3.0-rc.1) differs from the local source (0.4.1-alpha.1); verified against the real server in M1. |
+| DSH protocol facts | **[V]** for both versions against isolated servers since D-49. The owner's own server and a QR ticket stay **[U]** (ADAPTERS §4). |
