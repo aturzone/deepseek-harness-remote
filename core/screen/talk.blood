@@ -1,0 +1,157 @@
+/// Which rows of a long transcript are laid out. The toolkit goes through every node in every frame, also those that are
+/// far off the screen, so a transcript that stands there whole costs more with each message. Only the rows around the
+/// screen are drawn therefore, and a run of the others is one empty box of exactly their height. Every row keeps its
+/// place, and the page its length.
+///
+/// A height is never guessed: a row is drawn until it has been laid out once. It counts as long as its `stamp` stays,
+/// which holds everything that the row is made from, and the `base`, which holds what all of them depend on.
+namespace openhub.screen.talk
+
+pub struct Line {
+    pub row: openhub.screen.session.Row
+    pub id: ui.Id
+    pub stamp: u64
+    /// Its height can change without a change of the transcript, so it is always drawn.
+    pub loose: bool = false
+    /// Its height once it has been laid out, and 0 until then.
+    pub high: f32 = 0.0
+    pub known: bool = false
+    /// The last frame left it out. When it is back it stands still: it does not arrive a second time.
+    pub away: bool = false
+}
+
+pub struct Talk {
+    /// The session they belong to.
+    pub of: u64 = 0
+    pub base: u64 = 0
+    pub lines: Vec<Line> = []
+    /// Where the first row starts inside of the scrolling part.
+    pub origin: f32 = 0.0
+    /// The rows that are drawn: `end` is the first one behind them.
+    pub first: u64 = 0
+    pub end: u64 = 0
+    /// How far they reach, from the first row.
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    pub ahead: f32 = openhub.ui.tokens.TALK_AHEAD
+}
+
+/// What a row is made from, besides the base. `open` are the groups and files that are unfolded.
+pub fn line(
+    row: openhub.screen.session.Row, blocks: Vec<openhub.model.block.Block>, open: Vec<str>, talk: ui.Id, waits: |str| -> bool,
+) -> Line {
+    let stamp = ui.stamp_mix(if row.kind == openhub.screen.session.RowKind.Steps { 1u64 } else { 2u64 }, if row.start == 0 { 1u64 } else { 0u64 })
+    let loose = false
+    for i in row.start..std.num.max<u64>(row.end, row.start + 1) {
+        stamp = ui.stamp_mix(stamp, std.Hash.hash(blocks[i]))
+        match blocks[i].body {
+            // Its clock runs.
+            .Step { state, .. } => if state == openhub.model.block.StepState.Running { loose = true }
+            // It waits for pixels, and what comes instead of them is as high as it is.
+            .Image { .. } => { loose = true }
+            .Request { request } => { stamp = ui.stamp_mix(stamp, if waits(request) { 1u64 } else { 2u64 }) }
+            .Diff { files, .. } => for file in files {
+                stamp = ui.stamp_mix(stamp, if open.contains(openhub.screen.parts.file_key(openhub.screen.session.row_key(row, blocks), file.path)) { 1u64 } else { 2u64 })
+            }
+            _ => ()
+        }
+    }
+    if row.kind == openhub.screen.session.RowKind.Steps {
+        let group = blocks[row.start].id
+        let steps: u64 = if open.contains(group) { 1u64 } else { 2u64 }
+        stamp = ui.stamp_mix(stamp, if open.contains(openhub.screen.session.fan_key(group)) { steps + 2u64 } else { steps })
+    }
+    Line { row, id: talk.child(openhub.screen.session.row_key(row, blocks)), stamp, loose }
+}
+
+/// Takes the rows as they are now. One that has not changed keeps its height.
+pub fn Talk.take(mut t: Talk, of: u64, base: u64, move lines: Vec<Line>) {
+    if t.of == of && t.base == base {
+        // Mostly the same rows, with one more at the end or a page more at the beginning.
+        let places: Map<u64, u64> = []
+        for i in 0..t.lines.len() { places.insert(t.lines[i].id.bits, i) }
+        for i in 0..lines.len() {
+            let at = places.get(lines[i].id.bits) ?? std.u64.MAX
+            if at == std.u64.MAX { continue }
+            lines[i].away = t.lines[at].away
+            if t.lines[at].stamp == lines[i].stamp {
+                lines[i].high = t.lines[at].high
+                lines[i].known = t.lines[at].known
+            }
+        }
+    }
+    t.of = of
+    t.base = base
+    t.lines = move lines
+    // The places have moved: the next `aim` chooses again.
+    t.first = 0
+    t.end = 0
+    t.from = 0.0
+    t.to = 0.0
+}
+
+/// Whether row `i` is left out of this frame.
+pub fn Talk.skips(t: Talk, i: u64) -> bool {
+    !(i >= t.first && i < t.end) && t.lines[i].known && !t.lines[i].loose
+}
+
+/// How many rows are there although they are not near the screen, because nobody knows their height.
+pub fn Talk.strays(t: Talk) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.lines.len() { if (i < t.first || i >= t.end) && !t.lines[i].loose && !t.skips(i) { n += 1 } }
+    n
+}
+
+/// Whether the plan is for these rows. One that is not is ignored, and everything is drawn.
+pub fn Talk.fits(t: Talk, rows: Vec<openhub.screen.session.Row>) -> bool {
+    if t.lines.len() != rows.len() { return false }
+    for i in 0..rows.len() { if t.lines[i].row != rows[i] { return false } }
+    true
+}
+
+/// Chooses the rows for the part of the page between `top` and `bottom`, both from the top of the scrolling part. False when
+/// the ones of the last frame still reach far enough.
+pub fn Talk.aim(mut t: Talk, top: f32, bottom: f32, edge: f32) -> bool {
+    let n = t.lines.len()
+    // This is asked in every frame, and mostly the answer is here.
+    let high = bottom - top
+    let low = top - t.origin
+    let end = low + high
+    if t.end > t.first && (t.from <= low - edge || t.first == 0) && (t.to >= end + edge || t.end == n && t.to > low) { return false }
+    // A page that is sent to its end stands far beyond it until it has been laid out.
+    let all: f32 = 0.0
+    for l in t.lines { all += l.high + openhub.ui.tokens.SPACE_16 }
+    if low > all { low = all }
+    if low < 0.0 - high { low = 0.0 - high }
+    end = low + high
+    let first = n
+    let last: u64 = 0
+    let y: f32 = 0.0
+    for i in 0..n {
+        let next = y + t.lines[i].high
+        if next >= low - t.ahead && y <= end + t.ahead {
+            if first == n {
+                first = i
+                t.from = y
+            }
+            last = i + 1
+            t.to = next
+        }
+        y = next + openhub.ui.tokens.SPACE_16
+    }
+    if first == n { first = 0 }
+    let same = first == t.first && last == t.end
+    t.first = first
+    t.end = last
+    !same
+}
+
+/// The height of the box for the rows `from` to `end`, with the gaps between them.
+pub fn Talk.room(t: Talk, from: u64, end: u64) -> f32 {
+    let high: f32 = 0.0
+    for i in from..end {
+        if i > from { high += openhub.ui.tokens.SPACE_16 }
+        high += t.lines[i].high
+    }
+    high
+}

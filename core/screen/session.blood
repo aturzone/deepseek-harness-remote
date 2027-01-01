@@ -58,6 +58,8 @@ pub struct View {
     pub images: openhub.screen.common.Images = openhub.screen.common.Images {}
     /// What the edges of the phone take from its width.
     pub side: f32 = 0.0
+    /// The rows that are laid out. Without a plan all are.
+    pub talk: openhub.screen.talk.Talk = openhub.screen.talk.Talk {}
 }
 
 pub fn draw(
@@ -422,6 +424,7 @@ priv fn request_cards(
 @derive(Copy, Eq)
 pub enum RowKind { Block, Steps }
 
+@derive(Copy, Eq)
 pub struct Row {
     pub kind: RowKind
     /// First block index; exclusive end for a step group.
@@ -435,9 +438,9 @@ pub fn rows(blocks: Vec<openhub.model.block.Block>) -> Vec<Row> {
     let i: u64 = 0
     let n = blocks.len()
     while i < n {
-        if is_step(blocks[i].clone()) {
+        if is_step(blocks[i]) {
             let start = i
-            while i < n && is_step(blocks[i].clone()) { i += 1 }
+            while i < n && is_step(blocks[i]) { i += 1 }
             out.push(Row { kind: RowKind.Steps, start, end: i })
         } else {
             out.push(Row { kind: RowKind.Block, start: i, end: i })
@@ -490,7 +493,7 @@ priv fn transcript(
             v.end(move middle)
         }
     }
-    let blocks = view.transcript.blocks.clone()
+    let blocks = view.transcript.blocks
     if blocks.len() == 0 {
         // Someone who waits for an answer has said something already.
         if has_requests(view) { return }
@@ -501,14 +504,33 @@ priv fn transcript(
         v.end(move seat)
         return
     }
-    let list = rows(blocks.clone())
-    for row in list {
-        if row.kind == RowKind.Steps {
-            steps(look, mut v, row, blocks.clone(), view.clone(), words, lang)
-        } else {
-            block(look, mut v, blocks[row.start].clone(), row.start == 0, view.clone(), words, lang)
+    let list = rows(blocks)
+    let planned = view.talk.fits(list)
+    let at: u64 = 0
+    while at < list.len() {
+        if planned && view.talk.skips(at) {
+            let from = at
+            while at < list.len() && view.talk.skips(at) { at += 1 }
+            v.spacer("away$from", .Fixed { pt: 0.0 }, .Fixed { pt: view.talk.room(from, at) })
+            continue
         }
+        let row = list[at]
+        // What was only out of sight does not arrive again.
+        let own = look
+        if planned && view.talk.lines[at].away { own.settled = true }
+        if row.kind == RowKind.Steps {
+            steps(own, mut v, row, blocks, view, words, lang)
+        } else {
+            block(own, mut v, blocks[row.start], row.start == 0, view, words, lang)
+        }
+        at += 1
     }
+}
+
+/// The key of the one node that a row is.
+pub fn row_key(row: Row, blocks: Vec<openhub.model.block.Block>) -> str {
+    let id = blocks[row.start].id
+    if row.kind == RowKind.Steps { "g_$id" } else { "b_$id" }
 }
 
 /// The key of the controls of a group in the list of what is open. Only one group at a time has them out.
@@ -629,7 +651,7 @@ priv fn steps(
     }
     let press = Msg.ToggleGroup { key: if controls.len() > 1 { fan.clone() } else { first_id.clone() } }
     openhub.ui.components.step_group.draw(
-        look, mut v, "g_${first_id}", group, items, controls, view.open_groups.contains(fan), open, move press, |at| Msg.OpenOutput { output: outputs[at].clone() },
+        look, mut v, row_key(row, blocks), group, items, controls, view.open_groups.contains(fan), open, move press, |at| Msg.OpenOutput { output: outputs[at].clone() },
     )
 }
 

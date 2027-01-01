@@ -136,6 +136,8 @@ pub struct Model {
     priv reader_seen: bool = true
     /// Something was changed, so what was read may be old.
     priv was_busy: bool = false
+    /// The rows of the transcript on the screen that are laid out (`ViewState.keep_talk`).
+    talk: openhub.screen.talk.Talk = openhub.screen.talk.Talk {}
     /// The session that was there before Start was pressed. None while nothing is started.
     priv starting: Option<Option<openhub.state.catalog.Created>> = Option.None
     /// The session that is being archived or deleted.
@@ -2432,6 +2434,8 @@ priv fn ViewState.keep_place(mut s: ViewState) {
         s.places = kept
         s.model.settled_until = if back { s.model.host_ns + openhub.ui.motion.SETTLED_NS } else { 0u64 }
         s.landing = !back && screen is .Session { .. }
+        // Everything arrives with a screen that is new.
+        for i in 0..s.model.talk.lines.len() { s.model.talk.lines[i].away = false }
         s.at = .Some(screen.clone())
     } else if waits > s.asked {
         s.landing = false
@@ -2446,6 +2450,107 @@ priv fn ViewState.keep_place(mut s: ViewState) {
         s.scroll_to(id, openhub.ui.tokens.PAGE_END)
     }
 }
+
+priv fn talk_id() -> ui.Id { scroll_id(.Hub).child("page").child("deck").child("talk") }
+
+/// Before a frame: takes the transcript as it is now, and chooses the rows around the screen. The transcript can only look
+/// different in a frame that is drawn anew, so only then it is read.
+priv fn ViewState.keep_talk(mut s: ViewState) {
+    let route = s.model.app.route.current()
+    let .Session { source, session } = route else { return }
+    if s.surface.inner.window.pending is ui.engine.FrameKind.Rebuild { .. } {
+        let lines: Vec<openhub.screen.talk.Line> = []
+        let hub = s.model.app.hub
+        // Read where it is: a copy of a long transcript is slow.
+        if hub.sessions.find_transcript(source, session) is .Some(at) && hub.sessions.transcripts[at].loaded {
+            let id = talk_id()
+            for row in openhub.screen.session.rows(hub.sessions.transcripts[at].blocks) {
+                lines.push(openhub.screen.talk.line(row, hub.sessions.transcripts[at].blocks, s.model.open_groups, id, |request| match hub.approvals.entry(source, request) {
+                    .Some(e) => e.stage != openhub.model.approval_gate.Stage.Closed
+                    .None => false
+                }))
+            }
+        }
+        let base = s.talk_base(source, session)
+        s.model.talk.take(ui.stamp_mix(std.Hash.hash(source), std.Hash.hash(session)), base, move lines)
+    }
+    if s.aim_talk() { s.surface.inner.window.invalidate() }
+}
+
+/// What the height of every row depends on besides the row itself: the width, the size and the language of the text, and
+/// what the source can do.
+priv fn ViewState.talk_base(s: ViewState, source: str, session: str) -> u64 {
+    let w = s.surface.inner.window
+    let n = ui.stamp_mix(w.slab.v.vw.to_bits().to_u64(), w.slab.v.vh.to_bits().to_u64())
+    let sizes = s.model.look().sizes
+    let waits = false
+    for entry in s.model.app.hub.approvals.entries { if entry.source == source && entry.request.session == session { waits = true } }
+    for f in [s.model.insets.left, s.model.insets.right, w.eph.pixel_scale, sizes.heading, sizes.body, sizes.label, sizes.note, sizes.code] {
+        n = ui.stamp_mix(n, f.to_bits().to_u64())
+    }
+    let caps = s.model.app.hub.capabilities(source)
+    for b in [s.model.app.language() == openhub.text.format.Language.Persian, waits, caps.output, caps.save_files, caps.media] {
+        n = ui.stamp_mix(n, if b { 1u64 } else { 2u64 })
+    }
+    ui.stamp_mix(n, s.model.app.hub.zone.to_u64())
+}
+
+/// Chooses the rows for where the page stands now. True when they are others than in the last frame.
+priv fn ViewState.aim_talk(mut s: ViewState) -> bool {
+    if s.model.talk.lines.len() == 0 { return false }
+    let w = s.surface.inner.window
+    let top = w.eph.scroll_at(scroll_id(.Hub), w.now_ns).x
+    let high = match w.rect_of(scroll_id(.Hub)) { .Some(r) => r.h, .None => w.slab.v.vh }
+    s.model.talk.aim(top, top + high, openhub.ui.tokens.TALK_EDGE)
+}
+
+/// After a layout: reads how high the rows are and where the first one starts. True when the frame has to be drawn once more
+/// before it is shown, because the page stands elsewhere than expected or because many rows were only there to be measured.
+priv fn ViewState.settle_talk(mut s: ViewState) -> bool {
+    if s.model.talk.lines.len() == 0 || !(s.model.app.route.current() is .Session { .. }) { return false }
+    if !s.surface.inner.window.slab.ran.contains(ui.engine.Phase.Layout) { return false }
+    let strays = s.model.talk.strays()
+    let w = s.surface.inner.window
+    let .Some(talk) = w.slab.v.decl.find(talk_id()) else { return false }
+    let .Some(scroll) = w.slab.v.decl.find(scroll_id(.Hub)) else { return false }
+    let after = w.slab.v.decl.end[talk.to_u64()].to_u64()
+    let node = talk.to_u64() + 1
+    let i: u64 = 0
+    let above: f32 = 0.0
+    let begun = false
+    while node < after && i < s.model.talk.lines.len() {
+        let id = w.slab.v.decl.id[node]
+        // The rows stand in their order. What is no row, such as a notice above them, is passed by.
+        let at = i
+        while at < s.model.talk.lines.len() && s.model.talk.lines[at].id != id { at += 1 }
+        if at < s.model.talk.lines.len() {
+            for k in i..at { s.model.talk.lines[k].away = true }
+            let r = w.slab.laid.target[node]
+            s.model.talk.lines[at].high = r.h
+            s.model.talk.lines[at].known = true
+            s.model.talk.lines[at].away = false
+            if !begun {
+                begun = true
+                if at > 0 { above = s.model.talk.room(0, at) + openhub.ui.tokens.SPACE_16 }
+                s.model.talk.origin = r.y - w.slab.laid.target[scroll.to_u64()].y - above
+            }
+            i = at + 1
+        }
+        node = w.slab.v.decl.end[node].to_u64()
+    }
+    for k in i..s.model.talk.lines.len() { s.model.talk.lines[k].away = true }
+    // A few rows that were drawn to be measured may stay until the next frame that is drawn anew.
+    let again = strays > STRAYS
+    if again {
+        s.model.talk.first = 0
+        s.model.talk.end = 0
+    }
+    if !s.aim_talk() && !again { return false }
+    s.surface.inner.window.invalidate()
+    true
+}
+
+priv const STRAYS: u64 = 8
 
 /// The pages of a handover are one screen. Each one starts at its top, so that nobody comes to Send without having passed
 /// where the text goes and what was found in it. A warning leads to its line.
@@ -2585,7 +2690,10 @@ pub fn event(
             s.keep_place()
             let focus_before = s.surface.inner.window.focused()
             s.model.sync_editors(focus_before)
+            s.keep_talk()
             s.surface.step(s.model, handle)
+            // What was laid out can be higher than it was, or the page shorter. Nothing is shown until it is right.
+            for _ in 0u64..2u64 { if s.settle_talk() { s.surface.step(s.model, handle) } else { break } }
             let focused = s.surface.inner.window.focused()
             s.land_seek()
             // The keyboard's own text field takes over from the drawn one, but not while the search field grows.
@@ -2908,9 +3016,10 @@ priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model
         .Some(e) => e.sample
         .None => false
     }
-    let has_transcript = s.app.hub.sessions.transcript(source.clone(), session.clone()) is .Some(_)
-    let transcript = match s.app.hub.sessions.transcript(source.clone(), session.clone()) {
-        .Some(t) => t.clone()
+    let found = s.app.hub.sessions.transcript(source, session)
+    let has_transcript = found is .Some(_)
+    let transcript = match move found {
+        .Some(t) => t
         .None => openhub.state.session.Transcript { source: source.clone(), session: session.clone() }
     }
     let view = openhub.screen.session.View {
@@ -2931,6 +3040,7 @@ priv fn draw_session_route(mut sv: ui.View<openhub.screen.session.Msg>, s: Model
         now: s.wall_ms
         images: images_of(s)
         side: s.insets.left + s.insets.right
+        talk: s.talk.clone()
     }
     openhub.screen.session.draw(look, mut sv, view, words, lang)
 }
