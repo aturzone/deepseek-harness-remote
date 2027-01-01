@@ -23,11 +23,18 @@ pub struct Entry {
     pub last_contact: Option<i64> = Option.None
     /// A failure outside a call, kept for a notice.
     pub last_failure: Option<openhub.model.failure.Failure> = Option.None
+    /// The hub this binding belongs to (D-150); `openhub.model.hub.id_for(id)` when it was not set.
+    pub hub: str = ""
+    /// The harness kind; the adapter id when it was not set.
+    pub kind: str = ""
+    pub manage: openhub.model.hub.Manage = openhub.model.hub.Manage.Direct
 }
 
 @derive(Eq)
 pub struct State {
     pub entries: Vec<Entry> = []
+    /// Hubs known on this phone. Bindings live in `entries` and carry their hub id.
+    pub hubs: Vec<openhub.model.hub.Hub> = []
 }
 
 pub enum Msg {
@@ -63,14 +70,47 @@ pub fn State.entry(s: State, id: str) -> Option<Entry> {
 /// True when the source was not known yet. Adding twice changes nothing.
 pub fn State.add(mut s: State, info: openhub.model.source.Source, capabilities: openhub.model.capability.Capabilities) -> bool {
     if s.find(info.id) is .Some(_) { return false }
+    let hub = info.hub_id()
     s.entries.push(Entry {
         id: info.id.clone()
         name: info.name.clone()
         adapter: info.adapter.clone()
         sample: info.sample
         capabilities
+        hub: hub.clone()
+        kind: info.kind_id()
+        manage: info.manage
     })
+    if s.hub(hub.clone()) is .None {
+        s.hubs.push(openhub.model.hub.Hub { id: hub, name: info.name.clone(), sample: info.sample })
+    }
     true
+}
+
+/// The hub with `id`, if any.
+pub fn State.hub(s: State, id: str) -> Option<openhub.model.hub.Hub> {
+    for hub in s.hubs {
+        if hub.id == id { return .Some(hub.clone()) }
+    }
+    .None
+}
+
+/// The hub a binding belongs to. A binding that was never given a hub belongs to its direct one-binding hub.
+pub fn State.hub_of(s: State, source: str) -> str {
+    for entry in s.entries {
+        if entry.id == source { return if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(source) } }
+    }
+    openhub.model.hub.id_for(source)
+}
+
+/// The bindings of a hub, in insertion order.
+pub fn State.bindings_of(s: State, hub: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for entry in s.entries {
+        let own = if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(entry.id.clone()) }
+        if own == hub { out.push(entry.clone()) }
+    }
+    out
 }
 
 /// The reducer. Returns whether anything visible changed.
@@ -79,7 +119,13 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
         .Add { info, capabilities } => s.add(info, capabilities)
         .Remove { source } => {
             let .Some(i) = s.find(source) else { return false }
+            let hub = s.entries[i].hub.clone()
             let _ = s.entries.remove(i) catch { NotFound {} => return false }
+            if hub != "" {
+                let left = false
+                for entry in s.entries { if entry.hub == hub { left = true } }
+                if !left { s.hubs.retain { h => h.id != hub } }
+            }
             true
         }
         .Fact { source, fact } => {

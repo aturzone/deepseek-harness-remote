@@ -33,6 +33,40 @@ pub struct SessionRow {
     pub folder: str = ""
     pub parent: Option<str> = Option.None
     pub copy_of: Option<str> = Option.None
+    /// Hub and binding of the session (D-150). Empty on rows written before version 9 until filled.
+    pub hub: str = ""
+    pub binding: str = ""
+    pub agent: str = ""
+    pub model: str = ""
+}
+
+/// A hub: one user-owned machine (D-150).
+pub struct HubRow {
+    pub id: str
+    pub name: str
+    pub sample: bool = false
+}
+
+/// One harness binding, stored in `sources` with its hub and kind. `source` remains the binding id.
+pub struct BindingRow {
+    pub id: str
+    pub hub: str
+    pub kind: str
+    pub name: str
+    pub adapter: str
+    pub capabilities: Vec<u8>
+    pub alert_mode: i64
+    pub last_contact: Option<i64>
+    pub manage: i64
+}
+
+/// A user alias/default for one agent of one binding; the agent itself belongs to its binding.
+pub struct AgentRow {
+    pub hub: str
+    pub binding: str
+    pub agent: str
+    pub alias: Option<str> = Option.None
+    pub is_default: bool = false
 }
 
 // --- meta
@@ -136,6 +170,101 @@ pub fn clear_meta(key: str) -> openhub.port.db.Statement {
     s
 }
 
+// --- hubs and bindings (D-150, schema 9)
+
+/// Columns: id, name, sample.
+pub fn list_hubs() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT id, name, sample FROM hubs ORDER BY name, id")
+}
+
+/// Creates a hub only when it is missing. Saving a binding never renames an existing hub.
+pub fn insert_hub(row: HubRow) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("INSERT OR IGNORE INTO hubs (name, sample, id) VALUES (?, ?, ?)")
+    s.args.push(text(row.name))
+    s.args.push(int(if row.sample { 1 } else { 0 }))
+    s.args.push(text(row.id))
+    s
+}
+
+pub fn put_hub(row: HubRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE hubs SET name = ?, sample = ? WHERE id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO hubs (name, sample, id) VALUES (?, ?, ?)")
+    update.args.push(text(row.name))
+    update.args.push(int(if row.sample { 1 } else { 0 }))
+    update.args.push(text(row.id))
+    insert.args.push(text(row.name))
+    insert.args.push(int(if row.sample { 1 } else { 0 }))
+    insert.args.push(text(row.id))
+    pair(move update, move insert)
+}
+
+/// A hub and every binding under it. Bindings cascade to their sessions and cached rows.
+pub fn remove_hub(id: str) -> Vec<openhub.port.db.Statement> {
+    let bindings = openhub.port.db.statement("DELETE FROM sources WHERE hub = ?")
+    bindings.args.push(text(id))
+    let hub = openhub.port.db.statement("DELETE FROM hubs WHERE id = ?")
+    hub.args.push(text(id))
+    [bindings, hub]
+}
+
+/// Removes a hub only after its last binding is gone; called when a binding is forgotten.
+pub fn remove_orphan_hub(id: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM hubs WHERE id = ? AND NOT EXISTS (SELECT 1 FROM sources WHERE hub = ?)")
+    s.args.push(text(id))
+    s.args.push(text(id))
+    s
+}
+
+/// Columns: id, hub, kind, name, adapter, capabilities, alert_mode, last_contact, manage_mode.
+pub fn list_bindings() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT id, hub, kind, name, adapter, capabilities, alert_mode, last_contact, manage_mode FROM sources ORDER BY hub, name, id")
+}
+
+pub fn put_binding(row: BindingRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE sources SET hub = ?, kind = ?, name = ?, adapter = ?, capabilities = ?, alert_mode = ?, last_contact = ?, manage_mode = ? WHERE id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sources (hub, kind, name, adapter, capabilities, alert_mode, last_contact, manage_mode, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    bind_binding(mut update, row)
+    bind_binding(mut insert, row)
+    pair(move update, move insert)
+}
+
+/// Attach an existing binding to another hub after explicit confirmation. Never merges by hostname.
+pub fn set_binding_hub(id: str, hub: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("UPDATE sources SET hub = ? WHERE id = ?")
+    s.args.push(text(hub))
+    s.args.push(text(id))
+    s
+}
+
+/// Columns: hub, binding, agent, alias, is_default.
+pub fn list_agents() -> openhub.port.db.Statement {
+    openhub.port.db.statement("SELECT hub, binding, agent, alias, is_default FROM hub_agents ORDER BY hub, binding, agent")
+}
+
+pub fn put_agent(row: AgentRow) -> Vec<openhub.port.db.Statement> {
+    let update = openhub.port.db.statement("UPDATE hub_agents SET alias = ?, is_default = ? WHERE hub = ? AND binding = ? AND agent = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO hub_agents (alias, is_default, hub, binding, agent) VALUES (?, ?, ?, ?, ?)")
+    update.args.push(text_or_null(row.alias))
+    update.args.push(int(if row.is_default { 1 } else { 0 }))
+    update.args.push(text(row.hub))
+    update.args.push(text(row.binding))
+    update.args.push(text(row.agent))
+    insert.args.push(text_or_null(row.alias))
+    insert.args.push(int(if row.is_default { 1 } else { 0 }))
+    insert.args.push(text(row.hub))
+    insert.args.push(text(row.binding))
+    insert.args.push(text(row.agent))
+    pair(move update, move insert)
+}
+
+pub fn remove_agent(hub: str, binding: str, agent: str) -> openhub.port.db.Statement {
+    let s = openhub.port.db.statement("DELETE FROM hub_agents WHERE hub = ? AND binding = ? AND agent = ?")
+    s.args.push(text(hub))
+    s.args.push(text(binding))
+    s.args.push(text(agent))
+    s
+}
+
 // --- sources
 
 /// Columns: id, name, adapter, capabilities, alert_mode, last_contact.
@@ -229,16 +358,16 @@ pub fn put_project(row: ProjectRow) -> Vec<openhub.port.db.Statement> {
 
 // --- sessions
 
-/// Columns: source, id, project, title, state, unread, last_activity, folder, parent, copy_of.
+/// Columns: source, id, project, title, state, unread, last_activity, folder, parent, copy_of, hub, binding, agent, model.
 pub fn list_sessions(limit: u64) -> openhub.port.db.Statement {
-    let s = openhub.port.db.statement("SELECT source, id, project, title, state, unread, last_activity, folder, parent, copy_of FROM sessions ORDER BY last_activity DESC, source, id LIMIT ?")
+    let s = openhub.port.db.statement("SELECT source, id, project, title, state, unread, last_activity, folder, parent, copy_of, hub, binding, agent, model FROM sessions ORDER BY last_activity DESC, source, id LIMIT ?")
     s.args.push(int(limit.to_i64()))
     s
 }
 
 pub fn put_session(row: SessionRow) -> Vec<openhub.port.db.Statement> {
-    let update = openhub.port.db.statement("UPDATE sessions SET project = ?, title = ?, state = ?, unread = ?, last_activity = ?, folder = ?, parent = ?, copy_of = ? WHERE source = ? AND id = ?")
-    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sessions (project, title, state, unread, last_activity, folder, parent, copy_of, source, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    let update = openhub.port.db.statement("UPDATE sessions SET project = ?, title = ?, state = ?, unread = ?, last_activity = ?, folder = ?, parent = ?, copy_of = ?, hub = ?, binding = ?, agent = ?, model = ? WHERE source = ? AND id = ?")
+    let insert = openhub.port.db.statement("INSERT OR IGNORE INTO sessions (project, title, state, unread, last_activity, folder, parent, copy_of, hub, binding, agent, model, source, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     bind_session(mut update, row)
     bind_session(mut insert, row)
     pair(move update, move insert)
@@ -354,7 +483,23 @@ priv fn bind_session(mut s: openhub.port.db.Statement, row: SessionRow) {
     s.args.push(text(row.folder))
     s.args.push(text_or_null(row.parent))
     s.args.push(text_or_null(row.copy_of))
+    s.args.push(text(row.hub))
+    s.args.push(text(row.binding))
+    s.args.push(text_or_null(if row.agent == "" { Option.None } else { Option.Some(row.agent.clone()) }))
+    s.args.push(text_or_null(if row.model == "" { Option.None } else { Option.Some(row.model.clone()) }))
     s.args.push(text(row.source))
+    s.args.push(text(row.id))
+}
+
+priv fn bind_binding(mut s: openhub.port.db.Statement, row: BindingRow) {
+    s.args.push(text(row.hub))
+    s.args.push(text(row.kind))
+    s.args.push(text(row.name))
+    s.args.push(text(row.adapter))
+    s.args.push(openhub.port.db.Value.Blob(row.capabilities.clone()))
+    s.args.push(int(row.alert_mode))
+    s.args.push(int_or_null(row.last_contact))
+    s.args.push(int(row.manage))
     s.args.push(text(row.id))
 }
 

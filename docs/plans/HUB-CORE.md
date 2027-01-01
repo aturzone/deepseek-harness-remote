@@ -122,6 +122,42 @@ The review below was done in the tree at `main` after D-147/D-149 (Pi through pi
   bindings/sessions on the hub; removing a hub removes its bindings/credentials/cache only after confirmation;
   links/handoffs/personas refer to stable hub/binding keys.
 
+### 2.4 Foundation landed on `team/hub-model` (2027-01-01)
+
+The first core/backend slice of #190 is implemented on `team/hub-model` (no UI change): schema version **9** and its
+forward migration from a real v8 database, hub/binding/agent model, hub-aware state and runner compatibility, and
+tests. Exact architecture decisions of this slice:
+
+- **IDs and compatibility:** an existing source id stays the **binding id**. Its direct one-binding hub gets the stable
+  id `h:<source-id>` (never rewritten). `sources` keeps its columns and gains `hub`, `kind`, `manage_mode`; old
+  `put_source`/`list_sources` remain as compatibility queries while runner load/save uses new `list_bindings` /
+  `put_binding`. A binding is attached to another hub only through explicit `set_binding_hub` (no merge by hostname).
+- **Tables:** `hubs (id, name, sample)`, `hub_agents (hub, binding, agent, alias, is_default)` for hub-level aliases and
+  defaults (the agent itself remains owned by its binding), and `sessions` gains `hub`, `binding`, `agent`, `model`.
+  SQLite 3.22 rules respected (no ALTER of constraints, one ADD COLUMN per statement). Indexes `sources_by_hub` and
+  `sessions_by_hub`.
+- **Migration v8 → v9:** creates the tables/columns/indexes, inserts one hub per existing source (`h:` || id, name from
+  source, sample when the source is the sample adapter), sets `sources.hub/kind`, and backfills `sessions.hub/binding`
+  from their source. Links/looks/drafts/requests/access tables keep source ids unchanged because binding ids are
+  preserved; no table is rebuilt and nothing is lost. `remove_hub` deletes bindings then hub; forgetting a binding
+  deletes its hub only when no other binding remains (`remove_orphan_hub`). Saving a binding uses `insert_hub` and never
+  renames an existing hub.
+- **Model/state:** `core/model/hub.blood` (`Hub`, `Binding`, `AgentRef`, `Manage`, stable id helpers) and defaulted
+  hub/kind/manage fields on `Source`, defaulted hub/binding/agent/model on `Session`. `state.source` holds `hubs` and
+  entries with their hub/kind/manage, helper queries (`hub_of`, `bindings_of`, `hub`), and removes an empty hub with its
+  last binding. `state.hub.apply_fact` stamps sessions that come from an adapter with their binding's hub and binding
+  id while keeping every agent/model value the source reported (I-10).
+- **Runner:** loads/stores hubs and bindings through the new queries, creates a missing direct hub with insert-only
+  name, preserves hub/kind/manage on saved sources, carries session attribution to/from the store, and cleans orphan
+  hubs on forget. All existing adapters and commands work unchanged through the binding id.
+- **Tests:** `core/test/hub_model_tests.blood`, `core/test/store_tests.blood`, `core/test/runner_tests.blood`,
+  `core/test/persona_tests.blood` and app frame boot fixtures updated. `tools/check fast` passes: guards, Java
+  159/159, Blood 646/646, component frames 275/275, app frames 82/82, SQL 95 statements, debug build.
+- **Still to do in #190 (next steps):** hub-level state/catalog aggregation and agent catalog per binding; connect/scan
+  flows for new hub vs attach binding with identity confirmation; adding/removing hub/binding through runner messages;
+  UI attribution/filters/new-session hierarchy (#191), multi-agent (#192), gateway (#193). No UI or gate changed by
+  this slice.
+
 ## 3. Target architecture
 
 ### 3.1 Core model (Blood, `core/model/`)

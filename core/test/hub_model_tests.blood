@@ -1,0 +1,66 @@
+/// Hubs, bindings and qualified agents (D-150, #190): plain model and state rules.
+namespace openhub.test.hub_model
+
+priv fn caps() -> openhub.model.capability.Capabilities {
+    openhub.model.capability.Capabilities { history: true, create: true }
+}
+
+test "a direct binding gets a stable hub id and a kind that defaults to its adapter" {
+    let plain = openhub.model.source.Source { id: "s7", name: "Studio", adapter: "pi" }
+    assert plain.hub_id() == "h:s7" && plain.kind_id() == "pi"
+    let attached = openhub.model.source.Source {
+        id: "s8", name: "Coder", adapter: "opencode", hub: "h:studio", kind: "opencode"
+        manage: openhub.model.hub.Manage.Gateway
+    }
+    assert attached.hub_id() == "h:studio" && attached.kind_id() == "opencode" && attached.manage == .Gateway
+    assert openhub.model.hub.id_for("s7") == "h:s7" && openhub.model.hub.is_hub("h:s7") && !openhub.model.hub.is_hub("s7")
+}
+
+test "an agent is qualified by hub, binding and agent id, so equal names never merge" {
+    let a = openhub.model.hub.AgentRef { hub: "h:studio", binding: "s7", agent: "coder" }
+    let b = openhub.model.hub.AgentRef { hub: "h:studio", binding: "s8", agent: "coder" }
+    assert !a.same(b) && a.same(openhub.model.hub.AgentRef { hub: "h:studio", binding: "s7", agent: "coder" })
+    assert a.key() == "h:studio/s7/coder" && b.key() == "h:studio/s8/coder"
+}
+
+test "adding a source creates its hub once, and removing the last binding removes the hub" {
+    let s = openhub.state.source.State {}
+    let info = openhub.model.source.Source { id: "s1", name: "Studio", adapter: "opencode" }
+    assert s.add(info.clone(), caps()) && !s.add(info.clone(), caps())
+    assert s.hubs.len() == 1 && s.hubs[0].id == "h:s1" && s.hubs[0].name == "Studio"
+    assert s.hub_of("s1") == "h:s1" && s.bindings_of("h:s1").len() == 1
+    let two = openhub.state.source.State {}
+    let first = openhub.model.source.Source { id: "s1", name: "Studio", adapter: "opencode", hub: "h:studio", kind: "opencode" }
+    let second = openhub.model.source.Source { id: "s2", name: "Pi", adapter: "pi", hub: "h:studio", kind: "pi" }
+    assert two.add(first, caps()) && two.add(second, caps())
+    assert two.hubs.len() == 1 && two.bindings_of("h:studio").len() == 2
+    assert two.bindings_of("h:studio")[1].kind == "pi"
+    let _ = openhub.state.source.on(mut two, openhub.state.source.Msg.Remove { source: "s1" }, 0)
+    assert two.hubs.len() == 1 && two.bindings_of("h:studio").len() == 1
+    let _ = openhub.state.source.on(mut two, openhub.state.source.Msg.Remove { source: "s2" }, 0)
+    assert two.hubs.len() == 0
+}
+
+test "an adapter session gets its binding hub while known agent and model stay as reported" {
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry {
+        id: "s1", name: "Studio", adapter: "opencode", hub: "h:studio", kind: "opencode"
+    })
+    let made = openhub.model.session.Session {
+        id: "x", project: .None, title: "T", state: .Working, last_activity: .None, agent: "coder", model: "big"
+    }
+    let _ = openhub.state.hub.on(mut h, openhub.state.hub.Msg.Fact {
+        source: "s1"
+        fact: openhub.adapter.contract.Fact.IndexSnapshot { projects: [], sessions: [made] }
+    }, 5, 5)
+    assert h.sessions.sessions.len() == 1
+    let got = h.sessions.sessions[0].session
+    assert got.hub == "h:studio" && got.binding == "s1" && got.agent == "coder" && got.model == "big"
+    let _ = openhub.state.hub.on(mut h, openhub.state.hub.Msg.Fact {
+        source: "s1"
+        fact: openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions: [openhub.model.session.Session {
+            id: "y", project: .None, title: "Y", state: .Idle, last_activity: .None
+        }], removed: [] }
+    }, 6, 6)
+    assert h.sessions.sessions.len() == 2 && h.sessions.sessions[1].session.hub == "h:studio" && h.sessions.sessions[1].session.binding == "s1"
+}

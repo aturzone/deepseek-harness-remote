@@ -2,13 +2,14 @@
 /// sealed column; version 2 adds what connecting to a server needs (D-42); version 3 adds what the next start
 /// shows of open sessions (D-46); version 4 adds the sources whose terminals this phone may use; version 5 those
 /// where it may change files and settings; version 6 says where a kept session works and to which it belongs; version 7
-/// adds how the sessions look on this phone (D-110); version 8 the links between sessions that a text went between (D-112).
+/// adds how the sessions look on this phone (D-110); version 8 the links between sessions that a text went between (D-112);
+/// version 9 hubs, hub bindings, qualified agents and session hub/binding/agent/model (D-150, #190).
 /// activity_days and push_routes come as later steps, with their first user.
 ///
 /// SQL must run on the SQLite of Android 10, 3.22: no upsert, no RETURNING, no STRICT, no DROP COLUMN.
 namespace openhub.store.schema
 
-pub const VERSION: u64 = 8
+pub const VERSION: u64 = 9
 /// Key of the version in `meta`.
 pub const VERSION_KEY: str = "schema_version"
 
@@ -86,5 +87,39 @@ pub fn step(from: u64) -> Vec<str> {
     }
     if from == 6 { out.push(LOOKS.clone()) }
     if from == 7 { out.push(LINKS.clone()) }
+    if from == 8 {
+        for sql in step_hubs() { out.push(sql.clone()) }
+    }
     out
+}
+
+// --- Version 9: hubs, bindings and qualified agents (D-150, #190)
+
+priv const HUBS: str = "CREATE TABLE hubs (id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, sample INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID"
+priv const SOURCES_HUB: str = "ALTER TABLE sources ADD COLUMN hub TEXT NOT NULL DEFAULT ''"
+priv const SOURCES_KIND: str = "ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT ''"
+priv const SOURCES_MANAGE: str = "ALTER TABLE sources ADD COLUMN manage_mode INTEGER NOT NULL DEFAULT 0"
+priv const SESSIONS_HUB: str = "ALTER TABLE sessions ADD COLUMN hub TEXT NOT NULL DEFAULT ''"
+priv const SESSIONS_BINDING: str = "ALTER TABLE sessions ADD COLUMN binding TEXT NOT NULL DEFAULT ''"
+priv const SESSIONS_AGENT: str = "ALTER TABLE sessions ADD COLUMN agent TEXT"
+priv const SESSIONS_MODEL: str = "ALTER TABLE sessions ADD COLUMN model TEXT"
+/// User aliases and defaults for agents are hub-level; an agent itself stays owned by its binding.
+priv const HUB_AGENTS: str = "CREATE TABLE hub_agents (hub TEXT NOT NULL REFERENCES hubs (id) ON DELETE CASCADE, binding TEXT NOT NULL REFERENCES sources (id) ON DELETE CASCADE, agent TEXT NOT NULL, alias TEXT, is_default INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hub, binding, agent)) WITHOUT ROWID"
+priv const SOURCES_BY_HUB: str = "CREATE INDEX sources_by_hub ON sources (hub, name, id)"
+priv const SESSIONS_BY_HUB: str = "CREATE INDEX sessions_by_hub ON sessions (hub, binding, last_activity)"
+/// One hub per source that existed before version 9. The source id becomes the binding id and the hub id is
+/// `h:<source>`; neither is ever rewritten again.
+priv const BACKFILL_HUBS: str = "INSERT OR IGNORE INTO hubs (id, name, sample) SELECT 'h:' || id, name, CASE WHEN adapter = 'demo' THEN 1 ELSE 0 END FROM sources"
+priv const BACKFILL_SOURCE_HUB: str = "UPDATE sources SET hub = 'h:' || id, kind = adapter WHERE hub = ''"
+priv const BACKFILL_SESSION_HUB: str = "UPDATE sessions SET hub = (SELECT hub FROM sources WHERE sources.id = sessions.source), binding = source WHERE hub = '' AND EXISTS (SELECT 1 FROM sources WHERE sources.id = sessions.source)"
+
+/// The new statements in the order a v8 file is lifted to v9. Triggers and foreign keys stay off during the
+/// copy as they do for every migration; no table is rebuilt and every old row keeps its key.
+pub fn step_hubs() -> Vec<str> {
+    [
+        HUBS.clone(), SOURCES_HUB.clone(), SOURCES_KIND.clone(), SOURCES_MANAGE.clone(),
+        SESSIONS_HUB.clone(), SESSIONS_BINDING.clone(), SESSIONS_AGENT.clone(), SESSIONS_MODEL.clone(),
+        HUB_AGENTS.clone(), SOURCES_BY_HUB.clone(), SESSIONS_BY_HUB.clone(),
+        BACKFILL_HUBS.clone(), BACKFILL_SOURCE_HUB.clone(), BACKFILL_SESSION_HUB.clone()
+    ]
 }

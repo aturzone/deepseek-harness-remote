@@ -40,6 +40,7 @@ pub struct Timer {
 priv enum Job {
     App { job: openhub.app.headless.DbJob }
     Sources
+    Hubs
     Addresses
     Projects
     Sessions
@@ -116,6 +117,9 @@ priv struct Kept {
     id: str
     name: str
     adapter: str
+    hub: str = ""
+    kind: str = ""
+    manage: i64 = 0
     addresses: Vec<str>
     capabilities: openhub.model.capability.Capabilities
     contact: Option<i64>
@@ -189,6 +193,7 @@ pub struct Runner {
     priv asked: Vec<str> = []
     priv save_at: Option<i64> = Option.None
     priv save_generation: u64 = 0
+    priv hubs: Vec<openhub.store.queries.HubRow> = []
     priv projects: Vec<openhub.store.queries.ProjectRow> = []
     priv sessions: Vec<openhub.store.queries.SessionRow> = []
     /// What the open scan has been told.
@@ -440,7 +445,8 @@ priv fn Runner.app_ended(mut r: Runner, mut app: openhub.app.headless.App, job: 
     r.save(out.db, mut app)
     if was_ready || !app.ready() { return }
     app.loading = true
-    r.load(mut app, Job.Sources, openhub.store.queries.list_sources())
+    r.load(mut app, Job.Hubs, openhub.store.queries.list_hubs())
+    r.load(mut app, Job.Sources, openhub.store.queries.list_bindings())
     r.load(mut app, Job.Addresses, openhub.store.queries.list_addresses())
     r.load(mut app, Job.Credentials, openhub.store.queries.read_credentials())
     r.load(mut app, Job.Projects, openhub.store.queries.list_projects())
@@ -1080,10 +1086,19 @@ priv fn Runner.start(mut r: Runner, mut app: openhub.app.headless.App, source: s
 
 priv fn Runner.save_source(mut r: Runner, source: str, sealed: Vec<u8>) {
     let .Some(k) = r.kept_at(source) else { return }
-    let statements = openhub.store.queries.put_source(openhub.store.queries.SourceRow {
-        id: source.clone(), name: r.kept[k].name.clone(), adapter: r.kept[k].adapter.clone()
-        capabilities: openhub.model.capability.encode(r.kept[k].capabilities), alert_mode: 0, last_contact: r.kept[k].contact
-    })
+    let hub = if r.kept[k].hub == "" { openhub.model.hub.id_for(source.clone()) } else { r.kept[k].hub.clone() }
+    let kind = if r.kept[k].kind == "" { r.kept[k].adapter.clone() } else { r.kept[k].kind.clone() }
+    r.kept[k].hub = hub.clone()
+    r.kept[k].kind = kind.clone()
+    let statements: Vec<openhub.port.db.Statement> = []
+    statements.push(openhub.store.queries.insert_hub(openhub.store.queries.HubRow {
+        id: hub.clone(), name: r.kept[k].name.clone(), sample: false
+    }))
+    for each in openhub.store.queries.put_binding(openhub.store.queries.BindingRow {
+        id: source.clone(), hub: hub.clone(), kind: kind.clone(), name: r.kept[k].name.clone(),
+        adapter: r.kept[k].adapter.clone(), capabilities: openhub.model.capability.encode(r.kept[k].capabilities),
+        alert_mode: 0, last_contact: r.kept[k].contact, manage: r.kept[k].manage
+    }) { statements.push(each.clone()) }
     for each in openhub.store.queries.put_addresses(source, r.kept[k].addresses) { statements.push(each.clone()) }
     statements.push(openhub.store.queries.write_credential(source, sealed))
     r.store(statements, Job.Keep(source.clone()))
@@ -1093,12 +1108,14 @@ priv fn Runner.save_source(mut r: Runner, source: str, sealed: Vec<u8>) {
 priv fn Runner.forget(mut r: Runner, source: str) {
     r.close(source)
     let .Some(k) = r.kept_at(source) else { return }
+    let hub = if r.kept[k].hub == "" { openhub.model.hub.id_for(source.clone()) } else { r.kept[k].hub.clone() }
     let _ = r.kept.remove(k) catch { NotFound {} => return }
     r.changed.retain { p => p.source != source }
     r.typed.retain { p => p.source != source }
     r.asked.retain { a => a != source }
     let statements: Vec<openhub.port.db.Statement> = []
     statements.push(openhub.store.queries.remove_source(source))
+    statements.push(openhub.store.queries.remove_orphan_hub(hub))
     r.store(statements, Job.Forget)
     if !r.send(openhub.port.frame.VAULT_FORGET, openhub.port.vault.forget(source), Job.Forget) { r.save_failed = true }
 }
@@ -1116,6 +1133,9 @@ priv fn session_row(source: str, session: openhub.model.session.Session) -> open
         source: source.clone(), id: session.id.clone(), project: session.project.clone(), title: session.title.clone()
         state: session.state.number(), unread: session.unread, last_activity: session.last_activity
         folder: session.folder.clone(), parent: session.parent.clone(), copy_of: session.copy_of.clone()
+        hub: if session.hub != "" { session.hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
+        binding: if session.binding != "" { session.binding.clone() } else { source.clone() }
+        agent: session.agent.clone(), model: session.model.clone()
     }
 }
 
@@ -1443,10 +1463,11 @@ priv fn blob_at(rows: openhub.port.db.Rows, i: u64) -> Vec<u8> {
 /// The statements run in the order they were sent, so the sources are there before the rest.
 priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) -> bool {
     let wide: u64 = match job {
-        .Sources => 6
+        .Hubs => 3
+        .Sources => 9
         .Addresses | .Credentials => 2
         .Projects => 4
-        .Sessions => 10
+        .Sessions => 14
         _ => return false
     }
     if rows.columns != wide { return false }
@@ -1454,9 +1475,13 @@ priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) ->
     while i < rows.values.len() {
         let first = text_at(rows, i)
         match job {
+            .Hubs => r.hubs.push(openhub.store.queries.HubRow {
+                id: first, name: text_at(rows, i + 1), sample: int_at(rows, i + 2) == .Some(1)
+            })
             .Sources => r.kept.push(Kept {
-                id: first, name: text_at(rows, i + 1), adapter: text_at(rows, i + 2), addresses: []
-                capabilities: openhub.model.capability.decode(blob_at(rows, i + 3)), contact: int_at(rows, i + 5), stored: true
+                id: first, name: text_at(rows, i + 3), adapter: text_at(rows, i + 4), addresses: []
+                hub: text_at(rows, i + 1), kind: text_at(rows, i + 2), manage: int_at(rows, i + 8) ?? 0i64
+                capabilities: openhub.model.capability.decode(blob_at(rows, i + 5)), contact: int_at(rows, i + 7), stored: true
             })
             .Addresses => {
                 if r.kept_at(first) is .Some(k) { r.kept[k].addresses.push(text_at(rows, i + 1)) }
@@ -1476,6 +1501,7 @@ priv fn Runner.take_rows(mut r: Runner, job: Job, rows: openhub.port.db.Rows) ->
                     title: text_at(rows, i + 3), state: int_at(rows, i + 4) ?? 0i64, unread: int_at(rows, i + 5) == .Some(1)
                     last_activity: int_at(rows, i + 6), folder: text_at(rows, i + 7)
                     parent: if parent == "" { .None } else { .Some(parent) }, copy_of: if copy_of == "" { .None } else { .Some(copy_of) }
+                    hub: text_at(rows, i + 10), binding: text_at(rows, i + 11), agent: text_at(rows, i + 12), model: text_at(rows, i + 13)
                 })
             }
         }
@@ -1494,7 +1520,12 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
     r.kept.retain { k => ids.contains(k.id) }
     for id in ids {
         let .Some(k) = r.kept_at(id) else { continue }
-        let info = openhub.model.source.Source { id: id.clone(), name: r.kept[k].name.clone(), adapter: r.kept[k].adapter.clone() }
+        let info = openhub.model.source.Source {
+            id: id.clone(), name: r.kept[k].name.clone(), adapter: r.kept[k].adapter.clone()
+            hub: if r.kept[k].hub == "" { openhub.model.hub.id_for(id.clone()) } else { r.kept[k].hub.clone() }
+            kind: if r.kept[k].kind == "" { r.kept[k].adapter.clone() } else { r.kept[k].kind.clone() }
+            manage: if r.kept[k].manage == 1 { openhub.model.hub.Manage.Gateway } else { openhub.model.hub.Manage.Direct }
+        }
         let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info, capabilities: r.kept[k].capabilities }, now)
         let projects: Vec<openhub.model.project.Project> = []
         for row in r.projects {
@@ -1510,6 +1541,7 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
                 state: openhub.model.session.state_from(row.state) ?? openhub.model.session.State.Idle
                 unread: row.unread, last_activity: row.last_activity
                 folder: row.folder.clone(), parent: row.parent.clone(), copy_of: row.copy_of.clone()
+                hub: row.hub.clone(), binding: row.binding.clone(), agent: row.agent.clone(), model: row.model.clone()
             })
         }
         if r.kept[k].contact is .Some(since) {
@@ -1523,6 +1555,20 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
             continue
         }
         r.start(mut app, id, now)
+    }
+    // Hub names from the database win over the direct default made by adding a source.
+    for row in r.hubs {
+        let found = false
+        for i in 0..app.hub.sources.hubs.len() {
+            if app.hub.sources.hubs[i].id == row.id {
+                app.hub.sources.hubs[i].name = row.name.clone()
+                app.hub.sources.hubs[i].sample = row.sample
+                found = true
+            }
+        }
+        if !found {
+            app.hub.sources.hubs.push(openhub.model.hub.Hub { id: row.id.clone(), name: row.name.clone(), sample: row.sample })
+        }
     }
     r.projects = []
     r.sessions = []
