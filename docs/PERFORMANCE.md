@@ -75,7 +75,7 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 
 - At 120 Hz the GPU set the pace before patches 3 to 5 (D-140); after them most frames wait, probably for an image that the display still shows (D-143). The budget is pixels: a large opaque card costs little inside and much at its border, corners and shade (D-141), so a card that is see-through or has a gradient is the expensive kind.
 - Filled boxes are what the GPU of the reference phone is slow at (D-33, D-127). The ground is a triangle, and boxes together cover the display at most 1.25 times on any screen; a test counts them. Only the shade behind an open sheet comes on top of that.
-- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Other lists are not virtual yet (#188): a folder shows 100 entries and sessions come in pages, both with a button for more; the changes of a project have no limit.
+- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Since wave 11 the window keeps 640 dp ahead in the direction of scroll and 160 dp behind it (D-146), and settling looks a declared row up by its id instead of scanning the whole transcript. Other lists are not virtual yet (#188): a folder shows 100 entries and sessions come in pages, both with a button for more; the changes of a project have no limit.
 - A frame that only scrolls draws nothing anew, and still costs time for **every** node of the tree, on the screen or not. So the number of nodes is a budget: a transcript of 1,000 messages stays below 420, and a test counts them.
 
 Scrolling `session_1000`, build host, release build, with a stand-in for the GPU (D-138). Not measured on a phone:
@@ -88,6 +88,8 @@ Scrolling `session_1000`, build host, release build, with a stand-in for the GPU
 | The screen built anew | 69.4 ms | 0.35 ms |
 | Longest frame while opening | 74.2 ms | 10.4 ms |
 | Boxes, triangles, texts and lines drawn | 16, 241, 11, 50 | the same |
+
+After D-146, on the same `session_1000` app bench, release build, three runs: nodes 138–171 → 114–143; a paint tick 55–66 → 51–61 µs median; a window-change tick 330–406 → 300–349 µs median; the number of window changes did not change (5, 9, 19, 28 and 35 in the five scroll cases). The host timer is noisy run to run, and these numbers are not a phone measurement.
 
 - Markdown is parsed once per finished block and incrementally for the open one, off `hub-ui`.
 - Code colouring, if added, runs after the first paint and only for visible wells.
@@ -108,7 +110,7 @@ Scrolling `session_1000`, build host, release build, with a stand-in for the GPU
 
 Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree, on top of the same patched Blood as in a product build (D-136). It records each frame that Blood's host hands to the display and writes numbers to the log once a second (one or more short lines, each below Android's 1024-byte log message limit). `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
 
-`tools/measure/frames scroll` also saves its log beside the report and says where the time of a frame went: how late it started, Blood's part (wall and CPU), the rest up to the hand-over, and for each late frame whether its own work, its late start or the frame before it was too long. `tools/measure/frames split LOG` reads a saved log again. This explains P-5 and never changes its number. Since wave 10 it also tells the waits apart: for the GPU, for an image of the display, in the present, and for a processor (`held` counts the frames that waited in Vulkan for longer than a fifth of a period); when the main thread began the frame; and how many images the swapchain has.
+The wave 11 host simulations in `reports/wave11/proof/` replay recorded phone frames through the real `BloodView` and explain the start of a frame; they never replace a phone measurement. `tools/measure/frames scroll` also saves its log beside the report and says where the time of a frame went: how late it started, Blood's part (wall and CPU), the rest up to the hand-over, and for each late frame whether its own work, its late start or the frame before it was too long. `tools/measure/frames split LOG` reads a saved log again. This explains P-5 and never changes its number. Since wave 10 it also tells the waits apart: for the GPU, for an image of the display, in the present, and for a processor (`held` counts the frames that waited in Vulkan for longer than a fifth of a period); when the frame began on its thread (`main_us`: the main thread before wave 11, the render thread since D-145), and how many images the swapchain has.
 
 | Measure | Method |
 | --- | --- |

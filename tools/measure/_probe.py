@@ -160,7 +160,8 @@ static void probe_presented(void) {
     g_probe.queued_done = probe_queued();
 }
 
-// Called before Blood is asked for a frame. `main_us` is how long after the vsync the main thread began it.
+// Called before Blood is asked for a frame. `main_us` is how long after the vsync the frame began on its
+// thread: the main thread before D-145 and the render thread since.
 static void probe_begin(int32_t main_us) {
     g_probe.main = main_us > 0 ? (uint64_t)main_us : 0;
     g_probe.queued = probe_queued();

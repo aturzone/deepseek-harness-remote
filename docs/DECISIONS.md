@@ -2061,6 +2061,26 @@ costs give `over%` 3.21 / 3.39 / 4.24 against 6.19 / 5.94 / 7.03 with the old vi
 limit, not a forecast. **Not proved:** the result on the phone, the IME paths, and a real Adreno swapchain. Even the replay stays
 above 1%; CPU tail and the rests at the end of a fling remain.
 
+### D-146 A narrower trailing transcript window, and indexed row settling
+
+2027-01-01, wave 11, under D-138 and D-139. **Host measurements only; not run on a phone. Pixels unchanged in the app tests.**
+
+**Found.** The wave 10 logs show two CPU tails: `blood` over 2 ms in 284–351 of ~1,600 frames (mostly where rows enter or leave
+the D-138 window and the screen rebuilds) and `host` over 2 ms in 37–46 frames (mostly paint frames where new visible text is
+rasterized). The D-138 window kept 640 dp beyond both edges of the screen even though only the edge being scrolled towards needs
+that lead. On the host, `session_1000` paint frames walk all declared nodes and window-change frames cost about six times a paint
+frame; the settling pass also scanned the whole 1,000-row list for every declared non-row child and `strays` scanned it whenever
+layout ran.
+
+| Topic | Decision |
+| --- | --- |
+| Window | `TALK_AHEAD` stays 640 dp in the leading direction; new `TALK_BEHIND` is 160 dp on the trailing side. `Talk.aim` keeps the existing 64 dp hysteresis and chooses the room per side from which edge needs rows |
+| Behind 96 was rejected | With 96 the out-of-sight-change pixel test (`talk_tests.blood`) showed two fewer primitives after a row grew above the screen; 160 passes. 640 (symmetric) is the old behavior |
+| Settling | `Talk.take` records each row id's index and the count of unmeasured non-loose rows. `settle_talk` looks a declared node up in O(1) and decrements the count as heights become known; `Talk.strays` returns 0 at once when every row is measured |
+| Host result | `session_1000` app bench, release: nodes 138–171 → 114–143, paint tick median 55–66 → 51–61 µs, window-change tick median 330–406 → 300–349 µs in three runs; window-change count unchanged (5/9/19/28/35). All 82 app tests pass, including the whole-vs-windowed picture comparisons |
+| Not taken | A wider ahead margin (host: nodes and median paint grow faster than refills fall), row memos (declaration building is small compared with layout and encoding), and the optional fling tail (D-144) |
+| Limits | Not measured on the phone. The host tail is noisy (tens of percent run to run), and the phone's host spikes still need profiling (text rasterization versus Vulkan command recording) |
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

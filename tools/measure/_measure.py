@@ -166,7 +166,8 @@ def breakdown(ordered):
 
     Since wave 10, and left out for an older log:
 
-    main      the part of `start` until the main thread began the frame; the rest is the way to the render thread
+    main      `main_us`: the part of `start` until the frame began on its thread; the main thread before wave 11, the
+              render thread since D-145; the rest is the way to the render thread and its start
     host_cpu  the processor time in `host`
     gpu       waiting until the GPU was done with an older frame
     display   waiting in acquire until the display let go of an image

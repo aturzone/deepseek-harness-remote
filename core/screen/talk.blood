@@ -34,6 +34,10 @@ pub struct Talk {
     pub from: f32 = 0.0
     pub to: f32 = 0.0
     pub ahead: f32 = openhub.ui.tokens.TALK_AHEAD
+    /// Where each row stands, by its id, for matching the declared rows after a layout.
+    pub places: Map<u64, u64> = []
+    /// Rows whose height is not known yet and that are not always drawn.
+    pub unmeasured: u64 = 0
 }
 
 /// What a row is made from, besides the base. `open` are the groups and files that are unfolded.
@@ -83,6 +87,14 @@ pub fn Talk.take(mut t: Talk, of: u64, base: u64, move lines: Vec<Line>) {
     t.of = of
     t.base = base
     t.lines = move lines
+    let places: Map<u64, u64> = []
+    let unmeasured: u64 = 0
+    for i in 0..t.lines.len() {
+        places.insert(t.lines[i].id.bits, i)
+        if !t.lines[i].known && !t.lines[i].loose { unmeasured += 1 }
+    }
+    t.places = move places
+    t.unmeasured = unmeasured
     // The places have moved: the next `aim` chooses again.
     t.first = 0
     t.end = 0
@@ -97,6 +109,7 @@ pub fn Talk.skips(t: Talk, i: u64) -> bool {
 
 /// How many rows are there although they are not near the screen, because nobody knows their height.
 pub fn Talk.strays(t: Talk) -> u64 {
+    if t.unmeasured == 0 { return 0 }
     let n: u64 = 0
     for i in 0..t.lines.len() { if (i < t.first || i >= t.end) && !t.lines[i].loose && !t.skips(i) { n += 1 } }
     n
@@ -117,19 +130,25 @@ pub fn Talk.aim(mut t: Talk, top: f32, bottom: f32, edge: f32) -> bool {
     let high = bottom - top
     let low = top - t.origin
     let end = low + high
-    if t.end > t.first && (t.from <= low - edge || t.first == 0) && (t.to >= end + edge || t.end == n && t.to > low) { return false }
+    let top_ok = t.first == 0 || t.from <= low - edge
+    let bottom_ok = (t.end == n && t.to > low) || t.to >= end + edge
+    if t.end > t.first && top_ok && bottom_ok { return false }
     // A page that is sent to its end stands far beyond it until it has been laid out.
     let all: f32 = 0.0
     for l in t.lines { all += l.high + openhub.ui.tokens.SPACE_16 }
     if low > all { low = all }
     if low < 0.0 - high { low = 0.0 - high }
     end = low + high
+    let behind = if t.ahead > openhub.ui.tokens.TALK_AHEAD { t.ahead }
+        else { std.num.min<f32>(openhub.ui.tokens.TALK_BEHIND, t.ahead) }
+    let top_room = if !top_ok { t.ahead } else if !bottom_ok { behind } else { t.ahead }
+    let bottom_room = if !bottom_ok { t.ahead } else if !top_ok { behind } else { t.ahead }
     let first = n
     let last: u64 = 0
     let y: f32 = 0.0
     for i in 0..n {
         let next = y + t.lines[i].high
-        if next >= low - t.ahead && y <= end + t.ahead {
+        if next >= low - top_room && y <= end + bottom_room {
             if first == n {
                 first = i
                 t.from = y
