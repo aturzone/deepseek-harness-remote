@@ -1990,6 +1990,8 @@ Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip 
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`. **Corrected by D-143:** most of these waits are probably for an image that the display still shows, not for a slow GPU.
 
+**Wave 11 phone note (2027-01-01).** The first wave 11 `patches1-8` phone runs raised `missed_vsyncs` from the wave 10 patches 1–7 range of 31–43 to 75–76 at 120 Hz, and failed 60 Hz at 3.54% over with 29 missed (late 0) where patches 1–7 passed at 0.12–0.48%. Patch 6's `FrameBacklog.skip` was not the cause: in the saved logs it matched at most 0–2 of the 75 missed frames; the misses are mostly single omitted refreshes (2.0-period gaps) during the drags. The fix is in patch 8 (D-145); patch 6 is unchanged and its rule stays.
+
 ### D-143 A fourth image, so that the GPU need not wait for the display (patch 7)
 
 2027-01-01, wave 10, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
@@ -2060,6 +2062,24 @@ idle queues, hide/show, re-show and detach, and the recorded wave 10 scrolls rep
 costs give `over%` 3.21 / 3.39 / 4.24 against 6.19 / 5.94 / 7.03 with the old view (`reports/wave11/proof/`). The replay is a
 limit, not a forecast. **Not proved:** the result on the phone, the IME paths, and a real Adreno swapchain. Even the replay stays
 above 1%; CPU tail and the rests at the end of a fling remain.
+
+**Correction after the first phone runs (2027-01-01).** The probe built from the first patch 8 cut late frames at 120 Hz
+(patches 1–7: late 53/126, over 5.09/10.29% → patches 1–8: late 51/54, over 7.69/8.15%) but doubled missed refreshes
+(31/43 → 76/75), and at 60 Hz it failed with over 3.54%, late 0, missed 29 where the wave 10 view passed at 0.12–0.48%.
+The misses cluster as 2.0-period gaps at the start of each drag (at 120 Hz 48/57 of the 76/75 missed refreshes fall in the
+120 ms drag; at 60 Hz all 29 do), while the frames themselves are not late (60 Hz work median 3.2 ms, p95 7.3 ms). The cause
+is the interaction of a new touch move with the move deferral: a new MOVE event set `moveWaiting` again between the main
+thread's one `flushMove` and the render thread's `startFrameOnWorker`, which saw `moveWaiting` again and called `deferForMove`
+again; the frame could skip another refresh. The fix claims the frame's request at the vsync (`claimFrameRequest`) and, after
+the one main-thread flush, continues to `finishClaimedFrame` without testing `moveWaiting` again; a newer move keeps its own
+request for the next frame. `flushMove → handleTouch → tick` order and the pre-arm/backlog path are unchanged.
+
+Proved on the JVM view harness after the fix: the new 60 Hz synthetic drag with a move every 1 ms and 1 ms / 0.5 ms thread
+wake costs now draws every refresh like the old view (7 frames, `[0, 0, 7, 0]`), where the first patch 8 drew 4 frames at
+refreshes 0, 1, 4, 6 (`[3, 3, 4, 3]`); the synthetic fling is frame-for-frame identical to the old view and to the first
+patch 8 (163 frames, `[0, 2, 163, 2]`); `Lifecycle` passes; the three recorded replays are unchanged (3.21 / 3.39 / 4.24%).
+The corrected probe (`reports/wave11/measure/…-patches1-8-fix.apk`) is ready for a phone run; the phone result and the P-5
+at 120 Hz verdict remain open.
 
 ### D-146 A narrower trailing transcript window, and indexed row settling
 

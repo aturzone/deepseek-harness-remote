@@ -1,6 +1,6 @@
 diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java
---- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:06:12.773439211 +0330
-+++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:13:47.424664038 +0330
+--- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:58:37.685197942 +0330
++++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:58:37.689199942 +0330
 @@ -63,7 +63,10 @@
      private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
      private static final int PRECISE = 1 << 22;
@@ -219,31 +219,31 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +    private void postRenderVsync() {
 +        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.post(renderClock);
 +        else renderClock.postFrameCallback(renderFrameCallback);
++    }
++
++    private void postMainVsync() {
++        mainVsyncPosted = true;
++        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.post(clock);
++        else clock.postFrameCallback(mainFrameCallback);
++    }
++
++    private void removeRenderVsync() {
++        if (renderClock == null) return;
++        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.remove(renderClock);
++        else renderClock.removeFrameCallback(renderFrameCallback);
      }
  
 -    private void removeVsync() {
 -        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.remove(clock);
 -        else clock.removeFrameCallback(frame);
-+    private void postMainVsync() {
-+        mainVsyncPosted = true;
-+        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.post(clock);
-+        else clock.postFrameCallback(mainFrameCallback);
-     }
- 
--    private void armVsync() {
-+    private void removeRenderVsync() {
-+        if (renderClock == null) return;
-+        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.remove(renderClock);
-+        else renderClock.removeFrameCallback(renderFrameCallback);
-+    }
-+
 +    private void removeMainVsync() {
 +        if (!mainVsyncPosted) return;
 +        mainVsyncPosted = false;
 +        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.remove(clock);
 +        else clock.removeFrameCallback(mainFrameCallback);
-+    }
-+
+     }
+ 
+-    private void armVsync() {
 +    private void armVsyncOnWorker(Handler owner) {
          if (!visible || !ready || scheduled || deferredNs != 0) return;
          scheduled = true;
@@ -258,8 +258,9 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            vsyncOnMain = false;
 +            postRenderVsync();
 +        }
-+    }
-+
+     }
+ 
+-    private void cancelWake() {
 +    private void removeVsyncOnWorker(Handler owner) {
 +        if (vsyncOnMain) {
 +            mainVsyncWanted = false;
@@ -268,9 +269,8 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            removeRenderVsync();
 +        }
 +        vsyncOnMain = false;
-     }
- 
--    private void cancelWake() {
++    }
++
 +    private void cancelWakeOnWorker(Handler owner) {
          if (wakeScheduledAtMs != 0L) {
 -            main.removeCallbacks(delayedWake);
@@ -302,7 +302,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
              return;
          }
          long remNs = wakeNs - elapsedNs;
-@@ -2102,21 +2143,52 @@
+@@ -2102,21 +2143,62 @@
          long nowMs = SystemClock.uptimeMillis();
          long targetMs = nowMs > Long.MAX_VALUE - delayMs ? Long.MAX_VALUE : nowMs + delayMs;
          if (targetMs == wakeScheduledAtMs) return;
@@ -314,25 +314,35 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +    }
 +
 +    private void requestFrameOnWorker(Handler owner) {
++        frameRequests.incrementAndGet();
++        signalFrameRequest(owner);
++    }
++
++    private void signalFrameRequest(Handler owner) {
 +        pending = true;
 +        armVsyncOnWorker(owner);
 +        if (scheduled || deferredNs != 0) cancelWakeOnWorker(owner);
 +    }
 +
 +    private void consumeRequestOnWorker(Handler owner) {
-+        long got = frameRequests.get();
-+        if (got == handledRequest) return;
-+        handledRequest = got;
-+        requestFrameOnWorker(owner);
++        if (frameRequests.get() == handledRequest) return;
++        signalFrameRequest(owner);
 +    }
 +
 +    // A request from the main thread is visible to the next vsync before its posted task runs.
 +    private void consumeRequests() {
-+        long got = frameRequests.get();
-+        if (got != handledRequest) {
-+            handledRequest = got;
-+            pending = true;
-+        }
++        if (frameRequests.get() != handledRequest) pending = true;
++    }
++
++    // Start of a frame takes the requests made for it; requests made while it starts or runs stay for the next.
++    private void claimFrameRequest() {
++        handledRequest = frameRequests.get();
++        pending = false;
++    }
++
++    private void claimFrameThrough(long seq) {
++        handledRequest = seq;
++        pending = frameRequests.get() != handledRequest;
      }
  
      /** Request a single display tick on the UI thread. */
@@ -347,7 +357,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            return;
 +        }
 +        if (owner.getLooper().isCurrentThread()) {
-+            requestFrameOnWorker(owner);
++            signalFrameRequest(owner);
 +        } else {
 +            owner.post(() -> {
 +                if (worker == owner) consumeRequestOnWorker(owner);
@@ -362,7 +372,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
          if (!isValidHz(hz)) hz = 60f;
          long interval = Math.round(1_000_000_000.0 / hz);
          return Math.max(MIN_FRAME_INTERVAL_NS, Math.min(MAX_FRAME_INTERVAL_NS, interval));
-@@ -2138,11 +2210,22 @@
+@@ -2138,11 +2220,23 @@
          }
      }
  
@@ -385,37 +395,39 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +                    removeVsyncOnWorker(owner);
 +                    scheduled = false;
 +                }
++                claimFrameRequest();
 +                drawFrameOnWorker(owner, ns);
 +            }
          }
      }
  
-@@ -2152,7 +2235,9 @@
+@@ -2152,7 +2246,10 @@
      // ViewRootImpl's traversal submits the IME leash transaction, so both
      // surfaces target the same vsync without queuing extra FIFO buffers.
      private void drawInsetsFrame(boolean sync) {
 -        if (!visible || !ready || worker == null) return;
 +        Handler owner = worker;
 +        if (!visible || !ready || owner == null) return;
++        long claimTo = frameRequests.get();
 +        flushMove();
          long intervalNs = frameIntervalNs();
          long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(1L, intervalNs / 1_000_000L - 3L));
          long entryNs = System.nanoTime();
-@@ -2161,106 +2246,193 @@
+@@ -2161,106 +2258,204 @@
          synchronized (insetsLock) {
              targetSeq = insetsSeq;
          }
 +        boolean[] commit = new boolean[1];
 +        if (!sync) {
 +            owner.post(() -> {
-+                if (worker == owner) drawInsetsOnWorker(owner, false, targetSeq, entryNs, deadlineNs, commit);
++                if (worker == owner) drawInsetsOnWorker(owner, false, targetSeq, entryNs, deadlineNs, claimTo, commit);
 +            });
 +            return;
 +        }
 +        CountDownLatch done = new CountDownLatch(1);
 +        owner.post(() -> {
 +            try {
-+                if (worker == owner) drawInsetsOnWorker(owner, true, targetSeq, entryNs, deadlineNs, commit);
++                if (worker == owner) drawInsetsOnWorker(owner, true, targetSeq, entryNs, deadlineNs, claimTo, commit);
 +            } finally {
 +                done.countDown();
 +            }
@@ -424,7 +436,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +    }
 +
 +    private void drawInsetsOnWorker(Handler owner, boolean sync, int targetSeq, long entryNs,
-+                                    long deadlineNs, boolean[] commit) {
++                                    long deadlineNs, long claimTo, boolean[] commit) {
 +        if (worker != owner || !visible || !ready) return;
 +        if (sync && System.nanoTime() >= deadlineNs) {
 +            pending = true;
@@ -486,6 +498,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 -        if (sync && awaitUntil(inFlightDone, deadlineNs) && inFlightImeMoving) {
 -            editor.commitImeMove(true);
 -        }
++        claimFrameThrough(claimTo);
 +        drawFrameOnWorker(owner, ns);
 +        commit[0] = lastFrameImeMoving;
      }
@@ -525,15 +538,15 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +        inFlightStartNs = 0;
 +        lastFrameEndNs = 0;
 +        lastWaitNs = 0;
++        handledRequest = frameRequests.get();
++        pendingRequest = false;
 +        pending = false;
 +        if (scheduled) {
 +            removeVsyncOnWorker(owner);
 +            scheduled = false;
 +        }
 +    }
- 
--    private void onVsync(long ns, long deadlineNs) {
--        scheduled = false;
++
 +    private void stopFrames() {
 +        stopFramesMain();
 +        Handler owner = worker;
@@ -541,7 +554,9 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            if (worker == owner) stopWorkerFrames(owner);
 +        });
 +    }
-+
+ 
+-    private void onVsync(long ns, long deadlineNs) {
+-        scheduled = false;
 +    private final VsyncApi33 mainVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, true) : null;
 +    private final VsyncApi33 renderVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, false) : null;
 +    private final Choreographer.FrameCallback mainFrameCallback = ns -> onMainImeVsync(ns, 0L);
@@ -580,10 +595,9 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +        } else if (imeStepActive) {
 +            advanceImeStep(ns);
 +            owner.post(() -> {
-+                if (worker == owner && visible && ready) {
-+                    pending = true;
-+                    drawFrameOnWorker(owner, ns);
-+                }
++                if (worker != owner || !visible || !ready) return;
++                claimFrameRequest();
++                drawFrameOnWorker(owner, ns);
 +            });
 +        } else {
 +            owner.post(() -> {
@@ -620,11 +634,12 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            });
 +            return;
 +        }
++        claimFrameRequest();
 +        if (moveWaiting) {
 +            deferForMove(owner, ns);
 +            return;
 +        }
-+        startFrameOnWorker(owner, ns);
++        finishClaimedFrame(owner, ns);
 +    }
 +
 +    private void deferForMove(Handler owner, long ns) {
@@ -632,18 +647,26 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            if (worker != owner) return;
 +            flushMove();
 +            owner.post(() -> {
-+                if (worker == owner) startFrameOnWorker(owner, ns);
++                // This frame already claimed the vsync: a newer move waits for the next frame.
++                if (worker == owner) finishClaimedFrame(owner, ns);
 +            });
 +        });
 +    }
 +
 +    private void startFrameOnWorker(Handler owner, long rawNs) {
 +        if (worker != owner || !visible || !ready) return;
++        consumeRequests();
 +        if (!pending) return;
++        claimFrameRequest();
 +        if (moveWaiting) {
 +            deferForMove(owner, rawNs);
 +            return;
 +        }
++        finishClaimedFrame(owner, rawNs);
++    }
++
++    private void finishClaimedFrame(Handler owner, long rawNs) {
++        if (worker != owner || !visible || !ready) return;
 +        boolean catchUp = lastFrameEndNs != 0 && rawNs < lastFrameEndNs
 +                && !(imeAnimating || imeAnimations > 0) && deferredNs == 0;
 +        if (catchUp) {
@@ -659,18 +682,17 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
      }
  
      private int tick(long ns, boolean[] live) {
-@@ -2271,124 +2443,105 @@
+@@ -2271,124 +2466,103 @@
          }
      }
  
 -    private void drawFrame(long rawNs) {
 +    private void drawFrameOnWorker(Handler owner, long rawNs) {
 +        if (worker != owner || !owner.getLooper().isCurrentThread()) return;
-+        consumeRequests();
          final long ns = Math.max(lastFrameNs, rawNs);
          lastFrameNs = ns;
 -        flushMove();
-         pending = false;
+-        pending = false;
 -        pendingVsyncNs = 0L;
          inFlight = true;
 -        final long frameId = ++nextFrameId;
@@ -875,7 +897,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
      }
  
      private VelocityTracker velocity;
-@@ -2411,6 +2564,7 @@
+@@ -2411,6 +2585,7 @@
              latestMove.recycle();
              latestMove = null;
          }
@@ -883,7 +905,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
          long ns = System.nanoTime();
          if (worker != null) worker.post(() -> cancelTouch(ns));
      }
-@@ -2579,6 +2733,7 @@
+@@ -2579,6 +2754,7 @@
      private MotionEvent latestMove;
  
      private void flushMove() {
@@ -891,7 +913,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
          if (latestMove == null) return;
          MotionEvent move = latestMove;
          latestMove = null;
-@@ -2699,10 +2854,12 @@
+@@ -2699,10 +2875,12 @@
                              e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
                  }
                  latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
@@ -904,7 +926,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
              requestFrame();
              return true;
          }
-@@ -2832,7 +2989,7 @@
+@@ -2832,7 +3010,7 @@
                      } else {
                          horizontal.fling(vx, d);
                          vertical.fling(vy, d);
