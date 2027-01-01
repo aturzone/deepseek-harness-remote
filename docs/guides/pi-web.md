@@ -80,7 +80,7 @@ If you have more than one address for the same computer, connect with the first 
 
 - **Approvals and questions:** pi-web as shipped does not bridge Pi's RPC extension dialogs, so no approval card appears. Pi's own extensions and permission behavior still apply on the computer.
 - **Images and files in prompts, files from the computer, diffs, terminals, commands, skills, MCP servers, schedules, usage/compact, archive/search/fork/delete, push notifications:** not implemented in this early adapter; see [coverage/pi.md](../coverage/pi.md) for every surface and outcome.
-- **Phone run:** the adapter is tested on the host against a local pi-web built from source and recorded traffic, not yet on a phone or with a real model turn.
+- **Phone run:** partial phone QA was done on 2027-01-01 (Xiaomi 2209116AG, Android 13) against a local headless pi-web with fixture sessions: Connect/sign-in (wrong and right token), Hub index with Pi mark, session transcript with thinking/tool output, prompt sending and live SSE reload all worked; see `docs/acceptance/2027-01-01-pi-qa.md`. Still not tested: a real Pi model turn, real HTTPS/Tailscale tunnel, long history paging, queue/unqueue/stop, new/rename/models UI, light/Persian/200%, TalkBack. New blocks arriving live are appended below the viewport without auto-scroll in that run.
 
 ## 6. If something fails
 
