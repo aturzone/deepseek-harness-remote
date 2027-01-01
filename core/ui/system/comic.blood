@@ -1,0 +1,712 @@
+/// The INK & IRON comic print layer (docs/COMIC-LAYER.md): palette roles for the comic inks, bounded
+/// Ben-Day halftone zones, solid misregistration plates, hand-wobbled double frames, panel shapes, ribbons,
+/// speed lines, sunbursts and speech/impact bursts.
+///
+/// Every helper draws into a `ui.canvas.Ctx` and respects the toolkit's 256-stroke / 128-triangle budget: it
+/// never asks for a frame and produces the same marks every time (deterministic index hashes, never a random
+/// source). Print marks belong inside bounded hero panels, never behind body text, rows, lists, fields or
+/// data; the helpers cap themselves so a canvas never drops a stroke (`Ctx.dropped() == 0`).
+namespace openhub.ui.system.comic
+
+// --- Palette roles
+
+/// The comic inks of the moment: studio spine, six loud print inks and their readable roles per mode.
+@derive(Copy, Eq)
+pub struct Inks {
+    pub mode: openhub.ui.tokens.Mode
+    /// Visible thick frame ink on the page value: navy on paper, lifted steel-blue on night.
+    pub frame: u32
+    /// Deep ink inside bright plates and stickers: night ink on night, navy on light.
+    pub deep: u32
+    /// Main text on the page value.
+    pub text: u32
+    pub paper: u32
+    pub navy: u32
+    pub plum: u32
+    pub night: u32
+    pub warm: u32
+    pub cool: u32
+    pub ochre: u32
+    pub gold: u32
+    pub hot: u32
+    pub hot_soft: u32
+    pub cyan: u32
+    pub cobalt: u32
+    pub butter: u32
+    pub yellow: u32
+    pub orange: u32
+    pub lime: u32
+    pub violet: u32
+    pub red: u32
+    /// Default cel-copy colour for headlines and stamps on the page value.
+    pub cel: u32
+    /// Default dot ink for a visible halftone zone.
+    pub dot: u32
+    /// Default burst/star colour.
+    pub burst: u32
+    /// Underline / rule accent.
+    pub rule: u32
+}
+
+/// The vivid print accents recommended for the comic layer (never interaction semantics).
+pub const LOUD_INKS: [u32; 6] = [
+    openhub.ui.tokens.COMIC_MAGENTA, openhub.ui.tokens.COMIC_CYAN, openhub.ui.tokens.COMIC_COBALT,
+    openhub.ui.tokens.COMIC_ORANGE, openhub.ui.tokens.COMIC_LIME, openhub.ui.tokens.COMIC_YELLOW,
+]
+
+/// The named fill tones of the comic layer. `Ink` follows the current value (navy on paper, paper on night).
+@derive(Copy, Eq)
+pub enum Tone { Paper, Navy, Ink, Deep, Hot, Soft, Cyan, Cobalt, Butter, Yellow, Orange, Lime, Violet, Red, Warm, Cool, Ochre }
+
+/// The solid misregistration pairs: warm/cool studio plates, the yellow/ochre/orange sun pair, and the loud
+/// magenta/cyan print pair. Each returns the plate that sits down-right and the plate that sits up-left.
+@derive(Copy, Eq)
+pub enum Plates { WarmCool, SunOchre, HotCool }
+
+pub fn plates(inks: Inks, pair: Plates) -> (u32, u32) {
+    match pair {
+        .WarmCool => (inks.warm, inks.cool)
+        .SunOchre => (inks.yellow, inks.orange)
+        .HotCool => (inks.hot, inks.cyan)
+    }
+}
+
+/// The three inks of the sun pair (yellow, ochre, orange) for layered print accents.
+pub fn sun_pair(inks: Inks) -> (u32, u32, u32) { (inks.yellow, inks.ochre, inks.orange) }
+
+pub fn tone(inks: Inks, t: Tone) -> u32 {
+    match t {
+        .Paper => inks.paper
+        .Navy => inks.navy
+        .Ink => inks.text
+        .Deep => inks.deep
+        .Hot => inks.hot
+        .Soft => inks.hot_soft
+        .Cyan => inks.cyan
+        .Cobalt => inks.cobalt
+        .Butter => inks.butter
+        .Yellow => inks.yellow
+        .Orange => inks.orange
+        .Lime => inks.lime
+        .Violet => inks.violet
+        .Red => inks.red
+        .Warm => inks.warm
+        .Cool => inks.cool
+        .Ochre => inks.ochre
+    }
+}
+
+/// The partner tone used for an offset plate or a cel-copy default.
+pub fn partner(t: Tone) -> Tone {
+    match t {
+        .Hot | .Soft | .Red => Tone.Cyan
+        .Cyan | .Cobalt => Tone.Butter
+        .Butter | .Yellow | .Lime => Tone.Hot
+        .Orange => Tone.Cobalt
+        .Violet => Tone.Butter
+        .Warm => Tone.Cool
+        .Cool => Tone.Warm
+        .Ochre => Tone.Cyan
+        .Ink | .Deep | .Paper | .Navy => Tone.Hot
+    }
+}
+
+/// The readable ink colour on a solid fill (contrast-derived by the token layer).
+pub fn readable(fill: u32) -> u32 { openhub.ui.tokens.on_accent(fill) }
+
+pub fn inks(look: openhub.ui.look.Look) -> Inks { inks_of(look.colors) }
+
+pub fn inks_of(p: openhub.ui.tokens.Palette) -> Inks {
+    let dark = p.mode == openhub.ui.tokens.Mode.Dark
+    Inks {
+        mode: p.mode
+        frame: if dark { openhub.ui.tokens.mix(p.line, p.ink, 0.36) } else { p.inkline }
+        deep: if dark { openhub.ui.tokens.COMIC_NIGHT_INK } else { p.inkline }
+        text: p.ink
+        paper: openhub.ui.tokens.COMIC_PAPER
+        navy: openhub.ui.tokens.COMIC_NAVY
+        plum: openhub.ui.tokens.COMIC_PLUM
+        night: openhub.ui.tokens.COMIC_NIGHT_INK
+        warm: openhub.ui.tokens.PLATE_WARM
+        cool: openhub.ui.tokens.PLATE_COOL
+        ochre: openhub.ui.tokens.GOLD
+        gold: openhub.ui.tokens.GOLD
+        hot: openhub.ui.tokens.COMIC_MAGENTA
+        hot_soft: openhub.ui.tokens.COMIC_PINK_SOFT
+        cyan: openhub.ui.tokens.COMIC_CYAN
+        cobalt: openhub.ui.tokens.COMIC_COBALT
+        butter: openhub.ui.tokens.COMIC_BUTTER
+        yellow: openhub.ui.tokens.COMIC_YELLOW
+        orange: openhub.ui.tokens.COMIC_ORANGE
+        lime: openhub.ui.tokens.COMIC_LIME
+        violet: openhub.ui.tokens.COMIC_VIOLET
+        red: openhub.ui.tokens.COMIC_RED
+        cel: if dark { openhub.ui.tokens.COMIC_CYAN } else { openhub.ui.tokens.COMIC_MAGENTA }
+        dot: if dark { openhub.ui.tokens.COMIC_CYAN } else { openhub.ui.tokens.COMIC_NAVY }
+        burst: openhub.ui.tokens.COMIC_YELLOW
+        rule: openhub.ui.tokens.GOLD
+    }
+}
+
+/// The Cover Law: the opposite value of the page. Dark mode gets a print-paper panel (#FFF3DC), light mode a
+/// studio-navy panel (#0A1E54), each with readable ink roles. The mode flips with the value so nested
+/// components choose visible edges and readable text (no navy-on-navy art).
+pub fn cover_palette(p: openhub.ui.tokens.Palette) -> openhub.ui.tokens.Palette {
+    let paper = openhub.ui.tokens.COMIC_PAPER
+    let navy = openhub.ui.tokens.COMIC_NAVY
+    if p.mode == openhub.ui.tokens.Mode.Dark {
+        let light = openhub.ui.tokens.palette(openhub.ui.tokens.Mode.Light, p.accent)
+        let well = openhub.ui.tokens.mix(paper, navy, 0.10)
+        let raised = openhub.ui.tokens.mix(paper, navy, 0.16)
+        openhub.ui.tokens.Palette {
+            mode: openhub.ui.tokens.Mode.Light
+            ground: paper
+            island: paper
+            well
+            raised
+            ink: navy
+            on_raised: navy
+            quiet: openhub.ui.tokens.COMIC_QUIET_PAPER
+            line: openhub.ui.tokens.mix(paper, navy, 0.26)
+            inkline: navy
+            accent: p.accent
+            on_accent: p.on_accent
+            accent_text: fit_text(light.accent_text, navy, paper, well, raised)
+        }
+    } else {
+        let dark = openhub.ui.tokens.palette(openhub.ui.tokens.Mode.Dark, p.accent)
+        let well = openhub.ui.tokens.mix(navy, paper, 0.08)
+        let raised = openhub.ui.tokens.mix(navy, paper, 0.14)
+        openhub.ui.tokens.Palette {
+            mode: openhub.ui.tokens.Mode.Dark
+            ground: navy
+            island: navy
+            well
+            raised
+            ink: paper
+            on_raised: paper
+            quiet: openhub.ui.tokens.COMIC_QUIET_NAVY
+            line: openhub.ui.tokens.mix(navy, paper, 0.28)
+            inkline: openhub.ui.tokens.COMIC_NIGHT_INK
+            accent: p.accent
+            on_accent: p.on_accent
+            accent_text: fit_text(dark.accent_text, paper, navy, well, raised)
+        }
+    }
+}
+
+priv fn reads_cover(color: u32, a: u32, b: u32, c: u32) -> bool {
+    openhub.ui.tokens.contrast(color, a) >= openhub.ui.tokens.TEXT_CONTRAST
+        && openhub.ui.tokens.contrast(color, b) >= openhub.ui.tokens.TEXT_CONTRAST
+        && openhub.ui.tokens.contrast(color, c) >= openhub.ui.tokens.TEXT_CONTRAST
+}
+
+/// Moves a text colour toward `ink` only as far as every cover surface needs.
+priv fn fit_text(color: u32, ink: u32, a: u32, b: u32, c: u32) -> u32 {
+    if reads_cover(color, a, b, c) { return color }
+    let lo: u32 = 0
+    let hi: u32 = 256
+    while hi - lo > 1u32 {
+        let mid = (lo + hi) / 2u32
+        let cand = openhub.ui.tokens.mix(color, ink, mid.to_f32() / 256.0)
+        if reads_cover(cand, a, b, c) { hi = mid } else { lo = mid }
+    }
+    openhub.ui.tokens.mix(color, ink, hi.to_f32() / 256.0)
+}
+
+/// `look` for content standing inside a Cover Panel (opposite value of the page).
+pub fn cover_look(look: openhub.ui.look.Look) -> openhub.ui.look.Look {
+    openhub.ui.look.Look { colors: cover_palette(look.colors), ..look }
+}
+
+// --- Budget and ink helpers
+
+pub fn turn() -> f32 { openhub.ui.shape.quarter_turn() * 4.0 }
+
+pub fn strokes_left(c: ui.canvas.Ctx) -> u64 {
+    ui.canvas.CTX_STROKES - std.num.min<u64>(ui.canvas.Ctx.len(c), ui.canvas.CTX_STROKES)
+}
+
+pub fn tris_left(c: ui.canvas.Ctx) -> u64 {
+    ui.canvas.CTX_TRIS - std.num.min<u64>(ui.canvas.Ctx.tri_len(c), ui.canvas.CTX_TRIS)
+}
+
+pub fn ink_of(inks: Inks, alpha: f32 = 1.0) -> ui.Color {
+    openhub.ui.look.paint(inks.frame).with_alpha(alpha)
+}
+
+pub fn deep_of(inks: Inks, alpha: f32 = 1.0) -> ui.Color {
+    openhub.ui.look.paint(inks.deep).with_alpha(alpha)
+}
+
+pub fn pen(color: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    openhub.ui.system.material.pen_of(color, width, alpha)
+}
+
+pub fn pen_color(color: ui.Color, width: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND }
+}
+
+priv fn hash01(i: u64) -> f32 { 0.5 + 0.5 * std.f32.sin(i.to_f32() * 12.9898 + 0.37) }
+
+// --- Ben-Day halftone (visible at 1x: 5 dp pitch, 0.9 / 1.35 / 1.85 dp dots)
+
+/// A bounded halftone field at mid dot size (1.35 dp) on the 5 dp hex grid. Returns the dots drawn; never
+/// more than `most`, `COMIC_DOT_MAX` or the strokes left in `c`.
+pub fn dot_field(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color, most: u64) -> u64 {
+    let cap = std.num.min<u64>(std.num.min<u64>(most, openhub.ui.tokens.COMIC_DOT_MAX), strokes_left(c))
+    if w <= 0.0 || h <= 0.0 || cap == 0u64 { return 0u64 }
+    let pitch = openhub.ui.tokens.COMIC_DOT_PITCH
+    let r = openhub.ui.tokens.COMIC_DOT_MID
+    let cols = (w / pitch).to_u64() + 1u64
+    let rows = (h / pitch).to_u64() + 1u64
+    let count: u64 = 0
+    for row in 0u64..rows {
+        let dx = if row % 2u64 == 0u64 { 0.0 } else { pitch / 2.0 }
+        for col in 0u64..cols {
+            if count >= cap { return count }
+            let px = x + dx + col.to_f32() * pitch
+            let py = y + row.to_f32() * pitch
+            if px <= x + w && py <= y + h {
+                openhub.ui.system.material.dot(mut c, px, py, r, color)
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// The visible three-zone halftone: a dot-size ramp (0.9 / 1.35 / 1.85 dp) toward the lower-right corner with
+/// no gradient wash. Capped at `COMIC_DOT_MAX` (64) and the strokes left in `c`; never drops a stroke.
+pub fn dot_zone(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color, most: u64) -> u64 {
+    let cap = std.num.min<u64>(std.num.min<u64>(most, openhub.ui.tokens.COMIC_DOT_MAX), strokes_left(c))
+    if w <= 0.0 || h <= 0.0 || cap == 0u64 { return 0u64 }
+    let pitch = openhub.ui.tokens.COMIC_DOT_PITCH
+    let cols = (w / pitch).to_u64() + 1u64
+    let rows = (h / pitch).to_u64() + 1u64
+    let count: u64 = 0
+    for row in 0u64..rows {
+        let dx = if row % 2u64 == 0u64 { 0.0 } else { pitch / 2.0 }
+        for col in 0u64..cols {
+            if count >= cap { return count }
+            let px = x + dx + col.to_f32() * pitch
+            let py = y + row.to_f32() * pitch
+            if px <= x + w && py <= y + h {
+                let along = (px - x) / w + (py - y) / h
+                let r = if along > 1.0 { openhub.ui.tokens.COMIC_DOT_BIG } else if along > 0.55 { openhub.ui.tokens.COMIC_DOT_MID } else { openhub.ui.tokens.COMIC_DOT_SMALL }
+                openhub.ui.system.material.dot(mut c, px, py, r, color)
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+// --- Rays, speed lines, bursts, stars and ribbons
+
+/// Radial round-brush sunburst rays between `r0` and `r1`. Capped at `COMIC_SUNBURST_RAYS` and the strokes left.
+pub fn sunburst(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, rays: u64, st: ui.canvas.StrokeStyle) -> u64 {
+    let cap = std.num.min<u64>(std.num.min<u64>(rays, openhub.ui.tokens.COMIC_SUNBURST_RAYS), strokes_left(c))
+    if cap == 0u64 || r1 <= r0 || r0 < 0.0 { return 0u64 }
+    let whole = turn()
+    for i in 0u64..cap {
+        let angle = whole * i.to_f32() / cap.to_f32() + (hash01(i + 4u64) - 0.5) * 0.12
+        let far = r1 * (0.84 + 0.16 * hash01(i + 23u64))
+        openhub.ui.system.material.segment(
+            mut c, cx + std.f32.cos(angle) * r0, cy + std.f32.sin(angle) * r0,
+            cx + std.f32.cos(angle) * far, cy + std.f32.sin(angle) * far, st,
+        )
+    }
+    cap
+}
+
+/// Filled comic sunburst wedges (every other ray) drawn as flat triangles. At most `COMIC_WEDGE_RAYS` rays
+/// and never more than the triangle budget. Returns the number of wedges drawn.
+pub fn wedges(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, rays: u64, ink: ui.Color) -> u64 {
+    let cap = std.num.min<u64>(rays, openhub.ui.tokens.COMIC_WEDGE_RAYS)
+    if cap == 0u64 || r1 <= r0 || r0 < 0.0 || tris_left(c) < 2u64 { return 0u64 }
+    let whole = turn()
+    let step = whole / cap.to_f32()
+    let half = step * 0.34
+    let drawn: u64 = 0
+    for i in 0u64..cap {
+        if i % 2u64 != 0u64 { continue }
+        if tris_left(c) < 2u64 { return drawn }
+        let a = step * i.to_f32()
+        let a0 = a - half
+        let a1 = a + half
+        let i0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r0, cy + std.f32.sin(a0) * r0)
+        let o0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r1, cy + std.f32.sin(a0) * r1)
+        let o1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r1, cy + std.f32.sin(a1) * r1)
+        let i1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r0, cy + std.f32.sin(a1) * r0)
+        c.tri_solid(i0, o0, o1, ink, 0u32)
+        c.tri_solid(i0, o1, i1, ink, 0u32)
+        drawn += 1u64
+    }
+    drawn
+}
+
+/// Radial manga speed lines around `(focus_x, focus_y)` inside the box, reaching toward its edges.
+/// Deterministic; capped at `COMIC_SPEED_LINES` and the strokes left in `c`.
+pub fn speed_lines(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, focus_x: f32, focus_y: f32, count: u64,
+    st: ui.canvas.StrokeStyle,
+) -> u64 {
+    let cap = std.num.min<u64>(std.num.min<u64>(count, openhub.ui.tokens.COMIC_SPEED_LINES), strokes_left(c))
+    if cap == 0u64 || w <= 0.0 || h <= 0.0 { return 0u64 }
+    let fx = std.num.max<f32>(x + w * 0.25, std.num.min<f32>(focus_x, x + w * 0.75))
+    let fy = std.num.max<f32>(y + h * 0.25, std.num.min<f32>(focus_y, y + h * 0.75))
+    let whole = turn()
+    let drawn: u64 = 0
+    for i in 0u64..cap {
+        let a = whole * i.to_f32() / cap.to_f32() + (hash01(i + 3u64) - 0.5) * 0.18
+        let dx = std.f32.cos(a)
+        let dy = std.f32.sin(a)
+        let tx = if dx > 0.0001 { (x + w - fx) / dx } else if dx < -0.0001 { (x - fx) / dx } else { w + h }
+        let ty = if dy > 0.0001 { (y + h - fy) / dy } else if dy < -0.0001 { (y - fy) / dy } else { w + h }
+        let reach = std.num.min<f32>(std.num.max<f32>(tx, 0.0), std.num.max<f32>(ty, 0.0))
+        if reach > 0.0 {
+            let start = reach * (0.48 + 0.28 * hash01(i + 17u64))
+            let end = reach * (0.88 + 0.10 * hash01(i + 29u64))
+            openhub.ui.system.material.segment(
+                mut c, fx + dx * start, fy + dy * start, fx + dx * end, fy + dy * end, st,
+            )
+            drawn += 1u64
+        }
+    }
+    drawn
+}
+
+/// A spiky impact star: alternating outer/inner radii, filled as a triangle fan and inked around its edge.
+/// Capped at `COMIC_BURST_POINTS` points and both canvas budgets. Returns the outer points drawn.
+pub fn impact_burst(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r_in: f32, r_out: f32, points: u64, fill: ui.Color, edge: ui.Color,
+    edge_w: f32,
+) -> u64 {
+    if r_out <= 0.0 || r_in <= 0.0 || r_in >= r_out || points < 3u64 { return 0u64 }
+    let n = std.num.min<u64>(points, openhub.ui.tokens.COMIC_BURST_POINTS)
+    n = std.num.min<u64>(n, tris_left(c) / 2u64)
+    if edge_w > 0.0 { n = std.num.min<u64>(n, strokes_left(c) / 2u64) }
+    if n < 3u64 { return 0u64 }
+    let whole = turn()
+    let step = whole / (n * 2u64).to_f32()
+    let start = -openhub.ui.shape.quarter_turn()
+    let middle = ui.canvas.Pt.new(cx, cy)
+    for k in 0u64..(n * 2u64) {
+        let a0 = start + step * k.to_f32()
+        let a1 = a0 + step
+        let r0 = if k % 2u64 == 0u64 { r_out * (0.88 + 0.12 * hash01(k / 2u64 + 7u64)) } else { r_in }
+        let r1 = if (k + 1u64) % 2u64 == 0u64 { r_out * (0.88 + 0.12 * hash01((k + 1u64) / 2u64 + 7u64)) } else { r_in }
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r0, cy + std.f32.sin(a0) * r0)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r1, cy + std.f32.sin(a1) * r1)
+        c.tri_solid(middle, p0, p1, fill, 0u32)
+    }
+    if edge_w > 0.0 {
+        let st = ui.canvas.StrokeStyle { width: edge_w, ink: edge, caps: ui.CAP_ROUND }
+        for k in 0u64..(n * 2u64) {
+            let a0 = start + step * k.to_f32()
+            let a1 = a0 + step
+            let r0 = if k % 2u64 == 0u64 { r_out * (0.88 + 0.12 * hash01(k / 2u64 + 7u64)) } else { r_in }
+            let r1 = if (k + 1u64) % 2u64 == 0u64 { r_out * (0.88 + 0.12 * hash01((k + 1u64) / 2u64 + 7u64)) } else { r_in }
+            openhub.ui.system.material.segment(
+                mut c, cx + std.f32.cos(a0) * r0, cy + std.f32.sin(a0) * r0,
+                cx + std.f32.cos(a1) * r1, cy + std.f32.sin(a1) * r1, st,
+            )
+        }
+    }
+    n
+}
+
+/// A jagged speech/impact balloon with a tail pointing at `(tail_x, tail_y)`: filled as flat triangles and
+/// inked along all edges. Capped at 10 points and both canvas budgets. Returns the points drawn.
+pub fn speech_burst(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, points: u64, tail_x: f32, tail_y: f32, fill: ui.Color,
+    edge: ui.Color, edge_w: f32,
+) -> u64 {
+    if rx <= 0.0 || ry <= 0.0 || points < 4u64 { return 0u64 }
+    let n = std.num.min<u64>(points, 10u64)
+    let for_bubble = if tris_left(c) > 1u64 { (tris_left(c) - 1u64) / 2u64 } else { 0u64 }
+    n = std.num.min<u64>(n, for_bubble)
+    let for_edges = if strokes_left(c) > 2u64 { (strokes_left(c) - 2u64) / 2u64 } else { 0u64 }
+    if edge_w > 0.0 { n = std.num.min<u64>(n, for_edges) }
+    if n < 4u64 { return 0u64 }
+    let whole = turn()
+    let step = whole / (n * 2u64).to_f32()
+    let start = 0.0
+    let middle = ui.canvas.Pt.new(cx, cy)
+    for k in 0u64..(n * 2u64) {
+        let a0 = start + step * k.to_f32()
+        let a1 = a0 + step
+        let r0 = if k % 2u64 == 0u64 { 1.0 } else { 0.86 }
+        let r1 = if (k + 1u64) % 2u64 == 0u64 { 1.0 } else { 0.86 }
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx * r0, cy + std.f32.sin(a0) * ry * r0)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx * r1, cy + std.f32.sin(a1) * ry * r1)
+        c.tri_solid(middle, p0, p1, fill, 0u32)
+    }
+    // The tail attaches near the direction of the target.
+    let ta = std.f32.atan2((tail_y - cy) / ry, (tail_x - cx) / rx)
+    let snap = std.f32.round((ta - start) / step) * step + start
+    let a0 = snap - step * 0.5
+    let a1 = snap + step * 0.5
+    let t0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * rx, cy + std.f32.sin(a0) * ry)
+    let t1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * rx, cy + std.f32.sin(a1) * ry)
+    let tail = ui.canvas.Pt.new(tail_x, tail_y)
+    c.tri_solid(tail, t0, t1, fill, 0u32)
+    if edge_w > 0.0 {
+        let st = ui.canvas.StrokeStyle { width: edge_w, ink: edge, caps: ui.CAP_ROUND }
+        for k in 0u64..(n * 2u64) {
+            let a0 = start + step * k.to_f32()
+            let a1 = a0 + step
+            let r0 = if k % 2u64 == 0u64 { 1.0 } else { 0.86 }
+            let r1 = if (k + 1u64) % 2u64 == 0u64 { 1.0 } else { 0.86 }
+            openhub.ui.system.material.segment(
+                mut c, cx + std.f32.cos(a0) * rx * r0, cy + std.f32.sin(a0) * ry * r0,
+                cx + std.f32.cos(a1) * rx * r1, cy + std.f32.sin(a1) * ry * r1, st,
+            )
+        }
+        openhub.ui.system.material.segment(mut c, tail.x, tail.y, t0.x, t0.y, st)
+        openhub.ui.system.material.segment(mut c, tail.x, tail.y, t1.x, t1.y, st)
+    }
+    n
+}
+
+/// A folded caption ribbon across `(x, y, w, h)` with swallowtail ends: 6 filled triangles and 6 ink edges.
+/// Returns false when the remaining budgets cannot hold it.
+pub fn ribbon(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, notch: f32, fill: ui.Color, edge: ui.Color, edge_w: f32,
+) -> bool {
+    if w <= 0.0 || h <= 0.0 || tris_left(c) < 6u64 || strokes_left(c) < 6u64 { return false }
+    let cut = std.num.max<f32>(0.0, std.num.min<f32>(notch, std.num.min<f32>(w * 0.22, h * 0.48)))
+    let mid = y + h / 2.0
+    let pts: [ui.canvas.Pt; 6] = [
+        ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w - cut, mid),
+        ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h), ui.canvas.Pt.new(x + cut, mid),
+    ]
+    let middle = ui.canvas.Pt.new(x + w / 2.0, mid)
+    for i in 0u64..6u64 {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % 6u64]
+        c.tri_solid(middle, a, b, fill, 0u32)
+    }
+    if edge_w > 0.0 {
+        let st = ui.canvas.StrokeStyle { width: edge_w, ink: edge, caps: ui.CAP_ROUND }
+        for i in 0u64..6u64 {
+            let a = pts[i]
+            let b = pts[(i + 1u64) % 6u64]
+            openhub.ui.system.material.segment(mut c, a.x, a.y, b.x, b.y, st)
+        }
+    }
+    true
+}
+
+/// The outline of a comic panel with its top-right corner clipped at 45 degrees, plus a hard offset colour
+/// echo. Six? Five edges each = 10 strokes. Returns the strokes drawn.
+pub fn clipped_panel(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, cut: f32, ink: ui.Color, width: f32, echo: ui.Color, offset: f32,
+) -> u64 {
+    if w <= 0.0 || h <= 0.0 || strokes_left(c) < 2u64 { return 0u64 }
+    let k = std.num.max<f32>(0.0, std.num.min<f32>(cut, std.num.min<f32>(w, h) * 0.5))
+    let pts: [ui.canvas.Pt; 5] = [
+        ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w - k, y), ui.canvas.Pt.new(x + w, y + k),
+        ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h),
+    ]
+    let drawn: u64 = 0
+    if offset > 0.0 && strokes_left(c) >= 5u64 {
+        let st = ui.canvas.StrokeStyle { width, ink: echo, caps: ui.CAP_ROUND }
+        for i in 0u64..5u64 {
+            let a = pts[i]
+            let b = pts[(i + 1u64) % 5u64]
+            openhub.ui.system.material.segment(mut c, a.x + offset, a.y + offset, b.x + offset, b.y + offset, st)
+            drawn += 1u64
+        }
+    }
+    if strokes_left(c) >= 5u64 {
+        let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+        for i in 0u64..5u64 {
+            let a = pts[i]
+            let b = pts[(i + 1u64) % 5u64]
+            openhub.ui.system.material.segment(mut c, a.x, a.y, b.x, b.y, st)
+            drawn += 1u64
+        }
+    }
+    drawn
+}
+
+// --- Frames and misregistration plates
+
+/// A deterministic hand-wobbled frame around `(x, y, w, h)`: a superellipse of up to `COMIC_FRAME_SAMPLES`
+/// lines per pass, with two wobble seeds. `passes == 2` draws an inner hairline `gap` inside. Capped at 48
+/// strokes; the same input draws the same marks on every frame.
+pub fn wobble_frame(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, width: f32, gap: f32, inner: ui.Color,
+    passes: u64 = 1u64,
+) -> u64 {
+    if w <= 0.0 || h <= 0.0 || strokes_left(c) < 8u64 { return 0u64 }
+    let count = std.num.min<u64>(passes, 2u64)
+    let each = std.num.min<u64>(openhub.ui.tokens.COMIC_FRAME_SAMPLES, strokes_left(c) / count)
+    if each < 8u64 { return 0u64 }
+    let whole = turn()
+    let wobble = openhub.ui.tokens.COMIC_WOBBLE
+    let drawn: u64 = 0
+    for pass in 0u64..count {
+        let inset = pass.to_f32() * gap
+        let rx = w / 2.0 - inset
+        let ry = h / 2.0 - inset
+        if rx <= 0.0 || ry <= 0.0 { continue }
+        let cx = x + w / 2.0
+        let cy = y + h / 2.0
+        let st = ui.canvas.StrokeStyle { width: if pass == 0u64 { width } else { gap * 0.25 }, ink: if pass == 0u64 { ink } else { inner }, caps: ui.CAP_ROUND }
+        let prev = point_at(cx, cy, rx, ry, whole, 0.0, 0u64, pass, wobble)
+        let first = prev
+        for i in 1u64..=each {
+            let t = whole * i.to_f32() / each.to_f32()
+            let cur = point_at(cx, cy, rx, ry, whole, t, i, pass, wobble)
+            openhub.ui.system.material.segment(mut c, prev.x, prev.y, cur.x, cur.y, st)
+            drawn += 1u64
+            prev = cur
+        }
+        let _ = first
+    }
+    drawn
+}
+
+priv fn point_at(
+    cx: f32, cy: f32, rx: f32, ry: f32, whole: f32, t: f32, i: u64, pass: u64, wobble: f32,
+) -> ui.canvas.Pt {
+    let _ = whole
+    let co = std.f32.cos(t)
+    let si = std.f32.sin(t)
+    let ex = if co >= 0.0 { 1.0 } else { -1.0 } * std.f32.sqrt(co.abs())
+    let ey = if si >= 0.0 { 1.0 } else { -1.0 } * std.f32.sqrt(si.abs())
+    let wob = (hash01(i + pass * 41u64 + 3u64) - 0.5) * 2.0 * wobble
+    let nx = ex / std.num.max<f32>(rx, 1.0)
+    let ny = ey / std.num.max<f32>(ry, 1.0)
+    let len = std.num.max<f32>(std.f32.sqrt(nx * nx + ny * ny), 0.0001)
+    ui.canvas.Pt.new(cx + ex * rx + nx / len * wob, cy + ey * ry + ny / len * wob)
+}
+
+/// A four-stroke hand-wobbled corner in the local `size x size` canvas: `kind` 0 top-left, 1 top-right,
+/// 2 bottom-right, 3 bottom-left. Outer heavy stroke plus an inner hairline `gap` inside. Four strokes.
+pub fn corner_wobble(
+    mut c: ui.canvas.Ctx, size: f32, kind: u8, ink: ui.Color, width: f32, gap: f32, inner: ui.Color, seed: u64,
+) -> u64 {
+    if size <= 0.0 || strokes_left(c) < 4u64 { return 0u64 }
+    let right = kind == 1u8 || kind == 2u8
+    let low = kind == 2u8 || kind == 3u8
+    let sx = if right { -1.0 } else { 1.0 }
+    let sy = if low { -1.0 } else { 1.0 }
+    let inner_w = gap * 0.25
+    let drawn: u64 = 0
+    for pass in 0u64..2u64 {
+        // Outer heavy stroke sits on the outer border; the inner hairline sits `gap` inside it.
+        let inset = if pass == 0u64 { width * 0.5 } else { width + gap + inner_w * 0.5 }
+        let arm = std.num.max<f32>(size - inset - 0.5, 0.0)
+        let cx = if right { size - inset } else { inset }
+        let cy = if low { size - inset } else { inset }
+        let st = ui.canvas.StrokeStyle {
+            width: if pass == 0u64 { width } else { inner_w }, ink: if pass == 0u64 { ink } else { inner }, caps: ui.CAP_ROUND
+        }
+        let wob = openhub.ui.tokens.COMIC_WOBBLE * (0.6 + 0.4 * hash01(seed + pass * 13u64))
+        // Horizontal arm to the corner, then the vertical arm down the other edge.
+        c.quad_bezier(ui.canvas.Pt.new(cx + sx * arm, cy), ui.canvas.Pt.new(cx + sx * arm * 0.5, cy + sy * wob), ui.canvas.Pt.new(cx, cy), st)
+        c.quad_bezier(ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(cx + sx * wob, cy + sy * arm * 0.5), ui.canvas.Pt.new(cx, cy + sy * arm), st)
+        drawn += 2u64
+    }
+    drawn
+}
+
+/// A solid rectangle as two flat triangles. Returns false when no triangle budget remains.
+pub fn plate_fill(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) -> bool {
+    if w <= 0.0 || h <= 0.0 || tris_left(c) < 2u64 { return false }
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let p = ui.canvas.Pt.new(x + w, y + h)
+    let d = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, p, color, 0u32)
+    c.tri_solid(a, p, d, color, 0u32)
+    true
+}
+
+/// Two solid misregistration plates behind a hero shape: warm down-right and cool up-left, each a filled
+/// rectangle (4 triangles total). Returns the triangles used (0 or 4).
+pub fn misregistration(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, offset: f32, warm: ui.Color, cool: ui.Color,
+) -> u64 {
+    if tris_left(c) < 4u64 { return 0u64 }
+    let _ = plate_fill(mut c, x - offset, y - offset, w, h, cool)
+    let _ = plate_fill(mut c, x + offset, y + offset, w, h, warm)
+    4u64
+}
+
+/// A solid misregistered frame ghost: an offset rounded-rect outline in `color` at `width` (2.5–3 dp). Eight
+/// strokes. Call twice (warm down-right, cool up-left) for a plate ghost; bounded.
+pub fn frame_ghost(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, corner: f32, color: ui.Color, offset: f32, width: f32,
+) -> u64 {
+    if w <= 0.0 || h <= 0.0 || strokes_left(c) < 8u64 { return 0u64 }
+    openhub.ui.system.material.round_rect(
+        mut c, x + offset, y + offset, w, h, corner, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND },
+    )
+    8u64
+}
+
+/// The pair of solid misregistration frame ghosts: warm down-right, cool up-left (16 strokes).
+pub fn plate_ghosts(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, corner: f32, warm: ui.Color, cool: ui.Color, offset: f32,
+    width: f32,
+) -> u64 {
+    let drawn: u64 = 0
+    drawn += frame_ghost(mut c, x, y, w, h, corner, cool, -offset, width)
+    drawn += frame_ghost(mut c, x, y, w, h, corner, warm, offset, width)
+    drawn
+}
+
+// --- Small print marks
+
+/// A hand-wobbled underline: an ink stroke, an ochre rule and one short tick. Four strokes at most.
+pub fn brush_rule(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, ink: ui.Color, accent: ui.Color, width: f32) -> u64 {
+    if w <= 0.0 || strokes_left(c) < 3u64 { return 0u64 }
+    let left = ui.canvas.Pt.new(x, y)
+    let right = ui.canvas.Pt.new(x + w, y + width * 0.15)
+    openhub.ui.system.material.segment(
+        mut c, left.x, left.y, right.x, right.y, ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND },
+    )
+    let mid = x + w * 0.55
+    c.quad_bezier(
+        ui.canvas.Pt.new(mid, y + width * 0.85), ui.canvas.Pt.new(mid + w * 0.22, y + width * 1.15),
+        ui.canvas.Pt.new(x + w, y + width * 0.15),
+        ui.canvas.StrokeStyle { width: width * 0.45, ink: accent, caps: ui.CAP_ROUND },
+    )
+    openhub.ui.system.material.segment(
+        mut c, x + w * 0.04, y + width * 1.35, x + w * 0.32, y + width * 1.15,
+        ui.canvas.StrokeStyle { width: width * 0.3, ink: accent, caps: ui.CAP_ROUND },
+    )
+    3u64
+}
+
+/// A four-stroke four-point sparkle (cross plus two short diagonals).
+pub fn sparkle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) -> u64 {
+    if r <= 0.0 || strokes_left(c) < 4u64 { return 0u64 }
+    openhub.ui.system.material.segment(mut c, x - r, y, x + r, y, st)
+    openhub.ui.system.material.segment(mut c, x, y - r, x, y + r, st)
+    let d = r * 0.42
+    openhub.ui.system.material.segment(mut c, x - d, y - d, x + d, y + d, st)
+    openhub.ui.system.material.segment(mut c, x - d, y + d, x + d, y - d, st)
+    4u64
+}
+
+/// A corner burst of short round-brush ticks, deterministic and capped at `COMIC_CORNER_RAYS`.
+pub fn corner_burst(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, rays: u64, st: ui.canvas.StrokeStyle) -> u64 {
+    let cap = std.num.min<u64>(std.num.min<u64>(rays, openhub.ui.tokens.COMIC_CORNER_RAYS), strokes_left(c))
+    if cap == 0u64 || r1 <= r0 { return 0u64 }
+    let whole = turn()
+    for i in 0u64..cap {
+        let a = whole * (i.to_f32() + 0.15 * hash01(i + 11u64)) / cap.to_f32()
+        let far = r1 * (0.72 + 0.28 * hash01(i + 5u64))
+        openhub.ui.system.material.segment(
+            mut c, cx + std.f32.cos(a) * r0, cy + std.f32.sin(a) * r0,
+            cx + std.f32.cos(a) * far, cy + std.f32.sin(a) * far, st,
+        )
+    }
+    cap
+}

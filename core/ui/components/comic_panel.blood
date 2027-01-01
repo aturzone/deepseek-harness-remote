@@ -1,0 +1,278 @@
+/// A comic panel / card wrapper in the INK & IRON print language: thick ink frame, solid misregistration
+/// plate(s), optional halftone header strip, optional corner burst and optional title. It replaces flat plates
+/// on hero cards, first-run, Hub and Session.
+///
+/// With `hero: true` it becomes a Cover Panel (Cover Law): the opposite value of the page (print paper on
+/// dark, studio navy on light), a double hand-wobbled ink frame, two solid misregistration plates at
+/// 2.5–3 dp, and a visible three-zone halftone block (5 dp pitch, 32–60% ink) beside the title, never behind
+/// text. All art is static and bounded (no drift, no idle frames; each canvas stays far under 256 strokes /
+/// 128 triangles and drops nothing).
+///
+/// A hero panel inverts the page value: draw the body with `openhub.ui.system.comic.cover_look(look)` (navy ink
+/// on paper in dark mode, paper ink on navy in light mode) so every nested word stays readable. TalkBack sees
+/// the group label (when given), the title once as a heading, and the body; every plate, frame wobble, dot
+/// field and burst is decorative.
+namespace openhub.ui.components.comic_panel
+
+pub struct Options {
+    pub title: str = ""
+    /// A quiet line of context under the header, in the panel's quiet ink.
+    pub note: str = ""
+    /// Accessible grouping label for the whole panel; empty adds none.
+    pub label: str = ""
+    /// Solid plate colour / header accent tone.
+    pub accent: openhub.ui.system.comic.Tone = openhub.ui.system.comic.Tone.Hot
+    /// The misregistration pair used by a hero Cover Panel.
+    pub plates: openhub.ui.system.comic.Plates = openhub.ui.system.comic.Plates.WarmCool
+    /// Heavier treatment: opposite-value Cover Panel, double wobbly ink frame, two plates, visible halftone and
+    /// wider padding. Keep to one or two per screen.
+    pub hero: bool = false
+    /// A bounded halftone header strip (always present on a hero Cover Panel as its cover halftone block).
+    pub header_dots: bool = false
+    /// A small round-brush corner burst at the leading/trailing end of the header.
+    pub corner_burst: bool = false
+}
+
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, opts: Options, body: |mut ui.View<Msg>| -> (),
+) {
+    let hero = opts.hero
+    let inner = if hero { openhub.ui.system.comic.cover_look(look) } else { look }
+    let inks = openhub.ui.system.comic.inks(look)
+    let inner_inks = openhub.ui.system.comic.inks(inner)
+    let frame = if hero { inner.colors.ink } else { inks.frame }
+    let fill = inner.colors.island
+    let radius = if hero { openhub.ui.tokens.RADIUS_ISLAND } else { openhub.ui.tokens.RADIUS_TILE }
+    let flow = v.style(ui.Style { direction: look.direction() })
+    let g = v.open_stack(key, ui.Box { w: .Fill, h: .Hug, style: flow })
+    if opts.label != "" { v.describe_label(opts.label) }
+    if hero {
+        let off = openhub.ui.tokens.COMIC_PLATE_OFFSET
+        let (warm, cool) = openhub.ui.system.comic.plates(inner_inks, opts.plates)
+        let plate_style_warm = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(warm)), radius, squircle: true })
+        let plate_style_cool = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(cool)), radius, squircle: true })
+        // Misregistration is physical print registration: fixed direction in both LTR and RTL.
+        let physical = v.style(ui.Style { direction: .LeftToRight })
+        // Cool plate up-left.
+        let cool_wrap = v.open_col("cool", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: off * 2.0, bottom: off * 2.0 }, style: physical })
+        v.rect("hard", ui.Box { w: .Fill, h: .Fill, style: plate_style_cool })
+        v.decorative()
+        v.end(move cool_wrap)
+        // Warm plate down-right.
+        let warm_wrap = v.open_col("warm", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: off * 2.0, top: off * 2.0 }, style: physical })
+        v.rect("hard", ui.Box { w: .Fill, h: .Fill, style: plate_style_warm })
+        v.decorative()
+        v.end(move warm_wrap)
+        // The Cover Panel itself at the centre, leaving one plate offset on each side.
+        let panel_wrap = v.open_col("panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(off) })
+        let outer_style = v.style(ui.Style {
+            direction: inner.direction()
+            bg: .Some(openhub.ui.look.paint(fill))
+            radius
+            squircle: true
+            border_w: openhub.ui.tokens.COMIC_INK_W
+            border: .Some(openhub.ui.look.paint(frame))
+            pad: ui.Insets.all(openhub.ui.tokens.COMIC_INK_W + openhub.ui.tokens.COMIC_FRAME_GAP)
+        })
+        let face = v.open_stack("face", ui.Box { w: .Fill, h: .Fill })
+        let outer = v.open_col("cover", ui.Box { w: .Fill, h: .Fill, style: outer_style })
+        let inner_style = v.style(ui.Style {
+            direction: inner.direction()
+            radius: openhub.ui.shape.inner_radius(radius, openhub.ui.tokens.COMIC_INK_W + openhub.ui.tokens.COMIC_FRAME_GAP)
+            squircle: true
+            border_w: openhub.ui.tokens.COMIC_HAIR
+            border: .Some(openhub.ui.look.paint(frame).with_alpha(0.9))
+            pad: ui.Insets.all(openhub.ui.tokens.SPACE_24)
+        })
+        let body_box = v.open_col("inner", ui.Box { w: .Fill, h: .Hug, style: inner_style })
+        head(inner, inner_inks, mut v, opts)
+        if opts.note != "" { note_line(inner, mut v, opts.note) }
+        let content = v.open_col("body", ui.Box { gap: openhub.ui.tokens.SPACE_12 })
+        body(mut v)
+        v.end(move content)
+        v.end(move body_box)
+        v.end(move outer)
+        corners(inner, mut v, frame)
+        v.end(move face)
+        v.end(move panel_wrap)
+    } else {
+        let off = openhub.ui.tokens.COMIC_OFFSET
+        let plate_color = openhub.ui.system.comic.tone(inks, opts.accent)
+        let plate = v.style(ui.Style { bg: .Some(openhub.ui.look.paint(plate_color)), radius, squircle: true })
+        // Physical LTR offsets; the RTL layout mirrors the wrappers automatically.
+        let plate_pad = ui.Insets { left: off, top: off }
+        let panel_pad = ui.Insets { right: off, bottom: off }
+        let plate_wrap = v.open_col("plate", ui.Box { w: .Fill, h: .Fill, pad: plate_pad })
+        v.rect("hard", ui.Box { w: .Fill, h: .Fill, style: plate })
+        v.decorative()
+        v.end(move plate_wrap)
+        let panel_wrap = v.open_col("panel", ui.Box { w: .Fill, h: .Fill, pad: panel_pad })
+        let panel_style = v.style(ui.Style {
+            direction: look.direction()
+            bg: .Some(openhub.ui.look.paint(fill))
+            radius
+            squircle: true
+            border_w: openhub.ui.tokens.COMIC_INK_W
+            border: .Some(openhub.ui.look.paint(frame))
+            pad: ui.Insets.all(openhub.ui.tokens.SPACE_20)
+        })
+        let box = v.open_col("inner", ui.Box { w: .Fill, h: .Fill, style: panel_style })
+        head(look, inks, mut v, opts)
+        if opts.note != "" { note_line(look, mut v, opts.note) }
+        let content = v.open_col("body", ui.Box { gap: openhub.ui.tokens.SPACE_12 })
+        body(mut v)
+        v.end(move content)
+        v.end(move box)
+        v.end(move panel_wrap)
+    }
+    v.end(move g)
+}
+
+/// The header: title band, bounded halftone block and optional corner burst. Decorations never overlap the
+/// title (the dots and burst sit after it in the row, not behind it).
+priv fn head<Msg>(
+    look: openhub.ui.look.Look, inks: openhub.ui.system.comic.Inks, mut v: ui.View<Msg>, opts: Options,
+) {
+    let hero = opts.hero
+    let accent = openhub.ui.system.comic.tone(inks, opts.accent)
+    if hero {
+        // Visible halftone block at the top trailing corner of every Cover Panel (5 dp pitch, three dot sizes).
+        let dots_row = v.open_row("halftone", ui.Box { w: .Fill, h: .Hug, justify: .End, align: .Center })
+        dots_block(look, mut v, "cover_dots", inks)
+        if opts.corner_burst { burst_block(look, mut v, "burst", inks, accent) }
+        v.end(move dots_row)
+    }
+    if opts.title != "" {
+        if hero {
+            let band_fill = accent
+            let band_ink = inks.deep
+            let band_style = v.style(ui.Style {
+                direction: look.direction()
+                bg: .Some(openhub.ui.look.paint(band_fill))
+                radius: openhub.ui.tokens.RADIUS_CONTROL
+                squircle: true
+                border_w: openhub.ui.tokens.COMIC_INK_W
+                border: .Some(openhub.ui.look.paint(band_ink))
+                pad: ui.Insets.xy(openhub.ui.tokens.SPACE_12, openhub.ui.tokens.SPACE_8)
+            })
+            let band = v.open_row("band", ui.Box { w: .Fill, gap: openhub.ui.tokens.SPACE_8, align: .Center, style: band_style })
+            let word = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Title, openhub.ui.system.comic.readable(band_fill))
+            openhub.ui.bidi.text(mut v, "title", opts.title, .Fill, .Hug, word)
+            v.describe_heading()
+            v.end(move band)
+        } else if opts.header_dots {
+            let strip_style = v.style(ui.Style {
+                direction: look.direction()
+                bg: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(look.colors.well, accent, 0.28)))
+                radius: openhub.ui.tokens.RADIUS_CONTROL
+                squircle: true
+                border_w: openhub.ui.tokens.INK_W
+                border: .Some(openhub.ui.look.paint(inks.frame))
+                pad: ui.Insets.xy(openhub.ui.tokens.SPACE_12, openhub.ui.tokens.SPACE_6)
+            })
+            let strip = v.open_row("strip", ui.Box { w: .Fill, gap: openhub.ui.tokens.SPACE_8, align: .Center, style: strip_style })
+            let word = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+            openhub.ui.bidi.text(mut v, "title", opts.title, .Fill, .Hug, word)
+            v.describe_heading()
+            dots_block(look, mut v, "dots", inks)
+            if opts.corner_burst { burst_block(look, mut v, "burst", inks, accent) }
+            v.end(move strip)
+        } else {
+            let row = v.open_row("head", ui.Box { w: .Fill, gap: openhub.ui.tokens.SPACE_8, align: .Center })
+            let bar_h = look.sizes.line(openhub.ui.typography.Style.Heading) * 0.72
+            let bar_style = v.style(ui.Style {
+                bg: .Some(openhub.ui.look.paint(accent)), radius: openhub.ui.tokens.RADIUS_SMALL
+            })
+            v.rect("bar", ui.Box { w: .Fixed { pt: openhub.ui.tokens.COMIC_BAR_W }, h: .Fixed { pt: bar_h }, style: bar_style })
+            v.decorative()
+            let word = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+            openhub.ui.bidi.text(mut v, "title", opts.title, .Fill, .Hug, word)
+            v.describe_heading()
+            if opts.corner_burst { burst_block(look, mut v, "burst", inks, accent) }
+            v.end(move row)
+        }
+    } else if !hero && (opts.header_dots || opts.corner_burst) {
+        let row = if opts.header_dots {
+            let strip_style = v.style(ui.Style {
+                direction: look.direction()
+                bg: .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(look.colors.well, accent, 0.28)))
+                radius: openhub.ui.tokens.RADIUS_CONTROL
+                squircle: true
+                border_w: openhub.ui.tokens.INK_W
+                border: .Some(openhub.ui.look.paint(inks.frame))
+                pad: ui.Insets.xy(openhub.ui.tokens.SPACE_12, openhub.ui.tokens.SPACE_6)
+            })
+            v.open_row("strip", ui.Box { w: .Fill, gap: openhub.ui.tokens.SPACE_8, justify: .End, align: .Center, style: strip_style })
+        } else {
+            v.open_row("head", ui.Box { w: .Fill, gap: openhub.ui.tokens.SPACE_8, justify: .End, align: .Center })
+        }
+        if opts.header_dots { dots_block(look, mut v, "dots", inks) }
+        if opts.corner_burst { burst_block(look, mut v, "burst", inks, accent) }
+        v.end(move row)
+    }
+}
+
+priv fn note_line<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, text: str) {
+    let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    openhub.ui.bidi.text(mut v, "note", text, .Fill, .Hug, style)
+}
+
+/// The bounded visible halftone block: three dot sizes at 5 dp pitch, 32–60% ink, at most 64 dots, static.
+priv fn dots_block<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, inks: openhub.ui.system.comic.Inks) {
+    let alpha = if inks.mode == openhub.ui.tokens.Mode.Light { openhub.ui.tokens.COMIC_DOT_ALPHA } else { openhub.ui.tokens.COMIC_DOT_ALPHA * 0.8 }
+    let color = openhub.ui.look.paint(inks.dot).with_alpha(alpha)
+    let w = openhub.ui.tokens.COMIC_DOT_W
+    let h = openhub.ui.tokens.COMIC_DOT_H
+    v.canvas_static(key, ui.Size.new(w, h)) { mut c =>
+        let _ = openhub.ui.system.comic.dot_zone(mut c, 0.0, 0.0, w, h, color, openhub.ui.tokens.COMIC_DOT_MAX)
+    }
+    v.decorative()
+}
+
+priv fn burst_block<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, inks: openhub.ui.system.comic.Inks, color: u32,
+) {
+    let _ = look
+    let side = openhub.ui.tokens.COMIC_BURST_BOX
+    let ink = openhub.ui.look.paint(color)
+    v.canvas_static(key, ui.Size.new(side, side)) { mut c =>
+        let _ = openhub.ui.system.comic.corner_burst(
+            mut c, side / 2.0, side / 2.0, side * 0.16, side * 0.47, openhub.ui.tokens.COMIC_CORNER_RAYS,
+            openhub.ui.system.comic.pen_color(ink, openhub.ui.tokens.INK_W),
+        )
+    }
+    v.decorative()
+    let _ = inks
+}
+
+/// The hand-wobbled corners over the double ink frame of a Cover Panel. Four small canvases, four strokes
+/// each, deterministic seeds, decorative and static.
+priv fn corners<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, frame: u32) {
+    let side = openhub.ui.tokens.COMIC_FRAME_CORNER
+    let ink = openhub.ui.look.paint(frame)
+    let width = openhub.ui.tokens.COMIC_INK_W
+    let gap = openhub.ui.tokens.COMIC_FRAME_GAP
+    let physical = v.style(ui.Style { direction: .LeftToRight })
+    let wrap = v.open_col("corners", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: physical })
+    v.decorative()
+    for edge in 0u64..2u64 {
+        let row = v.open_row(if edge == 0u64 { "top" } else { "bottom" }, ui.Box { w: .Fill, justify: .SpaceBetween })
+        for end in 0u64..2u64 {
+            let kind: u8 = if edge == 0u64 {
+                if end == 0u64 { 0u8 } else { 1u8 }
+            } else {
+                if end == 0u64 { 3u8 } else { 2u8 }
+            }
+            let seed = edge * 2u64 + end + 1u64
+            v.canvas_static(if end == 0u64 { "start" } else { "end" }, ui.Size.new(side, side)) { mut c =>
+                let _ = openhub.ui.system.comic.corner_wobble(
+                    mut c, side, kind, ink, width, gap, ink, seed,
+                )
+            }
+            v.decorative()
+        }
+        v.end(move row)
+    }
+    v.end(move wrap)
+    let _ = look
+}
