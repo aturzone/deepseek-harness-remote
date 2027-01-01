@@ -1,6 +1,7 @@
 """The measurements of PERFORMANCE §7 for M0. Python 3.11+, standard library only (D-27).
 
     tools/measure/frames scroll|idle|tap   P-5, P-7, P-3
+    tools/measure/frames split LOG         P-5 once more and where its time went, from the log that `scroll` keeps
     tools/measure/frames motion            an animation that runs by itself (spike S-1)
     tools/measure/start                    P-1, for information until M1
     tools/measure/size                     P-9, needs no phone
@@ -69,7 +70,7 @@ def parse(text):
         line["records"] = []
         for word in found.group(10).split():
             values = [int(part, 36) for part in word[1:].split(".")]
-            if len(values) != (5 if word[0] == "F" else 2):
+            if len(values) != (5 if word[0] in "FS" else 2):
                 raise NotMeasured(f"line {line['seq']} of the probe is cut off")
             line["records"].append((word[0], *values))
         lines[line["seq"]] = line
@@ -150,6 +151,47 @@ def scroll(ordered, flings):
     }
 
 
+def breakdown(ordered):
+    """Where the time of the frames of `scroll` went. It explains that number and never replaces it.
+
+    start     from the vsync until the app was called. The thread was busy with something else, mostly with the frame before
+    blood     making the frame: app, layout and drawing list. `blood_cpu` is the processor time in it; less than `blood`
+              means that the thread was ready and did not run
+    host      giving it to Vulkan, without the waits
+    scrolled  handling the scrolling since the frame before
+
+    A late frame is counted once: `late_own` when blood and host alone are over a period, else `late_start`. `late_behind`
+    are those of `late_start` whose vsync came while the frame before was still being handed over.
+    """
+    period = 1e9 / ordered[0]["rate"] if ordered[0]["rate"] else 0
+    records = [record for line in ordered for record in line["records"]]
+    parts = {record[1]: record[2:] for record in records if record[0] == "S"}
+    columns = {name: [] for name in ("start_us", "blood_us", "blood_cpu_us", "host_us", "scrolled_us")}
+    own, start, behind, before = 0, 0, 0, None
+    for kind, at, *rest in records:
+        if kind != "F":
+            continue
+        late, done, wait, flags = rest
+        if not flags & SCROLLED:
+            before = None
+            continue
+        if at not in parts:
+            return {}  # A build with the probe of before wave 8.
+        blood, cpu, present, scrolled = parts[at]
+        host = max(0, present - wait)
+        for name, value in zip(columns, (late, blood, cpu, host, scrolled)):
+            columns[name].append(value)
+        if done - wait > period:
+            own += blood + host > period
+            start += blood + host <= period
+            behind += blood + host <= period and before is not None and before > at
+        before = at + done
+    if not columns["start_us"]:
+        return {}
+    return {**{name: spread(values) for name, values in columns.items()},
+            "late_own": own, "late_start": start, "late_behind": behind}
+
+
 def motion(ordered):
     """The formula of P-5 for the frames of an animation. A frame belongs to it when the frame before asked for more."""
     rates = {line["rate"] for line in ordered}
@@ -158,6 +200,8 @@ def motion(ordered):
     period = 1e9 / rates.pop()
     late, missed, intervals, works, before = 0, 0, [], [], None
     for kind, at, *rest in (record for line in ordered for record in line["records"]):
+        if kind == "S":
+            continue
         if kind != "F":
             raise NotMeasured("the screen was touched")
         _, done, wait, flags = rest
@@ -188,7 +232,7 @@ def idle(ordered, seconds):
     window = (totals[-1]["at"] - totals[0]["at"]) / 1e6
     if window < seconds:
         raise NotMeasured(f"the reports cover {window:.1f} s, not {seconds:.0f} s")
-    touched = any(record[0] != "F" for line in ordered[ordered.index(totals[0]) + 1:] for record in line["records"])
+    touched = any(record[0] not in "FS" for line in ordered[ordered.index(totals[0]) + 1:] for record in line["records"])
     if touched:
         raise NotMeasured("the screen was touched")
     frames = totals[-1]["presents"] - totals[0]["presents"]
@@ -434,11 +478,16 @@ class Window:
         self.package = package
         in_front(package)
         start = newest()
-        self.pid, self.seq, self.lines = start["pid"], start["seq"], {}
+        self.pid, self.seq, self.lines, self.raw = start["pid"], start["seq"], {}, {}
 
     def read(self):
         answer = phone("logs", "logcat", "--tag", TAG, "--pid", self.pid, "--lines", "400")
-        self.lines.update({seq: line for seq, line in parse(answer.get("output", "")).items() if seq > self.seq})
+        text = answer.get("output", "")
+        self.lines.update({seq: line for seq, line in parse(text).items() if seq > self.seq})
+        for raw in text.splitlines():
+            found = LINE.search(raw)
+            if found and int(found.group(2)) > self.seq:
+                self.raw[int(found.group(2))] = raw
 
     def finish(self):
         time.sleep(2.2)  # The last records are written within a second.
@@ -486,7 +535,27 @@ def run_scroll(options):
         phone("gesture", "scroll", x, ways[0], x, ways[1], "--ms", options.ms)
         time.sleep(options.rest)
         window.read()
-    return [scroll(window.finish(), options.flings)]
+    ordered = window.finish()
+    # Kept beside the report, also when it gives no number: another question to the same run needs no second run.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    Path(options.out).mkdir(parents=True, exist_ok=True)
+    (Path(options.out) / f"{stamp}-scroll.log").write_text("\n".join(window.raw[seq] for seq in sorted(window.raw)) + "\n", encoding="utf-8")
+    result = scroll(ordered, options.flings)
+    result.update(breakdown(ordered))
+    return [result]
+
+
+def run_split(options):
+    """The same numbers from a saved log."""
+    text = options.log.read_text(encoding="utf-8")
+    try:
+        text = json.loads(text)["output"]  # As Agent Phone writes it with --json.
+    except (ValueError, KeyError, TypeError):
+        pass
+    ordered = complete(parse(text))
+    result = scroll(ordered, None)
+    result.update(breakdown(ordered))
+    return [result]
 
 
 def run_idle(options):
@@ -613,6 +682,8 @@ def arguments(tool, words):
         one.add_argument("--flings", type=int, default=10)
         one.add_argument("--ms", type=int, default=120, help="how long the finger moves")
         one.add_argument("--rest", type=float, default=4.0, help="seconds after each fling")
+        one = kinds.add_parser("split", help="P-5 and where its time went, from a saved log; no phone")
+        one.add_argument("log", type=Path)
         one = kinds.add_parser("idle", help="P-7: open the screen first and do not touch it")
         one.add_argument("--seconds", type=float, default=TARGET_IDLE_S)
         one.add_argument("--settle", type=float, default=3.0)
@@ -625,7 +696,7 @@ def arguments(tool, words):
         one.add_argument("--back", action="store_true", help="go back after each tap and measure that too")
     options = main.parse_args(words)
     if tool == "frames" and not options.kind and not options.self_test:
-        main.error("say what to measure: scroll, idle, motion or tap")
+        main.error("say what to measure: scroll, split, idle, motion or tap")
     return options
 
 
@@ -640,6 +711,8 @@ def main(tool, words):
             if not paths:
                 raise NotMeasured("no release or sample APK in dist/; run tools/build")
             return show([size(path) for path in paths], None, "size", options.out)
+        if tool == "frames" and options.kind == "split":
+            return show(run_split(options), None, "split", options.out)
         facts = conditions(getattr(options, "package", PACKAGE))
         name = options.kind if tool == "frames" else tool
         run = {"start": run_start, "widget": run_widget, "scroll": run_scroll, "idle": run_idle, "motion": run_motion, "tap": run_tap}[name]
@@ -722,6 +795,27 @@ def self_test():
     case("lost records are refused", refused(lines, made([]), made([], seq=2, lost=4)))
     case("a second process is refused", refused(lines, made([]), made([], seq=2, pid=8)))
     case("a line that is cut off is refused", refused(parse, made([("F", 1, 2, 3, 4, 5)])[:-4]))
+
+    def parted(count, start, blood, host, wait, step=16_667):
+        out = [("D", 4_960_000, 4_961_000)]
+        for number in range(count):
+            at = 5_000_000 + number * step
+            out += [("F", at, start, start + blood + host + wait, wait, SCROLLED),
+                    ("S", at, blood, blood // 2, host + wait, 40)]
+        return lines(made(out))
+
+    calm = breakdown(parted(120, 900, 3_000, 2_000, 4_000))
+    case("the parts of a frame are read back", calm["start_us"][0] == 900 and calm["blood_us"][0] == 3_000
+         and calm["blood_cpu_us"][0] == 1_500 and calm["host_us"][0] == 2_000 and calm["scrolled_us"][0] == 40)
+    case("a frame in time is not late in any part", (calm["late_own"], calm["late_start"]) == (0, 0))
+    case("the parts change nothing in P-5", scroll(parted(120, 900, 3_000, 2_000, 4_000), 1)["over_pct"] == 0)
+    heavy = breakdown(parted(120, 900, 15_000, 3_000, 0))
+    case("own work over a period is own", (heavy["late_own"], heavy["late_start"]) == (120, 0))
+    held = breakdown(parted(120, 9_000, 6_000, 4_000, 3_000))
+    case("a late start behind the frame before is told from own work",
+         (held["late_own"], held["late_start"], held["late_behind"]) == (0, 120, 119))
+    case("a log without the parts says nothing about them", breakdown(lines(made(smooth))) == {})
+    case("a part that is cut off is refused", refused(parse, made([("S", 1, 2, 3, 4, 5)])[:-4]))
 
     def moved(step=16_667, count=30, runs=5):
         return [("F", 5_000_000 + run * 2_000_000 + number * step, 900, 5_000, 2_000, WANTS_MORE if number < count - 1 else 0)

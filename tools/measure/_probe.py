@@ -34,13 +34,14 @@ PROBE = r'''
 #include <unistd.h>
 #include <android/log.h>
 
-typedef struct { char kind; uint64_t at, a, b, c; uint32_t flags; } ProbeRecord;
+typedef struct { char kind; uint64_t at, a, b, c; uint64_t flags; } ProbeRecord;
 enum { PROBE_CAP = 1024, PROBE_LINE = 640 };
 static struct {
     pthread_mutex_t lock;
     ProbeRecord records[PROBE_CAP], out[PROBE_CAP];
     uint32_t count, lost, seq, rate_mhz, since;
     uint64_t base, presents, ticks, done, wait, first_ms;
+    uint64_t begun_cpu, blood, blood_cpu, scrolled; // Of the frame that is being made: where its time goes.
     bool started;
 } g_probe = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -97,7 +98,7 @@ static void *probe_run(void *unused) {
                 const uint64_t values[5] = { r->at, r->a, r->b, r->c, r->flags };
                 line[len++] = ' ';
                 line[len++] = r->kind;
-                for (uint32_t i = 0; i < (r->kind == 'F' ? 5u : 2u); i++) {
+                for (uint32_t i = 0; i < (r->kind == 'F' || r->kind == 'S' ? 5u : 2u); i++) {
                     if (i) line[len++] = '.';
                     len += probe_number(line + len, values[i]);
                 }
@@ -130,6 +131,12 @@ static uint64_t probe_rel(uint64_t us) { return us > g_probe.base ? us - g_probe
 // Called by the host when vkQueuePresentKHR took a frame.
 static void probe_presented(void) { g_probe.done = probe_us(CLOCK_MONOTONIC); }
 
+// Called when Blood has the whole frame ready and gives it to the host. From here on it is Vulkan.
+static void probe_handed_over(void) {
+    g_probe.blood = probe_us(CLOCK_MONOTONIC);
+    g_probe.blood_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID) - g_probe.begun_cpu;
+}
+
 enum { PROBE_SCROLLED = 1, PROBE_TOUCHED = 2, PROBE_WANTS_MORE = 4 };
 
 static void probe_event(uint32_t kind, uint32_t mods, int32_t a, uint64_t ns, uint64_t begun, bool presented,
@@ -137,7 +144,10 @@ static void probe_event(uint32_t kind, uint32_t mods, int32_t a, uint64_t ns, ui
     uint64_t at = probe_rel(ns / 1000u);
     pthread_mutex_lock(&g_probe.lock);
     if (kind == 272u && a > 0) g_probe.rate_mhz = (uint32_t)a;
-    if (kind == BLOOD_ANDROID_EV_SCROLL) g_probe.since |= PROBE_SCROLLED;
+    if (kind == BLOOD_ANDROID_EV_SCROLL) {
+        g_probe.since |= PROBE_SCROLLED;
+        g_probe.scrolled += probe_us(CLOCK_MONOTONIC) - begun;
+    }
     if (kind == BLOOD_ANDROID_EV_DOWN) {
         g_probe.since |= PROBE_TOUCHED;
         probe_add((ProbeRecord){ .kind = 'D', .at = at, .a = probe_rel(begun) });
@@ -153,7 +163,12 @@ static void probe_event(uint32_t kind, uint32_t mods, int32_t a, uint64_t ns, ui
             uint32_t flags = g_probe.since | (reply & BLOOD_ANDROID_REQ_WANTS_FRAME ? PROBE_WANTS_MORE : 0u);
             probe_add((ProbeRecord){ .kind = 'F', .at = at, .a = probe_rel(begun) > at ? probe_rel(begun) - at : 0,
                 .b = done > at ? done - at : 0, .c = wait_ns / 1000u, .flags = flags });
+            uint64_t blood = probe_rel(g_probe.blood), from = probe_rel(begun);
+            // The same frame once more: making it, the processor time in that, giving it to Vulkan, and the scrolling before.
+            probe_add((ProbeRecord){ .kind = 'S', .at = at, .a = blood > from ? blood - from : 0, .b = g_probe.blood_cpu,
+                .c = done > blood ? done - blood : 0, .flags = g_probe.scrolled });
             g_probe.since = 0;
+            g_probe.scrolled = 0;
         }
     }
     if (presented && !g_probe.first_ms) {
@@ -181,6 +196,7 @@ def patch(tree, case):
     native, view = host / "native_activity.c", host / "view_jni.inc"
     replace(native, "    if (us > 0uLL && !offscreen) s->view_presented = true;",
             "    if (us > 0uLL && !offscreen) { s->view_presented = true; probe_presented(); }")
+    replace(native, "    us = r_ops.present(\n", "    if (!offscreen) probe_handed_over();\n    us = r_ops.present(\n")
     # Behind the last include, so that the types of the host are known and every user comes later.
     text = native.read_text(encoding="utf-8")
     first = re.search(r"^struct BloodAndroidHost \{|^typedef struct BloodAndroidHost \{", text, re.M)
@@ -190,6 +206,7 @@ def patch(tree, case):
     replace(view, "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
                   "                                    (const uint8_t *)bytes, len);",
             "        uint64_t probe_begun = probe_us(CLOCK_MONOTONIC);\n"
+            "        g_probe.begun_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID);\n"
             "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
             "                                    (const uint8_t *)bytes, len);\n"
             "        {\n"
