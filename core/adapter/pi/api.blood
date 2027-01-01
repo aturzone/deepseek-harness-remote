@@ -1,0 +1,140 @@
+/// The requests of the pi-web HTTP API that this adapter uses. Source and live checks:
+/// pi-web 0.0.1-beta.64 at commit 61e0d01 (docs/ADAPTERS.md §5.5, D-147).
+namespace openhub.adapter.pi.api
+
+/// pi-web sends an SSE comment and session-index hello every 25 seconds on `__all__`.
+pub const STREAM_SILENCE: u32 = 40000
+
+pub struct Door {
+    pub address: str
+    /// The token of PI_WEB_TOKEN. Empty before signing in or on a tokenless loopback server.
+    pub credential: str
+}
+
+pub fn get(door: Door, path: str) -> openhub.model.wire.Request { build(door, "GET", path, "") }
+
+pub fn post(door: Door, path: str, body: str) -> openhub.model.wire.Request { build(door, "POST", path, body) }
+
+pub fn build(door: Door, method: str, path: str, body: str) -> openhub.model.wire.Request {
+    let headers: Vec<openhub.model.wire.Header> = []
+    headers.push(openhub.model.wire.Header { name: "Accept", value: "application/json" })
+    if door.credential != "" {
+        headers.push(openhub.model.wire.Header { name: "Authorization", value: "Bearer ${door.credential}" })
+    }
+    let bytes: Vec<u8> = []
+    if body.len() > 0 {
+        headers.push(openhub.model.wire.Header { name: "Content-Type", value: "application/json" })
+        bytes.push_bytes(body)
+    }
+    openhub.model.wire.Request { method: method.clone(), url: "${door.address}$path", headers, body: bytes }
+}
+
+/// One server-sent event stream: the index of all sessions, or one session.
+pub fn stream(door: Door, session: str) -> openhub.model.wire.Request {
+    let path = if session == "" { "/events?id=__all__" } else { "/events?id=${escape(session)}" }
+    let request = get(door, path)
+    request.headers[0] = openhub.model.wire.Header { name: "Accept", value: "text/event-stream" }
+    request.events = true
+    request.silence = STREAM_SILENCE
+    request
+}
+
+/// A chat message as multipart/form-data, the only form that `/api/chat` parses (internal/chat).
+pub fn chat(door: Door, session: str, text: str, client: str) -> openhub.model.wire.Request {
+    let boundary = boundary_for(text, client)
+    let body = "--$boundary\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n$text\r\n--$boundary\r\nContent-Disposition: form-data; name=\"sendId\"\r\n\r\n$client\r\n--$boundary--\r\n"
+    let request = build(door, "POST", "/api/chat?id=${escape(session)}", "")
+    request.headers.push(openhub.model.wire.Header { name: "Content-Type", value: "multipart/form-data; boundary=$boundary" })
+    request.body.push_bytes(body)
+    request
+}
+
+priv fn boundary_for(text: str, client: str) -> str {
+    let boundary = "----openhub-pi-boundary-7f3a2c9d"
+    while text.contains(boundary) || client.contains(boundary) { boundary = "$boundary-x" }
+    boundary
+}
+
+/// Text inside a path or a query. Everything but letters, digits and `-._~` is escaped.
+pub fn escape(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(digits.byte((c / 16).to_u64()))
+            out.push(digits.byte((c % 16).to_u64()))
+        }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// A JSON string with its quotes.
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+/// pi-web answers 401 with this plain text for API clients when the token is missing or wrong.
+pub fn asks_sign_in(status: u32, body: str) -> bool {
+    if status != 401 { return false }
+    let low = std.text.ascii_lower_str(body.trim())
+    low == "unauthorized" || low.starts_with("unauthorized:")
+}
+
+/// Why a request was refused, for the statuses that every operation shares. None for one that
+/// depends on the operation.
+pub fn refusal(status: u32, headers: Vec<openhub.model.wire.Header>, body: str, now: i64) -> Option<openhub.model.failure.Failure> {
+    if status == 401 {
+        if asks_sign_in(status, body) { return .Some(openhub.model.failure.Failure.ExpiredSignIn) }
+        return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
+    }
+    if status == 403 { return .Some(openhub.model.failure.Failure.Forbidden) }
+    if status == 408 || (status >= 502 && status <= 504) { return .Some(openhub.model.failure.Failure.Unreachable) }
+    if status >= 500 { return .Some(openhub.model.failure.Failure.Broken(status.to_u64())) }
+    if status == 429 {
+        let wait = std.text.parse_u64(openhub.model.wire.header(headers, "retry-after")) catch { _ => 0u64 }
+        let until: Option<i64> = if wait > 0 && wait < 86400 { .Some(now + wait.to_i64() * 1000) } else { .None }
+        return .Some(openhub.model.failure.Failure.RateLimited(until))
+    }
+    if status >= 300 && status < 400 {
+        return .Some(openhub.model.failure.Failure.GatewaySignIn(false))
+    }
+    .None
+}
+
+/// The words of a refusal of pi-web, one short line (D-52). The API answers `{"error": "..."}`.
+pub fn refused(status: u32, body: str) -> openhub.model.failure.Failure {
+    let words = openhub.adapter.pi.read.short(message_of(body).trim().clone(), 300)
+    if words != "" { return openhub.model.failure.Failure.Refused(words) }
+    if status == 403 { return openhub.model.failure.Failure.Forbidden }
+    if status >= 500 { return openhub.model.failure.Failure.Broken(status.to_u64()) }
+    openhub.model.failure.Failure.Protocol("status $status")
+}
+
+pub fn message_of(body: str) -> str {
+    if !openhub.adapter.pi.read.is_json(body) { return "" }
+    let c = std.json.Cursor.new(body)
+    let kind = c.kind() catch { std.json.Bad { .. } => return "" }
+    if kind != std.json.Kind.Object { return "" }
+    let words = openhub.adapter.pi.read.text(c, "error")
+    if words != "" { return words }
+    openhub.adapter.pi.read.text(c, "message")
+}
+
+pub fn broken(why: openhub.model.wire.Why) -> openhub.model.failure.Failure {
+    match why {
+        .Insecure => openhub.model.failure.Failure.Insecure
+        .Certificate => openhub.model.failure.Failure.Certificate("untrusted, or for another name")
+        .NotHttp => openhub.model.failure.Failure.NotThisServer
+        .TooLarge => openhub.model.failure.Failure.Protocol("size")
+        .Internal => openhub.model.failure.Failure.Protocol("phone")
+        .Cancelled | .Unreachable => openhub.model.failure.Failure.Unreachable
+    }
+}

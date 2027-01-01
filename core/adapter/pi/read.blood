@@ -1,0 +1,630 @@
+/// Reads what pi-web sends into the neutral model. Everything here is untrusted: a part that
+/// cannot be read fails alone, and a kind that is not known becomes a readable `Unknown`.
+namespace openhub.adapter.pi.read
+
+@derive(Eq)
+pub struct Info {
+    pub id: str
+    pub project: str = ""
+    pub title: str = ""
+    /// `provider/model`, or just the model id when the source does not say the provider.
+    pub model: str = ""
+    /// Unix milliseconds, 0 when missing.
+    pub updated: i64 = 0
+    pub messages: u64 = 0
+}
+
+@derive(Eq)
+pub struct Index {
+    pub infos: Vec<Info>
+    pub projects: Vec<openhub.model.project.Project>
+}
+
+pub struct Page {
+    /// Oldest first.
+    pub blocks: Vec<openhub.model.block.Block>
+    pub total: u64
+    pub from: u64
+    pub hash: str
+}
+
+pub struct QItem {
+    pub position: i64
+    pub text: str
+    pub files: u64
+}
+
+pub struct Queue {
+    pub items: Vec<QItem>
+    pub paused: bool
+}
+
+// --- Pure pieces
+
+pub fn text(c: std.json.Cursor, key: str) -> str {
+    try { c.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+
+pub fn number(c: std.json.Cursor, key: str) -> i64 {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return 0 }
+        if value.kind()? != std.json.Kind.Number { return 0 }
+        let n = value.as_f64()?
+        if n < 0.0 || n > 9000000000000000.0 { return 0 }
+        n.to_i64()
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+pub fn child(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        let .Some(value) = c.opt_field(key)? else { return .None }
+        if value.kind()? == std.json.Kind.Null { return .None }
+        .Some(value)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn flag(c: std.json.Cursor, key: str) -> bool {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+pub fn elements(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = child(c, key) else { return out }
+    for each in items(list) { out.push(each.clone()) }
+    out
+}
+
+/// The elements of a cursor that is an array. A damaged end is not reported.
+pub fn items(list: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let walk = list.clone()
+        while walk.next_elem()? is .Some(each) { out.push(raw(each)) }
+        out
+    } catch { std.json.Bad { .. } => out }
+}
+
+pub fn raw(c: std.json.Cursor) -> str {
+    try { std.text.from_utf8_slice(c.raw()?)? } catch { _ => "" }
+}
+
+pub fn is_json(body: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(body)
+        c.raw()?.len() == body.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn short(text: str, size: u64) -> str {
+    let end = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == 10 || text.byte(i) == 13 {
+            end = i
+            break
+        }
+    }
+    let line = head(text, end)
+    if line.len() <= size { return line }
+    "${head(line, size)}…"
+}
+
+pub fn head(text: str, size: u64) -> str {
+    if text.len() <= size { return text.clone() }
+    let end = size
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    text[0..end].clone()
+}
+
+pub fn base(path: str) -> str {
+    let clean = path.clone()
+    while clean.len() > 1 && (clean.ends_with("/") || clean.ends_with("\\")) { clean = clean[0..clean.len() - 1].clone() }
+    let at: u64 = 0
+    for i in 0..clean.len() {
+        if (clean.byte(i) == '/' || clean.byte(i) == 92) && i + 1 < clean.len() { at = i + 1 }
+    }
+    clean[at..clean.len()].clone()
+}
+
+/// Unix milliseconds from an RFC 3339 time as pi-writes it, 0 when missing or broken.
+pub fn time_ms(text: str) -> i64 {
+    let clean = text.trim().clone()
+    if clean.len() < 19 { return 0 }
+    let year = digits(clean, 0, 4) ?? 0
+    let month = digits(clean, 5, 2) ?? 0
+    let day = digits(clean, 8, 2) ?? 0
+    let hour = digits(clean, 11, 2) ?? 0
+    let minute = digits(clean, 14, 2) ?? 0
+    let second = digits(clean, 17, 2) ?? 0
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return 0 }
+    let days = days_from_civil(year, month, day)
+    let mut_secs = days * 86400 + hour * 3600 + minute * 60 + second
+    let at: u64 = 19
+    let millis: i64 = 0
+    let zone: i64 = 0
+    let pos = at
+    if pos < clean.len() && clean.byte(pos) == '.' {
+        let start = pos + 1
+        let end = start
+        while end < clean.len() && clean.byte(end) >= '0' && clean.byte(end) <= '9' { end += 1 }
+        let take = if end - start > 3 { 3 } else { end - start }
+        if take > 0 {
+            millis = digits(clean, start, take) ?? 0
+            if take == 1 { millis = millis * 100 }
+            else if take == 2 { millis = millis * 10 }
+        }
+        pos = end
+    }
+    if pos < clean.len() {
+        let c = clean.byte(pos)
+        if c == '+' || c == '-' {
+            if pos + 5 < clean.len() && clean.byte(pos + 3) == ':' {
+                let zh = digits(clean, pos + 1, 2) ?? 0
+                let zm = digits(clean, pos + 4, 2) ?? 0
+                zone = (zh * 3600 + zm * 60) * (if c == '+' { 1 } else { -1 })
+            }
+        }
+    }
+    // The time is local; subtract its offset from UTC.
+    ((mut_secs - zone) * 1000 + millis)
+}
+
+priv fn digits(text: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > text.len() { return .None }
+    let part = text[start..start + count].clone()
+    let n = std.text.parse_u64(part) catch { _ => return .None }
+    .Some(n.to_i64())
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year
+    if month <= 2 { y = y - 1 }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let shift = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shift + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// --- Server, models, queue
+
+/// Whether this JSON answer is the version route of pi-web and not another server.
+pub fn is_server(body: str) -> bool {
+    if !is_json(body) { return false }
+    let c = std.json.Cursor.new(body)
+    let kind = c.kind() catch { std.json.Bad { .. } => return false }
+    if kind != std.json.Kind.Object { return false }
+    let current = text(c, "current")
+    if current == "" { return false }
+    let package = text(c, "package")
+    if package.contains("pi-web") { return true }
+    child(c, "hasUpdate") is .Some(_) || child(c, "isDev") is .Some(_)
+}
+
+pub fn version(body: str) -> str { text(std.json.Cursor.new(body), "current") }
+
+pub fn index(body: str) -> Option<Index> {
+    if !is_json(body) { return .None }
+    let c = std.json.Cursor.new(body)
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Object { return .None }
+    let infos: Vec<Info> = []
+    for each in elements(c, "sessions") {
+        let row = std.json.Cursor.new(each)
+        let id = text(row, "id")
+        if id == "" { continue }
+        let out = Info { id }
+        out.project = text(row, "project")
+        out.title = text(row, "name")
+        if out.title == "" { out.title = out.id.clone() }
+        let provider = text(row, "modelProvider")
+        let model = text(row, "model")
+        if provider != "" && model != "" { out.model = "$provider/$model" } else { out.model = model }
+        out.updated = time_ms(text(row, "lastActivity"))
+        out.messages = number(row, "messageCount").to_u64()
+        infos.push(move out)
+    }
+    let projects: Vec<openhub.model.project.Project> = []
+    for each in elements(c, "projects") {
+        let row = std.json.Cursor.new(each)
+        let path = text(row, "path")
+        if path == "" { continue }
+        let active: i64 = 0
+        for info in infos {
+            if info.project == path && info.updated > active { active = info.updated }
+        }
+        let last: Option<i64> = if active > 0 { .Some(active) } else { .None }
+        projects.push(openhub.model.project.Project { id: path.clone(), title: base(path), last_activity: last })
+    }
+    .Some(Index { infos, projects })
+}
+
+pub fn models(body: str) -> Vec<openhub.model.item.Choice> {
+    let out: Vec<openhub.model.item.Choice> = []
+    if !is_json(body) { return out }
+    for each in elements(std.json.Cursor.new(body), "models") {
+        let row = std.json.Cursor.new(each)
+        let id = text(row, "id")
+        if id == "" { continue }
+        let provider = text(row, "provider")
+        let full = if provider == "" { id.clone() } else { "$provider/$id" }
+        let name = text(row, "name")
+        out.push(openhub.model.item.Choice { id: full, name: if name == "" { id } else { name }, group: provider })
+    }
+    out
+}
+
+pub fn queue(body: str) -> Option<Queue> {
+    if !is_json(body) { return .None }
+    let c = std.json.Cursor.new(body)
+    let kind = c.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Object { return .None }
+    let items: Vec<QItem> = []
+    for each in elements(c, "items") {
+        let row = std.json.Cursor.new(each)
+        let message = text(row, "message")
+        let display = text(row, "displayText")
+        let shown = if display != "" { display } else { message }
+        let files = number(row, "imageCount")
+        items.push(QItem {
+            position: number(row, "position")
+            text: shown
+            files: if files > 0 { files.to_u64() } else { 0u64 }
+        })
+    }
+    .Some(Queue { items, paused: flag(c, "paused") })
+}
+
+// --- Transcript
+
+pub fn page(body: str) -> Option<Page> {
+    if !is_json(body) { return .None }
+    let root = std.json.Cursor.new(body)
+    let kind = root.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != std.json.Kind.Object { return .None }
+    if child(root, "entries") is .None { return .None }
+    let rows = elements(root, "entries")
+    // Tool results come after their calls; remember how each one ended first.
+    let results: Map<str, bool> = []
+    for each in rows.clone() {
+        let entry = std.json.Cursor.new(each)
+        if text(entry, "type") != "message" { continue }
+        let .Some(msg) = child(entry, "message") else { continue }
+        if text(msg, "role") != "toolResult" { continue }
+        let call = text(msg, "toolCallId")
+        if call == "" { continue }
+        let _ = results.insert(call, flag(msg, "isError"))
+    }
+    let blocks: Vec<openhub.model.block.Block> = []
+    let i: u64 = 0
+    for each in rows {
+        let entry = std.json.Cursor.new(each)
+        let id = text(entry, "id")
+        let own = if id == "" { "e$i" } else { id.clone() }
+        entry_blocks(entry, own, results, mut blocks)
+        i += 1
+    }
+    .Some(Page {
+        blocks
+        total: number(root, "total").to_u64()
+        from: number(root, "from").to_u64()
+        hash: text(root, "hash")
+    })
+}
+
+priv fn at_of(c: std.json.Cursor) -> Option<i64> {
+    if child(c, "message") is .Some(msg) {
+        let stamp = number(msg, "timestamp")
+        if stamp > 0 { return .Some(stamp) }
+    }
+    let text_stamp = text(c, "timestamp")
+    if text_stamp != "" {
+        let parsed = time_ms(text_stamp)
+        if parsed > 0 { return .Some(parsed) }
+    }
+    .None
+}
+
+priv fn entry_blocks(c: std.json.Cursor, id: str, results: Map<str, bool>, mut out: Vec<openhub.model.block.Block>) {
+    let kind = text(c, "type")
+    let at = at_of(c)
+    if kind == "session" || kind == "session_info" || kind == "label" || kind == "custom" { return }
+    if kind == "message" {
+        let .Some(msg) = child(c, "message") else { return }
+        message_blocks(c, msg, id, at, results, mut out)
+        return
+    }
+    if kind == "model_change" {
+        let provider = text(c, "provider")
+        let model = text(c, "modelId")
+        let words = if provider == "" { model.clone() } else { "$provider/$model" }
+        out.push(openhub.model.block.Block {
+            id: id.clone(), author: openhub.model.block.Author.Agent, at
+            body: openhub.model.block.Body.Notice { text: "model: $words", failed: false }
+        })
+        return
+    }
+    if kind == "thinking_level_change" {
+        out.push(openhub.model.block.Block {
+            id: id.clone(), author: openhub.model.block.Author.Agent, at
+            body: openhub.model.block.Body.Notice { text: "thinking: ${text(c, "thinkingLevel")}", failed: false }
+        })
+        return
+    }
+    if kind == "compaction" {
+        let summary = text(c, "summary")
+        let words = if summary != "" { summary } else { "compaction" }
+        out.push(openhub.model.block.Block {
+            id: id.clone(), author: openhub.model.block.Author.Agent, at
+            body: openhub.model.block.Body.Notice { text: words, failed: false }
+        })
+        return
+    }
+    if kind == "branch_summary" {
+        let summary = text(c, "summary")
+        let words = if summary != "" { summary } else { "branch summary" }
+        out.push(openhub.model.block.Block {
+            id: id.clone(), author: openhub.model.block.Author.Agent, at
+            body: openhub.model.block.Body.Notice { text: words, failed: false }
+        })
+        return
+    }
+    if kind == "custom_message" {
+        let custom = text(c, "customType")
+        let words = content_text(c)
+        let shown = if custom == "" { words } else { "$custom: $words" }
+        out.push(openhub.model.block.Block {
+            id: id.clone(), author: openhub.model.block.Author.Agent, at
+            body: openhub.model.block.Body.Notice { text: shown, failed: false }
+        })
+        return
+    }
+    out.push(openhub.model.block.Block {
+        id: id.clone(), author: openhub.model.block.Author.Agent, at
+        body: openhub.model.block.Body.Unknown { summary: "entry: $kind" }
+    })
+}
+
+priv fn content_text(c: std.json.Cursor) -> str {
+    let .Some(content) = child(c, "content") else { return text(c, "content") }
+    let single: Option<str> = try { Option.Some(content.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if single is .Some(words) { return words.clone() }
+    let joined = ""
+    for each in items(content) {
+        let part = std.json.Cursor.new(each)
+        if text(part, "type") != "text" { continue }
+        let words = text(part, "text")
+        if words == "" { continue }
+        if joined.len() > 0 { joined.push("\n") }
+        joined.push(words)
+    }
+    joined
+}
+
+priv fn message_blocks(
+    entry: std.json.Cursor, msg: std.json.Cursor, id: str, at: Option<i64>, results: Map<str, bool>,
+    mut out: Vec<openhub.model.block.Block>,
+) {
+    let role = text(msg, "role")
+    if role == "user" {
+        let .Some(content) = child(msg, "content") else { return }
+        let single: Option<str> = try { Option.Some(content.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+        if single is .Some(words) {
+            let value = words.clone()
+            if value != "" {
+                out.push(openhub.model.block.Block {
+                    id: "$id/text/0", author: openhub.model.block.Author.User, at, body: openhub.model.block.Body.Text { markdown: value }
+                })
+            }
+            return
+        }
+        let n: u64 = 0
+        for each in items(content) {
+            let part = std.json.Cursor.new(each)
+            let kind = text(part, "type")
+            if kind == "text" {
+                let words = text(part, "text")
+                if words != "" {
+                    out.push(openhub.model.block.Block {
+                        id: "$id/text/$n", author: openhub.model.block.Author.User, at, body: openhub.model.block.Body.Text { markdown: words }
+                    })
+                }
+            } else if kind == "image" {
+                let mime = text(part, "mimeType")
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.User, at,
+                    body: openhub.model.block.Body.Unknown { summary: if mime == "" { "image" } else { "image: $mime" } }
+                })
+            } else {
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.User, at,
+                    body: openhub.model.block.Body.Unknown { summary: "part: $kind" }
+                })
+            }
+            n += 1
+        }
+        return
+    }
+    if role == "assistant" {
+        let before = out.len()
+        let .Some(content) = child(msg, "content") else { return }
+        let n: u64 = 0
+        for each in items(content) {
+            let part = std.json.Cursor.new(each)
+            let kind = text(part, "type")
+            if kind == "text" {
+                let words = text(part, "text")
+                if words != "" {
+                    out.push(openhub.model.block.Block {
+                        id: "$id/text/$n", author: openhub.model.block.Author.Agent, at, body: openhub.model.block.Body.Text { markdown: words }
+                    })
+                }
+            } else if kind == "thinking" {
+                let words = text(part, "thinking").trim().clone()
+                if words != "" {
+                    out.push(openhub.model.block.Block {
+                        id: "$id/think/$n", author: openhub.model.block.Author.Agent, at,
+                        body: openhub.model.block.Body.Step {
+                            title: short(words, 200)
+                            kind: openhub.model.block.StepKind.Other
+                            state: openhub.model.block.StepState.Done
+                            origin: .None, parent: .None, started: at, duration: .None, output: .None
+                        }
+                    })
+                }
+            } else if kind == "toolCall" {
+                let name = text(part, "name")
+                let call = text(part, "id")
+                let slot = if call == "" { "$n" } else { call.clone() }
+                let title = if child(part, "arguments") is .Some(args) { tool_title(name, args) } else { name.clone() }
+                let state = openhub.model.block.StepState.Running
+                if call != "" {
+                    if lookup(results, call.clone()) is .Some(bad) {
+                        state = if bad { openhub.model.block.StepState.Failed } else { openhub.model.block.StepState.Done }
+                    }
+                }
+                out.push(openhub.model.block.Block {
+                    id: "$id/tool/$slot", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Step {
+                        title, kind: tool_kind(name), state
+                        origin: .None, parent: .None, started: at, duration: .None, output: .None
+                    }
+                })
+            } else if kind == "image" {
+                let mime = text(part, "mimeType")
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Unknown { summary: if mime == "" { "image" } else { "image: $mime" } }
+                })
+            } else {
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Unknown { summary: "part: $kind" }
+                })
+            }
+            n += 1
+        }
+        let stop = text(msg, "stopReason")
+        let error = text(msg, "errorMessage")
+        if stop == "error" || error != "" {
+            let words = if error != "" { error } else { "error" }
+            out.push(openhub.model.block.Block {
+                id: "$id/notice", author: openhub.model.block.Author.Agent, at,
+                body: openhub.model.block.Body.Notice { text: words, failed: true }
+            })
+        } else if stop == "length" {
+            out.push(openhub.model.block.Block {
+                id: "$id/stop", author: openhub.model.block.Author.Agent, at,
+                body: openhub.model.block.Body.Stopped { why: openhub.model.block.Stop.Length }
+            })
+        } else if stop == "aborted" && out.len() == before {
+            out.push(openhub.model.block.Block {
+                id: "$id/notice", author: openhub.model.block.Author.Agent, at,
+                body: openhub.model.block.Body.Notice { text: "aborted", failed: false }
+            })
+        }
+        return
+    }
+    if role == "toolResult" {
+        let tool = text(msg, "toolName")
+        let .Some(content) = child(msg, "content") else { return }
+        let single: Option<str> = try { Option.Some(content.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+        if single is .Some(words) {
+            let value = words.clone()
+            if value != "" {
+                out.push(openhub.model.block.Block {
+                    id: "$id/text/0", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Code { language: tool, text: value }
+                })
+            }
+            return
+        }
+        let n: u64 = 0
+        for each in items(content) {
+            let part = std.json.Cursor.new(each)
+            let kind = text(part, "type")
+            if kind == "text" {
+                let words = text(part, "text")
+                if words != "" {
+                    out.push(openhub.model.block.Block {
+                        id: "$id/text/$n", author: openhub.model.block.Author.Agent, at,
+                        body: openhub.model.block.Body.Code { language: tool.clone(), text: words }
+                    })
+                }
+            } else if kind == "image" {
+                let mime = text(part, "mimeType")
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Unknown { summary: if mime == "" { "image" } else { "image: $mime" } }
+                })
+            } else {
+                out.push(openhub.model.block.Block {
+                    id: "$id/part/$n", author: openhub.model.block.Author.Agent, at,
+                    body: openhub.model.block.Body.Unknown { summary: "part: $kind" }
+                })
+            }
+            n += 1
+        }
+        if flag(msg, "isError") && n == 0 {
+            out.push(openhub.model.block.Block {
+                id: "$id/error", author: openhub.model.block.Author.Agent, at,
+                body: openhub.model.block.Body.Notice { text: if tool == "" { "error" } else { tool }, failed: true }
+            })
+        }
+        return
+    }
+    if role == "bashExecution" {
+        let command = text(msg, "command")
+        let cancelled = flag(msg, "cancelled")
+        let code = number(msg, "exitCode")
+        let state = if cancelled || code != 0 { openhub.model.block.StepState.Failed } else { openhub.model.block.StepState.Done }
+        out.push(openhub.model.block.Block {
+            id: "$id/bash", author: openhub.model.block.Author.User, at,
+            body: openhub.model.block.Body.Step {
+                title: short(command, 200)
+                kind: openhub.model.block.StepKind.Run
+                state
+                origin: .None, parent: .None, started: at, duration: .None, output: .None
+            }
+        })
+        let printed = text(msg, "output")
+        if printed != "" {
+            out.push(openhub.model.block.Block {
+                id: "$id/output/0", author: openhub.model.block.Author.User, at,
+                body: openhub.model.block.Body.Code { language: "", text: printed }
+            })
+        }
+        return
+    }
+    out.push(openhub.model.block.Block {
+        id: id.clone(), author: openhub.model.block.Author.Agent, at,
+        body: openhub.model.block.Body.Unknown { summary: "message: $role" }
+    })
+}
+
+priv fn lookup(results: Map<str, bool>, call: str) -> Option<bool> {
+    try { Option.Some(results.get(call)?) } catch { NotFound {} => Option.None }
+}
+
+pub fn tool_kind(name: str) -> openhub.model.block.StepKind {
+    if name == "bash" || name == "shell" { return openhub.model.block.StepKind.Run }
+    if name == "read" { return openhub.model.block.StepKind.Read }
+    if name == "edit" || name == "write" || name == "patch" || name == "apply_patch" { return openhub.model.block.StepKind.Edit }
+    if name == "grep" || name == "glob" || name == "find" || name == "ls" { return openhub.model.block.StepKind.Search }
+    if name == "webfetch" || name == "websearch" || name == "web_search" { return openhub.model.block.StepKind.Web }
+    if name == "skill" { return openhub.model.block.StepKind.Skill }
+    if name == "subagent" || name == "task" { return openhub.model.block.StepKind.Agent }
+    if name.starts_with("browser") { return openhub.model.block.StepKind.Browser }
+    openhub.model.block.StepKind.Tool
+}
+
+pub fn tool_title(name: str, input: std.json.Cursor) -> str {
+    let kind = input.kind() catch { std.json.Bad { .. } => return name.clone() }
+    if kind != std.json.Kind.Object { return name.clone() }
+    let keys: Vec<str> = ["command", "path", "file_path", "filePath", "pattern", "url", "query", "name", "description"]
+    for key in keys {
+        let value = text(input, key)
+        if value != "" { return "$name: ${short(value, 200)}" }
+    }
+    name.clone()
+}

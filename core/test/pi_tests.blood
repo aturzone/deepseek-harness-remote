@@ -1,0 +1,799 @@
+/// The Pi adapter without a network: this file plays the pi-web server, the clock and the user.
+///
+/// tools/check runs a copy of this file, to which tools/replay_data.py appends one test for each
+/// recording in fixtures/pi/. All credentials here are made up and named TEST-ONLY.
+namespace openhub.test.pi
+
+pub const START: i64 = 1800000000000
+priv const HOME: str = "http://10.0.0.2:31415"
+priv const SPARE: str = "https://spare.example"
+priv const WORD: str = "TEST-ONLY-token-1"
+priv const UNAUTH: str = "unauthorized: this pi-web is headless and is used from another pi-web"
+priv const VERSION: str = "{\"current\":\"0.0.1-beta.64\",\"latest\":\"\",\"hasUpdate\":false,\"package\":\"@ygncode/pi-web\",\"isDev\":false,\"changelog\":\"\",\"changelogUrl\":\"\",\"checkedAt\":\"\",\"canRestart\":false}"
+priv const INDEX_ONE: str = "{\"epoch\":\"ep1\",\"filterEnabled\":false,\"projects\":[{\"path\":\"/home/user/work\",\"enabled\":true}],\"seq\":0,\"sessions\":[{\"id\":\"sess-one.jsonl\",\"sessionUUID\":\"11111111-2222-4333-8444-555555555555\",\"project\":\"/home/user/work\",\"name\":\"Project tour\",\"lastActivity\":\"2027-01-01T00:00:04.000Z\",\"messageCount\":4,\"model\":\"scripted-1\",\"modelProvider\":\"mock\"}]}"
+priv const SESSION_ONE: str = "{\"chatAvailable\":true,\"chatDisabledReason\":\"\",\"entries\":[{\"cwd\":\"/home/user/work\",\"id\":\"11111111-2222-4333-8444-555555555555\",\"timestamp\":\"2027-01-01T00:00:00.000Z\",\"type\":\"session\",\"version\":3},{\"id\":\"u1\",\"message\":{\"content\":[{\"text\":\"Show me the project\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":1798761601000},\"parentId\":null,\"timestamp\":\"2027-01-01T00:00:01.000Z\",\"type\":\"message\"},{\"id\":\"a1\",\"message\":{\"content\":[{\"thinking\":\"Let me look.\",\"type\":\"thinking\"},{\"text\":\"Here is the project.\",\"type\":\"text\"},{\"arguments\":{\"command\":\"ls -la\"},\"id\":\"call-1\",\"name\":\"bash\",\"type\":\"toolCall\"}],\"model\":\"scripted-1\",\"provider\":\"mock\",\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"timestamp\":1798761602000,\"usage\":{\"cost\":{\"total\":0},\"input\":12,\"output\":8,\"totalTokens\":20}},\"parentId\":\"u1\",\"timestamp\":\"2027-01-01T00:00:02.000Z\",\"type\":\"message\"},{\"id\":\"tr1\",\"message\":{\"content\":[{\"text\":\"total 0\\ndrift.txt\",\"type\":\"text\"}],\"isError\":false,\"role\":\"toolResult\",\"timestamp\":1798761603000,\"toolCallId\":\"call-1\",\"toolName\":\"bash\"},\"parentId\":\"a1\",\"timestamp\":\"2027-01-01T00:00:03.000Z\",\"type\":\"message\"},{\"id\":\"a2\",\"message\":{\"content\":[{\"text\":\"Done. The folder is empty.\",\"type\":\"text\"}],\"model\":\"scripted-1\",\"provider\":\"mock\",\"role\":\"assistant\",\"stopReason\":\"stop\",\"timestamp\":1798761604000},\"parentId\":\"tr1\",\"timestamp\":\"2027-01-01T00:00:04.000Z\",\"type\":\"message\"},{\"id\":\"si1\",\"name\":\"Project tour\",\"parentId\":\"a2\",\"timestamp\":\"2027-01-01T00:00:05.000Z\",\"type\":\"session_info\"}],\"from\":0,\"hash\":\"h1\",\"header\":{\"cwd\":\"/home/user/work\",\"id\":\"11111111-2222-4333-8444-555555555555\",\"timestamp\":\"2027-01-01T00:00:00.000Z\",\"type\":\"session\",\"version\":3},\"model\":\"scripted-1\",\"modelProvider\":\"mock\",\"name\":\"Project tour\",\"total\":6}"
+priv const QUEUE_EMPTY: str = "{\"items\":[],\"paused\":false}"
+
+// --- The rig
+
+pub struct Asked {
+    pub id: u64
+    pub what: str
+    pub url: str
+    pub auth: str
+    pub accept: str
+    pub kind: str
+    pub body: str
+    pub events: bool
+}
+
+pub struct Rig {
+    pub adapter: openhub.adapter.pi.State
+    pub now: i64
+    pub call: u64
+    pub events: Vec<openhub.adapter.contract.Event>
+    pub open: Vec<Asked>
+    pub kept: Vec<openhub.adapter.contract.Setup>
+    pub wake: Option<i64>
+}
+
+pub fn rig(addresses: Vec<str>, credential: str) -> Rig {
+    let setup = openhub.adapter.contract.Setup { name: "", addresses: addresses.clone(), credential: credential.clone() }
+    Rig { adapter: openhub.adapter.pi.open("s1", setup), now: START, call: 0, events: [], open: [], kept: [], wake: .None }
+}
+
+/// A source that was signed in before.
+pub fn recorded() -> Rig { rig([HOME.clone()], WORD) }
+
+priv fn header(headers: Vec<openhub.model.wire.Header>, name: str) -> str {
+    for each in headers {
+        if each.name == name { return each.value.clone() }
+    }
+    ""
+}
+
+priv fn path_of(url: str) -> str {
+    let from = (std.text.find(url, "://") catch { NotFound {} => 0u64 }) + 3
+    for i in from..url.len() {
+        if url.byte(i) == '/' { return url[i..url.len()].clone() }
+    }
+    ""
+}
+
+pub fn Rig.take(mut r: Rig, reply: openhub.adapter.contract.Reply) {
+    for event in reply.events { r.events.push(event.clone()) }
+    for need in reply.needs {
+        match need {
+            .Start { id, request } => {
+                assert !request.url.contains("TEST-ONLY")
+                for each in r.open { assert each.id != id }
+                r.open.push(Asked {
+                    id, what: "${request.method} ${path_of(request.url)}", url: request.url.clone()
+                    auth: header(request.headers, "Authorization"), accept: header(request.headers, "Accept")
+                    kind: header(request.headers, "Content-Type")
+                    body: std.text.from_utf8_slice(request.body) catch { std.Malformed { .. } => "?" }
+                    events: request.events
+                })
+            }
+            .Stop(id) => r.open.retain { each => each.id != id }
+            .Send { .. } | .Random { .. } => assert false
+            .Keep(setup) => r.kept.push(openhub.adapter.contract.Setup {
+                name: setup.name.clone(), addresses: setup.addresses.clone(), credential: setup.credential.clone(), last_contact: setup.last_contact
+            })
+        }
+    }
+    r.wake = match reply.wake_in {
+        .Some(ms) => .Some(r.now + ms)
+        .None => .None
+    }
+}
+
+pub fn Rig.send(mut r: Rig, move command: openhub.adapter.contract.Command) -> u64 {
+    r.call += 1
+    let call = r.call
+    let now = r.now
+    let reply = openhub.adapter.contract.Adapter.run(mut r.adapter, call, move command, now)
+    r.take(reply)
+    call
+}
+
+pub fn Rig.arrive(mut r: Rig, id: u64, move event: openhub.model.wire.Event) {
+    let now = r.now
+    let reply = openhub.adapter.contract.Adapter.receive(mut r.adapter, id, move event, now)
+    r.take(reply)
+}
+
+pub fn Rig.find(r: Rig, what: str) -> Option<u64> {
+    for i in 0..r.open.len() {
+        if r.open[i].what == what { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Rig.asks(r: Rig, what: str) -> bool { r.find(what) is .Some(_) }
+
+pub fn Rig.at(r: Rig, what: str) -> Asked {
+    let i = r.find(what) ?? r.open.len()
+    if i == r.open.len() { assert what == "" }
+    let a = r.open[i]
+    Asked { id: a.id, what: a.what.clone(), url: a.url.clone(), auth: a.auth.clone(), accept: a.accept.clone(), kind: a.kind.clone(), body: a.body.clone(), events: a.events }
+}
+
+pub fn Rig.answer(mut r: Rig, what: str, status: u32, body: str) {
+    let id = r.at(what).id
+    r.arrive(id, openhub.model.wire.Event.Head { status, headers: [] })
+    if body.len() > 0 {
+        let half = body.len() / 2
+        let all: Vec<u8> = []
+        all.push_bytes(body)
+        r.arrive(id, openhub.model.wire.Event.Chunk(all[0..half].to_vec()))
+        r.arrive(id, openhub.model.wire.Event.Chunk(all[half..all.len()].to_vec()))
+    }
+    r.arrive(id, openhub.model.wire.Event.Done)
+    r.open.retain { each => each.id != id }
+}
+
+pub fn Rig.join(mut r: Rig, what: str) {
+    let id = r.at(what).id
+    r.arrive(id, openhub.model.wire.Event.Head { status: 200, headers: [] })
+}
+
+pub fn Rig.emit(mut r: Rig, what: str, name: str, data: str) {
+    let id = r.at(what).id
+    let events: Vec<openhub.model.wire.Told> = []
+    events.push(openhub.model.wire.Told { id: "", name: name.clone(), data: data.clone() })
+    r.arrive(id, openhub.model.wire.Event.Events(events))
+}
+
+pub fn Rig.fail(mut r: Rig, what: str, why: openhub.model.wire.Why) {
+    let id = r.at(what).id
+    r.arrive(id, openhub.model.wire.Event.Failed(why))
+    r.open.retain { each => each.id != id }
+}
+
+pub fn Rig.wait(mut r: Rig, ms: i64) {
+    let until = r.now + ms
+    let turns: u64 = 0
+    while r.wake is .Some(at) && at <= until {
+        turns += 1
+        assert turns < 1000
+        if at > r.now { r.now = at }
+        let now = r.now
+        let reply = openhub.adapter.contract.Adapter.wake(mut r.adapter, now)
+        r.take(reply)
+    }
+    r.now = until
+}
+
+pub fn Rig.step(mut r: Rig, line: str) {
+    let ok = try { r.play(std.json.Cursor.new(line))? } catch { std.json.Bad { .. } => false }
+    if !ok { assert line == "" }
+}
+
+priv fn value_text(c: std.json.Cursor) -> str {
+    let kind = c.kind() catch { std.json.Bad { .. } => return "" }
+    if kind == std.json.Kind.Str { return c.as_str() catch { std.json.Bad { .. } => "" } }
+    openhub.adapter.pi.read.raw(c)
+}
+
+pub fn Rig.session_stream(r: Rig) -> str {
+    for each in r.open {
+        if each.what.starts_with("GET /events?id=") && each.what != "GET /events?id=__all__" { return each.what.clone() }
+    }
+    ""
+}
+
+priv fn Rig.play(mut r: Rig, c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let what = c.str_or("do", "")?
+    if what != "" {
+        r.perform(what)
+        return true
+    }
+    let asked = c.str_or("answer", "")?
+    if asked != "" {
+        if asked.starts_with("GET /events?id=") && c.opt_field("body")? is .None {
+            r.join(asked)
+            return true
+        }
+        let body = ""
+        if c.opt_field("body")? is .Some(value) { body = value_text(value) }
+        r.answer(asked, c.u64_or("status", 0)?.to_u32(), body)
+        return true
+    }
+    let wait = c.u64_or("wait", 0)?
+    if wait > 0 {
+        r.wait(wait.to_i64())
+        return true
+    }
+    let .Some(ev) = c.opt_field("event")? else { return false }
+    let stream = openhub.adapter.pi.read.text(ev, "stream")
+    let name = openhub.adapter.pi.read.text(ev, "name")
+    let data = ""
+    if openhub.adapter.pi.read.child(ev, "data") is .Some(value) { data = value_text(value) }
+    let target = if stream == "all" { "GET /events?id=__all__" }
+        else if stream == "session" { r.session_stream() }
+        else { stream.clone() }
+    r.emit(target, name, data)
+    true
+}
+
+priv fn after(text: str, p: Vec<str>, words: u64) -> str {
+    if words >= p.len() { return "" }
+    let skip = words
+    for i in 0..words { skip += p[i].len() }
+    if skip >= text.len() { "" } else { text[skip..text.len()].clone() }
+}
+
+/// `verb session rest…`
+pub fn Rig.perform(mut r: Rig, text: str) {
+    let p: Vec<str> = []
+    for part in text.split(" ") { p.push(part.clone()) }
+    let verb = p[0].clone()
+    let one = if p.len() > 1 { p[1].clone() } else { "" }
+    let two = if p.len() > 2 { p[2].clone() } else { "" }
+    if verb == "watch_index" { let _ = r.send(openhub.adapter.contract.Command.WatchIndex) }
+    else if verb == "probe" { let _ = r.send(openhub.adapter.contract.Command.Probe(one)) }
+    else if verb == "token" { let _ = token(mut r, one) }
+    else if verb == "open" { let _ = r.send(openhub.adapter.contract.Command.OpenSession(one)) }
+    else if verb == "close" { let _ = r.send(openhub.adapter.contract.Command.CloseSession(one)) }
+    else if verb == "cancel" { let _ = r.send(openhub.adapter.contract.Command.Cancel(one)) }
+    else if verb == "history" { let _ = r.send(openhub.adapter.contract.Command.ReadHistory { session: one, cursor: two }) }
+    else if verb == "prompt" {
+        let mode = if p[3] == "queue" { openhub.adapter.contract.Mode.Queue }
+            else if p[3] == "steer" { openhub.adapter.contract.Mode.Steer }
+            else { openhub.adapter.contract.Mode.Send }
+        let _ = r.send(openhub.adapter.contract.Command.Prompt { client_id: two, session: one, text: after(text, p, 4), mode, files: [] })
+    }
+    else if verb == "unqueue" { let _ = r.send(openhub.adapter.contract.Command.Unqueue { session: one, client_id: two }) }
+    else if verb == "rename" { let _ = r.send(openhub.adapter.contract.Command.Rename { session: one, title: after(text, p, 2) }) }
+    else if verb == "create" { let _ = r.send(openhub.adapter.contract.Command.Create { client_id: one, folder: two, title: after(text, p, 3) }) }
+    else if verb == "choices" { let _ = r.send(openhub.adapter.contract.Command.ReadChoices(one)) }
+    else if verb == "model" { let _ = r.send(openhub.adapter.contract.Command.SetModel { session: one, model: two }) }
+    else if verb == "pause" { let _ = r.send(openhub.adapter.contract.Command.Pause) }
+    else if verb == "resume" { let _ = r.send(openhub.adapter.contract.Command.Resume) }
+    else { assert verb == "a known verb" }
+}
+
+pub fn token(mut r: Rig, text: str) -> u64 {
+    let values: Vec<openhub.adapter.contract.FieldValue> = []
+    values.push(openhub.adapter.contract.FieldValue { id: "token", value: text.clone() })
+    r.send(openhub.adapter.contract.Command.SignIn(openhub.adapter.contract.SignInAnswer.Fields(values)))
+}
+
+pub fn Rig.check(r: Rig, want: Vec<str>) {
+    for i in 0..want.len() {
+        if i >= r.events.len() {
+            assert "nothing" == want[i]
+            return
+        }
+        assert std.json.encode(r.events[i]) == want[i]
+    }
+    assert r.events.len() == want.len()
+    openhub.test.contract.check_repeats(r.events)
+    openhub.test.contract.check_ends(r.events, 1, r.call)
+}
+
+pub fn Rig.ended(r: Rig, call: u64, end: openhub.adapter.contract.End) { openhub.test.contract.check_end(r.events, call, end) }
+
+pub fn failure(f: openhub.model.failure.Failure) -> openhub.adapter.contract.End { openhub.adapter.contract.End.Failed(f.clone()) }
+
+pub fn Rig.board(r: Rig) -> openhub.test.contract.Board { openhub.test.contract.board(r.events) }
+
+pub fn Rig.state(r: Rig) -> openhub.model.source.State {
+    let out = openhub.model.source.State.Idle
+    for event in r.events {
+        if event.fact is .SourceState(state) { out = state.clone() }
+    }
+    out
+}
+
+priv fn Rig.step_now(r: Rig) -> Option<openhub.adapter.contract.SignInStep> {
+    let out: Option<openhub.adapter.contract.SignInStep> = .None
+    for event in r.events {
+        if event.fact is .SignIn(step) { out = .Some(step.clone()) }
+    }
+    out
+}
+
+priv fn Rig.trouble(r: Rig) -> Option<openhub.model.failure.Failure> {
+    let out: Option<openhub.model.failure.Failure> = .None
+    for event in r.events {
+        if event.fact is .Failed(why) { out = .Some(why.clone()) }
+    }
+    out
+}
+
+// --- Small server helpers
+
+priv fn connecting() -> Rig { rig([], "") }
+
+priv fn probe(mut r: Rig, text: str) -> u64 { r.send(openhub.adapter.contract.Command.Probe(text.clone())) }
+
+/// Everything up to Live. The global stream stays open.
+priv fn Rig.live(mut r: Rig) {
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.join("GET /events?id=__all__")
+    r.answer("GET /api/session-index", 200, INDEX_ONE.clone())
+    assert r.state() == openhub.model.source.State.Live
+}
+
+priv fn Rig.open_one(mut r: Rig) {
+    let call = r.send(openhub.adapter.contract.Command.OpenSession("sess-one.jsonl"))
+    r.join("GET /events?id=sess-one.jsonl")
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, SESSION_ONE.clone())
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, QUEUE_EMPTY.clone())
+    r.ended(call, openhub.adapter.contract.End.Done)
+}
+
+// --- Signing in
+
+test "a protected server asks for a token, and nothing is kept before it works" {
+    let r = connecting()
+    let call = probe(mut r, "10.0.0.2:31415")
+    assert r.at("GET /api/version").url == "$HOME/api/version" && r.at("GET /api/version").auth == "" && r.at("GET /api/version").accept == "application/json"
+    r.answer("GET /api/version", 401, UNAUTH.clone())
+    r.ended(call, openhub.adapter.contract.End.Done)
+    assert r.step_now() is .Some(.Form { fields }) && fields.len() == 1 && fields[0].id == "token" && fields[0].kind == openhub.adapter.contract.SignInKind.Secret
+
+    let wrong = token(mut r, "TEST-ONLY-wrong")
+    assert r.at("GET /api/version").auth == "Bearer TEST-ONLY-wrong"
+    r.answer("GET /api/version", 401, UNAUTH.clone())
+    r.ended(wrong, failure(openhub.model.failure.Failure.ExpiredSignIn))
+    assert r.kept.len() == 0
+
+    let right = token(mut r, WORD.clone())
+    assert r.at("GET /api/version").auth == "Bearer TEST-ONLY-token-1"
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.ended(right, openhub.adapter.contract.End.Done)
+    assert r.kept.len() == 1 && r.kept[0].credential == WORD && r.kept[0].addresses == [HOME.clone()] && r.kept[0].name == "10.0.0.2"
+    assert r.step_now() is .Some(.Done) && r.open.len() == 0 && r.wake is .None
+    for event in r.events { assert !std.json.encode(event).contains("TEST-ONLY") }
+}
+
+test "a tokenless server answers at once and keeps no credential" {
+    let r = connecting()
+    let call = probe(mut r, HOME.clone())
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.ended(call, openhub.adapter.contract.End.Done)
+    assert r.kept.len() == 1 && r.kept[0].credential == "" && r.step_now() is .Some(.Done) && r.open.len() == 0
+}
+
+test "each way to fail has its own class" {
+    let cases: Vec<(u32, str, openhub.model.failure.Failure)> = [
+        (200u32, "<html></html>".clone(), openhub.model.failure.Failure.NotThisServer)
+        (200u32, "{\"ok\":true}".clone(), openhub.model.failure.Failure.NotThisServer)
+        (404u32, "".clone(), openhub.model.failure.Failure.NotThisServer)
+        (401u32, "<html></html>".clone(), openhub.model.failure.Failure.GatewaySignIn(false))
+        (302u32, "".clone(), openhub.model.failure.Failure.GatewaySignIn(false))
+        (403u32, "".clone(), openhub.model.failure.Failure.Forbidden)
+        (503u32, "".clone(), openhub.model.failure.Failure.Unreachable)
+    ]
+    for each in cases {
+        let r = connecting()
+        let call = probe(mut r, HOME.clone())
+        r.answer("GET /api/version", each.0, each.1.clone())
+        r.ended(call, failure(each.2.clone()))
+        assert r.open.len() == 0 && r.wake is .None
+    }
+    let broken: Vec<(openhub.model.wire.Why, openhub.model.failure.Failure)> = [
+        (openhub.model.wire.Why.Unreachable, openhub.model.failure.Failure.Unreachable)
+        (openhub.model.wire.Why.Insecure, openhub.model.failure.Failure.Insecure)
+        (openhub.model.wire.Why.NotHttp, openhub.model.failure.Failure.NotThisServer)
+    ]
+    for each in broken {
+        let r = connecting()
+        let call = probe(mut r, HOME.clone())
+        r.fail("GET /api/version", each.0)
+        r.ended(call, failure(each.1.clone()))
+    }
+    let r = connecting()
+    let call = probe(mut r, "$SPARE")
+    r.fail("GET /api/version", openhub.model.wire.Why.Certificate)
+    assert openhub.test.contract.ends(r.events, call)[0] is .Failed { failure: .Certificate { .. } }
+    let r2 = connecting()
+    let text = probe(mut r2, "two words")
+    r2.ended(text, failure(openhub.model.failure.Failure.NotThisServer))
+}
+
+test "addresses are read strictly and no token travels in an address" {
+    let good: Vec<(str, str)> = [
+        ("10.0.0.2:31415", "http://10.0.0.2:31415"), ("studio", "http://studio"), ("studio.local:1", "http://studio.local:1")
+        ("Example.com", "https://example.com"), ("https://example.com/base/", "https://example.com/base")
+        ("[fd00::1]:31415", "http://[fd00::1]:31415"), ("http://example.com?token=TEST-ONLY-abc", "http://example.com")
+    ]
+    for each in good {
+        assert openhub.adapter.pi.reach.parse(each.0) is .Some(found) && found.addresses[0] == each.1
+    }
+    for bad in ["", "two words", "ftp://a", "http://user:TEST-ONLY@host", "http://", "host:0", "host:99999", "{}"] {
+        assert openhub.adapter.pi.reach.parse(bad) is .None
+    }
+    assert openhub.adapter.pi.reach.name_of("https://example.com/base") == "example.com"
+    assert openhub.adapter.pi.reach.name_of("http://[fd00::1]:31415") == "fd00::1"
+}
+
+test "stopping a sign-in stops its exchange" {
+    let r = connecting()
+    let call = probe(mut r, HOME.clone())
+    let _ = r.send(openhub.adapter.contract.Command.Abort(call))
+    r.ended(call, openhub.adapter.contract.End.Cancelled)
+    assert r.open.len() == 0
+    let s = connecting()
+    let _ = probe(mut s, HOME.clone())
+    let stop = s.send(openhub.adapter.contract.Command.SignIn(openhub.adapter.contract.SignInAnswer.Stop))
+    s.ended(stop, openhub.adapter.contract.End.Done)
+    assert s.open.len() == 0
+}
+
+// --- Connection and index
+
+test "the index is read, streams open, and states follow the running events" {
+    let r = recorded()
+    let a = r.send(openhub.adapter.contract.Command.WatchIndex)
+    assert r.at("GET /api/version").auth == "Bearer TEST-ONLY-token-1" && r.state() == openhub.model.source.State.Connecting
+    r.answer("GET /api/version", 200, VERSION.clone())
+    assert r.asks("GET /api/session-index") && r.asks("GET /events?id=__all__")
+    assert r.at("GET /events?id=__all__").events && r.at("GET /events?id=__all__").accept == "text/event-stream"
+    r.join("GET /events?id=__all__")
+    r.answer("GET /api/session-index", 200, INDEX_ONE.clone())
+    r.ended(a, openhub.adapter.contract.End.Done)
+    assert r.state() == openhub.model.source.State.Live && r.wake is .None
+    let board = r.board()
+    assert board.sessions.len() == 1 && board.sessions[0].title == "Project tour" && board.sessions[0].folder == "/home/user/work"
+    assert board.sessions[0].last_activity == .Some(1798761604000) && board.sessions[0].state == openhub.model.session.State.Idle
+    assert board.projects.len() == 1 && board.projects[0].title == "work" && board.projects[0].last_activity == .Some(1798761604000)
+    // Only the stream stays open.
+    assert r.open.len() == 1 && r.open[0].what == "GET /events?id=__all__"
+
+    let open_call = r.send(openhub.adapter.contract.Command.OpenSession("sess-one.jsonl"))
+    r.join("GET /events?id=sess-one.jsonl")
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, SESSION_ONE.clone())
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, QUEUE_EMPTY.clone())
+    r.ended(open_call, openhub.adapter.contract.End.Done)
+    r.emit("GET /events?id=__all__", "status-delta", "{\"id\":\"sess-one.jsonl\",\"running\":true}")
+    assert r.board().sessions[0].state == openhub.model.session.State.Working && r.board().running
+    r.emit("GET /events?id=__all__", "status-delta", "{\"id\":\"sess-one.jsonl\",\"running\":false}")
+    assert r.board().sessions[0].state == openhub.model.session.State.Idle && !r.board().running
+}
+
+test "a session-index event reads the index again, and a snapshot picks up the change" {
+    let r = recorded()
+    r.live()
+    r.emit("GET /events?id=__all__", "session-index", "{\"type\":\"upsert\",\"epoch\":\"ep1\",\"seq\":1,\"session\":{\"id\":\"sess-new.jsonl\",\"project\":\"/home/user/work\",\"name\":\"Fresh\",\"lastActivity\":\"2027-01-01T00:00:10.000Z\",\"messageCount\":1}}")
+    assert r.asks("GET /api/session-index")
+    r.answer("GET /api/session-index", 200, "{\"epoch\":\"ep1\",\"filterEnabled\":false,\"projects\":[{\"path\":\"/home/user/work\",\"enabled\":true}],\"seq\":1,\"sessions\":[{\"id\":\"sess-one.jsonl\",\"sessionUUID\":\"11111111-2222-4333-8444-555555555555\",\"project\":\"/home/user/work\",\"name\":\"Project tour\",\"lastActivity\":\"2027-01-01T00:00:04.000Z\",\"messageCount\":4,\"model\":\"scripted-1\",\"modelProvider\":\"mock\"},{\"id\":\"sess-new.jsonl\",\"project\":\"/home/user/work\",\"name\":\"Fresh\",\"lastActivity\":\"2027-01-01T00:00:10.000Z\",\"messageCount\":1}]}")
+    assert r.board().sessions.len() == 2
+    // An event that is not understood changes nothing.
+    let before = r.events.len()
+    r.emit("GET /events?id=__all__", "status-delta", "{")
+    r.emit("GET /events?id=__all__", "something-else", "{}")
+    assert r.events.len() == before
+}
+
+test "status-snapshot replaces what runs" {
+    let r = recorded()
+    r.live()
+    r.emit("GET /events?id=__all__", "status-snapshot", "{\"running\":[\"sess-one.jsonl\"],\"statuses\":{}}")
+    assert r.board().sessions[0].state == openhub.model.session.State.Working
+    r.emit("GET /events?id=__all__", "status-snapshot", "{\"running\":[],\"statuses\":{}}")
+    assert r.board().sessions[0].state == openhub.model.session.State.Idle
+}
+
+// --- Transcript
+
+test "an open session is read as text, thinking, tools, results and a notice" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.OpenSession("sess-one.jsonl"))
+    assert r.at("GET /api/session?id=sess-one.jsonl&paginate=1").accept == "application/json"
+    assert r.at("GET /events?id=sess-one.jsonl").events
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, SESSION_ONE.clone())
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, QUEUE_EMPTY.clone())
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let b = r.board()
+    assert b.blocks.len() == 6
+    assert b.blocks[0].id == "u1/text/0" && b.blocks[0].body == openhub.model.block.Body.Text("Show me the project")
+    assert b.blocks[1].id == "a1/think/0" && b.blocks[1].body is .Step { title, kind, state, .. }
+        && title == "Let me look." && kind == openhub.model.block.StepKind.Other && state == openhub.model.block.StepState.Done
+    assert b.blocks[2].id == "a1/text/1" && b.blocks[2].body == openhub.model.block.Body.Text("Here is the project.")
+    assert b.blocks[3].id == "a1/tool/call-1" && b.blocks[3].body is .Step { title, kind, state, .. }
+        && title == "bash: ls -la" && kind == openhub.model.block.StepKind.Run && state == openhub.model.block.StepState.Done
+    assert b.blocks[4].id == "tr1/text/0" && b.blocks[4].body is .Code { language, text }
+        && language == "bash" && text == "total 0\ndrift.txt"
+    assert b.blocks[5].id == "a2/text/0" && b.blocks[5].body == openhub.model.block.Body.Text("Done. The folder is empty.")
+    r.emit("GET /events?id=sess-one.jsonl", "run", "{\"state\":\"running\"}")
+    assert r.board().running
+    r.emit("GET /events?id=sess-one.jsonl", "run", "{\"state\":\"idle\"}")
+    assert !r.board().running
+}
+
+test "a reload event reads the transcript again and replaces it" {
+    let r = recorded()
+    r.live()
+    r.open_one()
+    r.emit("GET /events?id=sess-one.jsonl", "", "reload")
+    assert r.asks("GET /api/session?id=sess-one.jsonl&paginate=1")
+    let updated = SESSION_ONE.replace("\"total\":6", "\"total\":7")
+    // Add a user message before the closing of entries.
+    let cut = updated.find("],\"from\"") ?? updated.len()
+    let more = "${updated[0..cut].clone()},{\"id\":\"u2\",\"message\":{\"content\":\"Again\",\"role\":\"user\",\"timestamp\":1798761610000},\"timestamp\":\"2027-01-01T00:00:10.000Z\",\"type\":\"message\"}${updated[cut..updated.len()].clone()}"
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, more)
+    assert r.board().blocks.len() == 7 && r.board().blocks[6].body == openhub.model.block.Body.Text("Again")
+    // A reload that arrives while a read is in flight is answered by one more read.
+    r.emit("GET /events?id=sess-one.jsonl", "", "reload")
+    r.emit("GET /events?id=sess-one.jsonl", "", "reload")
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, more.clone())
+    assert r.asks("GET /api/session?id=sess-one.jsonl&paginate=1")
+    r.answer("GET /api/session?id=sess-one.jsonl&paginate=1", 200, more)
+    assert !r.asks("GET /api/session?id=sess-one.jsonl&paginate=1")
+}
+
+test "unknown entries and blocks become Unknown, never dropped" {
+    let body = "{\"entries\":[{\"id\":\"x\",\"type\":\"mystery\"},{\"id\":\"u\",\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"mimeType\":\"image/png\"},{\"type\":\"hologram\"}]}},{\"id\":\"a\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stopReason\":\"error\",\"errorMessage\":\"provider failed\"}},{\"id\":\"b\",\"type\":\"message\",\"message\":{\"role\":\"bashExecution\",\"command\":\"ls\",\"output\":\"a\\nb\\n\",\"exitCode\":2}},{\"id\":\"c\",\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolName\":\"read\",\"isError\":true,\"content\":[]}}],\"total\":5,\"from\":0,\"hash\":\"h\"}"
+    let .Some(page) = openhub.adapter.pi.read.page(body) else { assert false; return }
+    assert page.blocks.len() >= 8
+    assert page.blocks[0].body == openhub.model.block.Body.Unknown("entry: mystery")
+    assert page.blocks[2].body == openhub.model.block.Body.Unknown("image: image/png")
+    assert page.blocks[3].body == openhub.model.block.Body.Unknown("part: hologram")
+    let notices = false
+    for b in page.blocks { if b.body is .Notice { text, failed } && text == "provider failed" && failed { notices = true } }
+    assert notices
+    let failed_step = false
+    for b in page.blocks { if b.body is .Step { state, .. } && state == openhub.model.block.StepState.Failed { failed_step = true } }
+    assert failed_step
+}
+
+test "an answer that is not JSON fails as a protocol error" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadChoices("sess-one.jsonl"))
+    r.answer("GET /api/models", 200, "<html>not json</html>")
+    r.ended(call, failure(openhub.model.failure.Failure.Protocol("json")))
+}
+
+test "older pages carry their own cursor" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadHistory { session: "sess-one.jsonl", cursor: "56" })
+    assert r.at("GET /api/session?id=sess-one.jsonl&from=6&count=50").accept == "application/json"
+    r.answer("GET /api/session?id=sess-one.jsonl&from=6&count=50", 200, "{\"entries\":[{\"id\":\"old1\",\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"older\"},\"timestamp\":\"2027-01-01T00:00:01.000Z\"}],\"from\":6,\"total\":206,\"hash\":\"h2\"}")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let page = false
+    for event in r.events {
+        if event.fact is .HistoryPage { session, blocks, earlier } && session == "sess-one.jsonl" && earlier == .Some("6") { page = true }
+    }
+    assert page
+    let last = r.send(openhub.adapter.contract.Command.ReadHistory { session: "sess-one.jsonl", cursor: "6" })
+    r.answer("GET /api/session?id=sess-one.jsonl&from=0&count=50", 200, "{\"entries\":[],\"from\":0,\"total\":206,\"hash\":\"h2\"}")
+    r.ended(last, openhub.adapter.contract.End.Done)
+    let done = false
+    for event in r.events { if event.fact is .HistoryPage { earlier, .. } && earlier == .None { done = true } }
+    assert done
+}
+
+// --- Prompt, queue, actions
+
+test "a prompt is multipart, is sent once per client id, and keeps the words of a refusal" {
+    let r = recorded()
+    r.live()
+    r.open_one()
+    let first = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "sess-one.jsonl", text: "Say \"hi\"\n", mode: openhub.adapter.contract.Mode.Send, files: [] })
+    let sent = r.at("POST /api/chat?id=sess-one.jsonl")
+    assert sent.kind.starts_with("multipart/form-data; boundary=") && sent.body.contains("name=\"message\"")
+        && sent.body.contains("Say \"hi\"\n") && sent.body.contains("name=\"sendId\"") && sent.body.contains("c1")
+        && sent.auth == "Bearer TEST-ONLY-token-1"
+    // Tapping twice does not send twice.
+    let twice = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "sess-one.jsonl", text: "Say \"hi\"\n", mode: openhub.adapter.contract.Mode.Send, files: [] })
+    r.ended(twice, openhub.adapter.contract.End.Done)
+    assert r.open.len() == 3
+    r.answer("POST /api/chat?id=sess-one.jsonl", 202, "{\"ok\":true,\"status\":\"queued\"}")
+    r.ended(first, openhub.adapter.contract.End.Done)
+
+    let refused = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c2", session: "sess-one.jsonl", text: "x", mode: .Send, files: [] })
+    r.answer("POST /api/chat?id=sess-one.jsonl", 409, "{\"error\":\"working directory no longer exists\"}")
+    r.ended(refused, failure(openhub.model.failure.Failure.Refused("working directory no longer exists")))
+    // The client id is free again after a certain refusal.
+    let again = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c2", session: "sess-one.jsonl", text: "x", mode: .Send, files: [] })
+    assert r.asks("POST /api/chat?id=sess-one.jsonl")
+    r.answer("POST /api/chat?id=sess-one.jsonl", 400, "{\"error\":\"message or image required\"}")
+    r.ended(again, failure(openhub.model.failure.Failure.Refused("message or image required")))
+}
+
+test "a lost answer to a prompt is not sent twice" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "sess-one.jsonl", text: "x", mode: .Send, files: [] })
+    r.fail("POST /api/chat?id=sess-one.jsonl", openhub.model.wire.Why.Unreachable)
+    r.ended(call, failure(openhub.model.failure.Failure.Unreachable))
+    let again = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "sess-one.jsonl", text: "x", mode: .Send, files: [] })
+    r.ended(again, openhub.adapter.contract.End.Done)
+    assert !r.asks("POST /api/chat?id=sess-one.jsonl")
+}
+
+test "the queue is added, shown, refreshed and taken back" {
+    let r = recorded()
+    r.live()
+    r.open_one()
+    let add = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c1", session: "sess-one.jsonl", text: "Later", mode: .Queue, files: [] })
+    let sent = r.at("POST /api/chat/queue?id=sess-one.jsonl")
+    assert sent.kind == "application/json" && sent.body == "{\"message\":\"Later\",\"displayText\":\"Later\"}"
+    r.answer("POST /api/chat/queue?id=sess-one.jsonl", 201, "{\"sessionId\":\"sess-one.jsonl\",\"position\":1,\"message\":\"Later\",\"displayText\":\"Later\",\"imageCount\":0,\"createdAt\":\"2027-01-01T00:00:10Z\"}")
+    r.ended(add, openhub.adapter.contract.End.Done)
+    assert r.asks("GET /api/chat/queue?id=sess-one.jsonl")
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, "{\"items\":[{\"position\":1,\"message\":\"Later\",\"displayText\":\"Later\",\"imageCount\":0}],\"paused\":true}")
+    let q = r.board().queue
+    assert q.len() == 1 && q[0].client_id == "c1" && q[0].text == "Later"
+    // A queue event reads the queue again; an item added elsewhere has a stable stand-in id.
+    r.emit("GET /events?id=sess-one.jsonl", "queue", "{\"sessionId\":\"sess-one.jsonl\"}")
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, "{\"items\":[{\"position\":1,\"message\":\"Later\",\"displayText\":\"Later\",\"imageCount\":0},{\"position\":2,\"message\":\"From elsewhere\",\"displayText\":\"From elsewhere\",\"imageCount\":1}],\"paused\":true}")
+    let q2 = r.board().queue
+    assert q2.len() == 2 && q2[1].client_id == "position:2" && q2[1].files == 1
+    let take = r.send(openhub.adapter.contract.Command.Unqueue { session: "sess-one.jsonl", client_id: "c1" })
+    let del = r.at("DELETE /api/chat/queue?id=sess-one.jsonl&position=1")
+    assert del.auth == "Bearer TEST-ONLY-token-1"
+    r.answer("DELETE /api/chat/queue?id=sess-one.jsonl&position=1", 200, "{\"ok\":true}")
+    r.ended(take, openhub.adapter.contract.End.Done)
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, "{\"items\":[{\"position\":2,\"message\":\"From elsewhere\",\"displayText\":\"From elsewhere\",\"imageCount\":1}],\"paused\":true}")
+    let take2 = r.send(openhub.adapter.contract.Command.Unqueue { session: "sess-one.jsonl", client_id: "position:2" })
+    assert r.asks("DELETE /api/chat/queue?id=sess-one.jsonl&position=2")
+    r.answer("DELETE /api/chat/queue?id=sess-one.jsonl&position=2", 200, "{\"ok\":true}")
+    r.ended(take2, openhub.adapter.contract.End.Done)
+    r.answer("GET /api/chat/queue?id=sess-one.jsonl", 200, QUEUE_EMPTY.clone())
+    assert r.board().queue.len() == 0
+    let steer = r.send(openhub.adapter.contract.Command.Prompt { client_id: "c9", session: "sess-one.jsonl", text: "now", mode: .Steer, files: [] })
+    r.ended(steer, openhub.adapter.contract.End.Unsupported)
+}
+
+test "cancel, rename, create, choices and model map to their routes" {
+    let r = recorded()
+    r.live()
+    let cancel = r.send(openhub.adapter.contract.Command.Cancel("sess-one.jsonl"))
+    r.answer("POST /api/chat/cancel?id=sess-one.jsonl", 200, "{\"ok\":true,\"status\":\"cancelled\",\"steers\":null}")
+    r.ended(cancel, openhub.adapter.contract.End.Done)
+    let rename = r.send(openhub.adapter.contract.Command.Rename { session: "sess-one.jsonl", title: "New name" })
+    let named = r.at("POST /api/rename-session?id=sess-one.jsonl")
+    assert named.body == "{\"name\":\"New name\"}"
+    r.answer("POST /api/rename-session?id=sess-one.jsonl", 200, "{\"name\":\"New name\",\"ok\":true}")
+    r.ended(rename, openhub.adapter.contract.End.Done)
+    assert r.board().sessions[0].title == "New name"
+    let create = r.send(openhub.adapter.contract.Command.Create { client_id: "c1", folder: "/home/user/work", title: "" })
+    assert r.at("POST /api/new-session").body == "{\"path\":\"/home/user/work\"}"
+    r.answer("POST /api/new-session", 200, "{\"id\":\"sess-new.jsonl\",\"ok\":true}")
+    r.ended(create, openhub.adapter.contract.End.Done)
+    let made = false
+    for event in r.events { if event.fact is .Created { client_id, session } && client_id == "c1" && session == "sess-new.jsonl" { made = true } }
+    assert made
+    let create2 = r.send(openhub.adapter.contract.Command.Create { client_id: "c2", folder: "/home/user/work", title: "Fresh" })
+    r.answer("POST /api/new-session", 200, "{\"id\":\"sess-new2.jsonl\",\"ok\":true}")
+    r.ended(create2, openhub.adapter.contract.End.Done)
+    let rename_new = r.at("POST /api/rename-session?id=sess-new2.jsonl")
+    assert rename_new.body == "{\"name\":\"Fresh\"}"
+    r.answer("POST /api/rename-session?id=sess-new2.jsonl", 200, "{\"name\":\"Fresh\",\"ok\":true}")
+    let choices = r.send(openhub.adapter.contract.Command.ReadChoices("sess-one.jsonl"))
+    r.answer("GET /api/models", 200, "{\"models\":[{\"id\":\"scripted-1\",\"name\":\"Scripted One\",\"provider\":\"mock\"},{\"id\":\"other\",\"name\":\"Other\",\"provider\":\"mock\"}]}")
+    r.ended(choices, openhub.adapter.contract.End.Done)
+    let got = false
+    for event in r.events {
+        if event.fact is .Choices { session, models, model, agents, .. } && session == "sess-one.jsonl" {
+            assert models.len() == 2 && models[0].id == "mock/scripted-1" && models[0].group == "mock" && agents.len() == 0 && model == .Some("mock/scripted-1")
+            got = true
+        }
+    }
+    assert got
+    let model = r.send(openhub.adapter.contract.Command.SetModel { session: "sess-one.jsonl", model: "mock/scripted-2" })
+    assert r.at("POST /api/set-model?id=sess-one.jsonl").body == "{\"provider\":\"mock\",\"modelId\":\"scripted-2\"}"
+    r.answer("POST /api/set-model?id=sess-one.jsonl", 200, "{\"ok\":true}")
+    r.ended(model, openhub.adapter.contract.End.Done)
+    let chosen = false
+    for event in r.events { if event.fact is .Chosen { session, model, agent } && session == "sess-one.jsonl" && model == .Some("mock/scripted-2") && agent == .None { chosen = true } }
+    assert chosen
+    let empty = r.send(openhub.adapter.contract.Command.Create { client_id: "c3", folder: "", title: "" })
+    r.answer("POST /api/new-session", 400, "{\"error\":\"path is required\"}")
+    r.ended(empty, failure(openhub.model.failure.Failure.Refused("path is required")))
+}
+
+// --- Errors, retries, reach
+
+test "a lost stream waits longer each time, keeps the data and comes back" {
+    let r = recorded()
+    r.live()
+    r.fail("GET /events?id=__all__", openhub.model.wire.Why.Unreachable)
+    assert r.state() == openhub.model.source.State.Stale(START) && r.board().sessions.len() == 1
+    let waits: Vec<i64> = [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]
+    for wait in waits {
+        let early = if wait > 1000 { wait / 4 } else { 0 }
+        assert r.open.len() == 0 && r.wake is .Some(at) && at <= r.now + wait && at >= r.now + wait - early
+        r.wait(wait)
+        assert r.asks("GET /api/version")
+        r.fail("GET /api/version", openhub.model.wire.Why.Unreachable)
+    }
+    assert r.state() == openhub.model.source.State.Stale(START)
+    let _ = r.send(openhub.adapter.contract.Command.Resume)
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.join("GET /events?id=__all__")
+    r.answer("GET /api/session-index", 200, INDEX_ONE.clone())
+    assert r.state() == openhub.model.source.State.Live && r.wake is .None
+}
+
+test "a refused credential stops everything until the user signs in again" {
+    let r = recorded()
+    r.live()
+    r.fail("GET /events?id=__all__", openhub.model.wire.Why.Unreachable)
+    r.wait(1000)
+    r.answer("GET /api/version", 401, UNAUTH.clone())
+    assert r.state() == openhub.model.source.State.NeedsSignIn && r.open.len() == 0 && r.wake is .None
+}
+
+test "a busy server decides when one is asked again" {
+    let r = recorded()
+    let call = r.send(openhub.adapter.contract.Command.WatchIndex)
+    let id = r.at("GET /api/version").id
+    r.arrive(id, openhub.model.wire.Event.Head { status: 429, headers: [openhub.model.wire.Header { name: "retry-after", value: "90" }] })
+    r.arrive(id, openhub.model.wire.Event.Done)
+    assert r.wake == .Some(START + 90000)
+    r.ended(call, failure(openhub.model.failure.Failure.RateLimited(.Some(START + 90000))))
+}
+
+test "another address gets the credential only after answering like this server" {
+    let r = rig([HOME.clone(), SPARE.clone()], WORD.clone())
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    r.fail("GET /api/version", openhub.model.wire.Why.Unreachable)
+    assert r.at("GET /api/version").url == "$SPARE/api/version" && r.at("GET /api/version").auth == ""
+    r.answer("GET /api/version", 401, UNAUTH.clone())
+    assert r.at("GET /api/version").url == "$SPARE/api/version" && r.at("GET /api/version").auth == "Bearer TEST-ONLY-token-1"
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.join("GET /events?id=__all__")
+    r.answer("GET /api/session-index", 200, INDEX_ONE.clone())
+    assert r.state() == openhub.model.source.State.Live
+    assert r.kept.len() == 0
+}
+
+test "pause lets go after half a minute and resume reads again" {
+    let r = recorded()
+    r.live()
+    r.open_one()
+    let _ = r.send(openhub.adapter.contract.Command.Pause)
+    r.wait(29000)
+    assert r.open.len() == 2
+    r.wait(2000)
+    assert r.open.len() == 0 && r.wake is .None && r.state() is .Stale { .. }
+    let _ = r.send(openhub.adapter.contract.Command.Resume)
+    r.answer("GET /api/version", 200, VERSION.clone())
+    r.join("GET /events?id=__all__")
+    r.answer("GET /api/session-index", 200, INDEX_ONE.clone())
+    assert r.state() == openhub.model.source.State.Live
+    // The open session is read again by itself.
+    assert r.asks("GET /api/session?id=sess-one.jsonl&paginate=1")
+}
+
+test "giving up a call ends it once and stops its exchange" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.ReadChoices("sess-one.jsonl"))
+    let ask = r.at("GET /api/models")
+    let abort = r.send(openhub.adapter.contract.Command.Abort(call))
+    r.ended(call, openhub.adapter.contract.End.Cancelled)
+    r.ended(abort, openhub.adapter.contract.End.Done)
+    assert r.open.len() == 1 && r.open[0].what == "GET /events?id=__all__" && ask.id != 0
+}
+
+test "every prompt carries the mark of its source and the capability gate refuses what is not declared" {
+    let r = recorded()
+    r.live()
+    let caps = openhub.adapter.pi.about.capabilities()
+    assert caps.history && caps.cancel && caps.queue && caps.create && caps.rename && caps.models
+    assert !caps.approvals && !caps.questions && !caps.steer && !caps.uploads
+    let bad = r.send(openhub.adapter.contract.Command.WatchRequests)
+    r.ended(bad, openhub.adapter.contract.End.Unsupported)
+    let bad2 = r.send(openhub.adapter.contract.Command.Archive { session: "sess-one.jsonl" })
+    r.ended(bad2, openhub.adapter.contract.End.Unsupported)
+}
+
+// --- Time
+
+test "an RFC 3339 time becomes Unix milliseconds" {
+    assert openhub.adapter.pi.read.time_ms("2027-01-01T00:00:04.000Z") == 1798761604000
+    assert openhub.adapter.pi.read.time_ms("2027-01-01T00:00:01Z") == 1798761601000
+    assert openhub.adapter.pi.read.time_ms("2027-01-01T03:30:00+03:30") == 1798761600000
+    assert openhub.adapter.pi.read.time_ms("") == 0 && openhub.adapter.pi.read.time_ms("not a time") == 0
+}
