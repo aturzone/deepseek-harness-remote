@@ -698,6 +698,10 @@ def self_test():
     even = scroll(lines(made(smooth)), 1)
     case("a steady scroll is within target", even["within_target"] and even["over_pct"] == 0)
     case("the interval is read back", even["interval_us"][0] == 16_667 and even["work_us"][0] == 5_000)
+    split = lines(made(smooth[:60], seq=1), made(smooth[60:], seq=2))
+    piece = scroll(split, 1)
+    case("one second split over several lines reads the same",
+         piece["scrolled_frames"] == even["scrolled_frames"] and piece["missed_vsyncs"] == even["missed_vsyncs"] and piece["over_pct"] == even["over_pct"])
     half = scroll(lines(made(fling(5_000_000, 120, step=33_333))), 1)
     case("every second vsync missed is 49.79%", half["missed_vsyncs"] == 119 and half["missed_pct"] == 49.79)
     slow = scroll(lines(made(fling(5_000_000, 120, work=20_000))), 1)

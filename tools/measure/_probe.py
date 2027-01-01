@@ -10,9 +10,10 @@ TREE is a copy made by tools/measure/build. The product has no counter: nothing 
   repository stays as it is (I-14), and the pin of the copy is written again for the changed files;
 - adds the probe of a widget's repaint, which _widget_probe.py describes.
 
-The frame probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one line to the log, also
-when nothing was drawn: a line whose count did not move is the proof of an idle second, and no line is no proof.
-A line holds numbers only. The format is read by _measure.py.
+The frame probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one or more short
+lines to the log, also when nothing was drawn: a last line whose count did not move is the proof of an idle second,
+and no line is no proof. Each line stays well below Android's 1024-byte log message limit, so a fast scroll does not
+lose the end of a second. A line holds numbers only. The format is read by _measure.py.
 """
 import hashlib
 import re
@@ -34,7 +35,7 @@ PROBE = r'''
 #include <android/log.h>
 
 typedef struct { char kind; uint64_t at, a, b, c; uint32_t flags; } ProbeRecord;
-enum { PROBE_CAP = 1024, PROBE_LINE = 3000 };
+enum { PROBE_CAP = 1024, PROBE_LINE = 640 };
 static struct {
     pthread_mutex_t lock;
     ProbeRecord records[PROBE_CAP], out[PROBE_CAP];
@@ -241,6 +242,9 @@ def self_test():
     for path in [root / widget.MANIFEST, *(root / widget.SOURCE).rglob("*.java")]:
         if re.search(r"\bMeasure(Activity)?\b", path.read_text(encoding="utf-8")):
             raise SystemExit(f"self-test failed: the widget probe is in the repository: {path}")
+    limit = re.search(r"PROBE_LINE = (\d+)", PROBE)
+    if not limit or int(limit.group(1)) > 700:
+        raise SystemExit("self-test failed: a frame-probe line can exceed logcat's 1024-byte message limit")
     wanted = {"send": measure.SEND, "done": (*measure.DONE, "laps"), "end": measure.END}
     written = {kind: tuple(re.findall(r'[" ](\w+)=', text)) for source in (widget.MEASURE, widget.TRIGGER)
                for kind, text in re.findall(r'"w1 (\w+)(.*?)\);\n', source, re.S)}
