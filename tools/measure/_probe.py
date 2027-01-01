@@ -9,6 +9,7 @@ TREE is a copy made by tools/measure/build. The product has no counter: nothing 
 - adds a counter to Blood's Android host, at the only two places where BloodView enters it. The vendored tree of the
   repository stays as it is (I-14). tools/measure/build has put the patches of D-136 on the copy before, and the pin of
   the copy is written again for both;
+- counts the waits inside Vulkan apart, and lets the view tell when its main thread began the frame;
 - adds the probe of a widget's repaint, which _widget_probe.py describes.
 
 The frame probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one or more short
@@ -26,17 +27,22 @@ import _vendor as vendor
 import _widget_probe as widget
 
 HOST = "vendor/blood/pkg/ui/android/host/"
+VIEW = "vendor/blood/pkg/ui/android/java/org/bloodlang/ui/BloodView.java"
 TAG = "OpenHubMeasure"
 
 PROBE = r'''
 // --- Frame probe of tools/measure. Only in a measurement build. ---
 #include <pthread.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 #include <android/log.h>
 
-typedef struct { char kind; uint64_t at, a, b, c; uint64_t flags; } ProbeRecord;
+extern uint64_t probe_waits[2]; // In vulkan_android.c: for the GPU, and for an image that the display let go of.
+extern uint32_t probe_images;
+
+typedef struct { char kind; uint64_t at, a, b, c; uint64_t flags, d, e; } ProbeRecord;
 enum { PROBE_CAP = 1024, PROBE_LINE = 640 };
 static struct {
     pthread_mutex_t lock;
@@ -44,6 +50,7 @@ static struct {
     uint32_t count, lost, seq, rate_mhz, since;
     uint64_t base, presents, ticks, done, wait, first_ms;
     uint64_t begun_cpu, blood, blood_cpu, scrolled; // Of the frame that is being made: where its time goes.
+    uint64_t done_cpu, main, queued, queued_done;
     bool started;
 } g_probe = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -69,6 +76,21 @@ static uint64_t probe_age_ms(void) {
     uint64_t begun = strtoull(at, NULL, 10) * 1000u / (uint64_t)sysconf(_SC_CLK_TCK);
     uint64_t now = probe_us(CLOCK_BOOTTIME) / 1000u;
     return now > begun ? now - begun : 0;
+}
+
+// Microseconds that this thread was ready and did not get a processor, plus 1. 0 when the kernel does not say.
+static uint64_t probe_queued(void) {
+    static __thread int file = -1;
+    char text[96];
+    if (file == -1) {
+        file = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+        if (file < 0) file = -2;
+    }
+    ssize_t len = file >= 0 ? pread(file, text, sizeof(text) - 1, 0) : 0;
+    if (len <= 0) return 0;
+    text[len] = 0;
+    const char *at = strchr(text, ' ');
+    return at ? strtoull(at, NULL, 10) / 1000u + 1u : 0;
 }
 
 static uint32_t probe_number(char *out, uint64_t v) {
@@ -97,10 +119,11 @@ static void *probe_run(void *unused) {
             uint32_t len = 0;
             while (at < count && len < PROBE_LINE - 100) {
                 const ProbeRecord *r = &g_probe.out[at++];
-                const uint64_t values[5] = { r->at, r->a, r->b, r->c, r->flags };
+                const uint64_t values[7] = { r->at, r->a, r->b, r->c, r->flags, r->d, r->e };
+                const uint32_t count_of = r->kind == 'T' ? 7u : r->kind == 'F' || r->kind == 'S' ? 5u : 2u;
                 line[len++] = ' ';
                 line[len++] = r->kind;
-                for (uint32_t i = 0; i < (r->kind == 'F' || r->kind == 'S' ? 5u : 2u); i++) {
+                for (uint32_t i = 0; i < count_of; i++) {
                     if (i) line[len++] = '.';
                     len += probe_number(line + len, values[i]);
                 }
@@ -131,12 +154,24 @@ static void probe_add(ProbeRecord r) {
 static uint64_t probe_rel(uint64_t us) { return us > g_probe.base ? us - g_probe.base : 0; }
 
 // Called by the host when vkQueuePresentKHR took a frame.
-static void probe_presented(void) { g_probe.done = probe_us(CLOCK_MONOTONIC); }
+static void probe_presented(void) {
+    g_probe.done = probe_us(CLOCK_MONOTONIC);
+    g_probe.done_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID);
+    g_probe.queued_done = probe_queued();
+}
+
+// Called before Blood is asked for a frame. `main_us` is how long after the vsync the main thread began it.
+static void probe_begin(int32_t main_us) {
+    g_probe.main = main_us > 0 ? (uint64_t)main_us : 0;
+    g_probe.queued = probe_queued();
+    g_probe.begun_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID);
+}
 
 // Called when Blood has the whole frame ready and gives it to the host. From here on it is Vulkan.
 static void probe_handed_over(void) {
     g_probe.blood = probe_us(CLOCK_MONOTONIC);
     g_probe.blood_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID) - g_probe.begun_cpu;
+    probe_waits[0] = probe_waits[1] = 0;
 }
 
 enum { PROBE_SCROLLED = 1, PROBE_TOUCHED = 2, PROBE_WANTS_MORE = 4 };
@@ -169,6 +204,11 @@ static void probe_event(uint32_t kind, uint32_t mods, int32_t a, uint64_t ns, ui
             // The same frame once more: making it, the processor time in that, giving it to Vulkan, and the scrolling before.
             probe_add((ProbeRecord){ .kind = 'S', .at = at, .a = blood > from ? blood - from : 0, .b = g_probe.blood_cpu,
                 .c = done > blood ? done - blood : 0, .flags = g_probe.scrolled });
+            // And where the waiting went: processor time in Vulkan, the GPU, the display, a processor; the main thread; images.
+            uint64_t cpu = g_probe.done_cpu - g_probe.begun_cpu;
+            uint64_t queued = g_probe.queued && g_probe.queued_done ? g_probe.queued_done - g_probe.queued + 1u : 0;
+            probe_add((ProbeRecord){ .kind = 'T', .at = at, .a = cpu > g_probe.blood_cpu ? cpu - g_probe.blood_cpu : 0,
+                .b = probe_waits[0] / 1000u, .c = probe_waits[1] / 1000u, .flags = queued, .d = g_probe.main, .e = probe_images });
             g_probe.since = 0;
             g_probe.scrolled = 0;
         }
@@ -193,6 +233,21 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def vulkan(path):
+    """Tells the waits of blood_vk_present apart: 0 for the GPU, 1 for an image that the display let go of."""
+    replace(path, "static void vk_add_wait_ns(BloodAndroidRenderer *r, uint64_t start_ns) {",
+            "extern uint64_t probe_waits[2];\nextern uint32_t probe_images;\n"
+            "uint64_t probe_waits[2];\nuint32_t probe_images;\n"
+            "static void probe_waited(uint32_t on, uint64_t start_ns) { probe_waits[on] += vk_now_ns() - start_ns; }\n\n"
+            "static void vk_add_wait_ns(BloodAndroidRenderer *r, uint64_t start_ns) {")
+    replace(path, "    r->image_count = n;\n", "    r->image_count = n;\n    probe_images = n;\n")
+    wait = "r->vk.WaitForFences(r->device, 1u, &%s, VK_TRUE, UINT64_MAX);\n%svk_add_wait_ns(r, w0);\n"
+    image = "BLOOD_VK_ACQUIRE_TIMEOUT_NS, f->image_available, f->acquire_fence, &img_idx);\n    vk_add_wait_ns(r, w0);\n"
+    for on, old in ((0, wait % ("f->in_flight", " " * 4)), (0, wait % ("r->images_in_flight[img_idx]", " " * 8)),
+                    (1, wait % ("f->acquire_fence", " " * 8)), (1, image)):
+        replace(path, old, f"{old}    probe_waited({on}u, w0);\n")
+
+
 def patch(tree, case):
     host = tree / HOST
     native, view = host / "native_activity.c", host / "view_jni.inc"
@@ -208,7 +263,8 @@ def patch(tree, case):
     replace(view, "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
                   "                                    (const uint8_t *)bytes, len);",
             "        uint64_t probe_begun = probe_us(CLOCK_MONOTONIC);\n"
-            "        g_probe.begun_cpu = probe_us(CLOCK_THREAD_CPUTIME_ID);\n"
+            "        probe_begin(kind == BLOOD_ANDROID_EV_TICK ? b : 0);\n"
+            "        if (kind == BLOOD_ANDROID_EV_TICK) b = 0;\n"
             "        flags = blood_android_event(s->handle, kind, mods, a, b, time_ns, reduced,\n"
             "                                    (const uint8_t *)bytes, len);\n"
             "        {\n"
@@ -220,6 +276,9 @@ def patch(tree, case):
     replace(view, "    uint64_t wait_ns = blood_android_vulkan_take_wait_ns(s->renderer);\n",
             "    uint64_t wait_ns = g_probe.wait;\n")
     replace(view, "    s->ui_thread = pthread_self();\n", "    s->ui_thread = pthread_self();\n    probe_start();\n")
+    vulkan(host / "vulkan_android.c")
+    replace(tree / VIEW, "return event(token, TICK, 0, 0, 0, ns,",
+            "return event(token, TICK, 0, 0, (int)Math.max(0L, Math.min(1_000_000L, (inFlightStartNs - ns) / 1_000L)), ns,")
     replace(tree / "core/adapter/registry.blood", '    name = "needs_you" // demo only',
             f'    name = "{case}" // demo only')
     widget.patch(tree, replace)
@@ -252,8 +311,8 @@ def self_test():
             raise SystemExit("self-test failed: the pin of the copy was not written again")
         if problems := vendor.check(tree):
             raise SystemExit(f"self-test failed: tools/build would refuse the copy: {problems}")
-    for name in (HOST + "native_activity.c", HOST + "view_jni.inc"):
-        if TAG in (root / name).read_text(encoding="utf-8"):
+    for name in (HOST + "native_activity.c", HOST + "view_jni.inc", HOST + "vulkan_android.c", VIEW):
+        if re.search(TAG + "|probe_", (root / name).read_text(encoding="utf-8")):
             raise SystemExit(f"self-test failed: the probe is in the repository: {name}")
     for path in [root / widget.MANIFEST, *(root / widget.SOURCE).rglob("*.java")]:
         if re.search(r"\bMeasure(Activity)?\b", path.read_text(encoding="utf-8")):

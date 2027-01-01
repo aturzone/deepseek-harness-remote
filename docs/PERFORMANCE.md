@@ -73,7 +73,7 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 | Memory a frame, mean | 37.7 KB | 8.0 KB |
 | Largest step | 21.7 dp | 9.6 dp |
 
-- At 120 Hz the GPU sets the pace (D-140). The budget is pixels: a large opaque card costs little inside and much at its border, corners and shade (D-141), so a card that is see-through or has a gradient is the expensive kind.
+- At 120 Hz the GPU set the pace before patches 3 to 5 (D-140); after them most frames wait for an image that the display still shows (D-143). The budget is pixels: a large opaque card costs little inside and much at its border, corners and shade (D-141), so a card that is see-through or has a gradient is the expensive kind.
 - Filled boxes are what the GPU of the reference phone is slow at (D-33, D-127). The ground is a triangle, and boxes together cover the display at most 1.25 times on any screen; a test counts them. Only the shade behind an open sheet comes on top of that.
 - Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Other lists are not virtual yet (#188): a folder shows 100 entries and sessions come in pages, both with a button for more; the changes of a project have no limit.
 - A frame that only scrolls draws nothing anew, and still costs time for **every** node of the tree, on the screen or not. So the number of nodes is a budget: a transcript of 1,000 messages stays below 420, and a test counts them.
@@ -108,7 +108,7 @@ Scrolling `session_1000`, build host, release build, with a stand-in for the GPU
 
 Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree, on top of the same patched Blood as in a product build (D-136). It records each frame that Blood's host hands to the display and writes numbers to the log once a second (one or more short lines, each below Android's 1024-byte log message limit). `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
 
-`tools/measure/frames scroll` also saves its log beside the report and says where the time of a frame went: how late it started, Blood's part (wall and CPU), the rest up to the hand-over, and for each late frame whether its own work, its late start or the frame before it was too long. `tools/measure/frames split LOG` reads a saved log again. This explains P-5 and never changes its number.
+`tools/measure/frames scroll` also saves its log beside the report and says where the time of a frame went: how late it started, Blood's part (wall and CPU), the rest up to the hand-over, and for each late frame whether its own work, its late start or the frame before it was too long. `tools/measure/frames split LOG` reads a saved log again. This explains P-5 and never changes its number. Since wave 10 it also tells the waits apart: for the GPU, for an image of the display, in the present, and for a processor (`held` counts the frames that waited in Vulkan for longer than a fifth of a period); when the main thread began the frame; and how many images the swapchain has.
 
 | Measure | Method |
 | --- | --- |

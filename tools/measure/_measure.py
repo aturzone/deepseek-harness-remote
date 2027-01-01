@@ -38,6 +38,7 @@ WIDGET_TRIGGER = PACKAGE + "/.surface.MeasureActivity"
 PHONE = os.environ.get("AGENT_PHONE", "/home/atur/Workspace/agent-phone/bin/agent-phone.mjs")
 
 SCROLLED, TOUCHED, WANTS_MORE = 1, 2, 4
+VALUES = {"F": 5, "S": 5, "T": 7}  # A frame, and where its time went (S), and its waits (T). Anything else has 2.
 
 TARGET_TAP_MS = 50.0        # P-3
 TARGET_OVER_PCT = 1.0       # P-5
@@ -70,7 +71,7 @@ def parse(text):
         line["records"] = []
         for word in found.group(10).split():
             values = [int(part, 36) for part in word[1:].split(".")]
-            if len(values) != (5 if word[0] in "FS" else 2):
+            if len(values) != VALUES.get(word[0], 2):
                 raise NotMeasured(f"line {line['seq']} of the probe is cut off")
             line["records"].append((word[0], *values))
         lines[line["seq"]] = line
@@ -162,11 +163,24 @@ def breakdown(ordered):
 
     A late frame is counted once: `late_own` when blood and host alone are over a period, else `late_start`. `late_behind`
     are those of `late_start` whose vsync came while the frame before was still being handed over.
+
+    Since wave 10, and left out for an older log:
+
+    main      the part of `start` until the main thread began the frame; the rest is the way to the render thread
+    host_cpu  the processor time in `host`
+    gpu       waiting until the GPU was done with an older frame
+    display   waiting in acquire until the display let go of an image
+    present   waiting in present. The reference phone stays there until the GPU is done with the frame before
+    ready     being ready without getting a processor, in `blood` and `host`. Left out when the kernel does not tell
+    `held` counts the frames that waited for longer than a fifth of a period, for whatever it was.
     """
     period = 1e9 / ordered[0]["rate"] if ordered[0]["rate"] else 0
     records = [record for line in ordered for record in line["records"]]
     parts = {record[1]: record[2:] for record in records if record[0] == "S"}
     columns = {name: [] for name in ("start_us", "blood_us", "blood_cpu_us", "host_us", "scrolled_us")}
+    waits = {record[1]: record[2:] for record in records if record[0] == "T"}
+    more = {name: [] for name in ("main_us", "host_cpu_us", "gpu_us", "display_us", "present_us", "ready_us")}
+    images, held = set(), 0
     own, start, behind, before = 0, 0, 0, None
     for kind, at, *rest in records:
         if kind != "F":
@@ -181,6 +195,14 @@ def breakdown(ordered):
         host = max(0, present - wait)
         for name, value in zip(columns, (late, blood, cpu, host, scrolled)):
             columns[name].append(value)
+        if at in waits:
+            host_cpu, gpu, display, ready, main, count = waits[at]
+            for name, value in zip(more, (main, host_cpu, gpu, display, max(0, wait - gpu - display))):
+                more[name].append(value)
+            if ready:
+                more["ready_us"].append(ready - 1)
+            images.add(count)
+            held += wait > period / 5
         if done - wait > period:
             own += blood + host > period
             start += blood + host <= period
@@ -189,7 +211,9 @@ def breakdown(ordered):
     if not columns["start_us"]:
         return {}
     return {**{name: spread(values) for name, values in columns.items()},
-            "late_own": own, "late_start": start, "late_behind": behind}
+            "late_own": own, "late_start": start, "late_behind": behind,
+            **{name: spread(values) for name, values in more.items() if values},
+            **({"held": held, "images": sorted(images)} if images else {})}
 
 
 def motion(ordered):
@@ -200,7 +224,7 @@ def motion(ordered):
     period = 1e9 / rates.pop()
     late, missed, intervals, works, before = 0, 0, [], [], None
     for kind, at, *rest in (record for line in ordered for record in line["records"]):
-        if kind == "S":
+        if kind in "ST":
             continue
         if kind != "F":
             raise NotMeasured("the screen was touched")
@@ -232,7 +256,7 @@ def idle(ordered, seconds):
     window = (totals[-1]["at"] - totals[0]["at"]) / 1e6
     if window < seconds:
         raise NotMeasured(f"the reports cover {window:.1f} s, not {seconds:.0f} s")
-    touched = any(record[0] not in "FS" for line in ordered[ordered.index(totals[0]) + 1:] for record in line["records"])
+    touched = any(record[0] not in VALUES for line in ordered[ordered.index(totals[0]) + 1:] for record in line["records"])
     if touched:
         raise NotMeasured("the screen was touched")
     frames = totals[-1]["presents"] - totals[0]["presents"]
@@ -815,6 +839,18 @@ def self_test():
     case("a late start behind the frame before is told from own work",
          (held["late_own"], held["late_start"], held["late_behind"]) == (0, 120, 119))
     case("a log without the parts says nothing about them", breakdown(lines(made(smooth))) == {})
+    waiting = parted(120, 900, 3_000, 2_000, 4_000)
+    for line in waiting:
+        line["records"] += [("T", record[1], 1_500, 300, 3_500, 201, 600, 4) for record in line["records"] if record[0] == "F"]
+    told = breakdown(lines(made([record for line in waiting for record in line["records"]])))
+    case("the waits of a frame are read back", [told[name][0] for name in ("main_us", "host_cpu_us", "gpu_us", "display_us",
+         "present_us", "ready_us")] == [600, 1_500, 300, 3_500, 200, 200] and told["held"] == 120 and told["images"] == [4])
+    case("the waits change nothing in P-5", scroll(waiting, 1) == scroll(parted(120, 900, 3_000, 2_000, 4_000), 1))
+    case("a log without the waits says nothing about them", "held" not in calm and "display_us" not in calm)
+    untold = breakdown([{**line, "records": [(*r[:5], 0, *r[6:]) if r[0] == "T" else r for r in line["records"]]}
+                        for line in waiting])
+    case("an unknown wait for a processor is left out", "ready_us" not in untold and untold["held"] == 120)
+    case("a wait that is cut off is refused", refused(parse, made([("T", 1, 2, 3, 4, 5, 6, 7)])[:-2]))
     case("a part that is cut off is refused", refused(parse, made([("S", 1, 2, 3, 4, 5)])[:-4]))
 
     def moved(step=16_667, count=30, runs=5):
