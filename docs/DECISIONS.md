@@ -1971,6 +1971,21 @@ Patch 1 gave plain fills a short shader, but the product's cards have a border, 
 
 Together with D-140 the same model expects a median of about 5.5 ms of GPU time for a scrolled frame instead of 10. It prices text like a short shader, which is a guess. **Not measured on the phone.**
 
+### D-142 A full display queue may drain (patch 6)
+
+2027-01-01, wave 9, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
+
+**Found.** After one missed refresh the view starts the next frame at once for the vsync it missed. So the queue of the display stays one buffer deeper, every later frame blocks on it and starts late, and this lasts for 10 to 150 frames although each frame is fast enough. In the 120 Hz log of S-6c almost all late frames of the product-like ways are of this kind (way d 80 of 84, e 78 of 83, h 59 of 62).
+
+| Topic | Decision |
+| --- | --- |
+| Patch | `0006-android-view-let-a-full-display-queue-drain.patch`: after two starts in a row that are more than 2/3 of a refresh late, each after a frame that waited more than 1/5 of one, `BloodView` leaves one vsync out. At most once in 250 ms |
+| What is seen | The display still has a frame to show for that refresh; the content moves by two steps once |
+| P-5 | A vsync left out counts as `missed`, as the formula says. Formula and gate are unchanged |
+| Guard | Patches may now also change `pkg/ui/android/java/org/bloodlang/ui/`. Tests of upstream in `pkg/ui/android/tests/` are left out like its C tests |
+
+Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip healed the queue: way d 6.4 → 2.5%, e 6.7 → 3.1%, h 4.9 → 1.5%, k 4.1 → 1.6%, i 1.1 → 1.1%. At 60 Hz the rule hardly ever acts on frames that fit. **This does not show that P-5 passes at 120 Hz; only the phone can.**
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

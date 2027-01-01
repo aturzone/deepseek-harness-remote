@@ -24,10 +24,10 @@ TREE = "vendor/blood"
 COMMIT = TREE + "/UPSTREAM-COMMIT"
 PATCHES = "vendor/patches"
 FOLDER = PATCHES + "/blood/"
-# The C host (D-136). Widening it needs a decision, so it is not a key of toolchain.toml.
-TARGETS = ("pkg/ui/android/host/",)
-# Tests of upstream, which are not vendored.
-TESTS = re.compile(r"pkg/ui/android/host/\w+_test\.c")
+# The C host (D-136) and the Java view (D-142). Widening it needs a decision, so it is not a key of toolchain.toml.
+TARGETS = ("pkg/ui/android/host/", "pkg/ui/android/java/org/bloodlang/ui/")
+# Tests of upstream, which are not vendored: the C tests beside the host, and the folder of the tests of the view.
+TESTS = re.compile(r"pkg/ui/android/(host/\w+_test\.c|tests/\w+\.java)")
 DECISIONS = "docs/DECISIONS.md"
 ISSUE = re.compile(r"https://github\.com/anomalyco/blood/issues/[1-9]\d*")
 KEYS = {"order", "path", "sha256", "issue", "decision"}

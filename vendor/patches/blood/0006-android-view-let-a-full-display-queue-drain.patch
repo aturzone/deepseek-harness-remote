@@ -1,0 +1,158 @@
+diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java
+--- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 00:00:00.000000000 +0000
+@@ -106,6 +106,7 @@
+     private int lastEmittedImeHoldPx;
+     private long imeStepLastNs;
+     private long deferredNs, lastFrameNs, pendingVsyncNs;
++    private final FrameBacklog backlog = new FrameBacklog();
+     private final Runnable flushDeferred = () -> {
+         long ns = deferredNs;
+         if (ns == 0) return;
+@@ -2221,6 +2222,7 @@
+         lastTouchMoveMs = 0L;
+         deferredNs = 0;
+         pendingVsyncNs = 0L;
++        backlog.restart();
+         inFlightStartNs = 0;
+         touching = touchStationary = flinging = animating = sceneAnimating = rateActive = boosting = false;
+         flingSpeedDpPerSec = 0f;
+@@ -2256,6 +2258,7 @@
+             return;
+         }
+         boolean keepArmed = flinging || animating || imeStepActive;
++        backlog.restart();
+         drawFrame(ns);
+         if (keepArmed) armVsync();
+     }
+@@ -2334,13 +2337,11 @@
+             boolean hasSpans = state != null && state.length >= 96
+                     && (state[92] | state[93] | state[94] | state[95]) != 0;
+             android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
+-            if (rendered && Build.VERSION.SDK_INT >= 31 && hint != null) {
+-                long waitNs = lastFrameWaitNs(token);
+-                if (waitNs >= 0L) {
+-                    long nowNs = System.nanoTime();
+-                    long workNs = (nowNs - workStartNs) - waitNs;
+-                    if (workNs > 0L) reportHintWork(workNs, nowNs);
+-                }
++            final long waitNs = rendered ? lastFrameWaitNs(token) : -1L;
++            if (waitNs >= 0L && Build.VERSION.SDK_INT >= 31 && hint != null) {
++                long nowNs = System.nanoTime();
++                long workNs = (nowNs - workStartNs) - waitNs;
++                if (workNs > 0L) reportHintWork(workNs, nowNs);
+             }
+             main.post(() -> {
+                 if (worker != owner) return;
+@@ -2366,7 +2367,8 @@
+                     pendingVsyncNs = 0L;
+                     boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive || wakeNs == 0L;
+                     if (wantsMore) {
+-                        if (currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0) {
++                        boolean catchUp = currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0;
++                        if (catchUp && !backlog.skip(missedNs, System.nanoTime(), waitNs, intervalNs)) {
+                             cancelWake();
+                             boolean keepArmed = flinging || animating || imeStepActive;
+                             drawFrame(missedNs);
+diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/FrameBacklog.java b/pkg/ui/android/java/org/bloodlang/ui/FrameBacklog.java
+--- a/pkg/ui/android/java/org/bloodlang/ui/FrameBacklog.java	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/java/org/bloodlang/ui/FrameBacklog.java	2027-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,33 @@
++package org.bloodlang.ui;
++
++// Tells when the display queue is stuffed. A frame that misses its refresh once
++// leaves one more buffer waiting, and every later frame then blocks on a full
++// queue and starts late, although it takes less than a refresh to make. Only a
++// vsync without a new frame takes that buffer out again. Main thread only.
++final class FrameBacklog {
++    // One late start is an ordinary hiccup; a stuffed queue delays them all.
++    private static final int IN_A_ROW = 2;
++    // If the GPU itself is too slow, the queue fills again at once. Do not
++    // give up more than one start in this time for it.
++    private static final long BACK_OFF_NS = 250_000_000L;
++
++    private int late;
++    private long lastSkipNs;
++
++    // A frame started with its own vsync, or the surface is new.
++    void restart() {
++        late = 0;
++    }
++
++    // Before a frame for the past vsync `vsyncNs`, when the frame before it
++    // blocked for `waitNs` (negative: it did not present). True: leave this
++    // vsync out and start with the next.
++    boolean skip(long vsyncNs, long nowNs, long waitNs, long intervalNs) {
++        boolean blocked = nowNs - vsyncNs > intervalNs * 2 / 3 && waitNs > intervalNs / 5;
++        late = blocked ? late + 1 : 0;
++        if (late < IN_A_ROW || vsyncNs - lastSkipNs < BACK_OFF_NS) return false;
++        late = 0;
++        lastSkipNs = vsyncNs;
++        return true;
++    }
++}
+diff -ruN a/pkg/ui/android/tests/FrameBacklogTest.java b/pkg/ui/android/tests/FrameBacklogTest.java
+--- a/pkg/ui/android/tests/FrameBacklogTest.java	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/tests/FrameBacklogTest.java	2027-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,61 @@
++package org.bloodlang.ui;
++
++// On a plain JVM, from this folder:
++// javac -d /tmp/backlog ../java/org/bloodlang/ui/FrameBacklog.java FrameBacklogTest.java
++// java -cp /tmp/backlog org.bloodlang.ui.FrameBacklogTest
++public final class FrameBacklogTest {
++    private static final long P = 8_333_333L, MS = 1_000_000L;
++    private static int failures;
++
++    private static void expect(String what, boolean wanted, boolean got) {
++        if (wanted == got) return;
++        failures++;
++        System.err.println(what + ": wanted " + wanted + ", got " + got);
++    }
++
++    public static void main(String[] args) {
++        long late = P * 7 / 10, wait = P / 2, t = 1_000 * P;
++
++        FrameBacklog b = new FrameBacklog();
++        expect("one late start after a wait", false, b.skip(t, t + late, wait, P));
++        expect("a second in a row", true, b.skip(t + P, t + P + late, wait, P));
++
++        b = new FrameBacklog();
++        b.skip(t, t + late, wait, P);
++        b.restart();
++        expect("a start on time between two", false, b.skip(t + 2 * P, t + 2 * P + late, wait, P));
++
++        b = new FrameBacklog();
++        b.skip(t, t + late, wait, P);
++        expect("not late", false, b.skip(t + P, t + P + P / 2, wait, P));
++        expect("not late starts the count again", false, b.skip(t + 2 * P, t + 2 * P + late, wait, P));
++
++        b = new FrameBacklog();
++        b.skip(t, t + late, P / 10, P);
++        expect("late without a wait is work, not a queue", false, b.skip(t + P, t + P + late, P / 10, P));
++        expect("a frame that did not present", false, b.skip(t + 2 * P, t + 2 * P + late, -1L, P));
++
++        b = new FrameBacklog();
++        b.skip(t, t + late, wait, P);
++        b.skip(t + P, t + P + late, wait, P);
++        int skips = 0;
++        for (long v = t + 2 * P; v < t + P + 250 * MS; v += P) if (b.skip(v, v + late, wait, P)) skips++;
++        expect("another skip within 250 ms", false, skips > 0);
++        long v = t + P + 260 * MS;
++        boolean again = b.skip(v, v + late, wait, P) | b.skip(v + P, v + P + late, wait, P);
++        expect("another skip after 250 ms", true, again);
++
++        b = new FrameBacklog();
++        long q = 2 * P;
++        b.skip(t, t + late, wait, q);
++        expect("the same times at half the rate", false, b.skip(t + q, t + q + late, wait, q));
++
++        b = new FrameBacklog();
++        b.skip(t, t + late, wait, P);
++        b.restart();
++        expect("a new surface", false, b.skip(t + P, t + P + late, wait, P));
++
++        if (failures > 0) System.exit(1);
++        System.out.println("frame backlog: ok");
++    }
++}
