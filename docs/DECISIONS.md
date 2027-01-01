@@ -2031,6 +2031,36 @@ The probe of `tools/measure/build` now also records, for each frame, the process
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C warm; new probe; `session_1000`; logs saved):** at **120 Hz** patches 1–6 (3 images) over 13.89, 14.32% (missed 3.17, 2.83; `held` 1059, 1112; `display_us` median ~2.6–3.0 ms p95 ~5.3 ms; wait median 4.1–4.3 ms); **patches 1–7 (4 images)** over **8.75, 8.79, 11.11%** (missed 2.01, 1.95, 2.08; `held` 118, 109, 173; `display_us` median 95 µs p95 174–455 µs; wait median 0.33–0.46 ms p95 ~2.0–3.6 ms; work median 3.8–4.0 ms p95 9.3–10.3 ms; start median 1.9–2.0 ms p95 5.1–5.8 ms; blood p95 3.8–4.1 ms; host p95 1.3–1.4 ms; main p95 3.2–4.5 ms; ready p95 1.9–2.1 ms; late_own 14–20, late_start 94–128, late_behind 48–82). Patches 1–5+7 (no patch 6) 8.11% (one run, held 117). **60 Hz patches 1–7: 0.12% (pass, missed 0).** So patch 7 removes the display/image wait (`held` ~90% lower) and cuts 120 Hz from ~14% to ~9%, but P-5 still far fails ≤1%; remaining tail is CPU/work and frame start (main thread ~1 ms + ready ~2 ms), not display/GPU wait. Optional patch 8 run: 9.82% (one run, not separated). Details: `docs/acceptance/2027-01-01-wave10-qa.md`.
 
+### D-145 Frames start on the render thread's own Choreographer (patch 8)
+
+2027-01-01, wave 11, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387. **Built and proved on the host;
+not run on a phone; P-5 at 120 Hz remains open.**
+
+**Found.** The wave 10 phone logs (`reports/wave10/phone/`, new probe) separate the parts of every scrolled frame. With patches
+1–7 at 120 Hz, `start` (vsync to Blood) was 1.90–2.00 ms at the median and 5.1–5.8 ms at p95; `main_us` (vsync to the main thread
+calling `drawFrame`) was 1.05–1.08 ms median and 3.2–4.5 ms p95, and the Handler hop to the render thread added another ~0.6 ms.
+`late_start` (94–128 of ~1,610 frames) was much larger than `late_own` (14–20). The main thread's Choreographer callback, its
+work and the `Handler` hop were on the start of every frame, while the render thread owns the Blood VM, the Vulkan surface and the
+frame itself.
+
+| Topic | Decision |
+| --- | --- |
+| Patch | `0008-android-view-start-frames-on-the-render-thread.patch`: `BloodView` creates a `Choreographer` on its `BloodView` render thread (`HandlerThread`) and arms normal frames there. The vsync callback runs on the render thread, which runs the tick and schedules the next frame without waking the main thread first |
+| State | `pending`, `scheduled`, `inFlight`, the `FrameBacklog`, wake timers and the request counter are owned by the render thread. A request from the main thread bumps a counter and posts a task, so a vsync at the same boundary still sees it. `scheduleWakeOnWorker` and `delayedWake` run on the render thread. `dispatch` no longer hops through `main` to request a frame |
+| Main thread | Keeps the Activity/View lifecycle, touch/key collection, editor sync, rate voting, accessibility updates and the IME `WindowInsetsAnimation` callbacks. After a frame is presented, the render thread posts one runnable for that UI work; the next frame no longer waits for it |
+| Input order | Coalesced touch moves still stay on the main thread. If one is waiting when a vsync arrives, the render thread lets the main thread flush it (`flushMove`) and only then starts the tick, preserving the old `flushMove` → `handleTouch` → tick order. `dispatch` and `handleTouch` run on the render thread as before |
+| IME | Frames while an IME animation or IME step is active keep the main-thread `Choreographer` callback ordering (`postVsyncCallback` before the insets callback, `flushDeferred` after `doFrame`, `advanceImeStep` on the main thread). `drawInsetsFrame` still waits a bounded time for the worker and commits the editor. Rare-path behavior is preserved on paper but was not run on a phone |
+| Pre-arm and backlog | A frame arms the next vsync before it does its work, so a refresh that passes during a slow frame is not lost. A callback that arrives after the previous frame ended is the catch-up frame; `FrameBacklog.skip` still decides whether to leave one vsync out (D-142). `activeInput` keeps one callback armed during a drag so a move posted at the vsync boundary does not miss a refresh |
+| Pixels | No drawing code changes. The view presents the same frames and keeps the same idle behavior: after a frame with no input, movement, timer or wake, no vsync callback remains |
+| Upstream | `pkg/ui/android/java/org/bloodlang/ui/BloodView.java` only; upstream tests and the Java build stay green. The change is ready to offer with the earlier patches |
+
+**Proved on the host.** The real `BloodView` runs on a JVM against instrumented Android stubs (`reports/wave11/proof/view/`): one
+synthetic fling matches the old view frame for frame (163 frames, same pages, `[0, 2, 163, 2]` late/missed), `Lifecycle` checks
+idle queues, hide/show, re-show and detach, and the recorded wave 10 scrolls replayed through the real view and the phone's frame
+costs give `over%` 3.21 / 3.39 / 4.24 against 6.19 / 5.94 / 7.03 with the old view (`reports/wave11/proof/`). The replay is a
+limit, not a forecast. **Not proved:** the result on the phone, the IME paths, and a real Adreno swapchain. Even the replay stays
+above 1%; CPU tail and the rests at the end of a fling remain.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

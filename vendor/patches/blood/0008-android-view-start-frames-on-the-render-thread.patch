@@ -1,0 +1,915 @@
+diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java
+--- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:06:12.773439211 +0330
++++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:13:47.424664038 +0330
+@@ -63,7 +63,10 @@
+     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
+     private static final int PRECISE = 1 << 22;
+     private static final int NON_FINGER = 1 << 23;
++    // Main thread, only for IME animation frames that rely on its callback order.
+     private final Choreographer clock = Choreographer.getInstance();
++    // Created on the render thread; normal frames start there.
++    private Choreographer renderClock;
+     private final ViewConfiguration config;
+     // OverScroller reads AnimationUtils.currentAnimationTimeMillis(), which falls
+     // back to uptimeMillis() on the render thread and jitters with scheduling.
+@@ -75,16 +78,16 @@
+     private volatile byte[] restored;
+     // One gate per Surface. Only the render thread starts GPU work.
+     private static final int LIVE = 0, BUSY = 1;
+-    private boolean[] surfaceLive;
++    private volatile boolean[] surfaceLive;
+     private volatile float density;
+     private volatile boolean visible, ready;
+     private volatile boolean reduced;
+     private static final long IME_SYNC_WAIT_MS = 12L;
+-    private boolean scheduled, inFlight, pending, imeAnimating;
+-    private boolean inFlightImeMoving;
+-    private long nextFrameId, inFlightId, inFlightStartNs;
+-    private CountDownLatch inFlightDone;
+-    private int[] inFlightInsetsSeq;
++    private boolean scheduled, inFlight, pending;
++    private volatile boolean imeAnimating;
++    private volatile int imeAnimations;
++    private long inFlightStartNs;
++    private boolean lastFrameImeMoving, editingFrame;
+     private final Object insetsLock = new Object();
+     private int insetsSeq;
+     private int pendingEdgesFont;
+@@ -94,29 +97,26 @@
+     private int pendingImePhase, pendingImeHeight, pendingImeLow;
+     private long pendingImeNs;
+     private byte[] pendingImeUpper;
+-    private int imeAnimations;
+     private final ImeFollower imeFollower = Build.VERSION.SDK_INT >= 30 ? new ImeFollower() : null;
+     // Unanimated docked IME height step smoothing (0.5 < |step| <= 80 dp):
+     // hold one frame, then settle on a 0.34 s critically damped spring.
+     private static final float IME_STEP_MIN_DP = 0.5f;
+     private static final float IME_STEP_MAX_DP = 80f;
+     private static final double IME_STEP_DURATION_S = 0.34;
+-    private boolean imeStepActive, imeStepWaitFrame;
++    private volatile boolean imeStepActive;
++    private boolean imeStepWaitFrame;
+     private float imeStepHoldPx, imeStepVelPx, imeStepScale = 1f;
+     private int lastEmittedImeHoldPx;
+     private long imeStepLastNs;
+-    private long deferredNs, lastFrameNs, pendingVsyncNs;
++    private volatile long deferredNs;
++    private long lastFrameNs, lastFrameEndNs, lastWaitNs;
+     private final FrameBacklog backlog = new FrameBacklog();
+     private final Runnable flushDeferred = () -> {
+-        long ns = deferredNs;
+-        if (ns == 0) return;
+-        deferredNs = 0;
+-        if (inFlight) {
+-            pending = true;
+-        } else if (visible && ready && worker != null) {
+-            if (drewThisVsync(System.nanoTime())) requestFrame();
+-            else drawFrame(ns);
+-        }
++        Handler owner = worker;
++        if (owner == null) return;
++        owner.post(() -> {
++            if (worker == owner) flushDeferredOnWorker(owner);
++        });
+     };
+     private static final long WAKE_UNREPORTED = -2L;
+     private static final long WAKE_NONE = -1L;
+@@ -124,8 +124,14 @@
+     private long wakeScheduledAtMs;
+     private final Runnable delayedWake = () -> {
+         wakeScheduledAtMs = 0L;
+-        requestFrame();
++        Handler owner = worker;
++        if (owner != null) requestFrameOnWorker(owner);
+     };
++    private volatile boolean pendingRequest, moveWaiting, mainVsyncWanted;
++    private boolean vsyncOnMain, mainVsyncPosted;
++    private volatile float displayHz = 60f;
++    private final java.util.concurrent.atomic.AtomicLong frameRequests = new java.util.concurrent.atomic.AtomicLong();
++    private long handledRequest;
+     private Boolean darkIcons;
+     private WindowInsets edges;
+     private int animations;
+@@ -465,7 +471,9 @@
+         Context appContext = getContext().getApplicationContext();
+         final int uiTid = android.os.Process.myTid();
+         Handler owner = new Handler(thread.getLooper());
++        worker = owner;
+         owner.post(() -> {
++            renderClock = Choreographer.getInstance();
+             // Keep default priority during open() so native worker threads
+             // spawned there do not inherit URGENT_DISPLAY and contend with
+             // the render thread (including on quick reattach).
+@@ -477,8 +485,11 @@
+                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
+             }
+             openHintSession(appContext, uiTid);
++            if (pendingRequest) {
++                pendingRequest = false;
++                consumeRequestOnWorker(owner);
++            }
+         });
+-        worker = owner;
+         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
+         lastReportedCurrentMilliHz = 0;
+         lastReportedPeakMilliHz = 0;
+@@ -610,11 +621,12 @@
+         backMode = 0;
+         backDown = false;
+         updateBack();
+-        stopFrames();
++        stopFramesMain();
+         Handler owner = worker;
+         worker = null;
+         releaseImeFollow(false);
+-        owner.post(() -> {
++        if (owner != null) owner.post(() -> {
++            stopWorkerFrames(owner);
+             cancelReaderFlush(owner);
+             lastReaderSyncMs = 0;
+             readerUrgent = false;
+@@ -635,16 +647,14 @@
+         reader.detach();
+         pendingKeys.clear();
+         changingFocus = false;
+-        ready = visible = inFlight = imeAnimating = inFlightImeMoving = false;
+-        inFlightId = 0;
+-        inFlightDone = null;
+-        inFlightInsetsSeq = null;
++        ready = visible = imeAnimating = false;
+         synchronized (insetsLock) {
+             pendingEdges = null;
+             hasPendingIme = false;
+             pendingImeUpper = null;
+         }
+         imeAnimations = 0;
++        imeStepActive = false;
+         cancelImeStep();
+         editor.commitImeMove(false);
+         animations = 0;
+@@ -1120,7 +1130,7 @@
+     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
+     // a frame that includes the Tab installs the new Editable on this thread.
+     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
+-    private boolean changingFocus;
++    private volatile boolean changingFocus;
+     private long lastNavigationKey;
+ 
+     void tab(boolean reverse) {
+@@ -1282,15 +1292,11 @@
+         }
+         if (request) {
+             if ((flags & FRAME) != 0 || wakeNs == 0L) {
+-                main.post(() -> {
+-                    if (worker == owner) requestFrame();
+-                });
++                requestFrameOnWorker(owner);
+             } else if (wakeNs != WAKE_UNREPORTED) {
+-                main.post(() -> {
+-                    if (worker == owner && visible && ready && !pending && !inFlight) {
+-                        scheduleWake(wakeNs, wakeSampleNs);
+-                    }
+-                });
++                if (worker == owner && visible && ready && !pending && !inFlight) {
++                    scheduleWakeOnWorker(owner, wakeNs, wakeSampleNs);
++                }
+             }
+         }
+         return flags;
+@@ -1365,7 +1371,7 @@
+     // Owned by the worker thread; desiredHintTargetNs is written on the UI thread.
+     private static final long MIN_HINT_TARGET_NS = 1_000_000L;   // 1 ms (covers 240+ Hz)
+     private static final long MAX_HINT_TARGET_NS = 23_333_333L;  // 0.70 * 33.33 ms (30 Hz)
+-    private long grantedHintTargetNs = hintTargetNs(60f);
++    private volatile long grantedHintTargetNs = hintTargetNs(60f);
+     private volatile long desiredHintTargetNs = grantedHintTargetNs;
+     private HintApi31 hint;
+     private long appliedHintTargetNs;
+@@ -1437,12 +1443,13 @@
+     private static final class VsyncApi33 {
+         private final Choreographer.VsyncCallback callback;
+ 
+-        VsyncApi33(BloodView owner) {
++        VsyncApi33(BloodView owner, boolean mainClock) {
+             this.callback = data -> {
+                 long frameTimeNs = data.getFrameTimeNanos();
+                 Choreographer.FrameTimeline timeline = data.getPreferredFrameTimeline();
+                 long deadlineNs = timeline != null ? timeline.getDeadlineNanos() : 0L;
+-                owner.onVsync(frameTimeNs, deadlineNs);
++                if (mainClock) owner.onMainImeVsync(frameTimeNs, deadlineNs);
++                else owner.onRenderVsync(frameTimeNs, deadlineNs);
+             };
+         }
+ 
+@@ -1993,6 +2000,7 @@
+         float granted = display.getRefreshRate();
+         if (!isValidHz(granted)) granted = Math.min(60f, peak);
+         displayGrantedHz = granted;
++        displayHz = granted;
+         reportDisplayRate(granted, peak);
+         // Target the granted rate so Battery Saver and user 60 Hz caps are not
+         // over-driven, while flooring at min(60, peak) when boosting (and
+@@ -2056,44 +2064,77 @@
+         if (display != null && display.getDisplayId() == id) refreshRate();
+     }
+ 
+-    private void postVsync() {
+-        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.post(clock);
+-        else clock.postFrameCallback(frame);
++    private void postRenderVsync() {
++        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.post(renderClock);
++        else renderClock.postFrameCallback(renderFrameCallback);
+     }
+ 
+-    private void removeVsync() {
+-        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.remove(clock);
+-        else clock.removeFrameCallback(frame);
++    private void postMainVsync() {
++        mainVsyncPosted = true;
++        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.post(clock);
++        else clock.postFrameCallback(mainFrameCallback);
+     }
+ 
+-    private void armVsync() {
++    private void removeRenderVsync() {
++        if (renderClock == null) return;
++        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.remove(renderClock);
++        else renderClock.removeFrameCallback(renderFrameCallback);
++    }
++
++    private void removeMainVsync() {
++        if (!mainVsyncPosted) return;
++        mainVsyncPosted = false;
++        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.remove(clock);
++        else clock.removeFrameCallback(mainFrameCallback);
++    }
++
++    private void armVsyncOnWorker(Handler owner) {
+         if (!visible || !ready || scheduled || deferredNs != 0) return;
+         scheduled = true;
+-        postVsync();
++        if (imeAnimating || imeAnimations > 0 || imeStepActive || editingFrame) {
++            vsyncOnMain = true;
++            mainVsyncWanted = true;
++            main.post(() -> {
++                if (worker == owner && mainVsyncWanted) postMainVsync();
++            });
++        } else {
++            vsyncOnMain = false;
++            postRenderVsync();
++        }
++    }
++
++    private void removeVsyncOnWorker(Handler owner) {
++        if (vsyncOnMain) {
++            mainVsyncWanted = false;
++            main.post(this::removeMainVsync);
++        } else {
++            removeRenderVsync();
++        }
++        vsyncOnMain = false;
+     }
+ 
+-    private void cancelWake() {
++    private void cancelWakeOnWorker(Handler owner) {
+         if (wakeScheduledAtMs != 0L) {
+-            main.removeCallbacks(delayedWake);
++            owner.removeCallbacks(delayedWake);
+             wakeScheduledAtMs = 0L;
+         }
+     }
+ 
+-    private void scheduleWake(long wakeNs, long sampledAtNs) {
++    private void scheduleWakeOnWorker(Handler owner, long wakeNs, long sampledAtNs) {
+         if (wakeNs == WAKE_UNREPORTED) return;
+         if (wakeNs == WAKE_NONE) {
+-            cancelWake();
++            cancelWakeOnWorker(owner);
+             return;
+         }
+-        if (!visible || !ready || worker == null) return;
++        if (!visible || !ready || worker != owner) return;
+         if (wakeNs <= 0L) {
+-            requestFrame();
++            requestFrameOnWorker(owner);
+             return;
+         }
+         long elapsedNs = System.nanoTime() - sampledAtNs;
+         if (elapsedNs < 0L) elapsedNs = 0L;
+         if (elapsedNs >= wakeNs) {
+-            requestFrame();
++            requestFrameOnWorker(owner);
+             return;
+         }
+         long remNs = wakeNs - elapsedNs;
+@@ -2102,21 +2143,52 @@
+         long nowMs = SystemClock.uptimeMillis();
+         long targetMs = nowMs > Long.MAX_VALUE - delayMs ? Long.MAX_VALUE : nowMs + delayMs;
+         if (targetMs == wakeScheduledAtMs) return;
+-        main.removeCallbacks(delayedWake);
++        owner.removeCallbacks(delayedWake);
+         wakeScheduledAtMs = targetMs;
+-        main.postAtTime(delayedWake, targetMs);
++        owner.postAtTime(delayedWake, targetMs);
++    }
++
++    private void requestFrameOnWorker(Handler owner) {
++        pending = true;
++        armVsyncOnWorker(owner);
++        if (scheduled || deferredNs != 0) cancelWakeOnWorker(owner);
++    }
++
++    private void consumeRequestOnWorker(Handler owner) {
++        long got = frameRequests.get();
++        if (got == handledRequest) return;
++        handledRequest = got;
++        requestFrameOnWorker(owner);
++    }
++
++    // A request from the main thread is visible to the next vsync before its posted task runs.
++    private void consumeRequests() {
++        long got = frameRequests.get();
++        if (got != handledRequest) {
++            handledRequest = got;
++            pending = true;
++        }
+     }
+ 
+     /** Request a single display tick on the UI thread. */
+     public void requestFrame() {
+-        pending = true;
+-        armVsync();
+-        if (scheduled || deferredNs != 0) cancelWake();
++        frameRequests.incrementAndGet();
++        Handler owner = worker;
++        if (owner == null) {
++            pendingRequest = true;
++            return;
++        }
++        if (owner.getLooper().isCurrentThread()) {
++            requestFrameOnWorker(owner);
++        } else {
++            owner.post(() -> {
++                if (worker == owner) consumeRequestOnWorker(owner);
++            });
++        }
+     }
+ 
+     private long frameIntervalNs() {
+-        Display display = getDisplay();
+-        float hz = display == null ? 60f : display.getRefreshRate();
++        float hz = displayHz;
+         if (!isValidHz(hz)) hz = 60f;
+         long interval = Math.round(1_000_000_000.0 / hz);
+         return Math.max(MIN_FRAME_INTERVAL_NS, Math.min(MAX_FRAME_INTERVAL_NS, interval));
+@@ -2138,11 +2210,22 @@
+         }
+     }
+ 
+-    private void deferFrame(long ns) {
+-        if (!visible || !ready || worker == null) return;
+-        if (deferredNs == 0) {
+-            deferredNs = ns;
+-            main.post(flushDeferred);
++    private void flushDeferredOnWorker(Handler owner) {
++        long ns = deferredNs;
++        if (ns == 0) return;
++        deferredNs = 0;
++        if (inFlight) {
++            pending = true;
++        } else if (visible && ready && worker == owner) {
++            if (drewThisVsync(System.nanoTime())) {
++                requestFrameOnWorker(owner);
++            } else {
++                if (scheduled) {
++                    removeVsyncOnWorker(owner);
++                    scheduled = false;
++                }
++                drawFrameOnWorker(owner, ns);
++            }
+         }
+     }
+ 
+@@ -2152,7 +2235,9 @@
+     // ViewRootImpl's traversal submits the IME leash transaction, so both
+     // surfaces target the same vsync without queuing extra FIFO buffers.
+     private void drawInsetsFrame(boolean sync) {
+-        if (!visible || !ready || worker == null) return;
++        Handler owner = worker;
++        if (!visible || !ready || owner == null) return;
++        flushMove();
+         long intervalNs = frameIntervalNs();
+         long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(1L, intervalNs / 1_000_000L - 3L));
+         long entryNs = System.nanoTime();
+@@ -2161,106 +2246,193 @@
+         synchronized (insetsLock) {
+             targetSeq = insetsSeq;
+         }
++        boolean[] commit = new boolean[1];
++        if (!sync) {
++            owner.post(() -> {
++                if (worker == owner) drawInsetsOnWorker(owner, false, targetSeq, entryNs, deadlineNs, commit);
++            });
++            return;
++        }
++        CountDownLatch done = new CountDownLatch(1);
++        owner.post(() -> {
++            try {
++                if (worker == owner) drawInsetsOnWorker(owner, true, targetSeq, entryNs, deadlineNs, commit);
++            } finally {
++                done.countDown();
++            }
++        });
++        if (awaitUntil(done, deadlineNs) && commit[0]) editor.commitImeMove(true);
++    }
++
++    private void drawInsetsOnWorker(Handler owner, boolean sync, int targetSeq, long entryNs,
++                                    long deadlineNs, boolean[] commit) {
++        if (worker != owner || !visible || !ready) return;
++        if (sync && System.nanoTime() >= deadlineNs) {
++            pending = true;
++            return;
++        }
++        long intervalNs = frameIntervalNs();
+         boolean sameVsync = inFlightStartNs != 0 && entryNs - inFlightStartNs < intervalNs / 2;
+         if (inFlight) {
+-            if (!sync) {
+-                pending = true;
+-                return;
+-            }
+-            boolean done = awaitUntil(inFlightDone, deadlineNs);
+-            if (!done) {
+-                // Worker is still presenting an earlier frame; let it finish
+-                // without stacking a second buffer into the FIFO swapchain.
+-                pending = true;
+-                return;
+-            }
+-            if (inFlightInsetsSeq != null && inFlightInsetsSeq[0] >= targetSeq) {
+-                if (inFlightImeMoving) editor.commitImeMove(true);
+-                else if (imeAnimations > 0) pending = true;
+-                deferredNs = 0;
+-                main.removeCallbacks(flushDeferred);
+-                return;
+-            }
+-            if (sameVsync) {
+-                // A frame was already presented on this vsync; wait for the
+-                // next vsync instead of adding a frame of FIFO backlog.
+-                pending = true;
+-                return;
+-            }
+-        } else if (sameVsync) {
+-            // An earlier frame already started and finished on this vsync;
+-            // defer to the next vsync to keep FIFO swapchain depth at zero.
++            pending = true;
++            return;
++        }
++        if (sameVsync) {
+             deferredNs = 0;
+             main.removeCallbacks(flushDeferred);
+-            requestFrame();
++            requestFrameOnWorker(owner);
+             return;
+         }
+         long ns = deferredNs != 0 ? deferredNs : System.nanoTime();
+         deferredNs = 0;
+         main.removeCallbacks(flushDeferred);
+         if (scheduled) {
+-            removeVsync();
++            removeVsyncOnWorker(owner);
+             scheduled = false;
+         }
+-        // Do not shift BloodEditor synchronously here: its ViewRootImpl draw
+-        // would lead the asynchronous SurfaceView frame by a vsync. While the
+-        // IME moves, BloodEditor hands painting back to the SurfaceView so the
+-        // field text and its card always move in the same frame.
+-        drawFrame(ns);
+-        if (sync && awaitUntil(inFlightDone, deadlineNs) && inFlightImeMoving) {
+-            editor.commitImeMove(true);
+-        }
++        drawFrameOnWorker(owner, ns);
++        commit[0] = lastFrameImeMoving;
+     }
+ 
+-    private void stopFrames() {
++    private void stopFramesMain() {
+         main.removeCallbacks(releaseRate);
+         main.removeCallbacks(expireTouch);
+         main.removeCallbacks(flushDeferred);
+-        cancelWake();
++        mainVsyncWanted = false;
+         releaseScheduledAtMs = 0L;
+         holdUntilMs = 0L;
+         lastTouchMoveMs = 0L;
+-        deferredNs = 0;
+-        pendingVsyncNs = 0L;
+-        backlog.restart();
+-        inFlightStartNs = 0;
+         touching = touchStationary = flinging = animating = sceneAnimating = rateActive = boosting = false;
+         flingSpeedDpPerSec = 0f;
+         syncReaderMotion();
+         vote(0f, false);
+-        removeVsync();
+-        scheduled = false;
+         stopTouch(false);
+     }
+ 
+-    private final VsyncApi33 vsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this) : null;
+-    private final Choreographer.FrameCallback frame = ns -> onVsync(ns, 0L);
++    private void stopWorkerFrames(Handler owner) {
++        if (owner == null) return;
++        wakeScheduledAtMs = 0L;
++        owner.removeCallbacks(delayedWake);
++        deferredNs = 0;
++        backlog.restart();
++        editingFrame = false;
++        inFlightStartNs = 0;
++        lastFrameEndNs = 0;
++        lastWaitNs = 0;
++        pending = false;
++        if (scheduled) {
++            removeVsyncOnWorker(owner);
++            scheduled = false;
++        }
++    }
+ 
+-    private void onVsync(long ns, long deadlineNs) {
+-        scheduled = false;
++    private void stopFrames() {
++        stopFramesMain();
++        Handler owner = worker;
++        if (owner != null) owner.post(() -> {
++            if (worker == owner) stopWorkerFrames(owner);
++        });
++    }
++
++    private final VsyncApi33 mainVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, true) : null;
++    private final VsyncApi33 renderVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, false) : null;
++    private final Choreographer.FrameCallback mainFrameCallback = ns -> onMainImeVsync(ns, 0L);
++    private final Choreographer.FrameCallback renderFrameCallback = ns -> onRenderVsync(ns, 0L);
++
++    private void onMainImeVsync(long ns, long deadlineNs) {
++        mainVsyncPosted = false;
++        Handler owner = worker;
++        if (owner == null || !mainVsyncWanted) return;
++        mainVsyncWanted = false;
+         applyVsyncDeadline(ns, deadlineNs);
+-        if (!visible || !ready || worker == null) return;
+-        if (inFlight) {
+-            // Keep at most one pending vsync timestamp so a frame finishing
+-            // just after the vsync callback can start right away instead of
+-            // waiting a full extra refresh.
+-            pendingVsyncNs = ns;
+-            if (pending || flinging || animating || imeStepActive) armVsync();
+-            return;
+-        }
+-        if (!pending) return;
++        owner.post(() -> {
++            if (worker == owner) {
++                scheduled = false;
++                vsyncOnMain = false;
++            }
++        });
+         if (imeAnimating || imeAnimations > 0) {
+             // CALLBACK_ANIMATION runs before CALLBACK_INSETS_ANIMATION inside
+             // the same Choreographer.doFrame. Let onProgress trigger the draw
+             // with this vsync's inset; flushDeferred runs right after doFrame
+             // if an interactive drag is stationary and emits no onProgress.
+-            deferFrame(ns);
++            deferredNs = ns;
++            main.post(flushDeferred);
++        } else if (imeStepActive) {
++            advanceImeStep(ns);
++            owner.post(() -> {
++                if (worker == owner && visible && ready) {
++                    pending = true;
++                    drawFrameOnWorker(owner, ns);
++                }
++            });
++        } else {
++            owner.post(() -> {
++                if (worker == owner) onRenderVsync(ns, deadlineNs);
++            });
++        }
++    }
++
++    private void onRenderVsync(long ns, long deadlineNs) {
++        Handler owner = worker;
++        if (owner == null || !owner.getLooper().isCurrentThread()) return;
++        scheduled = false;
++        vsyncOnMain = false;
++        applyVsyncDeadline(ns, deadlineNs);
++        if (!visible || !ready) return;
++        consumeRequests();
++        if (!pending) return;
++        if (imeAnimating || imeAnimations > 0) {
++            deferredNs = ns;
++            main.post(flushDeferred);
+             return;
+         }
+-        boolean keepArmed = flinging || animating || imeStepActive;
+-        backlog.restart();
+-        drawFrame(ns);
+-        if (keepArmed) armVsync();
++        if (imeStepActive) {
++            main.post(() -> {
++                if (worker != owner || !visible || !ready || !pending) return;
++                advanceImeStep(ns);
++                owner.post(() -> {
++                    if (worker == owner) startFrameOnWorker(owner, ns);
++                });
++            });
++            return;
++        }
++        if (moveWaiting) {
++            deferForMove(owner, ns);
++            return;
++        }
++        startFrameOnWorker(owner, ns);
++    }
++
++    private void deferForMove(Handler owner, long ns) {
++        main.post(() -> {
++            if (worker != owner) return;
++            flushMove();
++            owner.post(() -> {
++                if (worker == owner) startFrameOnWorker(owner, ns);
++            });
++        });
++    }
++
++    private void startFrameOnWorker(Handler owner, long rawNs) {
++        if (worker != owner || !visible || !ready) return;
++        if (!pending) return;
++        if (moveWaiting) {
++            deferForMove(owner, rawNs);
++            return;
++        }
++        boolean catchUp = lastFrameEndNs != 0 && rawNs < lastFrameEndNs
++                && !(imeAnimating || imeAnimations > 0) && deferredNs == 0;
++        if (catchUp) {
++            if (backlog.skip(rawNs, System.nanoTime(), lastWaitNs, frameIntervalNs())) {
++                pending = true;
++                if (!scheduled) armVsyncOnWorker(owner);
++                return;
++            }
++        } else {
++            backlog.restart();
++        }
++        drawFrameOnWorker(owner, rawNs);
+     }
+ 
+     private int tick(long ns, boolean[] live) {
+@@ -2271,124 +2443,105 @@
+         }
+     }
+ 
+-    private void drawFrame(long rawNs) {
++    private void drawFrameOnWorker(Handler owner, long rawNs) {
++        if (worker != owner || !owner.getLooper().isCurrentThread()) return;
++        consumeRequests();
+         final long ns = Math.max(lastFrameNs, rawNs);
+         lastFrameNs = ns;
+-        flushMove();
+         pending = false;
+-        pendingVsyncNs = 0L;
+         inFlight = true;
+-        final long frameId = ++nextFrameId;
+-        inFlightId = frameId;
+         inFlightStartNs = System.nanoTime();
+-        final CountDownLatch presented = new CountDownLatch(1);
+-        final int[] seenSeq = new int[] { -1 };
+-        inFlightDone = presented;
+-        inFlightInsetsSeq = seenSeq;
+-        advanceImeStep(ns);
+-        boolean afterTab = changingFocus;
+-        final boolean frameImeMoving = imeAnimations > 0 || imeStepActive;
+-        inFlightImeMoving = frameImeMoving;
++        final boolean afterTab = changingFocus;
++        final boolean frameImeMoving = imeAnimating || imeAnimations > 0 || imeStepActive;
++        lastFrameImeMoving = frameImeMoving;
+         final long intervalNs = frameIntervalNs();
+-        boolean[] live = surfaceLive;
+-        Handler owner = worker;
+-        owner.post(() -> {
+-            final long workStartNs = System.nanoTime();
+-            syncHintTarget(workStartNs);
+-            final boolean moving;
+-            final float flingDpPerSec;
+-            final boolean rendered;
+-            final int flags;
+-            final long wakeNs;
+-            final long wakeSampleNs;
+-            final long rateHint;
+-            try {
+-                seenSeq[0] = drainInsets(owner, false);
+-                boolean hadDragMove = scrolledSinceTick;
+-                scrolledSinceTick = false;
+-                if (visible && ready) advanceFling(owner, ns, intervalNs, hadDragMove);
+-                moving = coasting();
+-                if (moving) {
+-                    float d = density;
+-                    float speedPx = (float) Math.hypot(horizontal.viewportSpeed(), vertical.viewportSpeed());
+-                    flingDpPerSec = (d > 0f && Float.isFinite(d) && Float.isFinite(speedPx)) ? speedPx / d : 0f;
+-                } else {
+-                    flingDpPerSec = 0f;
+-                }
+-                rendered = visible && ready && configured;
+-                if (rendered && reader.enabled && !afterTab && !readerUrgent && deferReaderForScroll()) {
+-                    setReaderSyncDeferred(owner, true);
+-                }
+-                flags = rendered ? tick(ns, live) : 0;
+-                wakeNs = rendered ? nextWakeDelayNs(token) : WAKE_UNREPORTED;
+-                wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
+-                rateHint = rendered ? frameRateHint(token) : RATE_HINT_UNREPORTED;
+-            } finally {
+-                presented.countDown();
+-            }
+-            if ((flags & SNAPSHOT) != 0) snapshot();
+-            if (visible && ready) reportBack(owner, flags);
+-            // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
+-            if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
+-            boolean readerBusy = velocity != null || moving || frameImeMoving || (flags & FRAME) != 0;
+-            byte[] tree = sampleReader(owner, live, readerBusy, afterTab);
+-            byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+-            android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
+-            boolean hasSpans = state != null && state.length >= 96
+-                    && (state[92] | state[93] | state[94] | state[95]) != 0;
+-            android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
+-            final long waitNs = rendered ? lastFrameWaitNs(token) : -1L;
+-            if (waitNs >= 0L && Build.VERSION.SDK_INT >= 31 && hint != null) {
+-                long nowNs = System.nanoTime();
+-                long workNs = (nowNs - workStartNs) - waitNs;
+-                if (workNs > 0L) reportHintWork(workNs, nowNs);
++        final boolean[] live = surfaceLive;
++        // Arm the next vsync before the work, so a refresh that passes while this frame is made is not lost.
++        if (!scheduled && deferredNs == 0) armVsyncOnWorker(owner);
++        final long workStartNs = System.nanoTime();
++        syncHintTarget(workStartNs);
++        final boolean moving;
++        final float flingDpPerSec;
++        final boolean rendered;
++        final int flags;
++        final long wakeNs;
++        final long wakeSampleNs;
++        final long rateHint;
++        drainInsets(owner, false);
++        boolean hadDragMove = scrolledSinceTick;
++        scrolledSinceTick = false;
++        if (visible && ready) advanceFling(owner, ns, intervalNs, hadDragMove);
++        moving = coasting();
++        if (moving) {
++            float d = density;
++            float speedPx = (float) Math.hypot(horizontal.viewportSpeed(), vertical.viewportSpeed());
++            flingDpPerSec = (d > 0f && Float.isFinite(d) && Float.isFinite(speedPx)) ? speedPx / d : 0f;
++        } else {
++            flingDpPerSec = 0f;
++        }
++        rendered = visible && ready && configured;
++        if (rendered && reader.enabled && !afterTab && !readerUrgent && deferReaderForScroll()) {
++            setReaderSyncDeferred(owner, true);
++        }
++        flags = rendered ? tick(ns, live) : 0;
++        wakeNs = rendered ? nextWakeDelayNs(token) : WAKE_UNREPORTED;
++        wakeSampleNs = wakeNs > 0L ? System.nanoTime() : 0L;
++        rateHint = rendered ? frameRateHint(token) : RATE_HINT_UNREPORTED;
++        if ((flags & SNAPSHOT) != 0) snapshot();
++        if (visible && ready) reportBack(owner, flags);
++        // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
++        if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
++        boolean readerBusy = velocity != null || moving || frameImeMoving || (flags & FRAME) != 0;
++        final byte[] tree = sampleReader(owner, live, readerBusy, afterTab);
++        final byte[] state = (flags & 2) != 0 ? editorState(token) : null;
++        editingFrame = state != null;
++        final android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
++        boolean hasSpans = state != null && state.length >= 96
++                && (state[92] | state[93] | state[94] | state[95]) != 0;
++        final android.graphics.Typeface mediumFont = hasSpans ? typeface(token, 1) : null;
++        final long waitNs = rendered ? lastFrameWaitNs(token) : -1L;
++        lastWaitNs = waitNs;
++        if (waitNs >= 0L && Build.VERSION.SDK_INT >= 31 && hint != null) {
++            long nowNs = System.nanoTime();
++            long workNs = (nowNs - workStartNs) - waitNs;
++            if (workNs > 0L) reportHintWork(workNs, nowNs);
++        }
++        consumeRequests();
++        final boolean pendingAtEnd = pending;
++        inFlight = false;
++        lastFrameEndNs = System.nanoTime();
++        boolean currentSurface = visible && ready && surfaceLive == live;
++        boolean activeInput = velocity != null || scrolling || scrubbing || moveWaiting;
++        boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive || wakeNs == 0L;
++        main.post(() -> {
++            if (worker != owner) return;
++            boolean surf = visible && ready && surfaceLive == live;
++            if (surf) {
++                applyRateHint(rateHint);
++                flinging = moving;
++                flingSpeedDpPerSec = flingDpPerSec;
++                sceneAnimating = (flags & FRAME) != 0;
++                animating = pendingAtEnd || sceneAnimating;
++                updateRate();
++                editor.sync(state, density, font, mediumFont);
++                if (frameImeMoving) editor.commitImeMove(true);
++                else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
++                if (afterTab) resumeKeys();
+             }
+-            main.post(() -> {
+-                if (worker != owner) return;
+-                boolean currentSurface = visible && ready && surfaceLive == live;
+-                if (currentSurface) {
+-                    applyRateHint(rateHint);
+-                    flinging = moving;
+-                    flingSpeedDpPerSec = flingDpPerSec;
+-                    sceneAnimating = (flags & FRAME) != 0;
+-                    animating = pending || sceneAnimating;
+-                    updateRate();
+-                    editor.sync(state, density, font, mediumFont);
+-                    if (frameImeMoving) editor.commitImeMove(true);
+-                    else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
+-                    if (afterTab) resumeKeys();
+-                }
+-                if (inFlightId == frameId) {
+-                    inFlight = false;
+-                    inFlightDone = null;
+-                    inFlightInsetsSeq = null;
+-                    inFlightImeMoving = false;
+-                    long missedNs = pendingVsyncNs;
+-                    pendingVsyncNs = 0L;
+-                    boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive || wakeNs == 0L;
+-                    if (wantsMore) {
+-                        boolean catchUp = currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0;
+-                        if (catchUp && !backlog.skip(missedNs, System.nanoTime(), waitNs, intervalNs)) {
+-                            cancelWake();
+-                            boolean keepArmed = flinging || animating || imeStepActive;
+-                            drawFrame(missedNs);
+-                            if (keepArmed) armVsync();
+-                        } else {
+-                            requestFrame();
+-                        }
+-                    } else {
+-                        if (scheduled) {
+-                            removeVsync();
+-                            scheduled = false;
+-                        }
+-                        if (currentSurface) {
+-                            scheduleWake(wakeNs, wakeSampleNs);
+-                        }
+-                    }
+-                }
+-                if (currentSurface && tree != null) reader.update(tree, density);
+-            });
++            if (surf && tree != null) reader.update(tree, density);
+         });
++        if (wantsMore) {
++            pending = true;
++        }
++        if (wantsMore || activeInput) {
++            if (!scheduled) armVsyncOnWorker(owner);
++        } else {
++            if (scheduled) {
++                removeVsyncOnWorker(owner);
++                scheduled = false;
++            }
++            if (currentSurface) scheduleWakeOnWorker(owner, wakeNs, wakeSampleNs);
++        }
+     }
+ 
+     private VelocityTracker velocity;
+@@ -2411,6 +2564,7 @@
+             latestMove.recycle();
+             latestMove = null;
+         }
++        moveWaiting = false;
+         long ns = System.nanoTime();
+         if (worker != null) worker.post(() -> cancelTouch(ns));
+     }
+@@ -2579,6 +2733,7 @@
+     private MotionEvent latestMove;
+ 
+     private void flushMove() {
++        moveWaiting = false;
+         if (latestMove == null) return;
+         MotionEvent move = latestMove;
+         latestMove = null;
+@@ -2699,10 +2854,12 @@
+                             e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
+                 }
+                 latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
++                moveWaiting = true;
+                 return true;
+             }
+             flushMove();
+             latestMove = MotionEvent.obtain(e);
++            moveWaiting = true;
+             requestFrame();
+             return true;
+         }
+@@ -2832,7 +2989,7 @@
+                     } else {
+                         horizontal.fling(vx, d);
+                         vertical.fling(vy, d);
+-                        if (coasting()) main.post(this::requestFrame);
++                        if (coasting()) requestFrameOnWorker(owner);
+                         else finishFling(ns);
+                     }
+                 }
