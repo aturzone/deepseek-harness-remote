@@ -191,7 +191,7 @@ Rules for connectors, plugins and MCP are in ADAPTERS §7–§9; threats are in 
 
 A row moves from "planned" to "supported" only with a fixture, a passing contract suite, a complete inventory (§8) and a recorded run on a phone.
 
-**Pi (D-147, D-148).** Pi itself has only stdio RPC/JSONL, so OpenHub connects to pi-web on the computer by address and token. The adapter lives in `core/adapter/pi/`, has real local recordings in `fixtures/pi/`, host tests in `core/test/pi_tests.blood`, and the complete surface inventory in [coverage/pi.md](coverage/pi.md). It has **not** been run on a phone, with a real model turn, or through a tunnel; approvals and questions are not offered by pi-web.
+**Pi (D-147, D-148).** Pi itself has only stdio RPC/JSONL, so OpenHub connects to pi-web on the computer by address and token. The adapter lives in `core/adapter/pi/`, has real local recordings in `fixtures/pi/`, host tests in `core/test/pi_tests.blood`, and the complete surface inventory in [coverage/pi.md](coverage/pi.md). Partial phone QA was run on 2027-01-01 against a local headless pi-web with fixture sessions (Connect/sign-in, Hub, transcript, prompt, live SSE; `docs/acceptance/2027-01-01-pi-qa.md`); a real model turn, real tunnel, history paging/queue/actions UI, light/Persian/200% and TalkBack are still open; approvals and questions are not offered by pi-web.
 
 ## 7. Surface coverage
 
