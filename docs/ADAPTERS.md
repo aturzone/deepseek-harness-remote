@@ -9,6 +9,7 @@ How a harness is connected. Marks: **[V]** read in a source, **[I]** inferred, *
 3. Two implementations exist at all times: `demo` and at least one real adapter (D-08).
 4. An adapter reaches the network only through `core/port/net.blood`.
 5. A harness appears in the app only when its adapter path works (I-10).
+6. **Hubs carry harnesses (D-150).** A Hub is the hardware/server; an adapter implements a harness kind or a gateway binding inside a hub. The adapter contract and screens must not assume one connection equals one machine; see `docs/plans/HUB-CORE.md` and #189–#193.
 
 ## 2. Contract
 

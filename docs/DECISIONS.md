@@ -50,6 +50,8 @@ Sources used: the read-only audit of legacy `main` at `0fdf7b6`, the legacy plan
 
 **Order inside the gateway.** ACP first, native stream second, PTY last. PTY cannot give exact approvals, so PTY sessions are labelled and limited (ADAPTERS §6).
 
+**Amended by D-150 (2026-01-01).** A hub is the hardware/server; one hub can carry several harness bindings and agents. Direct adapters are bindings under a hub, and the gateway manages harnesses/agents for a hub. The source-centric reading of this record and of ARCHITECTURE §1 is superseded by D-150 and `docs/plans/HUB-CORE.md`.
+
 ### D-04 One layout, per-harness mark, mark colour and hints
 
 **Decision.** One shared layout and component set. A harness descriptor supplies: an original animated **mark**, a **mark colour** (a slot with a light/dark pair), **hints** (placeholder and empty-state wording) and **capabilities**. It never supplies a screen, a component or a palette.
@@ -2182,6 +2184,28 @@ layout ran.
 | Host result | `session_1000` app bench, release: nodes 138–171 → 114–143, paint tick median 55–66 → 51–61 µs, window-change tick median 330–406 → 300–349 µs in three runs; window-change count unchanged (5/9/19/28/35). All 82 app tests pass, including the whole-vs-windowed picture comparisons |
 | Not taken | A wider ahead margin (host: nodes and median paint grow faster than refills fall), row memos (declaration building is small compared with layout and encoding), and the optional fling tail (D-144) |
 | Limits | Not measured on the phone. The host tail is noisy (tens of percent run to run), and the phone's host spikes still need profiling (text rasterization versus Vulkan command recording) |
+
+### D-150 A hub is the machine: harnesses, agents and sessions live inside it
+
+2027-01-01. Owner direction. **A Hub is the hardware/server that runs agents and harnesses, not a connected
+endpoint or a single adapter.** Connecting a harness (for example through a barcode) creates a hub that has
+at least that harness/agent available; existing agents run and are set up through it. On the same hub the user
+must be able to create/use other agents and, when other harnesses exist there, add those harnesses too. Hubs
+are the user's servers/hardware; harnesses, agents, sessions and their relationships are managed inside them,
+and it must be easy to see and manage **which harness an agent or session belongs to even inside one hub**.
+When a computer is connected with one agent/harness, OpenHub is set up on that system through that harness and
+manages the hub; through that remote connection the user must be able to add other kinds of harnesses for
+other agents. OpenHub's Blood core is the professional integration layer for this.
+
+| Topic | Decision |
+| --- | --- |
+| Model | First-class **Hub** (machine identity, addresses, connection/gateway, state, permissions), **HarnessBinding** (harness kind, connection, sealed credential, capabilities, health, manage mode, agents), **Agent** qualified by `(hub, binding, agent)`, and **Session** with hub/binding/agent/model attribution. Existing `Source` becomes a binding; existing sources migrate to one hub with one binding. |
+| UI/UX | Hub-first Hub screen and Hub detail (harnesses, agents, add/manage, states), session attribution and filtering by hub/harness/agent, `Hub → Harness → Agent → Folder/Model/Allowed → Name` new session flow, distinct Add hub vs Add harness, Settings grouped by hub; strict monochrome, tokens, RTL/Persian, 200%, TalkBack, honest states, decisions before visual changes. |
+| Multi-harness / remote | A hub may carry several bindings of the same or different harness kinds; direct endpoints can attach to a hub with verified identity confirmation (no silent merge). Installing/adding a harness that is not already running goes through the hub gateway `openhubd` with explicit consent/scopes, or a user-run setup; no silent installs, no secrets in logs/QR. |
+| Multi-agent | Agents are owned by a harness binding; the hub view aggregates them with qualified ids and user aliases/defaults without collapsing same-named agents. Sessions record harness/agent/model; agent/model changes only within harness; cross-harness handoff is explicit; concurrent agents/harnesses and approvals remain attributed. |
+| Engineering | Blood owns model/state/store/adapters/screens; Java/C stay shims/transport; SQLite migration from v8 preserves sources as bindings and links/personas/drafts/cache/requests; OGP extended for hub/harness/agent/install management; existing DSH/OpenCode/Pi (D-147) adapters wrapped as bindings; no JS, no vendor changes beyond staged Blood patches, all gates/performance budgets unchanged. |
+| Tracking | Epic #189; children #190 (HUB-MODEL), #191 (HUB-UI), #192 (HUB-MULTI), #193 (HUB-REMOTE). Full audit, target architecture, UX, security and acceptance matrix: `docs/plans/HUB-CORE.md`. |
+| Status | **Design and review recorded; no behaviour changed yet.** Do not add further harness adapters in the old source-centric shape. #190 can start first; #191/#192/#193 follow as in the plan. |
 
 ## 3. Open items for the owner
 

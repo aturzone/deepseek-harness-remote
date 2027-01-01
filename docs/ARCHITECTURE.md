@@ -22,7 +22,7 @@ Marks used in all documents: **[V]** read in a source, **[I]** inferred from a s
 
 - Agents run on computers. The phone never runs an agent, a tool call or server-supplied code.
 - No OpenHub account and no OpenHub cloud service exist. The phone talks to the user's own computers and, for push, to an endpoint the user chooses.
-- A **source** is one connected server: DSH, OpenCode or a gateway. One gateway source can carry several harnesses.
+- **Model (D-150, `docs/plans/HUB-CORE.md`).** A **Hub** is the machine/server the user owns; it holds harness bindings, agents and sessions. A **source** in the current code is one connected server/endpoint (DSH, OpenCode, Pi through pi-web or a gateway); it migrates to a harness binding under a hub. One gateway can carry several harnesses, and one hub can have several bindings.
 - A source can have several addresses (D-61). The adapter tries the next one when the usual one does not answer, asks what is there before it sends a credential, and tells the runner with `Keep` which one works.
 - A source brings its sessions **and its tools**: MCP servers, plugins, connectors, skills, commands, hooks, agents, automations, terminals, files and settings. They reach the phone as neutral `Item` values and streams (ADAPTERS §13); they keep running on the computer.
 

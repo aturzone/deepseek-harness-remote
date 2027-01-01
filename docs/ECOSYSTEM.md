@@ -292,6 +292,7 @@ Every kind of surface a harness or agent can have (D-24). A row is delivered whe
 | C-49 | Pairing, devices and transfer | Pair, revoke; then move sources between the user's devices | – | M1 pair, M5 revoke list, M8 transfer |
 | C-50 | Languages | English and Persian, then more | – | M0–M3, M8 |
 | C-51 | Anything else a source reports | An `other` item with its name, and "On the computer" | any | M4 |
+| C-52 | Hub harnesses and agents (D-150): installed/detected/available harnesses on a hub, add/install/configure/stop/update/remove, hub agent catalog | Hub list/detail; add harness with consent; manage and remove with confirmation; direct link vs gateway-managed stated honestly | `hub_manage`, `agents` (planned with first hub/gateway implementation) | M6 / hub core (#189–#193) |
 
 A new kind of surface gets a row here, with an owner and a milestone, in the change that discovers it.
 
