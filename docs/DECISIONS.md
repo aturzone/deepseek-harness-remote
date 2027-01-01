@@ -1846,6 +1846,8 @@ P-5 in `tools/measure` takes its gaps from vsync to vsync and does not have this
 | Cards as triangles in our code | Not built | They would bring 60 Hz within reach now (8.8 ms instead of 18.4), but edges differ by up to 3 of 255. That is a change of the drawing, so the owner decides (D-05) |
 | Carrying the patches ourselves | Not done | It needs a change of I-14, which only the owner can make |
 
+**Phone S-6c, 2027-01-01.** Xiaomi 2209116AG, 120 Hz (`hz=120.00001`) and 60 Hz (`hz=60.000004`), 3 valid runs, battery 100% on cable, 43.0–43.9 °C, thermal 0, rate_changes 0. At 120 Hz (`lost% / shown_lost% / over%`; GPU median µs): a product 59.35 / 59.43 / 78.24 (18,420, wait_image 15,687); b patch 2 only 58.08 / 58.11 / 79.34 (18,483, wait_image 0); c patch 1 10.84 / 11.02 / 34.15 (7,659); d patches 1+2 **0.50 / 0.64 / 6.41** (7,663, wait_image 0); e patches 1+2+3 **0.85 / 1.41 / 6.69** (6,249, cleared_pct 100); h no cards 0.57 / 1.19 / 4.93 (4,040); i no cards + patch 2 0.29 / 0.50 / 1.14 (4,043); l mailbox shown_lost 4.49. At 60 Hz: a 21.35 / 34.38; c/d/e all 0 lost / 0 over (c GPU 9,189; e GPU 6,394). So patch 2 removes the wait-image floor, patches 1+2 cut lost refreshes from 59% to 0.5%, patch 3 works on the phone and cuts GPU time, but strict P-5 `over%` at 120 Hz remains 6.4–6.7% (and 1.14% no cards) — a residual to name in the upstream issue. Details: `docs/acceptance/2027-01-01-wave6-qa.md`; S-6/D-33 remains open.
+
 ### D-133 P-13 is measured from the broadcast to the last `updateAppWidget`
 
 2027-01-01. Built and tested on the host. **Not run on a phone, so there is no P-13 number yet.**
@@ -1861,6 +1863,8 @@ P-5 in `tools/measure` takes its gaps from vsync to vsync and does not have this
 | Anything missing, doubled, damaged or mixed | "Not measured" | As D-129 |
 
 **Risk.** In S-2 about 115 of 129 ms passed before our code was entered. If the phone confirms that, faster painting cannot bring a killed app to 100 ms. The parts the tool prints will say so; then the owner decides.
+
+**Phone, 2027-01-01 (provisional: on cable, warm).** 20 runs each with `needs_you` probe and the Attention widget placed: app open **32.2 ms** median (p95 47.2, worst 50.1) → within target; killed app **402.3 ms** median (p95 507.3, worst 539.5) → OVER 100 ms, no GPU files (0). Killed parts median: to_process 37.7, to_receiver 155.1, load 4.9, blood 6.4, data 16.5, text 128.5, paint 33.5, update 3.6 ms. P-13 is an M3 gate; the cold-start number is dominated by Android process start/receiver and font loading/measuring. Report: `reports/wave6/measure-phone/*widget.json`, summary `docs/acceptance/2027-01-01-wave6-qa.md` §2.
 
 ### D-134 The widget's run beside the view
 

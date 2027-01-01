@@ -1,6 +1,6 @@
 # M0 status
 
-State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 phone rows, P-3/P-7 (provisional) and the logo were run on the phone; the Attention widget was built in wave 5 and got a partial real-launcher check (`docs/acceptance/2027-01-01-wave5-qa.md`). S-6/D-33, S-4 inputs, S-1/S-3, the rest of the widget checklist and the owner's acceptance are still open. Only the owner accepts M0.
+State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b/S-6c, the D-34 phone rows, P-3/P-7/P-13 (provisional) and the logo were run on the phone; the Attention widget was built in wave 5 and got partial real-launcher checks (`docs/acceptance/2027-01-01-wave5-qa.md`, `...-wave6-qa.md`). S-6/D-33, S-4 inputs, S-1/S-3, the rest of the widget checklist and the owner's acceptance are still open. Only the owner accepts M0.
 
 ## 1. Acceptance criteria (ROADMAP §3)
 
@@ -24,7 +24,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 | --- | --- |
 | S-1 Notch | **Partial phone run 2027-01-01.** Code 30 stills clean at 4x in dark/light and mirrored RTL; code 31/32 captured. Motion 63.0% over, scroll 63.35% over at 60 Hz (provisional, cable+warm; boxes not triangle ground, D-33). 120 Hz not run; animation gate not passed |
 | S-2 Headless | Passed (D-37). Widget text measurement is open |
-| S-3 Threads | **Partial phone run 2027-01-01.** 10 s each mode: baseline ran; one-thread/two-thread/slices all grew revision, torn=0 backwards=0 busy=0, no crash (two-thread `seen` trailed `revision` by 0–4). `tools/measure/frames scroll` failed because a probe line exceeded logcat's 1024-byte limit (issue #183); no frame-pacing number, no long 150-fling run, no 120 Hz. Still open; also depends on S-6(b)/D-33 |
+| S-3 Threads | **Partial phone run 2027-01-01.** 10 s each mode: baseline ran; one-thread/two-thread/slices grew revision, torn=0 backwards=0 busy=0, no crash (two-thread `seen` trailed `revision` by 0–4). `tools/measure/frames scroll` failed because a probe line exceeded logcat's 1024-byte limit (#183); fixed on host (`PROBE_LINE=640`, several short lines per second) but not yet re-run/rebuild on the phone. S-3w (widget beside view) built and host-tested (D-134, 277,822 runs), not run on phone. No frame-pacing number, no long 150-fling, no 120 Hz. Still open; also depends on S-6(b)/D-33 |
 | S-4 Text | Failed (D-34); see below |
 | S-5 Accessibility | Native path passed (D-36). TalkBack by a person is open |
 | S-6 Frame pacing | Failed (D-33); see below |
@@ -33,7 +33,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 
 **S-6b run on the phone 2027-01-01; gate still missed.** At 60 Hz (median GPU µs / missed %): as-is 30,049 / 50.18; ground triangle (D-127 product) 18,390 / 2.71; ground + cards triangles 8,757 / 0.98; upstream short-shader patch 9,197 / 1.01; no cards 4,067 / 1.32; box ground no cards 12,347 / 0.39. At 120 Hz: 30,053 / 75.03; 18,417 / 57.56; 7,310 / 22.25; 7,658 / 7.17; 4,046 / 6.90; 12,342 / 49.63. Details and caveats in `docs/acceptance/2027-01-01-wave4-qa.md`.
 
-D-127 stays (clear gain, same pixels), but the workaround does not pass P-5 alone. Cards as triangles and the upstream patch cut GPU time to about 8–9 ms; at 120 Hz even the no-cards triangle variant misses 6.9% (median interval 8.408 ms > 8.333 ms, `wait_us` 4.96 ms), so a further floor remains on this phone. Upstream issue + patch: `D-33/upstream-issue.md` (owner posts). Next: decide cards/rate/upstream path; P-5 with the product has not run. D-33 stays open.
+**Correction (D-132):** S-6b's rounded missed% were optimistic; by time the product loses 19.2% at 60 Hz, the short-shader patch 14.4% at 120 Hz. **S-6c run on the phone 2027-01-01 (D-132):** at 120 Hz, today's product lost 59.35% (shown 59.43, over 78.24), GPU 18,420 µs; patch 1 only lost 10.84% / over 34.15 (GPU 7,659); patch 2 only wait-image 0 but GPU 18,483 → lost 58.08%; patches 1+2 lost 0.50% / shown 0.64% / over 6.41 (GPU 7,663, wait-image 0); patches 1+2+3 cleared_pct 100, GPU 6,249, lost 0.85 / shown 1.41 / over 6.69; no cards patch 2 lost 0.29 / shown 0.50 / over 1.14; mailbox shown_lost 4.49. At 60 Hz: product lost 21.35 / over 34.38; patch 1 (c/d) and 1+2+3 (e) 0 lost / 0 over (GPU 6,394 for e). Upstream patches 1+2 are validated on the phone (wait-image 15.7 ms → 0; lost 59 → 0.5%), patch 3 works on the phone and cuts GPU 7.66 → 6.25 ms; **strict P-5 over% at 120 Hz still 6.4–6.7%** (and 1.14% no cards) — residual to address upstream. Upstream issue + three patches: `reports/wave6/D-33/upstream-issue.md` (owner posts). P-5 of the product has not run. Owner decisions: cards as triangles (#178), carrying patches (I-14), posting the issue. D-33 stays open.
 
 ### S-4 / D-34
 
