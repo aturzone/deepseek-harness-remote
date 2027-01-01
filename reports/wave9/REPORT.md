@@ -1,6 +1,6 @@
 # Wave 9 report: improved Blood, and what makes 120 Hz late
 
-2027-01-01. Branch `team/blood-improved`, from `main` at `de9bbe7`. Version stays `0.0.15`. Nothing ran on a phone.
+2027-01-01. Branch `team/blood-improved`, from `main` at `de9bbe7`. Version stays `0.0.15`. The wave itself ran nothing on a phone; phone P-5 runs by the lead afterwards are recorded at the end and in `docs/acceptance/2027-01-01-wave9-qa.md`.
 
 **خلاصه:** علت اصلی دیر رسیدن فریم‌ها در ۱۲۰ هرتز پیدا شد: خود GPU برای هر فریم حدود ۱۰٫۸ میلی‌ثانیه وقت می‌گیرد، نه ۸٫۳. «منتظر ماندن» در `present` نتیجهٔ آن است، نه علت. چهار وصلهٔ تازهٔ Blood اضافه شد: سه تا کار GPU را کم می‌کنند و یکی صف پُرماندهٔ نمایشگر را خالی می‌کند. روی سه درایور کامپیوتر، تصویر پیکسل‌به‌پیکسل یکسان ماند و زمان GPU کم شد. **هنوز روی گوشی اندازه‌گیری نشده، پس نمی‌گویم که P-5 در ۱۲۰ هرتز قبول می‌شود.** نسخه‌های آمادهٔ اندازه‌گیری و مراحل در `PHONE.md` است.
 
@@ -88,3 +88,10 @@ The guard has new cases: a file of the view's folder is allowed, the folder abov
 ## 10. Files
 
 `PHONE.md`, `ISSUE-NOTES.md`, `measure/` (three probes), `apk/` (sample, release), `patches/`, `proof/` (tools and scenes), `logs/`.
+
+
+## Phone results by the lead (2027-01-01, provisional, cable/warm, fixed probe)
+
+- **60 Hz:** patches 1+2 over 0.00%, patches 1–6 over 0.48% (missed 0%) — both pass (one run each so far).
+- **120 Hz:** patches 1+2 over 52.65 / 57.75%; patches 1–5 over 8.81 / 8.96%; patches 1–6 over 7.49 / 14.84% (missed 1.9–2.8%). **Still fails the ≤1% gate**, though D-140/D-141 remove most of the GPU cost. Remaining p95 work 8.5–10.8 ms vs 8.33 ms period; text/remaining shader and queue tail remain.
+- Logs and reports: `reports/wave9/phone/`; details `docs/acceptance/2027-01-01-wave9-qa.md`.
