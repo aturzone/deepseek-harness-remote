@@ -1,6 +1,6 @@
 # Wave 10 report: why 120 Hz still fails P-5, and one more Blood patch
 
-2027-01-01. Branch `team/blood-improved2`, from `main` at `400a3e3`. Version stays `0.0.15`. **Nothing of this wave ran on a phone.** Gate and formula of P-5 are unchanged.
+2027-01-01. Branch `team/blood-improved2`, from `main` at `400a3e3`. Version stays `0.0.15`. The wave itself ran nothing on a phone; phone P-5 by the lead afterwards is recorded at the end and in `docs/acceptance/2027-01-01-wave10-qa.md`. Gate and formula of P-5 are unchanged.
 
 **خلاصه:** هدف ۱٪ در ۱۲۰ هرتز با کارِ روی کامپیوتر **به دست نیامد**، و داده‌ها نشان می‌دهند که با وصله‌های فعلی هم به دست نمی‌آید. محتمل‌ترین علت این است: با سه تصویر در صف، بیشتر فریم‌ها منتظر تصویری می‌مانند که نمایشگر هنوز نشانش می‌دهد. وصلهٔ ۷ یک تصویر چهارم می‌گیرد. بهترین نتیجهٔ ممکن آن روی همان داده‌های موج ۹ بین ۳٫۴ و ۶٫۵ درصد است (به‌جای ۷٫۵ تا ۱۴٫۸). آزمایش روی گوشی با چهار نسخهٔ آماده در `PHONE.md` است.
 
@@ -93,3 +93,11 @@ Bring patch 7 to the phone first (`PHONE.md`, four runs at 120 Hz are enough for
 ## 8. Files
 
 `PHONE.md`, `ISSUE-NOTES.md`, `measure/` (four probes), `apk/` (sample, release), `patches/` (1–7, and `optional/`), `proof/`, `logs/`.
+
+
+## Phone results by the lead (2027-01-01, provisional, cable/warm)
+
+- 120 Hz: patches 1–6 (3 images) 13.89 / 14.32% over (`held` ~1059–1112, `display_us` ~2.6–3.0 ms); **patches 1–7 (4 images) 8.75 / 8.79 / 11.11%** (`held` 109–173, `display_us` 95 µs, wait median ~0.4 ms). Patch 7 works, still fails ≤1%. Patches 1–5+7 8.11% (one run; patch 6 unclear). CPU/start tail now dominates (work p95 9.3–10.3 ms, start p95 5.1–5.8 ms, main ~1.08 ms median, ready p95 ~2 ms).
+- 60 Hz patches 1–7: 0.12% (pass).
+- Optional patch 8: 9.82% in one run; not merged, owner decision.
+- Logs/reports `reports/wave10/phone/`; details `docs/acceptance/2027-01-01-wave10-qa.md`.

@@ -2029,6 +2029,8 @@ So 1% at 120 Hz on a warm phone is **not** in reach of the patches so far, and o
 
 The probe of `tools/measure/build` now also records, for each frame, the processor time in Vulkan, each wait by itself, the time without a processor, when the main thread began, and the number of images (PERFORMANCE §7). **Not run on a phone.**
 
+**Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C warm; new probe; `session_1000`; logs saved):** at **120 Hz** patches 1–6 (3 images) over 13.89, 14.32% (missed 3.17, 2.83; `held` 1059, 1112; `display_us` median ~2.6–3.0 ms p95 ~5.3 ms; wait median 4.1–4.3 ms); **patches 1–7 (4 images)** over **8.75, 8.79, 11.11%** (missed 2.01, 1.95, 2.08; `held` 118, 109, 173; `display_us` median 95 µs p95 174–455 µs; wait median 0.33–0.46 ms p95 ~2.0–3.6 ms; work median 3.8–4.0 ms p95 9.3–10.3 ms; start median 1.9–2.0 ms p95 5.1–5.8 ms; blood p95 3.8–4.1 ms; host p95 1.3–1.4 ms; main p95 3.2–4.5 ms; ready p95 1.9–2.1 ms; late_own 14–20, late_start 94–128, late_behind 48–82). Patches 1–5+7 (no patch 6) 8.11% (one run, held 117). **60 Hz patches 1–7: 0.12% (pass, missed 0).** So patch 7 removes the display/image wait (`held` ~90% lower) and cuts 120 Hz from ~14% to ~9%, but P-5 still far fails ≤1%; remaining tail is CPU/work and frame start (main thread ~1 ms + ready ~2 ms), not display/GPU wait. Optional patch 8 run: 9.82% (one run, not separated). Details: `docs/acceptance/2027-01-01-wave10-qa.md`.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
