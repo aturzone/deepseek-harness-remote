@@ -1926,6 +1926,8 @@ Corrections before posting: remove the "DRAFT, not posted" banner; section 3 mus
 
 **Not shown yet.** All numbers are from the build host. How much P-5 gains on the phone is open, with and without the patches of D-136. TalkBack sees only the rows that are laid out; that it moves on smoothly past them needs the phone too.
 
+**Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; three runs each).** After D-138 vs before (wave 7): 60 Hz unpatched over 45.7–55.4 → 10.8–12.9%; 60 Hz + patches 1+2 over 20.5–27.3 → **0.00–0.36% (P-5 PASS at 60 Hz with patches, missed 0%)**; 120 Hz unpatched 99.8–100 → 69.8–71.9%; 120 Hz + patches 98.7–99.2 → **51.3–52.1% over / 26.0–26.3% missed**. At 120 Hz + patches the split shows 409–422 late starts and 409–417 `late_behind` of 412–425 late frames, own work only 1–3 frames; work median ~7.0 ms (<8.33 ms period) and wait ~8.1 ms; interval median 8.35 ms. So D-138 removes the product's own cost; 60 Hz now needs the patches; 120 Hz still fails because frames start behind the previous frame's present/display (`late_behind`), matching the upstream residual question. Formula/gate unchanged; patches branch stays unmerged until D-136 conditions. Details: `docs/acceptance/2027-01-01-wave8-qa.md`.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

@@ -1,6 +1,6 @@
 # Wave 8: notes for GitHub issues
 
-Nothing was posted. For the lead to apply.
+Applied 2027-01-01: #22 updated with wave 8 phone results (60 Hz + patches P-5 PASS 0.00–0.36%; 120 Hz still 51–52% over / 26% missed, late starts behind previous present; without patches 60 Hz 10.8–12.9%). #183 fixed and logs now saved. New issue for other non-virtual lists: #188. Branch team/wave8 is merged into main (commits 44c16b1, 1e05ecd, 2b43c36, 66bd2a9); team/blood-patches stays unmerged.
 
 | Issue | Update | State |
 | --- | --- | --- |

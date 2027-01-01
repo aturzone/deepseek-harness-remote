@@ -1,8 +1,8 @@
 # Wave 8 report: why the product scrolls slowly, and a fix
 
-2027-01-01. Based on `main` at `8102778`; version stays `0.0.15`. **Nothing ran on a phone in this wave.** P-5, M0 and D-33 stay open.
+2027-01-01. Based on `main` at `8102778`; version stays `0.0.15`. The wave ran nothing on a phone; P-5 product runs by the lead afterwards are recorded below and in `docs/acceptance/2027-01-01-wave8-qa.md`. M0 and D-33 stay open (60 Hz passes with patches, 120 Hz still fails).
 
-**خلاصه:** علت کار اضافهٔ برنامه هنگام اسکرول پیدا شد: گفتگوی ۱۰۰۰ پیامی کامل در حافظهٔ چیدمان می‌ماند (۵۸۸۸ گره) و Blood در هر فریم همه را مرور می‌کرد. حالا فقط ردیف‌های نزدیک صفحه چیده می‌شوند. روی کامپیوتر، زمان هر فریم اسکرول از ۱۳۸۸ به ۵۷ میکروثانیه رسید و تصویر هیچ تغییری نکرد. اثر واقعی روی گوشی هنوز اندازه‌گیری نشده است؛ چهار APK و دستورها آماده‌اند. در ۱۲۰ هرتز شاید هنوز از حد ۱٪ بیشتر بماند.
+**خلاصه:** علت کار اضافهٔ برنامه هنگام اسکرول پیدا شد: گفتگوی ۱۰۰۰ پیامی کامل در حافظهٔ چیدمان می‌ماند (۵۸۸۸ گره) و Blood در هر فریم همه را مرور می‌کرد. حالا فقط ردیف‌های نزدیک صفحه چیده می‌شوند. روی کامپیوتر، زمان هر فریم اسکرول از 1388 به 57 میکروثانیه رسید و تصویر تغییر نکرد. **تست گوشی (provisional، کابل/گرم): ۶۰Hz با وصله‌های ۱+۲ حالا P-5 را پاس می‌کند (۰٫۰۰–۰٫۳۶٪ over، صفر missed)؛ بدون وصله ۱۰٫۸–۱۲٫۹٪. در ۱۲۰Hz با وصله‌ها ۵۱٫۳–۵۲٫۱٪ over / ۲۶٪ missed — پردازش خودی فقط ۱–۳ فریم دیر است و ۴۰۹–۴۲۲ فریم به‌خاطر فریم قبلی در present دیر شروع می‌شوند.**
 
 ## 1. Commits
 
@@ -100,3 +100,8 @@ Both are below the 6,000,000 of P-9 and signed with the same throwaway key as be
 ## 9. Files
 
 `PHONE.md`, `ISSUE-NOTES.md`, `measure/` (four probes, `SHA256SUMS`), `apk/` (`sample` and `release` of `main`), `profile/` (the host bench and its scripts; they run from `reports/wave8/` of the repository), `logs/`.
+
+
+## Phone results by the lead (2027-01-01, provisional)
+
+See `docs/acceptance/2027-01-01-wave8-qa.md`: after + patches passes P-5 at 60 Hz (0.00–0.36% over, 0 missed); without patches 10.8–12.9%; at 120 Hz after + patches is 51.3–52.1% over / 26% missed with late_own 1–3 vs late_start/late_behind ~409–422 of ~412–425 late frames. Logs are saved beside each report.
