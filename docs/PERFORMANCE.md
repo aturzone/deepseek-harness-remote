@@ -28,7 +28,7 @@ Budgets are release gates (I-12). **Every number is a target unless a decision r
 | P-12 | Link mode battery, 3 sources, 8 h screen off | ≤ 2% | M3 |
 | P-13 | Widget repaint | ≤ 100 ms, no GPU context | M3 |
 
-P-13 is at risk: a headless run from a killed app took 129 ms at the median before measuring and painting (D-37, D-131). `tools/measure/widget` measures the whole since wave 6 (§7); it has not run on a phone yet.
+P-13 is at risk: a headless run from a killed app took 129 ms before measuring and painting (D-37, D-131). On the phone 2027-01-01 (provisional, cable + warm) the app-open case passed at 32.2 ms median, while the killed-app case took 402.3 ms median (p95 507.3), mostly process start/receiver and font/text work (D-133, `docs/acceptance/2027-01-01-wave6-qa.md`). The budget stays; it is an M3 gate.
 
 P-12 is the least certain number and may need a decision after the first measurement.
 

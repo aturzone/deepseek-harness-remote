@@ -1,10 +1,8 @@
-<!-- DRAFT, not posted. Replaces reports/wave4/D-33/upstream-issue.md. Only the owner posts it. S-6c phone results of 2027-01-01 are below; issues only, never a pull request. -->
-
 # Android/Vulkan: the GPU stands still between frames, and plain fills run the whole quad.frag
 
 Commit `e0475d0ffc586c7e1efb039dbc48cfeaba661bdd`. Xiaomi 2209116AG, Android 13, Adreno 618, 1080 × 2400, 3 swapchain images.
 
-A scrolling list with about ten filled cards on a filled ground needs 32.5 ms for a frame. We found three separate costs. Each has its own patch; they apply in order.
+A scrolling list with about ten filled cards on a filled ground needs 32.5 ms for a frame. We found three separate costs. Each has its own patch; they apply in order. Data, phone CSVs and the three patches: https://gist.github.com/aturzone/30b482306db95164f4b7ffa1153e6538
 
 ## 1. With 3 images every frame waits for the frame before it
 
@@ -31,11 +29,11 @@ One pipeline draws boxes, triangles, images and strokes. An opaque fill pays for
 
 ## 3. The ground is drawn and not cleared
 
-The render pass already clears, always to black. Then a box of the size of the screen covers it. **Patch 3** uses the colour of that box as the clear colour when it is the first quad, opaque, without corners or a clip, and the target does the sRGB conversion. Fastest of 30 frames off screen, patch 1 alone against patches 1 and 3: Intel 2.28 → 1.52 ms, NVIDIA 2.07 → 1.30 ms, llvmpipe 3.65 → 2.11 ms. Pixels are equal there, for all 256 greys too. **Not run on the Adreno.**
+The render pass already clears, always to black. Then a box of the size of the screen covers it. **Patch 3** uses the colour of that box as the clear colour when it is the first quad, opaque, without corners or a clip, and the target does the sRGB conversion. Fastest of 30 frames off screen, patch 1 alone against patches 1 and 3: Intel 2.28 → 1.52 ms, NVIDIA 2.07 → 1.30 ms, llvmpipe 3.65 → 2.11 ms. Pixels are equal there, for all 256 greys too. On the Adreno 618 (S-6c, 2027-01-01) it ran and `cleared_pct` was 100%: GPU time fell 7.66 → 6.25 ms at 120 Hz and 9.19 → 6.39 ms at 60 Hz. Strict `over%` did not improve at 120 Hz (6.41 → 6.69), and because our app draws its ground as a triangle (D-127), patch 3 does not act in the product.
 
 ## S-6c on the phone (2027-01-01)
 
-Xiaomi 2209116AG, Android 13, Adreno 618. Valid 120 Hz (`hz=120.00001`) and 60 Hz (`hz=60.000004`) runs, 12 ways each; battery 100% on cable, 43.0–43.9 °C, thermal 0, rate_changes 0. Medians µs; `lost%` from vsync times, `shown%` from display times, `over%` is P-5's late-or-missed formula.
+Xiaomi 2209116AG, Android 13, Adreno 618. Valid 120 Hz (`hz=120.00001`) and 60 Hz (`hz=60.000004`) runs, 12 ways each; battery 100% on cable, 43.0–43.9 °C, thermal 0, rate_changes 0. Medians µs; `lost%` from vsync times, `shown%` from display times. `over%` is P-5's late-or-missed share: a frame is late when `end − vsync − all five waits` exceeds one refresh period; missed refreshes between consecutive frames are added, denominator frames + missed.
 
 | Way | Ground / cards / host | 120 Hz lost% / shown% / over% | 120 Hz GPU / wait-image | 60 Hz lost% / over% | 60 Hz GPU |
 | --- | --- | --- | --- | --- | --- |
@@ -48,12 +46,13 @@ Xiaomi 2209116AG, Android 13, Adreno 618. Valid 120 Hz (`hz=120.00001`) and 60 H
 | i | triangle / none / patch 2 | 0.29 / 0.50 / 1.14 | 4,043 / 0 | 0.00 / 0.00 | 4,042 |
 | l | triangle / none / 4 images mailbox | 0.00 / 4.49 / 0.21 | 4,035 / 0 | 0.00 / 0.00 | 4,048 |
 
-`e` reported `cleared_pct = 100.0`; all other ways 0.0. Patch 2 removes `wait_image_us` (15.7 ms → 0) and, with patch 1, cuts lost refreshes from 59.35% to 0.50% at 120 Hz (0% lost/over at 60 Hz with patch 1 alone). Patch 3 acts on the phone (cleared 100%) and cuts GPU 7.66 → 6.25 ms. **Still open:** strict P-5 `over%` at 120 Hz is 6.4–6.7% (and 1.14% even without cards with patch 2); the mailbox way shows frames late (4.49%). The remaining gap is what this issue asks about.
+`e` reported `cleared_pct = 100.0`; all other ways 0.0. Way **a** uses the triangle ground (D-127) while **d** uses a box ground, so 59.35 → 0.50 is not a patch-only comparison; **c → d** (10.84 → 0.50) isolates patch 2. Patch 2 removes `wait_image_us` (15.7 ms → 0); with patch 1 it cuts lost refreshes from 59.35% to 0.50% at 120 Hz, and at 60 Hz patch 1 alone already gives 0% lost / 0% over. Patch 3 acts on the phone (cleared 100%) and cuts GPU 7.66 → 6.25 ms. **Still open:** strict P-5 `over%` at 120 Hz is 6.4–6.7% (and 1.14% even without cards with patch 2); the mailbox way shows frames late (4.49%).
 
 ## What is not proven
 
 - Why strict `over%` at 120 Hz stays 6.4–6.7% after patches 1+2+3, while lost refreshes are 0.5–0.85%; and the 1.14% no-cards floor with patch 2.
 - The phone was on a cable, at 43–44 °C, without throttling; S-6c ran in one session per rate.
+- The host renderer tests pass, with address/UB sanitizers; patch 3 off-screen pixel equality was tested on Intel, NVIDIA and llvmpipe, not other drivers.
 
 ## Tests
 
@@ -63,3 +62,4 @@ Renderer and text tests pass, the renderer also with address and undefined-behav
 
 1. Is a wait for frame N−1 meant, for latency? Then a wait that leaves the GPU one frame of work would do the same without the gap.
 2. Would you take the second pipeline, or do you prefer specialization constants?
+3. After patches 1+2+3, why does strict `over%` at 120 Hz stay 6.4–6.7% (and 1.14% with no cards and patch 2) when lost refreshes are 0.5–0.85%? Is that late-start tail expected, or is something still waiting on the previous frame or the display?

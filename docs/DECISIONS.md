@@ -1874,6 +1874,39 @@ Spike S-3 does not answer this. It asks whether the hub may live on a thread of 
 
 Found on the way: the selection in a hidden field counted the bytes of the real text and not of its dots. Fixed, with a test.
 
+### D-135 Cards stay boxes; no triangle cards
+
+2027-01-01, decided by Claude under the owner's delegation of the open wave 6 questions, after S-6c. **Not planned.** Cards keep their approved rounded boxes (D-05); #178 is closed as not planned.
+
+| Evidence | 60 Hz over% | 120 Hz over% |
+| --- | ---: | ---: |
+| S-6c f: triangle cards, Blood as-is | 2.13 | 69.54 |
+| S-6c j: triangle cards, ground given to the window | 1.85 | 45.07 (translucent 37.32) |
+| S-6c g: triangle cards + patch 2 | 0.43 | 33.78 |
+| S-6c d: box cards + patches 1+2 | 0.00 | 6.41 |
+
+Triangle cards fail strict P-5 at both rates without patches and are still worse than box cards with patches 1+2 at 120 Hz. Changing edges (up to 3 of 255) for a path that would later be removed is not accepted. The D-127 triangle ground stays. Reopen only if both upstream and D-136 fail.
+
+### D-136 Carrying Blood patches 1 and 2 (amends I-14)
+
+2027-01-01, decided by Claude under the owner's delegation. **Build the mechanism on a branch now; merge only if no usable upstream fix exists by 22 January (CORE-TIMELINE §7) and the product measurement shows the gain.** One patch series, no fork, no features.
+
+| Topic | Decision |
+| --- | --- |
+| New I-14 | Vendored trees are byte-identical to their pinned commit and never edited in place. A build may apply patches listed in `tools/toolchain.toml` to its staged copy, only with a decision record and an upstream issue link. Each patch is removed when the pin contains its fix. |
+| Which patches | Only upstream patches 1 (short shader for plain fills) and 2 (do not wait for the frame before). Patch 3 (clear-colour ground) is offered upstream but not carried: it acts only when the first quad is an opaque box ground, while our ground is a triangle (D-127), so it would do nothing in the product. |
+| Location | `vendor/patches/blood/`, never `vendor/blood` in place. `vendor/blood`, `UPSTREAM-COMMIT` and `tree_sha256` stay the clean pin. Upstream issue: https://github.com/anomalyco/blood/issues/14387 (D-137). |
+| Pins | `tools/toolchain.toml`: order, SHA-256, upstream issue URL and decision number of each patch, plus the hash of the patched tree. |
+| Build | Verify the clean tree, copy it to the staged build, apply with no fuzz, then verify the patched hash. `tools/build` must compile Blood and the Android C host, shaders and Java from the staged patched copy. `tools/check` and `tools/measure/build` use the same patched tree. |
+| Guard | Fail on an unlisted, missing, changed or reordered patch, a missing issue link, or any path outside `pkg/ui/android/host/` (or the paths the decision lists); each case has a self-test. |
+| Limits | No product code workaround may duplicate the patch; no vendored fork; upstream licence notices stay; a new patch needs a new decision. The upstream issue (D-137) is linked in #22. |
+
+### D-137 Post the Blood upstream issue now
+
+2027-01-01, decided by Claude under the owner's delegation. **Authorized now**, after the corrections below; one issue, no pull request, posted from the owner's GitHub account by the lead agent; send the owner the link.
+
+Corrections before posting: remove the "DRAFT, not posted" banner; section 3 must say patch 3 ran on the Adreno in S-6c (`cleared_pct` 100, GPU 7.66 → 6.25 ms) while D-127's triangle ground means it does not act in the product; state that way a has triangle ground and way d box ground so 59.35 → 0.50 is not patch-only, and c → d (10.84 → 0.50) isolates patch 2; add the open question about the residual strict `over%` 6.4–6.7% at 120 Hz and the 1.14% no-cards floor; define `over%`; attach the three patches and the 120 Hz CSV (via a gist if the tracker accepts no files); search upstream duplicates; check for private paths or names. Leave the `Editor.declare` suspicion out until confirmed. **Posted:** https://github.com/anomalyco/blood/issues/14387 (with gist https://gist.github.com/aturzone/30b482306db95164f4b7ffa1153e6538).
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

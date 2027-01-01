@@ -1,6 +1,6 @@
 # Wave 6 report: why 120 Hz fails, and how to measure the widget
 
-2027-01-01. Version stays `0.0.15`. Based on `867268b`, committed on `main` as `ec0fe6b`. **S-6c, P-13 and the offline widget state ran on the phone on 2027-01-01** (`docs/acceptance/2027-01-01-wave6-qa.md`). M0 and D-33 stay open; the owner questions below remain.
+2027-01-01. Version stays `0.0.15`. Based on `867268b`, committed on `main` as `ec0fe6b`. **S-6c, P-13 and the offline widget state ran on the phone on 2027-01-01** (`docs/acceptance/2027-01-01-wave6-qa.md`). M0 and D-33 stay open. The owner questions were answered by Claude under the owner's delegation (D-135..D-137): no triangle cards; carry patches 1+2 via staged patches only if no usable upstream fix by 22 Jan; upstream issue posted as https://github.com/anomalyco/blood/issues/14387.
 
 **خلاصه:** یک علت اصلی افت فریم در کد خود Blood پیدا شد: با سه تصویر، هر فریم تا پایان فریم قبلی روی GPU صبر می‌کند. S-6c روی گوشی تأیید کرد: وصله‌های ۱+۲ افت فریم ۱۲۰ هرتز را از ۵۹٫۳۵٪ به ۰٫۵۰٪ (نمایش ۰٫۶۴٪) رساندند و وصلهٔ ۳ روی گوشی کار کرد (cleared 100٪، GPU 7.66→6.25ms)؛ ولی over٪ سخت‌گیرانهٔ P-5 در ۱۲۰ هرتز ۶٫۴–۶٫۷٪ ماند و بدون کارت هم ۱٫۱۴٪ است. P-13: برنامه باز ۳۲٫۲ms (پاس)؛ برنامه کشته‌شده ۴۰۲٫۳ms (رد، عمدتاً شروع پروسه/دریافت ۱۹۳ms و متن ۱۲۸٫۵ms). جزئیات در `docs/acceptance/2027-01-01-wave6-qa.md`.
 

@@ -155,7 +155,7 @@ Gate (2 weeks): voice protocol, licence of the model that hears the end of a tur
 
 | Blocker | Holds up | Way out | Who |
 | --- | --- | --- | --- |
-| **Slow filled cards** (D-33) | M0, so everything | 1. S-6b has run: the GPU sets the pace, and it waits between frames (D-132). Run S-6c (built). 2. Issue upstream (drafted, with three patches). 3. A newer Blood version, or another way to draw a card in our own code. 4. Else the owner decides on another design of cards | Lead, then upstream or owner |
+| **Slow filled cards** (D-33) | M0, so everything | 1. S-6c ran: patches 1+2 cut lost refreshes 59% → 0.5%, patch 3 works on the phone; strict P-5 over% still 6.4–6.7% at 120 Hz (D-132). 2. Post the upstream issue (authorized, D-137). 3. Carry patches 1+2 in a staged build if no usable upstream fix by 22 Jan, with the mechanism built on a branch now (D-136); triangle cards rejected (D-135). 4. Explain the residual late frames and measure P-5 of the product. | Lead, then upstream or owner |
 | **Order of mixed text** (D-34) | M0 | Check D-130 on the phone. Issue upstream (drafted) | Lead, owner |
 | **Acceptance on the phone** | Every milestone | One short list per milestone, prepared so that an hour is enough | Owner |
 | **Battery in Link mode** | M3 | Measure early. A longer pause, or push first | Lead |

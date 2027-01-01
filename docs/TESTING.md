@@ -111,7 +111,7 @@ fixtures/<id>/<case>/
 | `secrets` | Keys, tokens, key files, unredacted fixtures | I-9 |
 | `tokens` | Raw colour, size, radius, duration or font outside the three token files. The user's accent passes as a value from settings, never as a literal | I-11 |
 | `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |
-| `vendor` | Vendored tree differs from its pinned commit | I-14 |
+| `vendor` | Vendored tree differs from its pinned commit, or a listed staged patch differs/is missing/changed/reordered/touches a forbidden path | I-14, D-136 |
 | `imports` | An import against AGENTS §4 | – |
 | `ops` | Op numbers or failure codes differ between Blood and Java, or are declared elsewhere in `core/` | – |
 | `text` | Different keys in `en` and `fa`; literal text in screens | – |
