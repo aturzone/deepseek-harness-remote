@@ -184,11 +184,14 @@ Rules for connectors, plugins and MCP are in ADAPTERS §7–§9; threats are in 
 | Claude Code | Gateway, stream JSON **[V]** or MCP approval tool | Planned **[U]** | Gateway push | M5 |
 | Gemini | Gateway, ACP **[U]**; OpenBot uses Google's Antigravity CLI **[V]** | **[U]** | Gateway push | M5 |
 | Cursor, Cline, Kimi, Devin, Copilot, Mistral Vibe, Hermes | Gateway, ACP **[V, via OpenBot]** | Per agent **[U]** | Gateway push | M5, one by one |
-| Grok CLI, Pi, OpenClaw | Gateway; protocol **[U]** | **[U]** | Gateway push | M6 |
+| Grok CLI, OpenClaw | Gateway; protocol **[U]** | **[U]** | Gateway push | M6 |
+| Pi | Direct through **pi-web**, the host-side HTTP + SSE bridge for Pi (D-147). Early subset: history, serving snapshots, prompt, queue, stop, create, rename, model list and choose | Not offered through pi-web at `61e0d01`: its RPC worker does not answer extension dialogs and exposes no approval route (D-148) | Link only; pi-web push routes are not wired | Early, before M6 (D-147); full M6 open |
 | OpenBot | Its scoped MCP server **[V]** through `openhubd`; tool set not read | **[U]** | – | M8 |
 | Other terminal programs | Gateway PTY | None | Exit only | M5 |
 
 A row moves from "planned" to "supported" only with a fixture, a passing contract suite, a complete inventory (§8) and a recorded run on a phone.
+
+**Pi (D-147, D-148).** Pi itself has only stdio RPC/JSONL, so OpenHub connects to pi-web on the computer by address and token. The adapter lives in `core/adapter/pi/`, has real local recordings in `fixtures/pi/`, host tests in `core/test/pi_tests.blood`, and the complete surface inventory in [coverage/pi.md](coverage/pi.md). It has **not** been run on a phone, with a real model turn, or through a tunnel; approvals and questions are not offered by pi-web.
 
 ## 7. Surface coverage
 
@@ -320,5 +323,6 @@ The table below only says what to look for. **● expected, ? to be found out, �
 ¹ From the Console CLI README (§4.2): it sets up models, MCP servers, skills, instructions and tool-call policies for this harness, and delivers event watches. That the harness's own API lets a phone see or change them is **[U]**.
 
 - Rows not in the table are the phone's or the gateway's own work: C-14, C-27, C-28, C-30, C-31, C-37 and C-45 to C-51.
-- Pi, Hermes Agent, OpenClaw and Grok CLI get their own inventories with their connectors.
+- Hermes Agent, OpenClaw and Grok CLI get their own inventories with their connectors.
+- **Pi** has its inventory in [coverage/pi.md](coverage/pi.md) (D-147, D-148): it connects directly through pi-web, with only the subset the adapter and pi-web actually implement; the rest is listed there as open, computer, not offered, or outside this bridge.
 - Where a harness has a surface but no API for it, `openhubd` may read the harness's documented files on the host. It writes them only through the harness, or with the diff and confirmation in SECURITY §14.
