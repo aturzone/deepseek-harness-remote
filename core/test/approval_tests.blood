@@ -490,6 +490,85 @@ test "each kind of field says what is wrong with its answer" {
     assert openhub.model.request.problem(field("f", .Flag), ["maybe"]) is .Some(.NotOffered)
 }
 
+test "a required answer of blanks alone is no answer, and the button waits" {
+    let blanks = [" ", "\n\t ", "\u{A0}", "\u{2003}\u{202F}\u{3000}", "\u{200C}", "\u{200D}\u{200F}\u{FEFF}"]
+    let must = field("t", .Text)
+    let may = field("t", .Text)
+    may.optional = true
+    let own = field("t", .Choice)
+    own.options = ["A"]
+    own.own = true
+    let many = field("t", .Choices)
+    many.options = ["A"]
+    many.own = true
+    let submit = openhub.state.approval.Msg.SubmitQuestion { source: "a", request: "q" }
+    for blank in blanks {
+        for each in [must.clone(), own.clone(), many.clone()] {
+            assert openhub.model.request.problem(each, [blank.clone()]) == .Some(openhub.model.request.Problem.Missing)
+        }
+        assert openhub.model.request.problem(may, [blank.clone()]) is .None
+        // One that was picked is an answer, whatever stands beside it.
+        assert openhub.model.request.problem(many, ["A", blank.clone()]) is .None
+        let s = asked([must.clone()], false)
+        write(mut s, "t", blank)
+        assert tell(mut s, submit.clone(), 1000).len() == 0
+        // A joiner inside of a word belongs to it, and the words go as they were written.
+        write(mut s, "t", "${blank}می\u{200C}شود")
+        let sent = tell(mut s, submit.clone(), 1000)
+        assert sent.len() == 1 && sent[0].command is .Answer { decision, .. } && decision is .Answers { answers } && answers[0].values == ["${blank}می\u{200C}شود"]
+    }
+    // What the source itself offers is no blank of the user.
+    let odd = field("t", .Choice)
+    odd.options = [" "]
+    assert openhub.model.request.problem(odd, [" "]) is .None
+}
+
+/// What the source gets for a typed answer.
+priv fn goes(f: openhub.model.request.Field, typed: str) -> str {
+    if openhub.model.request.problem(f, [typed.clone()]) is .Some(_) { "refused" } else { openhub.model.request.as_sent(f, [typed.clone()])[0].clone() }
+}
+
+test "a number may be typed in Persian or Arabic digits, and leaves in the digits of a computer" {
+    let whole = field("n", .Text)
+    whole.format = .Some(openhub.model.request.Format.Whole)
+    whole.low = "1"
+    whole.high = "40"
+    let real = field("n", .Text)
+    real.format = .Some(openhub.model.request.Format.Number)
+    for each in [("۱۲", "12"), ("١٢", "12"), ("1۲", "12"), ("12", "12"), ("۴۱", "refused"), ("۰", "refused"), ("۱٫۵", "refused"), ("۱۲ تا", "refused"), ("۱٬۲", "refused")] {
+        assert goes(whole, each.0) == each.1
+    }
+    for each in [("۱۲٫۵", "12.5"), ("-۳", "-3"), ("۱.۵", "1.5"), ("۱٬۰۲۴", "refused"), ("1,024", "refused"), ("۱/۵", "refused"), ("٫", "refused")] {
+        assert goes(real, each.0) == each.1
+    }
+    assert openhub.model.request.problem(whole, ["۴۱"]) is .Some(.TooLarge { .. }) && openhub.model.request.problem(whole, ["۱٫۵"]) is .Some(.NotWhole)
+    // Digits in any other text are words of the user.
+    assert openhub.model.request.as_sent(field("t", .Text), ["۱۲"]) == ["۱۲"]
+    let date = field("d", .Text)
+    date.format = .Some(openhub.model.request.Format.Command)
+    assert openhub.model.request.as_sent(date, ["sleep ۱۲"]) == ["sleep ۱۲"]
+    // What the source offers goes back as it came.
+    let pick = field("n", .Choice)
+    pick.options = ["۱۲"]
+    pick.format = .Some(openhub.model.request.Format.Number)
+    pick.own = true
+    assert openhub.model.request.as_sent(pick, ["۱۲"]) == ["۱۲"] && openhub.model.request.as_sent(pick, ["۱۳"]) == ["13"]
+}
+
+test "the answer to a question has plain digits, and the field keeps what was typed" {
+    let count = field("n", .Text)
+    count.format = .Some(openhub.model.request.Format.Whole)
+    let more = field("t", .Text)
+    more.conditions = [openhub.model.request.Condition { field: "n", value: "5" }]
+    let s = asked([count, more], false)
+    write(mut s, "n", "۵")
+    write(mut s, "t", "۵ بار")
+    let sent = tell(mut s, openhub.state.approval.Msg.SubmitQuestion { source: "a", request: "q" }, 1000)
+    assert sent.len() == 1 && sent[0].command is .Answer { decision, .. } && decision is .Answers { answers } && answers.len() == 2
+        && answers[0].values == ["5"] && answers[1].values == ["۵ بار"]
+    assert s.entry("a", "q") is .Some(e) && openhub.model.request.values_of(e.draft, "n") == ["۵"]
+}
+
 test "a question closes without an answer only where the source allows it, and after the wait" {
     let dismiss = openhub.state.approval.Msg.Dismiss { source: "a", request: "q" }
     let s = asked([field("t", .Text)], false)

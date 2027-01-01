@@ -229,9 +229,8 @@ pub fn is_there(fields: Vec<Field>, at: u64, answers: Vec<Answer>) -> bool {
 /// Two ways to write one number are one value.
 priv fn has(field: Field, values: Vec<str>, wanted: str) -> bool {
     if values.contains(wanted) { return true }
-    let format = field.format ?? Format.Any
-    if format != Format.Number && format != Format.Whole { return false }
-    for value in values { if limit(value.trim()) is .Some(a) && limit(wanted) is .Some(b) && a == b { return true } }
+    if !field.is_number() { return false }
+    for value in values { if limit(openhub.model.typed.number(value).trim()) is .Some(a) && limit(wanted) is .Some(b) && a == b { return true } }
     false
 }
 
@@ -240,12 +239,30 @@ priv fn is_empty(values: Vec<str>) -> bool {
     true
 }
 
+/// Whether the values hold neither a choice nor a word. What the source offers is never a blank.
+priv fn is_unanswered(field: Field, values: Vec<str>) -> bool {
+    for value in values { if field.options.contains(value) || !openhub.model.typed.is_blank(value) { return false } }
+    true
+}
+
+priv fn Field.is_number(f: Field) -> bool { f.format is .Some(format) && (format == Format.Number || format == Format.Whole) }
+
+/// The answer as it goes to the source. Only a number that was typed changes: it gets the digits of a computer (DESIGN §5).
+/// The field on the screen keeps what the user typed.
+pub fn as_sent(field: Field, values: Vec<str>) -> Vec<str> {
+    if !field.is_number() { return values.clone() }
+    let out: Vec<str> = []
+    for value in values { out.push(if field.options.contains(value) { value.clone() } else { openhub.model.typed.number(value) }) }
+    out
+}
+
 /// What is wrong with the answer to one field. None when it can be sent, or left out.
 pub fn problem(field: Field, values: Vec<str>) -> Option<Problem> {
     if is_empty(values) {
         if field.kind == FieldKind.Link { return .Some(Problem.NotOpened) }
         return if field.optional { .None } else { .Some(Problem.Missing) }
     }
+    if !field.optional && is_unanswered(field, values) { return .Some(Problem.Missing) }
     if field.kind == FieldKind.Choices {
         if field.least is .Some(least) && values.len() < least { return .Some(Problem.TooFew { least }) }
         if field.most is .Some(most) && values.len() > most { return .Some(Problem.TooMany { most }) }
@@ -270,8 +287,8 @@ pub fn problem(field: Field, values: Vec<str>) -> Option<Problem> {
 
 priv fn text_problem(field: Field, value: str) -> Option<Problem> {
     let format = field.format ?? Format.Any
-    if format == Format.Number || format == Format.Whole {
-        let typed = value.trim().clone()
+    if field.is_number() {
+        let typed = openhub.model.typed.number(value).trim().clone()
         // "inf" and "nan" are numbers for a computer and for nobody else.
         for i in 0..typed.len() {
             let c = typed.byte(i)
