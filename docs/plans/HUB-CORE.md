@@ -7,6 +7,11 @@ Epic [#189](https://github.com/aturzone/openhub/issues/189). Child issues:
 [#192 HUB-MULTI](https://github.com/aturzone/openhub/issues/192) ·
 [#193 HUB-REMOTE](https://github.com/aturzone/openhub/issues/193).
 
+**Deep-review hold (2027-01-01):** issues #189-#193 carry the `status/deep-review` label and must not be
+deleted or closed when any slice or phase lands. They stay open for a later complete, point-by-point review
+by a stronger AI model against the owner's prompt, this plan, D-150 and the invariants. Each issue has the
+hold note and its review focus in the latest comment.
+
 This document corrects the source-centric reading of the current model. It does not lower any gate, change
 the monochrome design, or relax I-6/I-7/I-9/I-10/I-11/I-16. Every screen change still needs a recorded
 decision and a phone check. The existing direct adapters (DSH, OpenCode, Pi through pi-web) stay as
@@ -387,6 +392,10 @@ harness to read another hub's credentials.
 
 ## 7. Immediate follow-ups
 
+- **Review hold:** #189-#193 (`status/deep-review`) are never closed merely because implementation lands.
+  The remote-setup requirement in #193 — a harness connection sets up OpenHub on that computer and that
+  connection can add other harness kinds for other agents on the same hub — is verified across Blood/core,
+  UI/UX, multi-agent behavior and security in the final deep review.
 - #190 can start first and is independent of UI refresh; #191 design review can proceed in parallel with
   #190, using the target model above and existing design system/components.
 - #192 needs #190; #193 needs #190 and a gateway design gate (D-93/D-150) and should extend rather than
