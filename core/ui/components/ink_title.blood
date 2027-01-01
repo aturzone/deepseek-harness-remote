@@ -1,0 +1,178 @@
+/// Bold comic / INK & IRON headline moments: a layered Poster splash, a Caption box and a Stamp chip.
+///
+/// All words are real Blood text nodes: the decorative ink and cel-colour copies behind the main word are
+/// marked decorative, so TalkBack reads the text once, wrapping is identical across layers (same content
+/// width and height) and Persian/RTL and 200 % font scaling work through `bidi.text` and the look's sizes.
+/// Only a Poster or Stamp may tilt, and only by `COMIC_TILT_DEG` (mirrored in RTL). No literal user text
+/// lives here. Tokens only; no drift and no idle frames.
+namespace openhub.ui.components.ink_title
+
+/// The three headline shapes: a big splash headline, a small comic caption box, an impact word chip.
+@derive(Copy, Eq)
+pub enum Variant { Poster, Caption, Stamp }
+
+pub fn poster<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: str, tone: Option<openhub.ui.system.comic.Tone> = Option.None,
+    tilt: bool = false,
+) {
+    let inks = openhub.ui.system.comic.inks(look)
+    let flow = v.style(ui.Style {
+        direction: look.direction()
+        rotation: if tilt { if look.rtl { -openhub.ui.tokens.COMIC_TILT_DEG } else { openhub.ui.tokens.COMIC_TILT_DEG } } else { 0.0 }
+    })
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_8, style: flow })
+    let cel = match tone {
+        .Some(t) => openhub.ui.system.comic.tone(inks, t)
+        .None => inks.cel
+    }
+    let font = poster_font(look)
+    let cel_shift = openhub.ui.tokens.COMIC_CEL_SHIFT
+    let ink_shift = openhub.ui.tokens.COMIC_INK_SHIFT
+    let splash = v.open_stack("splash", ui.Box { w: .Fill, h: .Hug })
+    // Back to front: cel-colour copy, deep ink copy, then the one accessible word on top.
+    layer(look, mut v, words, font, cel, cel_shift, cel_shift, cel_shift, cel_shift, true, false)
+    layer(look, mut v, words, font, inks.deep, ink_shift, ink_shift, cel_shift, cel_shift, true, false)
+    layer(look, mut v, words, font, look.colors.ink, 0.0, 0.0, cel_shift, cel_shift, false, true)
+    v.end(move splash)
+    // The ochre rule and ink underline of the design-bible poster, static and bounded (three strokes).
+    v.canvas_static("rule", ui.Size.new(openhub.ui.tokens.COMIC_RULE_W, openhub.ui.tokens.COMIC_RULE_H)) { mut c =>
+        let _ = openhub.ui.system.comic.brush_rule(
+            mut c, 0.0, openhub.ui.tokens.COMIC_RULE_H * 0.38, openhub.ui.tokens.COMIC_RULE_W,
+            openhub.ui.system.comic.ink_of(inks), openhub.ui.look.paint(inks.rule), openhub.ui.tokens.COMIC_PLATE_W,
+        )
+    }
+    v.decorative()
+    v.end(move g)
+}
+
+pub fn caption<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: str, tone: Option<openhub.ui.system.comic.Tone> = Option.None,
+) {
+    slab(look, mut v, key, words, tone, false, 0.0)
+}
+
+pub fn stamp<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: str, tone: Option<openhub.ui.system.comic.Tone> = Option.None,
+    tilt: bool = true,
+) {
+    let rotation = if tilt {
+        if look.rtl { -openhub.ui.tokens.COMIC_TILT_DEG } else { openhub.ui.tokens.COMIC_TILT_DEG }
+    } else { 0.0 }
+    slab(look, mut v, key, words, tone, true, rotation)
+}
+
+/// One entry point for callers that choose the shape at run time. `Caption` is upright; `Stamp` tilts only
+/// when `tilt` is true.
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: str, variant: Variant,
+    tone: Option<openhub.ui.system.comic.Tone> = Option.None, tilt: bool = false,
+) {
+    match variant {
+        .Poster => poster(look, mut v, key, words, tone, tilt)
+        .Caption => caption(look, mut v, key, words, tone)
+        .Stamp => stamp(look, mut v, key, words, tone, tilt)
+    }
+}
+
+priv fn poster_font(look: openhub.ui.look.Look) -> ui.Font {
+    let style = openhub.ui.typography.Style.Display
+    let size = look.sizes.of(style) * openhub.ui.tokens.COMIC_POSTER_GROW
+    let line = look.sizes.line(style) * openhub.ui.tokens.COMIC_POSTER_GROW
+    let spacing = if look.rtl { 0.0 } else { -0.02 * size }
+    ui.Font {
+        line_height: line
+        tabular_digits: true
+        letter_spacing: spacing
+        ..ui.Font.sized(size, openhub.ui.look.face(openhub.ui.typography.Weight.ExtraBold))
+    }
+}
+
+/// The comic caption box (Butter slab) or the Stamp chip (Magenta slab by default): a thick ink edge, an
+/// offset solid plate and layered word copies. The caller's tone picks the slab; the offset plate uses its
+/// print partner (hot↔cyan, butter↔magenta, lime↔magenta, cobalt↔butter, …).
+priv fn slab<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: str, tone: Option<openhub.ui.system.comic.Tone>, stamp: bool,
+    rotation: f32,
+) {
+    let inks = openhub.ui.system.comic.inks(look)
+    let fill_tone = match tone {
+        .Some(t) => t
+        .None => if stamp { openhub.ui.system.comic.Tone.Hot } else { openhub.ui.system.comic.Tone.Butter }
+    }
+    let fill = openhub.ui.system.comic.tone(inks, fill_tone)
+    let plate = openhub.ui.system.comic.tone(inks, openhub.ui.system.comic.partner(fill_tone))
+    let radius = if stamp { openhub.ui.tokens.RADIUS_CONTROL } else { openhub.ui.tokens.RADIUS_SMALL }
+    let pad_x = if stamp { openhub.ui.tokens.COMIC_STAMP_PAD_X } else { openhub.ui.tokens.COMIC_CAPTION_PAD_X }
+    let pad_y = if stamp { openhub.ui.tokens.COMIC_STAMP_PAD_Y } else { openhub.ui.tokens.COMIC_CAPTION_PAD_Y }
+    let offset = openhub.ui.tokens.COMIC_OFFSET
+    let flow = v.style(ui.Style { direction: look.direction(), rotation })
+    let g = v.open_stack(key, ui.Box { w: .Hug, h: .Hug, style: flow })
+    // The solid plate behind, offset down and to the trailing side (mirrored in RTL).
+    // Physical LTR offsets; the RTL layout mirrors the stack's children automatically.
+    let back_pad = ui.Insets { left: offset, top: offset }
+    let back = v.open_col("plate", ui.Box { w: .Fill, h: .Fill, pad: back_pad })
+    let plate_style = v.style(ui.Style {
+        bg: .Some(openhub.ui.look.paint(plate)), radius, squircle: true
+    })
+    v.rect("hard", ui.Box { w: .Fill, h: .Fill, style: plate_style })
+    v.decorative()
+    v.end(move back)
+
+    // The slab leaves room for that plate on its trailing side and bottom.
+    let front_pad = ui.Insets { right: offset, bottom: offset }
+    let front = v.open_col("front", ui.Box { w: .Fill, h: .Fill, pad: front_pad })
+    let slab_style = v.style(ui.Style {
+        direction: look.direction()
+        bg: .Some(openhub.ui.look.paint(fill))
+        radius
+        squircle: true
+        border_w: openhub.ui.tokens.COMIC_INK_W
+        border: .Some(openhub.ui.look.paint(inks.deep))
+        pad: ui.Insets.xy(pad_x, pad_y)
+    })
+    let box = v.open_col("box", ui.Box { w: .Fill, h: .Fill, style: slab_style })
+    let font = look.font(openhub.ui.typography.Style.Label)
+    let main = openhub.ui.system.comic.readable(fill)
+    let words_stack = v.open_stack("words", ui.Box { w: .Fill, h: .Hug })
+    if stamp {
+        let shift = openhub.ui.tokens.COMIC_INK_SHIFT
+        layer(look, mut v, words, font, inks.deep, shift, shift, shift, shift, true, false)
+    } else {
+        let cel = openhub.ui.tokens.COMIC_CAPTION_SHIFT
+        let ink = openhub.ui.tokens.COMIC_INK_SHIFT
+        layer(look, mut v, words, font, plate, cel, cel, cel, cel, true, false)
+        layer(look, mut v, words, font, inks.deep, ink, ink, cel, cel, true, false)
+    }
+    let widest = if stamp { openhub.ui.tokens.COMIC_INK_SHIFT } else { openhub.ui.tokens.COMIC_CAPTION_SHIFT }
+    layer(look, mut v, words, font, main, 0.0, 0.0, widest, widest, false, !stamp)
+    v.end(move words_stack)
+    v.end(move box)
+    v.end(move front)
+    v.end(move g)
+}
+
+/// One copy of `words` in a wrapper whose padding reserves `max` room while shifting the text by
+/// `(shift, shift)` toward the trailing-bottom. Every layer therefore has the same content width and height,
+/// so every copy wraps on exactly the same lines. Decorative copies are hidden from TalkBack.
+priv fn layer<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, words: str, font: ui.Font, color: u32, shift: f32, shift_y: f32,
+    max: f32, max_y: f32, hide: bool, heading: bool,
+) {
+    // Physical LTR padding: the RTL layout mirrors the layer inside the stack automatically.
+    let sx = shift
+    let lo = std.num.min<f32>(max, 0.0)
+    let hi = std.num.max<f32>(max, 0.0)
+    let wrap = v.open_col("layer", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: sx - lo, top: shift_y, right: hi - sx, bottom: max_y - shift_y }
+    })
+    let style = v.style(ui.Style {
+        direction: look.direction()
+        color: .Some(openhub.ui.look.paint(color))
+        font
+    })
+    openhub.ui.bidi.text(mut v, "word", words, .Fill, .Hug, style)
+    if hide { v.decorative() } else if heading { v.describe_heading() }
+    v.end(move wrap)
+}

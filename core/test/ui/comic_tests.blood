@@ -1,0 +1,533 @@
+/// The INK & IRON comic layer (`core/ui/system/comic.blood`, `ink_title`, `comic_panel`): palette and cover
+/// law, bounded canvases, determinism and idle, TalkBack once, RTL and 200 % text.
+namespace openhub.test.ui.comic
+
+@derive(Copy, Eq)
+priv enum Msg { None }
+
+priv fn look(mode: openhub.ui.tokens.Mode, accent: u32, scale: f32, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, accent)
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp * scale)
+        rtl
+        reduced
+    }
+}
+
+priv fn dark(rtl: bool) -> openhub.ui.look.Look {
+    look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 1.0, rtl, false)
+}
+
+priv fn light(rtl: bool) -> openhub.ui.look.Look {
+    look(openhub.ui.tokens.Mode.Light, openhub.ui.tokens.ACCENT_LIGHT, 1.0, rtl, false)
+}
+
+priv fn ink_of(color: u32) -> ui.Color { openhub.ui.look.paint(color) }
+
+priv fn ctx_new() -> ui.canvas.Ctx {
+    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 320.0, 200.0), 0u64)
+}
+
+priv fn piece(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let out: Vec<u8> = []
+    for k in at.to_u64()..(at + len).to_u64() { out.push(bytes[k]) }
+    str.from_utf8(out) ?? ""
+}
+
+// --- Palette and Cover Law
+
+test "the cover law flips the value and keeps text readable" {
+    for mode in [openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.Mode.Light] {
+        for accent in [openhub.ui.tokens.ACCENT_DARK, openhub.ui.tokens.ACCENT_LIGHT, 0x1A5CF2u32, 0xFFD21Au32] {
+            let p = openhub.ui.tokens.palette(mode, accent)
+            let c = openhub.ui.system.comic.cover_palette(p)
+            if mode == openhub.ui.tokens.Mode.Dark {
+                assert c.island == openhub.ui.tokens.COMIC_PAPER && c.ink == openhub.ui.tokens.COMIC_NAVY
+                assert c.mode == openhub.ui.tokens.Mode.Light
+            } else {
+                assert c.island == openhub.ui.tokens.COMIC_NAVY && c.ink == openhub.ui.tokens.COMIC_PAPER
+                assert c.mode == openhub.ui.tokens.Mode.Dark
+            }
+            assert openhub.ui.tokens.contrast(c.ink, c.island) >= openhub.ui.tokens.TEXT_CONTRAST
+            assert openhub.ui.tokens.contrast(c.quiet, c.island) >= openhub.ui.tokens.TEXT_CONTRAST
+            assert openhub.ui.tokens.contrast(c.accent_text, c.island) >= openhub.ui.tokens.TEXT_CONTRAST
+            // The opposite value is never the same as the page ground.
+            assert c.island != p.island && openhub.ui.tokens.contrast(c.island, p.ground) > 1.5
+        }
+    }
+}
+
+test "the loud print inks are vivid, not pure black or white, and readable with their derived ink" {
+    let loud: [u32; 6] = openhub.ui.system.comic.LOUD_INKS
+    for color in loud {
+        assert color != 0u32 && color != 0xFFFFFFu32 && color != 0x000000u32
+        assert openhub.ui.tokens.contrast(color, openhub.ui.system.comic.readable(color)) >= openhub.ui.tokens.TEXT_CONTRAST
+    }
+    // Every fixed comic colour avoids pure black and white too.
+    for color in [
+        openhub.ui.tokens.COMIC_PAPER, openhub.ui.tokens.COMIC_NAVY, openhub.ui.tokens.COMIC_PLUM,
+        openhub.ui.tokens.COMIC_NIGHT_INK, openhub.ui.tokens.COMIC_QUIET_PAPER, openhub.ui.tokens.COMIC_QUIET_NAVY,
+        openhub.ui.tokens.COMIC_PINK_HOT, openhub.ui.tokens.COMIC_PINK_SOFT, openhub.ui.tokens.COMIC_BUTTER,
+        openhub.ui.tokens.COMIC_ORANGE, openhub.ui.tokens.COMIC_CYAN, openhub.ui.tokens.COMIC_COBALT,
+        openhub.ui.tokens.COMIC_LIME, openhub.ui.tokens.COMIC_YELLOW, openhub.ui.tokens.COMIC_VIOLET,
+        openhub.ui.tokens.COMIC_RED,
+    ] { assert color != 0u32 && color != 0xFFFFFFu32 && color != 0x000000u32 }
+    // The three misregistration pairs return two distinct plates.
+    let inks = openhub.ui.system.comic.inks(dark(false))
+    for pair in [
+        openhub.ui.system.comic.Plates.WarmCool, openhub.ui.system.comic.Plates.SunOchre,
+        openhub.ui.system.comic.Plates.HotCool,
+    ] {
+        let (a, b) = openhub.ui.system.comic.plates(inks, pair)
+        assert a != b && a != 0u32 && b != 0u32
+    }
+    let (y, o, or) = openhub.ui.system.comic.sun_pair(inks)
+    assert y == openhub.ui.tokens.COMIC_YELLOW && o == openhub.ui.tokens.GOLD && or == openhub.ui.tokens.COMIC_ORANGE
+}
+
+// --- Bounded canvas helpers
+
+test "every comic helper caps itself at the canvas budget and never drops a stroke or triangle" {
+    let color = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY).with_alpha(openhub.ui.tokens.COMIC_DOT_ALPHA)
+    let ink = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY)
+    let accent = openhub.ui.look.paint(openhub.ui.tokens.COMIC_MAGENTA)
+    let st = openhub.ui.system.comic.pen_color(ink, openhub.ui.tokens.COMIC_PLATE_W)
+
+    let dots = ctx_new()
+    let n = openhub.ui.system.comic.dot_zone(mut dots, 0.0, 0.0, 320.0, 200.0, color, 9999u64)
+    assert n <= openhub.ui.tokens.COMIC_DOT_MAX && n > 0u64
+    assert ui.canvas.Ctx.len(dots) == n && ui.canvas.Ctx.tri_len(dots) == 0u64 && ui.canvas.Ctx.dropped(dots) == 0u64
+
+    let field = ctx_new()
+    let f = openhub.ui.system.comic.dot_field(mut field, 0.0, 0.0, 320.0, 200.0, color, 9999u64)
+    assert f <= openhub.ui.tokens.COMIC_DOT_MAX && f > 0u64 && ui.canvas.Ctx.dropped(field) == 0u64
+
+    let rays = ctx_new()
+    let r = openhub.ui.system.comic.sunburst(mut rays, 160.0, 100.0, 10.0, 80.0, 9999u64, st)
+    assert r <= openhub.ui.tokens.COMIC_SUNBURST_RAYS && ui.canvas.Ctx.len(rays) == r && ui.canvas.Ctx.dropped(rays) == 0u64
+
+    let lines = ctx_new()
+    let sl = openhub.ui.system.comic.speed_lines(mut lines, 0.0, 0.0, 320.0, 200.0, 160.0, 100.0, 9999u64, st)
+    assert sl <= openhub.ui.tokens.COMIC_SPEED_LINES && sl > 0u64 && ui.canvas.Ctx.len(lines) == sl && ui.canvas.Ctx.dropped(lines) == 0u64
+
+    let wedges = ctx_new()
+    let w = openhub.ui.system.comic.wedges(mut wedges, 160.0, 100.0, 20.0, 80.0, 9999u64, accent)
+    assert w <= openhub.ui.tokens.COMIC_WEDGE_RAYS && w > 0u64 && ui.canvas.Ctx.tri_len(wedges) <= ui.canvas.CTX_TRIS && ui.canvas.Ctx.dropped(wedges) == 0u64
+
+    let burst = ctx_new()
+    let b = openhub.ui.system.comic.impact_burst(mut burst, 160.0, 100.0, 30.0, 70.0, 9999u64, accent, ink, 2.0)
+    assert b <= openhub.ui.tokens.COMIC_BURST_POINTS && b == 12u64
+    assert ui.canvas.Ctx.tri_len(burst) == b * 2u64 && ui.canvas.Ctx.len(burst) == b * 2u64 && ui.canvas.Ctx.dropped(burst) == 0u64
+
+    let speech = ctx_new()
+    let s = openhub.ui.system.comic.speech_burst(mut speech, 160.0, 100.0, 80.0, 50.0, 9999u64, 220.0, 180.0, accent, ink, 2.0)
+    assert s <= 10u64 && s >= 4u64 && ui.canvas.Ctx.tri_len(speech) <= ui.canvas.CTX_TRIS && ui.canvas.Ctx.len(speech) <= ui.canvas.CTX_STROKES
+    assert ui.canvas.Ctx.dropped(speech) == 0u64
+
+    let ribbons = ctx_new()
+    assert openhub.ui.system.comic.ribbon(mut ribbons, 10.0, 20.0, 280.0, 40.0, 14.0, accent, ink, 2.0)
+    assert ui.canvas.Ctx.tri_len(ribbons) == 6u64 && ui.canvas.Ctx.len(ribbons) == 6u64 && ui.canvas.Ctx.dropped(ribbons) == 0u64
+
+    let panel = ctx_new()
+    let cp = openhub.ui.system.comic.clipped_panel(mut panel, 10.0, 10.0, 260.0, 150.0, 24.0, ink, 2.5, accent, openhub.ui.tokens.COMIC_PLATE_OFFSET)
+    assert cp == 10u64 && ui.canvas.Ctx.len(panel) == 10u64 && ui.canvas.Ctx.dropped(panel) == 0u64
+
+    let frame = ctx_new()
+    let wf = openhub.ui.system.comic.wobble_frame(mut frame, 10.0, 10.0, 280.0, 160.0, ink, 2.5, openhub.ui.tokens.COMIC_FRAME_GAP, ink, 2u64)
+    assert wf == 48u64 && ui.canvas.Ctx.len(frame) == 48u64 && ui.canvas.Ctx.dropped(frame) == 0u64
+
+    let corner = ctx_new()
+    let cw = openhub.ui.system.comic.corner_wobble(mut corner, openhub.ui.tokens.COMIC_FRAME_CORNER, 0u8, ink, 3.0, 5.0, ink, 7u64)
+    assert cw == 4u64 && ui.canvas.Ctx.len(corner) == 4u64 && ui.canvas.Ctx.dropped(corner) == 0u64
+
+    let plates = ctx_new()
+    let mr = openhub.ui.system.comic.misregistration(mut plates, 20.0, 20.0, 100.0, 60.0, openhub.ui.tokens.COMIC_PLATE_OFFSET, accent, ink)
+    assert mr == 4u64 && ui.canvas.Ctx.tri_len(plates) == 4u64 && ui.canvas.Ctx.dropped(plates) == 0u64
+
+    let ghosts = ctx_new()
+    let gh = openhub.ui.system.comic.plate_ghosts(mut ghosts, 10.0, 10.0, 200.0, 100.0, 18.0, accent, ink, openhub.ui.tokens.COMIC_PLATE_W, openhub.ui.tokens.COMIC_PLATE_W)
+    assert gh == 16u64 && ui.canvas.Ctx.len(ghosts) == 16u64 && ui.canvas.Ctx.dropped(ghosts) == 0u64
+
+    let marks = ctx_new()
+    let rule = openhub.ui.system.comic.brush_rule(mut marks, 4.0, 4.0, 90.0, ink, accent, 3.0)
+    let star = openhub.ui.system.comic.sparkle(mut marks, 120.0, 20.0, 8.0, st)
+    let cb = openhub.ui.system.comic.corner_burst(mut marks, 160.0, 20.0, 4.0, 16.0, 9999u64, st)
+    assert rule == 3u64 && star == 4u64 && cb <= openhub.ui.tokens.COMIC_CORNER_RAYS && ui.canvas.Ctx.dropped(marks) == 0u64
+}
+
+test "a canvas that calls helpers far past its budget still drops nothing" {
+    let color = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY).with_alpha(openhub.ui.tokens.COMIC_DOT_ALPHA)
+    let ink = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY)
+    let accent = openhub.ui.look.paint(openhub.ui.tokens.COMIC_MAGENTA)
+    let st = openhub.ui.system.comic.pen_color(ink, openhub.ui.tokens.COMIC_PLATE_W)
+    let c = ctx_new()
+    for i in 0u64..20u64 {
+        let _ = openhub.ui.system.comic.dot_zone(mut c, 0.0, 0.0, 320.0, 200.0, color, 9999u64)
+        let _ = openhub.ui.system.comic.impact_burst(mut c, 160.0, 100.0, 20.0, 70.0, 9999u64, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.speech_burst(mut c, 100.0, 100.0, 40.0, 30.0, 9999u64, 120.0, 140.0, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.wedges(mut c, 160.0, 100.0, 20.0, 80.0, 9999u64, accent)
+        let _ = openhub.ui.system.comic.wobble_frame(mut c, 10.0, 10.0, 280.0, 160.0, ink, 2.5, 5.0, ink, 9u64)
+        let _ = openhub.ui.system.comic.sunburst(mut c, 160.0, 100.0, 10.0, 80.0, 9999u64, st)
+        let _ = openhub.ui.system.comic.speed_lines(mut c, 0.0, 0.0, 320.0, 200.0, 160.0, 100.0, 9999u64, st)
+        let _ = openhub.ui.system.comic.corner_burst(mut c, 20.0, 20.0, 4.0, 14.0, 9999u64, st)
+        let _ = openhub.ui.system.comic.ribbon(mut c, 10.0, 20.0, 240.0, 30.0, 12.0, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.plate_ghosts(mut c, 10.0, 10.0, 200.0, 100.0, 18.0, accent, ink, 3.0, 3.0)
+        let _ = openhub.ui.system.comic.sparkle(mut c, 40.0, 40.0, 8.0, st)
+        let _ = i
+    }
+    assert ui.canvas.Ctx.len(c) <= openhub.ui.tokens.COMIC_MAX_STROKES
+    assert ui.canvas.Ctx.tri_len(c) <= openhub.ui.tokens.COMIC_MAX_TRIS
+    assert ui.canvas.Ctx.dropped(c) == 0u64
+}
+
+// --- Scene helpers
+
+priv struct Film { w: ui.Scene<Msg>, shell: ui.FakeShell, frame: u64 }
+
+priv fn show(mut f: Film, c: Case) {
+    f.frame = 1
+    let state = c
+    f.w.input_with(mut state, ui.Input.Tick { now_ns: f.frame * 16666667u64 }, draw_case, |mut _s, move _m, move cmds| { cmds })
+    let _ = f.w.step_with(c, mut f.shell, ui.OutlineText { line: 22.0 }, draw_case)
+}
+
+priv fn next(mut f: Film, c: Case) -> ui.engine.FrameKind {
+    f.frame += 1
+    let state = c
+    f.w.input_with(mut state, ui.Input.Tick { now_ns: f.frame * 16666667u64 }, draw_case, |mut _s, move _m, move cmds| { cmds })
+    f.w.step_with(c, mut f.shell, ui.OutlineText { line: 22.0 }, draw_case)
+}
+
+priv fn snapshot(w: ui.Scene<Msg>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in w.slab.v.decl.strokes {
+        let ctrl = std.simd.f32x4.to_array(s.ctrl)
+        for k in 0..4 { out.push(ctrl[k]) }
+        let end = std.simd.f32x4.to_array(s.end_w)
+        for k in 0..4 { out.push(end[k]) }
+        let ink = std.simd.f16x4.to_array(s.ink)
+        for k in 0..4 { out.push(ink[k].to_f32()) }
+    }
+    out
+}
+
+priv fn count_canvas_drops(w: ui.Scene<Msg>) -> u64 {
+    let n = 0u64
+    for rec in w.slab.v.decl.canvases { n += rec.dropped.to_u64() }
+    n
+}
+
+priv fn any_drift(w: ui.Scene<Msg>) -> bool {
+    for rec in w.slab.v.decl.canvases { if rec.drifts { return true } }
+    false
+}
+
+priv fn is_decorative(d: ui.engine.Decl, i: u64) -> bool {
+    for m in d.marks { if m.node.to_u64() == i && m.decorative { return true } }
+    false
+}
+
+priv fn says(d: ui.engine.Decl, i: u64, words: str) -> bool {
+    if !(d.kind[i] is .Text) { return false }
+    if d.text_len[i] > 0u32 && piece(d.bytes, d.text_at[i], d.text_len[i]) == words { return true }
+    for m in d.marks {
+        if m.node.to_u64() == i && m.extra == ui.engine.MARK_LABEL && piece(d.bytes, m.value_at, m.value_len) == words { return true }
+    }
+    false
+}
+
+priv fn audited(w: ui.Scene<Msg>, words: str) -> (u64, u64) {
+    let d = w.slab.v.decl
+    let seen = 0u64
+    let hidden = 0u64
+    for i in 0..d.len() {
+        if says(d, i, words) {
+            if is_decorative(d, i) { hidden += 1u64 } else { seen += 1u64 }
+        }
+    }
+    (seen, hidden)
+}
+
+priv fn heading_on(w: ui.Scene<Msg>, i: u64) -> bool {
+    for m in w.slab.v.decl.marks { if m.node.to_u64() == i && m.is_heading { return true } }
+    false
+}
+
+priv fn index_of_text(w: ui.Scene<Msg>, words: str) -> Option<u64> {
+    let d = w.slab.v.decl
+    for i in 0..d.len() {
+        if says(d, i, words) && !is_decorative(d, i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn label_of(w: ui.Scene<Msg>, words: str) -> bool {
+    for m in w.slab.v.decl.marks {
+        if m.extra == ui.engine.MARK_LABEL && piece(w.slab.v.decl.bytes, m.value_at, m.value_len) == words { return true }
+    }
+    false
+}
+
+// --- ink_title
+
+@derive(Copy)
+priv struct Case {
+    look: openhub.ui.look.Look
+    title: bool = false
+    hero: bool = false
+    dots: bool = false
+    burst: bool = false
+    variant: openhub.ui.components.ink_title.Variant = openhub.ui.components.ink_title.Variant.Poster
+    tone: Option<openhub.ui.system.comic.Tone> = Option.None
+    tilt: bool = false
+    long: bool = false
+    stamp: bool = false
+}
+
+priv fn title_words(c: Case) -> str {
+    if c.look.rtl {
+        if c.long { "این یک عنوان بسیار طولانی آزمایشی برای شکستن خط در اندازه بزرگ است" } else { "سلام دنیا" }
+    } else {
+        if c.long { "A very long headline that has to wrap cleanly across lines at two hundred percent" } else { "No sources yet" }
+    }
+}
+
+priv fn body_words(c: Case) -> str {
+    if c.look.rtl {
+        if c.long { "این متن بدنه آزمایشی طولانی است تا در اندازه بزرگ به درستی شکسته شود" } else { "یک متن کوتاه" }
+    } else {
+        if c.long { "A long body sentence that has to wrap cleanly inside the panel at two hundred percent" } else { "A short body line" }
+    }
+}
+
+priv fn draw_case(c: Case, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { w: .Fill, h: .Fill, style: openhub.ui.look.flow(c.look, mut v) })
+    if c.title || c.hero {
+        let words = if c.look.rtl { "وضعیت" } else { "Status" }
+        let note = if c.look.rtl { "یادداشت" } else { "Quiet note" }
+        let opts = openhub.ui.components.comic_panel.Options {
+            title: if c.title { words } else { "" }
+            note: if c.title { note } else { "" }
+            label: "Panel label"
+            hero: c.hero
+            header_dots: c.dots
+            corner_burst: c.burst
+        }
+        let body_look = if c.hero { openhub.ui.system.comic.cover_look(c.look) } else { c.look }
+        openhub.ui.components.comic_panel.draw(c.look, mut v, "it", opts, |mut v| {
+            let style = openhub.ui.look.text(body_look, mut v, openhub.ui.typography.Style.Body, body_look.colors.ink)
+            openhub.ui.bidi.text(mut v, "body", body_words(c), .Fill, .Hug, style)
+        })
+    } else {
+        let words = title_words(c)
+        openhub.ui.components.ink_title.draw(c.look, mut v, "it", words, c.variant, c.tone, c.tilt)
+    }
+    v.end(move root)
+}
+
+priv fn an_ink_case(l: openhub.ui.look.Look, variant: openhub.ui.components.ink_title.Variant, tilt: bool, long: bool) -> Case {
+    Case { look: l, variant, tilt, long }
+}
+
+priv fn all_ink_cases() -> Vec<Case> {
+    let out: Vec<Case> = []
+    for l in [dark(false), dark(true), light(false), light(true), look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 2.0, false, false), look(openhub.ui.tokens.Mode.Light, openhub.ui.tokens.ACCENT_LIGHT, 2.0, true, true)] {
+        out.push(an_ink_case(l, openhub.ui.components.ink_title.Variant.Poster, false, false))
+        out.push(an_ink_case(l, openhub.ui.components.ink_title.Variant.Poster, true, true))
+        out.push(an_ink_case(l, openhub.ui.components.ink_title.Variant.Caption, false, false))
+        out.push(an_ink_case(l, openhub.ui.components.ink_title.Variant.Stamp, true, false))
+        out.push(an_ink_case(l, openhub.ui.components.ink_title.Variant.Stamp, false, false))
+    }
+    out
+}
+
+test "ink_title speaks once, decorates invisibly, wraps and rests" {
+    for c in all_ink_cases() {
+        let f = Film { w: ui.Scene.open<Msg>(96, 360.0, 900.0), shell: ui.FakeShell {}, frame: 0 }
+        show(mut f, c)
+        assert count_canvas_drops(f.w) == 0u64 && !any_drift(f.w)
+        let (seen, hidden) = audited(f.w, title_words(c))
+        assert seen == 1u64 && hidden >= 1u64
+        let .Some(i) = index_of_text(f.w, title_words(c)) else { assert false; return }
+        let heading = c.variant != openhub.ui.components.ink_title.Variant.Stamp
+        assert heading_on(f.w, i) == heading
+        // Nothing leaves the screen width, even with long copy and 200 % text.
+        for k in 0..f.w.slab.laid.target.len() {
+            let r = f.w.slab.laid.target[k]
+            if r.w > 0.0 { assert r.x >= -0.5 && r.x + r.w <= 360.5 }
+        }
+        // Tilt only where requested, mirrored in RTL.
+        let turned = false
+        for st in f.w.slab.v.decl.styles {
+            if st.rotation.abs() > 0.01 { turned = true; assert (st.rotation - (if c.look.rtl { -openhub.ui.tokens.COMIC_TILT_DEG } else { openhub.ui.tokens.COMIC_TILT_DEG })).abs() < 0.01 }
+        }
+        assert turned == c.tilt
+        // The next tick is idle and draws the same strokes.
+        let before = snapshot(f.w)
+        f.frame = 1
+        let kind = next(mut f, c)
+        assert kind == ui.engine.FrameKind.Idle && !f.w.wants_frame_now()
+        assert snapshot(f.w) == before
+    }
+}
+
+test "ink_title grows with font scale to 200 percent" {
+    let small = look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 1.0, false, false)
+    let big = look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 2.0, false, false)
+    let c1 = an_ink_case(small, openhub.ui.components.ink_title.Variant.Poster, false, false)
+    let c2 = an_ink_case(big, openhub.ui.components.ink_title.Variant.Poster, false, false)
+    let f1 = Film { w: ui.Scene.open<Msg>(64, 360.0, 1200.0), shell: ui.FakeShell {}, frame: 0 }
+    show(mut f1, c1)
+    let f2 = Film { w: ui.Scene.open<Msg>(64, 360.0, 1200.0), shell: ui.FakeShell {}, frame: 0 }
+    show(mut f2, c2)
+    let .Some(i1) = index_of_text(f1.w, title_words(c1)) else { assert false; return }
+    let .Some(i2) = index_of_text(f2.w, title_words(c2)) else { assert false; return }
+    assert f2.w.slab.laid.target[i2].h > f1.w.slab.laid.target[i1].h
+    assert f2.w.slab.laid.target[i2].h < 500.0
+}
+
+// --- comic_panel
+
+priv fn panel_case(l: openhub.ui.look.Look, hero: bool, dots: bool, burst: bool, long: bool) -> Case {
+    Case { look: l, title: true, hero, dots, burst, long }
+}
+
+priv fn all_panel_cases() -> Vec<Case> {
+    let out: Vec<Case> = []
+    for l in [dark(false), dark(true), light(false), light(true), look(openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.ACCENT_DARK, 2.0, false, false), look(openhub.ui.tokens.Mode.Light, openhub.ui.tokens.ACCENT_LIGHT, 2.0, true, true)] {
+        out.push(panel_case(l, false, false, false, false))
+        out.push(panel_case(l, false, true, true, true))
+        out.push(panel_case(l, true, true, true, false))
+        out.push(panel_case(l, true, false, false, true))
+    }
+    out
+}
+
+test "comic_panel groups accessibly, keeps readable ink, opposite value covers and budgets" {
+    for c in all_panel_cases() {
+        let f = Film { w: ui.Scene.open<Msg>(128, 360.0, 1400.0), shell: ui.FakeShell {}, frame: 0 }
+        show(mut f, c)
+        assert count_canvas_drops(f.w) == 0u64 && !any_drift(f.w)
+        // Every canvas is far inside the Cover budget and the global one.
+        for rec in f.w.slab.v.decl.canvases {
+            let n = rec.to - rec.from
+            assert n.to_u64() <= openhub.ui.tokens.COMIC_COVER_STROKES && n.to_u64() <= openhub.ui.tokens.COMIC_MAX_STROKES
+        }
+        assert f.w.slab.v.decl.tris.len() <= openhub.ui.tokens.COMIC_COVER_TRIS
+        // Accessible group label, title once as a heading, body once.
+        assert label_of(f.w, "Panel label")
+        let title = if c.look.rtl { "وضعیت" } else { "Status" }
+        let (t_seen, _) = audited(f.w, title)
+        let (b_seen, _) = audited(f.w, body_words(c))
+        assert t_seen == 1u64 && b_seen == 1u64
+        let .Some(ti) = index_of_text(f.w, title) else { assert false; return }
+        assert heading_on(f.w, ti)
+        // The body is readable: cover value flips ink for hero, and the body never uses the page ink on a cover.
+        let .Some(bi) = index_of_text(f.w, body_words(c)) else { assert false; return }
+        let body_color = f.w.slab.v.decl.styles[f.w.slab.v.decl.style[bi].to_u64()].color
+        if c.hero {
+            let expected = if c.look.colors.mode == openhub.ui.tokens.Mode.Dark {
+                openhub.ui.tokens.COMIC_NAVY
+            } else { openhub.ui.tokens.COMIC_PAPER }
+            assert body_color == .Some(ink_of(expected))
+        } else {
+            assert body_color == .Some(ink_of(c.look.colors.ink))
+        }
+        // Every laid box stays inside the 360 dp window.
+        for k in 0..f.w.slab.laid.target.len() {
+            let r = f.w.slab.laid.target[k]
+            if r.w > 0.0 { assert r.x >= -0.5 && r.x + r.w <= 360.5 }
+        }
+        // Idle second frame and identical strokes.
+        let before = snapshot(f.w)
+        f.frame = 1
+        let kind = next(mut f, c)
+        assert kind == ui.engine.FrameKind.Idle && !f.w.wants_frame_now()
+        assert snapshot(f.w) == before
+    }
+}
+
+test "a hero cover shows its halftone block and never puts dots behind the title" {
+    for l in [dark(false), dark(true), light(false), light(true)] {
+        let c = panel_case(l, true, true, true, false)
+        let f = Film { w: ui.Scene.open<Msg>(128, 360.0, 900.0), shell: ui.FakeShell {}, frame: 0 }
+        show(mut f, c)
+        let dots = f.w.rect_of(ui.key("root").child("it").child("panel").child("face").child("cover").child("inner").child("halftone").child("cover_dots")) ?? ui.Rect.zero()
+        let title = f.w.rect_of(ui.key("root").child("it").child("panel").child("face").child("cover").child("inner").child("band").child("title")) ?? ui.Rect.zero()
+        assert dots.w > 0.0 && dots.h > 0.0 && title.w > 0.0 && title.h > 0.0
+        // Dots are a separate block above the title band, so no dot sits behind a word.
+        assert dots.y + dots.h <= title.y + 0.5
+    }
+}
+
+test "a regular panel places its plate on the trailing side and mirrors in RTL" {
+    let ltr = Film { w: ui.Scene.open<Msg>(64, 360.0, 500.0), shell: ui.FakeShell {}, frame: 0 }
+    show(mut ltr, panel_case(dark(false), false, false, false, false))
+    let rtl = Film { w: ui.Scene.open<Msg>(64, 360.0, 500.0), shell: ui.FakeShell {}, frame: 0 }
+    show(mut rtl, panel_case(dark(true), false, false, false, false))
+    let inside_l = ltr.w.rect_of(ui.key("root").child("it").child("panel").child("inner")) ?? ui.Rect.zero()
+    let inside_r = rtl.w.rect_of(ui.key("root").child("it").child("panel").child("inner")) ?? ui.Rect.zero()
+    assert inside_l.w > 0.0 && inside_r.w > 0.0
+    assert (inside_r.x - inside_l.x - openhub.ui.tokens.COMIC_OFFSET).abs() < 0.75
+}
+
+test "a hero cover keeps its canvas under the Cover budget and static" {
+    let c = panel_case(dark(false), true, true, true, true)
+    let f = Film { w: ui.Scene.open<Msg>(128, 390.0, 1800.0), shell: ui.FakeShell {}, frame: 0 }
+    show(mut f, c)
+        let strokes = 0u64
+    for rec in f.w.slab.v.decl.canvases {
+        strokes += (rec.to - rec.from).to_u64()
+        assert rec.dropped == 0u32 && !rec.drifts
+    }
+    assert strokes <= openhub.ui.tokens.COMIC_COVER_STROKES
+    assert !f.w.wants_frame_now()
+    f.frame = 1
+    assert next(mut f, c) == ui.engine.FrameKind.Idle
+}
+
+// A canvas of every helper drawn in one static box, to prove determinism and idle through the toolkit.
+priv fn comic_helper_canvas(mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { w: .Fill, h: .Fill })
+    let ink = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY)
+    let accent = openhub.ui.look.paint(openhub.ui.tokens.COMIC_MAGENTA)
+    let dots = openhub.ui.look.paint(openhub.ui.tokens.COMIC_NAVY).with_alpha(openhub.ui.tokens.COMIC_DOT_ALPHA)
+    let st = openhub.ui.system.comic.pen_color(ink, openhub.ui.tokens.COMIC_PLATE_W)
+    v.canvas_static("art", ui.Size.new(320.0, 200.0)) { mut c =>
+        let _ = openhub.ui.system.comic.dot_zone(mut c, 0.0, 0.0, 120.0, 60.0, dots, openhub.ui.tokens.COMIC_DOT_MAX)
+        let _ = openhub.ui.system.comic.misregistration(mut c, 20.0, 75.0, 120.0, 80.0, openhub.ui.tokens.COMIC_PLATE_OFFSET, accent, ink)
+        let _ = openhub.ui.system.comic.plate_ghosts(mut c, 20.0, 75.0, 120.0, 80.0, 18.0, accent, ink, 3.0, 3.0)
+        let _ = openhub.ui.system.comic.wedges(mut c, 250.0, 100.0, 16.0, 62.0, 12u64, accent)
+        let _ = openhub.ui.system.comic.sunburst(mut c, 250.0, 100.0, 18.0, 66.0, 18u64, st)
+        let _ = openhub.ui.system.comic.impact_burst(mut c, 250.0, 170.0, 10.0, 24.0, 10u64, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.speech_burst(mut c, 60.0, 30.0, 36.0, 24.0, 8u64, 96.0, 66.0, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.speed_lines(mut c, 160.0, 0.0, 150.0, 60.0, 235.0, 30.0, 12u64, st)
+        let _ = openhub.ui.system.comic.ribbon(mut c, 170.0, 130.0, 130.0, 24.0, 10.0, accent, ink, 2.0)
+        let _ = openhub.ui.system.comic.brush_rule(mut c, 20.0, 175.0, 100.0, ink, accent, 3.0)
+        let _ = openhub.ui.system.comic.sparkle(mut c, 300.0, 30.0, 9.0, st)
+        let _ = openhub.ui.system.comic.corner_burst(mut c, 300.0, 160.0, 3.0, 14.0, openhub.ui.tokens.COMIC_CORNER_RAYS, st)
+    }
+    v.decorative()
+    v.end(move root)
+}
+
+priv fn draw_helpers(c: Case, mut v: ui.View<Msg>) {
+    let _ = c
+    comic_helper_canvas(mut v)
+}
+
+test "comic marks are deterministic, bounded and static at rest" {
+    let dummy = Case { look: dark(false) }
+    let s1 = ui.FakeShell {}
+    let s2 = ui.FakeShell {}
+    let w1 = ui.Scene.open<Msg>(64, 360.0, 300.0)
+    let w2 = ui.Scene.open<Msg>(64, 360.0, 300.0)
+    let _ = w1.step_with(dummy, mut s1, ui.OutlineText { line: 22.0 }, draw_helpers)
+    let _ = w2.step_with(dummy, mut s2, ui.OutlineText { line: 22.0 }, draw_helpers)
+    assert snapshot(w1) == snapshot(w2)
+    assert count_canvas_drops(w1) == 0u64 && !any_drift(w1)
+    assert w1.slab.v.decl.strokes.len() <= openhub.ui.tokens.COMIC_MAX_STROKES
+    assert w1.slab.v.decl.tris.len() <= openhub.ui.tokens.COMIC_MAX_TRIS
+    let st = w1.slab.v.decl.strokes.len()
+    assert st > 0u64
+}
