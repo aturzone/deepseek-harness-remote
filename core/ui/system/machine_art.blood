@@ -1,0 +1,947 @@
+/// INK & IRON painted 3D drawing library for `ui.canvas` (direction-critique.md §5, team/overkill-art).
+///
+/// Everything here is original Blood geometry: layered filled planes (`Ctx.tri` flat and Gouraud) plus hard round
+/// strokes for ink, specular bands, glints and print marks. The look follows the art bible:
+///
+///   - five values on every form: ink, hue-shifted shade shape, body, bounded light shape, spec + cool rim bounce;
+///   - light always from the upper-left (~10–11 o'clock), cool bounce from the lower-right;
+///   - gold, chrome, steel, pearl, enamel, leather and paper ramps (never mixed towards black);
+///   - print: Ben-Day halftone in three dot sizes on a 5 dp hex grid, 2.5–3 dp misregistration plates,
+///     hand-wobbled double frames, impact stars, speed wedges, projected cubes;
+///   - cover inversion (Cover Law): a dark-mode plate is PRINT_PAPER with plum ink, a light-mode plate is STUDIO_NAVY
+///     with cream ink; art on a night plate carries a paper sticker rim (Paper Sticker Law).
+///
+/// Every function is deterministic (index hashes only, no clock, no rand), draws with `Drift.Still` only, and stays
+/// inside the canvas limits (`ui.canvas.CTX_STROKES` 256, `ui.canvas.CTX_TRIS` 128). No function allocates.
+namespace openhub.ui.system.machine_art
+
+// --- Material ramps (hue-shifted shadow, base, light, spec, bounce)
+
+@derive(Copy, Eq)
+pub struct Ramp {
+    pub shadow: u32
+    pub base: u32
+    pub light: u32
+    pub spec: u32
+    pub bounce: u32
+}
+
+pub fn ramp_gold() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.GOLD_SHADE, base: openhub.ui.tokens.STUDIO_OCHRE, light: openhub.ui.tokens.GOLD_LIGHT, spec: openhub.ui.tokens.GOLD_SPEC, bounce: openhub.ui.tokens.GOLD_BOUNCE }
+}
+
+pub fn ramp_chrome() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.CHROME_SHADOW, base: openhub.ui.tokens.CHROME_BASE, light: openhub.ui.tokens.CHROME_LIGHT, spec: openhub.ui.tokens.CHROME_SPEC, bounce: openhub.ui.tokens.CHROME_BOUNCE }
+}
+
+pub fn ramp_steel() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.STEEL_SHADOW, base: openhub.ui.tokens.STEEL_BASE, light: openhub.ui.tokens.STEEL_GLINT, spec: openhub.ui.tokens.STEEL_SPEC, bounce: openhub.ui.tokens.CHROME_BOUNCE }
+}
+
+pub fn ramp_pearl() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.PEARL_SHADOW, base: openhub.ui.tokens.PEARL_INK, light: openhub.ui.tokens.PEARL_LIGHT, spec: openhub.ui.tokens.PEARL_SPEC, bounce: openhub.ui.tokens.PEARL_CYAN_BOUNCE }
+}
+
+pub fn ramp_orange() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_ORANGE_SHADOW, base: openhub.ui.tokens.BODY_ORANGE, light: openhub.ui.tokens.ENAMEL_ORANGE_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.GOLD_BOUNCE }
+}
+
+pub fn ramp_cobalt() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_COBALT_SHADOW, base: openhub.ui.tokens.BODY_COBALT, light: openhub.ui.tokens.ENAMEL_COBALT_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.CHROME_BOUNCE }
+}
+
+pub fn ramp_cobalt_bright() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_COBALT_SHADOW, base: openhub.ui.tokens.IRON_COBALT, light: openhub.ui.tokens.ENAMEL_COBALT_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.CHROME_BOUNCE }
+}
+
+pub fn ramp_magenta() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_MAGENTA_SHADOW, base: openhub.ui.tokens.IRON_MAGENTA, light: openhub.ui.tokens.ENAMEL_MAGENTA_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.PEARL_PINK_BOUNCE }
+}
+
+pub fn ramp_lime() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_LIME_SHADOW, base: openhub.ui.tokens.IRON_LIME, light: openhub.ui.tokens.ENAMEL_LIME_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.IRON_YELLOW }
+}
+
+pub fn ramp_yellow() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_YELLOW_SHADOW, base: openhub.ui.tokens.IRON_YELLOW, light: openhub.ui.tokens.ENAMEL_YELLOW_LIGHT, spec: openhub.ui.tokens.GOLD_SPEC, bounce: openhub.ui.tokens.GOLD_BOUNCE }
+}
+
+pub fn ramp_violet() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.ENAMEL_VIOLET_SHADOW, base: openhub.ui.tokens.ENAMEL_VIOLET, light: openhub.ui.tokens.ENAMEL_VIOLET_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.CHROME_BOUNCE }
+}
+
+pub fn ramp_leather() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.LEATHER_SHADOW, base: openhub.ui.tokens.LEATHER_BASE, light: openhub.ui.tokens.LEATHER_LIGHT, spec: openhub.ui.tokens.PRINT_PAPER_LIGHT, bounce: openhub.ui.tokens.GOLD_BOUNCE }
+}
+
+pub fn ramp_paper() -> Ramp {
+    Ramp { shadow: openhub.ui.tokens.PRINT_PAPER_SHADOW, base: openhub.ui.tokens.PRINT_PAPER, light: openhub.ui.tokens.PRINT_PAPER_LIGHT, spec: openhub.ui.tokens.GOLD_SPEC, bounce: openhub.ui.tokens.STUDIO_GREY }
+}
+
+/// A ramp for the user's accent colour: shadow hue shifts warm and darkens, light shifts cool and lifts; never pure black.
+pub fn ramp_of(rgb: u32) -> Ramp {
+    let h = openhub.ui.tokens.Hsv.from_rgb(rgb)
+    let sat = std.num.min<f32>(h.saturation, 1.0)
+    let dim = if h.brightness > 0.22 { h.brightness * 0.62 } else { 0.22 }
+    let lift = std.num.min<f32>(h.brightness + 0.26, 1.0)
+    let shade = openhub.ui.tokens.Hsv { hue: wrap_hue(h.hue + 9.0), saturation: std.num.min<f32>(sat * 1.06 + 0.06, 1.0), brightness: dim }.to_rgb()
+    let light = openhub.ui.tokens.Hsv { hue: wrap_hue(h.hue - 5.0), saturation: sat * 0.72, brightness: lift }.to_rgb()
+    Ramp {
+        shadow: shade
+        base: rgb
+        light
+        spec: openhub.ui.tokens.mix(light, openhub.ui.tokens.PRINT_PAPER_LIGHT, 0.62)
+        bounce: openhub.ui.tokens.CHROME_BOUNCE
+    }
+}
+
+priv fn wrap_hue(h: f32) -> f32 {
+    let x = h
+    while x >= 360.0 { x = x - 360.0 }
+    while x < 0.0 { x = x + 360.0 }
+    x
+}
+
+// --- Small numeric helpers
+
+pub fn turn() -> f32 { openhub.ui.shape.quarter_turn() * 4.0 }
+
+pub fn pi() -> f32 { openhub.ui.shape.quarter_turn() * 2.0 }
+
+pub fn clamp01(x: f32) -> f32 { if x > 1.0 { 1.0 } else if x > 0.0 { x } else { 0.0 } }
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * clamp01(t) }
+
+pub fn colour(rgb: u32, alpha: f32 = 1.0) -> ui.Color { openhub.ui.look.paint(rgb).with_alpha(alpha) }
+
+pub fn polar(cx: f32, cy: f32, r: f32, angle: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(cx + std.f32.cos(angle) * r, cy + std.f32.sin(angle) * r)
+}
+
+/// A deterministic wobble in -1..1 for hand-inked lines. One seed per drawing, never re-seeded.
+priv fn wob(seed: u64, i: u64) -> f32 {
+    let h = (i * 17u64 + seed * 29u64 + 5u64) % 13u64
+    (h.to_f32() - 6.0) / 6.0
+}
+
+// --- Cover / plate tones (Cover Law + Paper Sticker Law)
+
+/// Dark mode rests its hero on PRINT_PAPER; light mode rests it on STUDIO_NAVY.
+pub fn cover_is_paper(look: openhub.ui.look.Look) -> bool { look.colors.mode == openhub.ui.tokens.Mode.Dark }
+
+pub fn cover_field(look: openhub.ui.look.Look) -> u32 {
+    if cover_is_paper(look) { openhub.ui.tokens.PRINT_PAPER } else { openhub.ui.tokens.STUDIO_NAVY }
+}
+
+/// The ink of the cover's frame and halftone: plum on paper, print paper on navy.
+pub fn cover_ink(look: openhub.ui.look.Look) -> ui.Color {
+    if cover_is_paper(look) { colour(openhub.ui.tokens.INK_PLUM) } else { colour(openhub.ui.tokens.PRINT_PAPER) }
+}
+
+/// The ink that outlines painted objects: plum on paper, night ink on navy (with a paper sticker rim).
+pub fn object_ink(look: openhub.ui.look.Look) -> ui.Color {
+    if cover_is_paper(look) { colour(openhub.ui.tokens.INK_PLUM) } else { colour(openhub.ui.tokens.INK_NIGHT) }
+}
+
+/// True on a navy (night) plate, where 3D objects carry a cream sticker rim outside their ink line.
+pub fn needs_sticker(look: openhub.ui.look.Look) -> bool { !cover_is_paper(look) }
+
+/// The halftone's ink: navy on paper, cream on navy.
+pub fn dot_ink(look: openhub.ui.look.Look, alpha: f32) -> ui.Color {
+    if cover_is_paper(look) { colour(openhub.ui.tokens.STUDIO_NAVY, alpha) } else { colour(openhub.ui.tokens.PRINT_PAPER, alpha) }
+}
+
+/// The halftone's second plate: warm ochre on paper, cyan on navy.
+pub fn dot_plate(look: openhub.ui.look.Look, alpha: f32) -> ui.Color {
+    if cover_is_paper(look) { colour(openhub.ui.tokens.PLATE_WARM, alpha) } else { colour(openhub.ui.tokens.IRON_CYAN, alpha) }
+}
+
+// --- Sortable helpers
+
+pub fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+pub fn stroke(color: ui.Color, width: f32, caps: u32 = ui.CAP_ROUND, dash: f32 = 0.0, duty: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: color, caps, dash_period: dash, dash_duty: duty }
+}
+
+/// A filled circle: the cheapest stroke a canvas has (one short round line).
+pub fn circle(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color) {
+    if r <= 0.0 || color.a <= 0.0 { return }
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: r * 2.0, ink: color, caps: ui.CAP_ROUND })
+}
+
+/// A round-capped line of `width`: capsule, pipe, stroke.
+pub fn rline(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: ui.Color) {
+    if width <= 0.0 || color.a <= 0.0 { return }
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+}
+
+/// A square-capped line of `width`: a bar/rectangle.
+pub fn bar(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: ui.Color) {
+    if width <= 0.0 || color.a <= 0.0 { return }
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width, ink: color, caps: 0u32 })
+}
+
+pub fn arc(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, a0: f32, a1: f32, width: f32, color: ui.Color) {
+    if r <= 0.0 || width <= 0.0 || color.a <= 0.0 || a1 <= a0 { return }
+    c.arc(ui.canvas.Pt.new(x, y), r, a0, a1, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+}
+
+pub fn ring(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, width: f32, color: ui.Color) {
+    if r <= 0.0 || width <= 0.0 || color.a <= 0.0 { return }
+    c.arc(ui.canvas.Pt.new(x, y), r, 0.0, turn(), ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+}
+
+pub fn line_st(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st)
+}
+
+/// A rounded rectangle filled with one colour: one capsule stroke, or a capsule cap plus a bar.
+pub fn plate_fill(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, color: ui.Color) {
+    if w <= 0.0 || h <= 0.0 || color.a <= 0.0 { return }
+    let rr = std.num.max<f32>(std.num.min<f32>(r, std.num.min<f32>(w, h) / 2.0), 0.0)
+    if rr <= 0.0 {
+        c.line(ui.canvas.Pt.new(x, y + h / 2.0), ui.canvas.Pt.new(x + w, y + h / 2.0), ui.canvas.StrokeStyle { width: h, ink: color, caps: 0u32 })
+        return
+    }
+    if rr >= std.num.min<f32>(w, h) / 2.0 - 0.01 {
+        if w >= h { rline(mut c, x + h / 2.0, y + h / 2.0, x + w - h / 2.0, y + h / 2.0, h, color) }
+        else { rline(mut c, x + w / 2.0, y + w / 2.0, x + w / 2.0, y + h - w / 2.0, w, color) }
+        return
+    }
+    rline(mut c, x + rr, y + rr, x + w - rr, y + rr, rr * 2.0, color)
+    rline(mut c, x + rr, y + h - rr, x + w - rr, y + h - rr, rr * 2.0, color)
+    let mid = h - rr * 2.0
+    if mid > 0.01 { c.line(ui.canvas.Pt.new(x, y + h / 2.0), ui.canvas.Pt.new(x + w, y + h / 2.0), ui.canvas.StrokeStyle { width: mid, ink: color, caps: 0u32 }) }
+}
+
+/// The outline of a rounded rectangle, in the round-brush ink style.
+pub fn plate_line(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: ui.Color) {
+    if w <= 0.0 || h <= 0.0 || width <= 0.0 || color.a <= 0.0 { return }
+    openhub.ui.system.material.round_rect(
+        mut c, x, y, w, h, r,
+        ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND },
+    )
+}
+
+/// A hand-wobbled closed frame: eight quadratic segments around (x, y, w, h). Seed fixed per drawing.
+pub fn wobble_frame(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, width: f32, color: ui.Color, seed: u64) {
+    if w <= 0.0 || h <= 0.0 || width <= 0.0 || color.a <= 0.0 { return }
+    let st = ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND }
+    let amp = std.num.max<f32>(0.35, width * 0.30)
+    let corners: [ui.canvas.Pt; 4] = [
+        ui.canvas.Pt.new(x + wob(seed, 1u64) * amp, y + wob(seed, 2u64) * amp),
+        ui.canvas.Pt.new(x + w + wob(seed, 3u64) * amp, y + wob(seed, 4u64) * amp),
+        ui.canvas.Pt.new(x + w + wob(seed, 5u64) * amp, y + h + wob(seed, 6u64) * amp),
+        ui.canvas.Pt.new(x + wob(seed, 7u64) * amp, y + h + wob(seed, 8u64) * amp),
+    ]
+    for e in 0u64..4u64 {
+        let j = (e + 1u64) % 4u64
+        let p0 = corners[e]
+        let p3 = corners[j]
+        let mx = (p0.x + p3.x) * 0.5
+        let my = (p0.y + p3.y) * 0.5
+        let dx = p3.x - p0.x
+        let dy = p3.y - p0.y
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        if len <= 0.001 { continue }
+        let nx = -dy / len
+        let ny = dx / len
+        let bow = wob(seed, 20u64 + e * 3u64) * amp * 2.2
+        let pm = ui.canvas.Pt.new(mx + nx * bow, my + ny * bow)
+        let q1 = wob(seed, 21u64 + e * 3u64) * amp * 1.8
+        let q2 = wob(seed, 22u64 + e * 3u64) * amp * 1.8
+        let c1 = ui.canvas.Pt.new((p0.x + pm.x) * 0.5 + nx * q1, (p0.y + pm.y) * 0.5 + ny * q1)
+        let c2 = ui.canvas.Pt.new((pm.x + p3.x) * 0.5 + nx * q2, (pm.y + p3.y) * 0.5 + ny * q2)
+        c.quad_bezier(p0, c1, pm, st)
+        c.quad_bezier(pm, c2, p3, st)
+    }
+}
+
+// --- Triangles (flat planes and bounded Gouraud)
+
+pub fn tri_flat(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, dx: f32, dy: f32, color: ui.Color) {
+    c.tri_solid(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(dx, dy), color, 0u32)
+}
+
+pub fn tri_grad(
+    mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, dx: f32, dy: f32,
+    ia: ui.Color, ib: ui.Color, id: ui.Color,
+) {
+    c.tri(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(dx, dy), ia, ib, id, 0u32)
+}
+
+/// An axis-aligned rectangle as two flat triangles (a single tri, or a filled plane).
+pub fn rect_flat(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    tri_flat(mut c, x, y, x + w, y, x + w, y + h, color)
+    tri_flat(mut c, x, y, x + w, y + h, x, y + h, color)
+}
+
+/// A rectangle with a vertical Gouraud wash from `top` to `bottom`.
+pub fn rect_wash(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, top: ui.Color, bottom: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    tri_grad(mut c, x, y, x + w, y, x + w, y + h, top, top, bottom)
+    tri_grad(mut c, x, y, x + w, y + h, x, y + h, top, bottom, bottom)
+}
+
+pub fn quad_flat(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, e: ui.canvas.Pt, color: ui.Color) {
+    c.tri_solid(a, b, d, color, 0u32)
+    c.tri_solid(a, d, e, color, 0u32)
+}
+
+// --- Print layer
+
+/// A Ben-Day halftone zone: 45° hex grid inside (x, y, w, h), pitch about 5 dp, three dot sizes (big / mid / small) that
+/// grow along (dir_x, dir_y) — a tonal gradient made of countable dots. `most` caps the strokes.
+pub fn halftone_zone(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, pitch: f32,
+    big: ui.Color, small: ui.Color, dir_x: f32, dir_y: f32, most: u64,
+) {
+    if w <= 0.0 || h <= 0.0 || pitch <= 0.5 || most == 0u64 { return }
+    let row_step = pitch * 0.866
+    let rows = (h / row_step).to_u64() + 1u64
+    let cols = (w / pitch).to_u64() + 2u64
+    let total = rows * cols
+    if total == 0u64 { return }
+    let rx = if w > 0.0 { 2.0 / w } else { 0.0 }
+    let ry = if h > 0.0 { 2.0 / h } else { 0.0 }
+    let count: u64 = 0
+    let seen: u64 = 0
+    for row in 0u64..rows {
+        let odd = row % 2u64 == 1u64
+        let py = y + row.to_f32() * row_step
+        for col in 0u64..cols {
+            let k = seen
+            seen += 1u64
+            if total > most && (k * most) / total == ((k + 1u64) * most) / total { continue }
+            if count >= most { return }
+            let px = x + col.to_f32() * pitch + (if odd { pitch * 0.5 } else { 0.0 })
+            if px < x - 0.5 || px > x + w + 0.5 || py > y + h + 0.5 { continue }
+            let t = 0.5 + 0.5 * (((px - x) * rx - 1.0) * dir_x + ((py - y) * ry - 1.0) * dir_y)
+            let r: f32 = if t > 0.62 { pitch * 0.37 } else if t > 0.30 { pitch * 0.27 } else { pitch * 0.18 }
+            let ink = if t > 0.30 { big } else { small }
+            if r > 0.25 { circle(mut c, px, py, r, ink) }
+            count += 1u64
+        }
+    }
+}
+
+/// A radial halftone sunburst: dots along `rays` rays from (fx, fy) between angles a0..a1 and radii r0..r1, growing from
+/// `near_r` to `far_r` and fading from `near` colour to `far` colour. Used on cover and splash panels.
+pub fn halftone_sunburst(
+    mut c: ui.canvas.Ctx, fx: f32, fy: f32, r0: f32, r1: f32, a0: f32, a1: f32, rays: u64, rings: u64,
+    near_r: f32, far_r: f32, near: ui.Color, far: ui.Color, most: u64,
+) {
+    if rays == 0u64 || rings == 0u64 || most == 0u64 { return }
+    let count: u64 = 0
+    for k in 0u64..rays {
+        let t_ray = (k.to_f32() + 0.5) / rays.to_f32()
+        let a = a0 + (a1 - a0) * t_ray
+        for j in 0u64..rings {
+            if count >= most { return }
+            let t = (j.to_f32() + 0.5) / rings.to_f32()
+            // stagger every other ring by half a step so the dots sit on an arc grid
+            let r = r0 + (r1 - r0) * t
+            let dot = near_r + (far_r - near_r) * t
+            let pos = polar(fx, fy, r, a)
+            let ink = ui.Color.mix_srgb(near, far, t)
+            circle(mut c, pos.x, pos.y, dot, ink)
+            count += 1u64
+        }
+    }
+}
+
+/// A flat ground ellipse: three nested round strokes, hard-edged, no blur.
+pub fn ground_ellipse(mut c: ui.canvas.Ctx, cx: f32, cy: f32, half_w: f32, thick: f32, color: ui.Color) {
+    if half_w <= 0.0 || thick <= 0.0 { return }
+    let x0 = cx - half_w + thick * 0.5
+    let x1 = cx + half_w - thick * 0.5
+    if x1 <= x0 { return }
+    rline(mut c, cx - half_w * 0.82 + thick * 0.5, cy, cx + half_w * 0.82 - thick * 0.5, cy, thick * 1.25, color.with_alpha(color.a * 0.45))
+    rline(mut c, x0, cy, x1, cy, thick, color.with_alpha(color.a * 0.78))
+    rline(mut c, cx - half_w * 0.62 + thick * 0.5, cy, cx + half_w * 0.62 - thick * 0.5, cy, thick * 0.55, color)
+}
+
+/// A tapered speed wedge: one triangle from a base at (x, y) to a tip `len` away at `angle`.
+pub fn wedge(mut c: ui.canvas.Ctx, x: f32, y: f32, len: f32, half: f32, angle: f32, near: ui.Color, far: ui.Color) {
+    if len <= 0.0 || half <= 0.0 { return }
+    let ux = std.f32.cos(angle)
+    let uy = std.f32.sin(angle)
+    let nx = -uy
+    let ny = ux
+    tri_grad(
+        mut c, x + nx * half, y + ny * half, x - nx * half, y - ny * half, x + ux * len, y + uy * len,
+        near, near, far,
+    )
+}
+
+/// A fan of `count` speed wedges between angles a0..a1 around (cx, cy), from radius r0 to r1.
+pub fn wedge_fan(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, count: u64, a0: f32, a1: f32,
+    near: ui.Color, far: ui.Color,
+) {
+    if count == 0u64 || r1 <= r0 { return }
+    for i in 0u64..count {
+        let t = if count > 1u64 { i.to_f32() / (count - 1u64).to_f32() } else { 0.5 }
+        let a = a0 + (a1 - a0) * t
+        let pos = polar(cx, cy, r0, a)
+        let half = (r1 - r0) * (0.10 + 0.03 * (i % 3u64).to_f32())
+        wedge(mut c, pos.x, pos.y, r1 - r0, half, a, near, far)
+    }
+}
+
+/// A comic impact star: `2 * points` flat triangles in two print tones — tips in `tip`, valleys in `valley` — with a
+/// small `core` star in the centre. Flat planes keep large print marks crisp (no big gradients).
+pub fn star(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r_out: f32, r_in: f32, points: u64,
+    core: ui.Color, tip: ui.Color, valley: ui.Color, start: f32 = -1.5707964,
+) {
+    if points == 0u64 || r_out <= 0.0 { return }
+    let total = points * 2u64
+    let step = turn() / total.to_f32()
+    for i in 0u64..total {
+        let a0 = start + step * i.to_f32()
+        let a1 = start + step * (i + 1u64).to_f32()
+        let r0: f32 = if i % 2u64 == 0u64 { r_out } else { r_in }
+        let r1: f32 = if (i + 1u64) % 2u64 == 0u64 { r_out } else { r_in }
+        let p0 = polar(cx, cy, r0, a0)
+        let p1 = polar(cx, cy, r1, a1)
+        let ink: ui.Color = if i % 2u64 == 0u64 { tip } else { valley }
+        c.tri_solid(ui.canvas.Pt.new(cx, cy), p0, p1, ink, 0u32)
+    }
+    let _ = core
+}
+
+/// A four-point sparkle (two crossing strokes with an ink under-stroke for contrast).
+pub fn spark(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color, ink: ui.Color) {
+    if r <= 0.0 { return }
+    let w = std.num.max<f32>(1.0, r * 0.30)
+    rline(mut c, x - r, y, x + r, y, w + 1.6, ink)
+    rline(mut c, x, y - r, x, y + r, w + 1.6, ink)
+    rline(mut c, x - r, y, x + r, y, w, color)
+    rline(mut c, x, y - r, x, y + r, w, color)
+    circle(mut c, x, y, w * 0.62, colour(openhub.ui.tokens.PRINT_PAPER_LIGHT))
+}
+
+// --- Painted 3D primitives (five values each; remember: inside one canvas all triangles sit under all strokes)
+
+/// A solid disc as a triangle fan (`n` flat triangles). Used for wells and backings under painted strokes.
+pub fn disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, color: ui.Color, n: u64 = 8u64) {
+    if r <= 0.1 || n < 3u64 { return }
+    let step = turn() / n.to_f32()
+    let prev = polar(cx, cy, r, 0.0)
+    for i in 1u64..n {
+        let p = polar(cx, cy, r, step * i.to_f32())
+        c.tri_solid(ui.canvas.Pt.new(cx, cy), prev, p, color, 0u32)
+    }
+    let last = polar(cx, cy, r, step * n.to_f32())
+    c.tri_solid(ui.canvas.Pt.new(cx, cy), last, prev, color, 0u32)
+}
+
+/// A Gouraud disc fan from `inner` (at the centre) to `outer` (on the rim): a soft painted wash in triangles only.
+pub fn disc_wash(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, inner: ui.Color, outer: ui.Color, n: u64 = 8u64) {
+    if r <= 0.1 || n < 3u64 { return }
+    let step = turn() / n.to_f32()
+    let cpt = ui.canvas.Pt.new(cx, cy)
+    let prev = polar(cx, cy, r, 0.0)
+    for i in 1u64..n {
+        let p = polar(cx, cy, r, step * i.to_f32())
+        c.tri(cpt, prev, p, inner, outer, outer, 0u32)
+    }
+    let last = polar(cx, cy, r, step * n.to_f32())
+    c.tri(cpt, last, prev, inner, outer, outer, 0u32)
+}
+
+/// A pearl orb: 8 Gouraud triangles from a light core to shade rim (upper-left lit, lower-right shaded), then the ink
+/// outline ring, cool bounce arc, warm rim arc, cream glint dart and dot. 5–7 strokes + 8 triangles.
+pub fn orb(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ramp: Ramp, look: openhub.ui.look.Look,
+    rim_on: bool = false, ink_w: f32 = 1.7, lean: bool = false,
+) {
+    if r <= 0.2 { return }
+    let inkc = object_ink(look)
+    let n = 8u64
+    let step = turn() / n.to_f32()
+    let core = ui.canvas.Pt.new(x - r * 0.28, y - r * 0.32)
+    let core_ink = colour(ramp.light)
+    // backing disc so shared fan edges never reveal the plate through a hairline seam
+    disc(mut c, x, y, r * 1.02, colour(ramp.shadow), 6u64)
+    let prev = polar(x, y, r * 1.01, -pi())
+    c.tri(core, prev, polar(x, y, r * 1.01, -pi() + step), core_ink, colour(ramp.base), colour(ramp.base), 0u32)
+    for i in 2u64..=n {
+        let a0 = -pi() + step * (i - 1u64).to_f32()
+        let a1 = -pi() + step * i.to_f32()
+        let s0 = std.f32.cos(a0 + 2.2)
+        let s1 = std.f32.cos(a1 + 2.2)
+        let i0 = if s0 > 0.35 { colour(ramp.light) } else if s0 > -0.35 { colour(ramp.base) } else { colour(ramp.shadow) }
+        let i1 = if s1 > 0.35 { colour(ramp.light) } else if s1 > -0.35 { colour(ramp.base) } else { colour(ramp.shadow) }
+        c.tri(core, polar(x, y, r * 1.01, a0), polar(x, y, r * 1.01, a1), core_ink, i0, i1, 0u32)
+    }
+    if rim_on { ring(mut c, x, y, r + ink_w + openhub.ui.tokens.IRON_STICKER_RIM * 0.5, openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    ring(mut c, x, y, r + ink_w * 0.15, ink_w * 2.0, inkc)
+    // cool bounce on the lower-right and a warm upper rim
+    arc(mut c, x, y, r * 0.80, 0.30, 1.42, r * 0.13, colour(ramp.bounce, 0.88))
+    if !lean { arc(mut c, x, y, r * 0.72, -2.85, -1.95, r * 0.10, colour(ramp.light, 0.72)) }
+    // glint dart + dot (upper-left)
+    let gx = x - r * 0.36
+    let gy = y - r * 0.36
+    let ang = -0.72
+    let len = r * 0.28
+    let half = r * 0.085
+    rline(mut c, gx - std.f32.cos(ang) * len, gy - std.f32.sin(ang) * len, gx + std.f32.cos(ang) * len, gy + std.f32.sin(ang) * len, half * 2.0, colour(ramp.spec))
+    circle(mut c, x - r * 0.16, y - r * 0.56, r * 0.075, colour(ramp.spec))
+}
+
+/// A small stroke-built pearl: ink, hue-shifted shadow, pearl body, light disc, spec dot and cool bounce. 5–7 strokes.
+pub fn pearl(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, look: openhub.ui.look.Look, rim_on: bool = false) {
+    if r <= 0.2 { return }
+    let inkc = object_ink(look)
+    let iw = std.num.max<f32>(0.9, r * 0.16)
+    if rim_on { circle(mut c, x, y, r + iw + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    circle(mut c, x, y, r + iw, inkc)
+    circle(mut c, x, y, r, colour(openhub.ui.tokens.PEARL_SHADOW))
+    circle(mut c, x - r * 0.10, y - r * 0.12, r * 0.86, colour(openhub.ui.tokens.PEARL_INK))
+    if r > 3.2 {
+        circle(mut c, x - r * 0.24, y - r * 0.28, r * 0.46, colour(openhub.ui.tokens.PEARL_LIGHT))
+        arc(mut c, x, y, r * 0.74, 0.30, 1.40, r * 0.18, colour(openhub.ui.tokens.PEARL_CYAN_BOUNCE, 0.85))
+    }
+    circle(mut c, x - r * 0.36, y - r * 0.40, std.num.max<f32>(0.7, r * 0.17), colour(openhub.ui.tokens.PEARL_SPEC))
+}
+
+/// A painted cylinder pipe between two points: rim, ink, shade, body, light band, spec line and cool bounce.
+pub fn pipe(
+    mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, ramp: Ramp, look: openhub.ui.look.Look,
+    rim_on: bool = false, ink_w: f32 = 1.6,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len <= 0.01 || w <= 0.1 { return }
+    let ux = dx / len
+    let uy = dy / len
+    let nx0 = -uy
+    let ny0 = ux
+    let flip = ny0 > 0.0 || (ny0 == 0.0 && nx0 > 0.0)
+    let nx = if flip { -nx0 } else { nx0 }
+    let ny = if flip { -ny0 } else { ny0 } // light side up-left
+    let inkc = object_ink(look)
+    if rim_on { rline(mut c, x0, y0, x1, y1, w + ink_w * 2.0 + openhub.ui.tokens.IRON_STICKER_RIM * 2.0, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    rline(mut c, x0, y0, x1, y1, w + ink_w * 2.0, inkc)
+    rline(mut c, x0, y0, x1, y1, w, colour(ramp.shadow))
+    let k = w
+    rline(mut c, x0 + nx * k * 0.06, y0 + ny * k * 0.06, x1 + nx * k * 0.06, y1 + ny * k * 0.06, k * 0.80, colour(ramp.base))
+    rline(mut c, x0 + nx * k * 0.17, y0 + ny * k * 0.17, x1 + nx * k * 0.17, y1 + ny * k * 0.17, k * 0.34, colour(ramp.light))
+    rline(mut c, x0 + nx * k * 0.25, y0 + ny * k * 0.25, x1 + nx * k * 0.25, y1 + ny * k * 0.25, k * 0.12, colour(ramp.spec))
+    rline(mut c, x0 - nx * k * 0.27, y0 - ny * k * 0.27, x1 - nx * k * 0.27, y1 - ny * k * 0.27, k * 0.12, colour(ramp.bounce, 0.85))
+}
+
+/// A curved pipe along a circle arc: layered arcs (rim, ink, shade, body, light, spec, bounce).
+pub fn arc_pipe(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, ramp: Ramp,
+    look: openhub.ui.look.Look, rim_on: bool = false, ink_w: f32 = 1.6,
+) {
+    if r <= 0.5 || w <= 0.1 || a1 <= a0 { return }
+    let inkc = object_ink(look)
+    if rim_on { arc(mut c, cx, cy, r, a0, a1, w + ink_w * 2.0 + openhub.ui.tokens.IRON_STICKER_RIM * 2.0, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    arc(mut c, cx, cy, r, a0, a1, w + ink_w * 2.0, inkc)
+    arc(mut c, cx, cy, r, a0, a1, w, colour(ramp.shadow))
+    arc(mut c, cx, cy, r - w * 0.09, a0, a1, w * 0.78, colour(ramp.base))
+    arc(mut c, cx, cy, r - w * 0.21, a0, a1, w * 0.32, colour(ramp.light))
+    arc(mut c, cx, cy, r - w * 0.29, a0, a1, w * 0.12, colour(ramp.spec))
+    arc(mut c, cx, cy, r + w * 0.30, a0, a1, w * 0.11, colour(ramp.bounce, 0.8))
+}
+
+/// A brass collar band across a pipe at (x, y), oriented along (nx, ny), half-length `half`, thickness `thick`.
+pub fn collar(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, nx: f32, ny: f32, half: f32, thick: f32, ramp: Ramp,
+    look: openhub.ui.look.Look, rim_on: bool = false,
+) {
+    if half <= 0.1 || thick <= 0.1 { return }
+    let inkc = object_ink(look)
+    let iw = std.num.max<f32>(1.1, thick * 0.11)
+    let ax = x - nx * half
+    let ay = y - ny * half
+    let bx = x + nx * half
+    let by = y + ny * half
+    if rim_on { rline(mut c, ax, ay, bx, by, thick + iw * 2.0 + openhub.ui.tokens.IRON_STICKER_RIM * 2.0, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    rline(mut c, ax, ay, bx, by, thick + iw * 2.0, inkc)
+    rline(mut c, ax, ay, bx, by, thick, colour(ramp.shadow))
+    rline(mut c, ax, ay, bx, by, thick * 0.78, colour(ramp.base))
+    rline(mut c, ax, ay, bx, by, thick * 0.30, colour(ramp.light))
+    circle(mut c, x - nx * half * 0.2 - ny * thick * 0.12, y - ny * half * 0.2 + nx * thick * 0.12, thick * 0.12, colour(ramp.spec))
+}
+
+/// A brass bolt: rim (on night), ink, shade, gold, light and spec. 3–6 strokes.
+pub fn bolt(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ramp: Ramp, look: openhub.ui.look.Look, rim_on: bool = false,
+) {
+    if r <= 0.1 { return }
+    let inkc = object_ink(look)
+    let iw = std.num.max<f32>(0.8, r * 0.28)
+    if rim_on { circle(mut c, x, y, r + iw + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    circle(mut c, x, y, r + iw, inkc)
+    circle(mut c, x, y, r, colour(ramp.shadow))
+    circle(mut c, x - r * 0.10, y - r * 0.12, r * 0.82, colour(ramp.base))
+    if r > 2.4 {
+        circle(mut c, x - r * 0.24, y - r * 0.28, r * 0.42, colour(ramp.light))
+        circle(mut c, x - r * 0.32, y - r * 0.36, r * 0.16, colour(ramp.spec))
+    } else {
+        circle(mut c, x - r * 0.28, y - r * 0.32, r * 0.30, colour(ramp.spec))
+    }
+}
+
+/// A cel steam puff: paper fill lobes with an ink silhouette, a cool shade crescent and one light curl. 7–9 strokes.
+pub fn steam_puff(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, look: openhub.ui.look.Look, rim_on: bool = false) {
+    if r <= 0.5 { return }
+    let inkc = object_ink(look)
+    let iw = std.num.max<f32>(1.0, r * 0.11)
+    if rim_on {
+        circle(mut c, x - r * 0.55, y + r * 0.15, r * 0.55 + iw + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER))
+        circle(mut c, x + r * 0.38, y - r * 0.25, r * 0.68 + iw + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER))
+    }
+    circle(mut c, x - r * 0.55, y + r * 0.15, r * 0.55 + iw, inkc)
+    circle(mut c, x + r * 0.12, y + r * 0.28, r * 0.48 + iw, inkc)
+    circle(mut c, x + r * 0.38, y - r * 0.25, r * 0.68 + iw, inkc)
+    circle(mut c, x - r * 0.55, y + r * 0.15, r * 0.55, colour(openhub.ui.tokens.PRINT_PAPER))
+    circle(mut c, x + r * 0.12, y + r * 0.28, r * 0.48, colour(openhub.ui.tokens.PRINT_PAPER))
+    circle(mut c, x + r * 0.38, y - r * 0.25, r * 0.68, colour(openhub.ui.tokens.PRINT_PAPER))
+    arc(mut c, x + r * 0.38, y - r * 0.25, r * 0.50, 0.30, 1.55, r * 0.20, colour(openhub.ui.tokens.STUDIO_GREY, 0.85))
+    arc(mut c, x + r * 0.30, y - r * 0.35, r * 0.44, -2.80, -2.05, r * 0.16, colour(openhub.ui.tokens.PRINT_PAPER_LIGHT))
+}
+
+/// A brushed gear ring with `teeth` capsule teeth, layered body, light arc, bounce and hub. 2·teeth + 9 strokes.
+pub fn gear(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, teeth: u64, ramp: Ramp, look: openhub.ui.look.Look,
+    angle: f32 = 0.0, rim_on: bool = false, ink_w: f32 = 1.5,
+) {
+    if r <= 1.0 || teeth == 0u64 { return }
+    let inkc = object_ink(look)
+    let tooth_len = r * 0.19
+    let tooth_w = turn() * r / teeth.to_f32() * 0.56
+    if rim_on { circle(mut c, x, y, r * 1.24 + ink_w + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    for pass in 0u64..2u64 {
+        for i in 0u64..teeth {
+            let a = angle + turn() * i.to_f32() / teeth.to_f32()
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            let r0 = r * 0.94
+            let r1 = r * 0.94 + tooth_len
+            if pass == 0u64 {
+                rline(mut c, x + ca * r0, y + sa * r0, x + ca * r1, y + sa * r1, tooth_w + ink_w * 2.0, inkc)
+            } else {
+                rline(mut c, x + ca * r0, y + sa * r0, x + ca * r1, y + sa * r1, tooth_w, colour(ramp.base))
+            }
+        }
+    }
+    circle(mut c, x, y, r * 0.95 + ink_w, inkc)
+    circle(mut c, x, y, r * 0.95, colour(ramp.shadow))
+    circle(mut c, x - r * 0.05, y - r * 0.06, r * 0.88, colour(ramp.base))
+    arc(mut c, x, y, r * 0.70, -2.85, -1.65, r * 0.22, colour(ramp.light))
+    arc(mut c, x, y, r * 0.82, 0.25, 1.45, r * 0.12, colour(ramp.bounce, 0.85))
+    circle(mut c, x, y, r * 0.36 + ink_w, inkc)
+    circle(mut c, x, y, r * 0.36, colour(ramp.shadow))
+    circle(mut c, x - r * 0.04, y - r * 0.05, r * 0.26, colour(ramp.base))
+    circle(mut c, x - r * 0.10, y - r * 0.12, r * 0.10, colour(ramp.spec))
+}
+
+/// The hero turbine: painted well (Gouraud disc), twisted two-tone blades (2 flat triangles each), brass ring arcs,
+/// inner lip, moving highlight arc and a gold hub orb (8 Gouraud triangles). `working` tints the highlight cyan.
+pub fn turbine(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, blades: u64, brass: Ramp, blade: Ramp, look: openhub.ui.look.Look,
+    angle: f32 = 0.0, rim_on: bool = false, working: bool = false, ink_w: f32 = 2.2,
+) {
+    if r <= 2.0 || blades == 0u64 { return }
+    let inkc = object_ink(look)
+    let well_r = r * 0.80
+    // triangles: well wash, blades, hub orb fan
+    disc_wash(mut c, cx, cy, well_r * 1.02, colour(openhub.ui.tokens.ENAMEL_COBALT_SHADOW), colour(openhub.ui.tokens.STUDIO_DEEP), 6u64)
+    let step = turn() / blades.to_f32()
+    let hub_r = r * 0.25
+    let rim_r = r * 0.775
+    let sweep = step * 0.70
+    let shade = colour(blade.shadow)
+    let body = colour(blade.base)
+    let lit = colour(blade.light)
+    for i in 0u64..blades {
+        let a0 = angle + step * i.to_f32()
+        let a1 = a0 + step * 0.80
+        let h0 = polar(cx, cy, hub_r, a0 + sweep * 0.35)
+        let h1 = polar(cx, cy, hub_r, a1 + sweep * 0.35)
+        let t0 = polar(cx, cy, rim_r, a0 + sweep)
+        let t1 = polar(cx, cy, rim_r, a1 + sweep)
+        c.tri(h0, h1, t1, shade, shade, body, 0u32)
+        c.tri(h0, t1, t0, body, lit, lit, 0u32)
+    }
+    orb(mut c, cx, cy, hub_r, ramp_gold(), look, false, ink_w * 0.8, true)
+    // strokes: sticker rim, ink, brass ring, arcs, inner lip, blade shine
+    if rim_on { ring(mut c, cx, cy, r + ink_w + openhub.ui.tokens.IRON_STICKER_RIM * 0.5, openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    ring(mut c, cx, cy, r + ink_w * 0.1, ink_w * 2.0, inkc)
+    ring(mut c, cx, cy, r * 0.90, r * 0.20, colour(brass.shadow))
+    ring(mut c, cx - r * 0.012, cy - r * 0.018, r * 0.90, r * 0.155, colour(brass.base))
+    arc(mut c, cx, cy, r * 0.95, -2.85, -1.65, r * 0.07, colour(brass.light))
+    arc(mut c, cx, cy, r * 0.95, 0.25, 1.45, r * 0.09, colour(brass.shadow))
+    arc(mut c, cx, cy, r * 0.94, 2.55, 3.05, r * 0.08, colour(brass.bounce, 0.85))
+    ring(mut c, cx, cy, r * 0.80, ink_w * 1.4, inkc)
+    let shine = if working { colour(openhub.ui.tokens.IRON_CYAN, 0.9) } else { colour(blade.spec, 0.78) }
+    arc(mut c, cx, cy, r * 0.56, -2.65, -1.95, r * 0.055, shine)
+    arc(mut c, cx, cy, r * 0.62, 0.55, 1.15, r * 0.045, colour(blade.spec, 0.45))
+}
+
+/// A pressure gauge: Gouraud paper face fan (8 triangles) with a gold bezel ring, ink rings, ticks, loud zone,
+/// needle, hub and glass glint drawn as strokes on top. 14–16 strokes + 8 triangles.
+pub fn gauge(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, brass: Ramp, look: openhub.ui.look.Look,
+    needle: f32 = -0.95, rim_on: bool = false, working: bool = false, ink_w: f32 = 1.7,
+) {
+    if r <= 1.0 { return }
+    let inkc = object_ink(look)
+    let paper = openhub.ui.tokens.PRINT_PAPER
+    let pshade = openhub.ui.tokens.PRINT_PAPER_SHADOW
+    let plight = openhub.ui.tokens.PRINT_PAPER_LIGHT
+    let fr = r * 0.78
+    // triangles: backing disc + Gouraud face fan, light from upper-left
+    let n = 8u64
+    let step = turn() / n.to_f32()
+    disc(mut c, cx, cy, fr * 1.04, colour(pshade), 6u64)
+    let core = ui.canvas.Pt.new(cx - fr * 0.20, cy - fr * 0.24)
+    let core_ink = colour(plight)
+    let prev = polar(cx, cy, fr * 1.03, -pi())
+    c.tri(core, prev, polar(cx, cy, fr * 1.03, -pi() + step), core_ink, colour(paper), colour(paper), 0u32)
+    for i in 2u64..=n {
+        let a0 = -pi() + step * (i - 1u64).to_f32()
+        let a1 = -pi() + step * i.to_f32()
+        let s0 = std.f32.cos(a0 + 2.2)
+        let s1 = std.f32.cos(a1 + 2.2)
+        let i0 = if s0 > 0.30 { colour(plight) } else if s0 > -0.45 { colour(paper) } else { colour(pshade) }
+        let i1 = if s1 > 0.30 { colour(plight) } else if s1 > -0.45 { colour(paper) } else { colour(pshade) }
+        c.tri(core, polar(cx, cy, fr * 1.03, a0), polar(cx, cy, fr * 1.03, a1), core_ink, i0, i1, 0u32)
+    }
+    // strokes: rim, gold bezel rings, ink rings, detail
+    if rim_on { ring(mut c, cx, cy, r + ink_w * 1.2 + openhub.ui.tokens.IRON_STICKER_RIM * 0.5, openhub.ui.tokens.IRON_STICKER_RIM, colour(paper)) }
+    ring(mut c, cx, cy, r * 0.895, r * 0.255, colour(brass.shadow))
+    ring(mut c, cx - r * 0.015, cy - r * 0.02, r * 0.895, r * 0.20, colour(brass.base))
+    arc(mut c, cx, cy, r * 0.94, -2.85, -1.65, r * 0.075, colour(brass.light))
+    arc(mut c, cx, cy, r * 0.94, 0.30, 1.45, r * 0.09, colour(brass.shadow))
+    arc(mut c, cx, cy, r * 0.93, 2.60, 3.05, r * 0.07, colour(brass.bounce, 0.85))
+    ring(mut c, cx, cy, r * 1.0, ink_w * 2.0, inkc)
+    ring(mut c, cx, cy, fr, ink_w * 1.6, inkc)
+    // ticks
+    let tick_pen = colour(openhub.ui.tokens.INK_PLUM)
+    for i in 0u64..3u64 {
+        let a = -2.25 + i.to_f32() * 0.70
+        let p0 = polar(cx, cy, fr * 0.66, a)
+        let p1 = polar(cx, cy, fr * 0.86, a)
+        rline(mut c, p0.x, p0.y, p1.x, p1.y, std.num.max<f32>(0.9, r * 0.055), tick_pen)
+    }
+    // loud zone + needle
+    arc(mut c, cx, cy, fr * 0.84, -0.62, 0.05, r * 0.12, colour(if working { openhub.ui.tokens.IRON_CYAN } else { openhub.ui.tokens.IRON_MAGENTA }))
+    let tip = polar(cx, cy, fr * 0.72, needle)
+    let tail = polar(cx, cy, fr * 0.20, needle + pi())
+    rline(mut c, tail.x, tail.y, tip.x, tip.y, std.num.max<f32>(2.0, r * 0.14), inkc)
+    rline(mut c, tail.x, tail.y, tip.x, tip.y, std.num.max<f32>(1.1, r * 0.075), colour(openhub.ui.tokens.IRON_ORANGE))
+    circle(mut c, cx, cy, r * 0.13 + ink_w * 0.8, inkc)
+    circle(mut c, cx, cy, r * 0.13, colour(brass.base))
+    arc(mut c, cx, cy, fr * 0.62, -2.70, -2.05, r * 0.065, colour(plight, 0.85))
+}
+
+// --- Projected cube
+
+priv fn cvert(k: u64, s: f32, cyaw: f32, syaw: f32, cpit: f32, spit: f32) -> (f32, f32, f32) {
+    let px: f32 = if (k & 1u64) != 0u64 { s } else { -s }
+    let py: f32 = if (k & 2u64) != 0u64 { s } else { -s }
+    let pz: f32 = if (k & 4u64) != 0u64 { s } else { -s }
+    let x1 = px * cyaw + pz * syaw
+    let z1 = -px * syaw + pz * cyaw
+    let y2 = py * cpit - z1 * spit
+    let z2 = py * spit + z1 * cpit
+    (x1, y2, z2)
+}
+
+priv fn cnormal(ax: u64, sg: f32, cyaw: f32, syaw: f32, cpit: f32, spit: f32) -> (f32, f32, f32) {
+    let nx: f32 = if ax == 0u64 { sg } else { 0.0 }
+    let ny: f32 = if ax == 1u64 { sg } else { 0.0 }
+    let nz: f32 = if ax == 2u64 { sg } else { 0.0 }
+    let x1 = nx * cyaw + nz * syaw
+    let z1 = -nx * syaw + nz * cyaw
+    let y2 = ny * cpit - z1 * spit
+    let z2 = ny * spit + z1 * cpit
+    (x1, y2, z2)
+}
+
+priv fn ramp_pick(r: Ramp, tone: f32) -> u32 {
+    if tone > 0.92 { r.spec } else if tone > 0.64 { r.light } else if tone > 0.38 { r.base } else { r.shadow }
+}
+
+/// A 3D-projected cube (orthographic, yaw + pitch): three visible faces as 6 flat triangles in ramp tones, then ink
+/// edges of the visible silhouette and inner Y. 6 triangles + about 9 strokes.
+pub fn cube(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, s: f32, yaw: f32, pitch: f32, ramp: Ramp, look: openhub.ui.look.Look,
+    ink_w: f32 = 1.5, with_edges: bool = true,
+) {
+    if s <= 0.2 { return }
+    let cyaw = std.f32.cos(yaw)
+    let syaw = std.f32.sin(yaw)
+    let cpit = std.f32.cos(pitch)
+    let spit = std.f32.sin(pitch)
+    let inkc = object_ink(look)
+    let lx = -0.46
+    let ly = -0.52
+    let lz = 0.72
+    // visible faces (triangles first)
+    for ax in 0u64..3u64 {
+        for si in 0u64..2u64 {
+            let sg: f32 = if si == 0u64 { 1.0 } else { -1.0 }
+            let (nx, ny, nz) = cnormal(ax, sg, cyaw, syaw, cpit, spit)
+            if nz <= 0.05 { continue }
+            let tone = clamp01(0.5 + 0.5 * (nx * lx + ny * ly + nz * lz))
+            let face = colour(ramp_pick(ramp, tone))
+            let base: u64 = if si == 0u64 { 1u64 << ax } else { 0u64 }
+            let (d0, d1, d2, d3) = if ax == 0u64 {
+                (base, base | 2u64, base | 6u64, base | 4u64)
+            } else if ax == 1u64 {
+                (base, base | 1u64, base | 5u64, base | 4u64)
+            } else {
+                (base, base | 1u64, base | 3u64, base | 2u64)
+            }
+            let (a_x, a_y, _) = cvert(d0, s, cyaw, syaw, cpit, spit)
+            let (b_x, b_y, _) = cvert(d1, s, cyaw, syaw, cpit, spit)
+            let (cc_x, cc_y, _) = cvert(d2, s, cyaw, syaw, cpit, spit)
+            let (d_x, d_y, _) = cvert(d3, s, cyaw, syaw, cpit, spit)
+            tri_flat(mut c, x + a_x, y + a_y, x + b_x, y + b_y, x + cc_x, y + cc_y, face)
+            tri_flat(mut c, x + a_x, y + a_y, x + cc_x, y + cc_y, x + d_x, y + d_y, face)
+        }
+    }
+    if with_edges {
+        // every cube edge (axis, two other-axis bits): drawn once if an adjacent face is visible
+        for ax in 0u64..3u64 {
+            let ax1 = (ax + 1u64) % 3u64
+            let ax2 = (ax + 2u64) % 3u64
+            for si in 0u64..2u64 {
+                for sj in 0u64..2u64 {
+                    let k0: u64 = (if si == 0u64 { 1u64 << ax1 } else { 0u64 }) | (if sj == 0u64 { 1u64 << ax2 } else { 0u64 })
+                    let k1: u64 = k0 | (1u64 << ax)
+                    let (_, _, sz0) = cnormal(ax1, if si == 0u64 { 1.0 } else { -1.0 }, cyaw, syaw, cpit, spit)
+                    let (_, _, sz1) = cnormal(ax2, if sj == 0u64 { 1.0 } else { -1.0 }, cyaw, syaw, cpit, spit)
+                    if sz0 > 0.02 || sz1 > 0.02 {
+                        let (p0x, p0y, _) = cvert(k0, s, cyaw, syaw, cpit, spit)
+                        let (p1x, p1y, _) = cvert(k1, s, cyaw, syaw, cpit, spit)
+                        rline(mut c, x + p0x, y + p0y, x + p1x, y + p1y, ink_w, inkc)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Beveled plates, blocks and 3D boxes (filled planes)
+
+/// A stroke-built beveled block: ink silhouette, hue-shifted shade, body, top light band, specular lip and a bounce
+/// whisper. Cheap and crisp for small housings; for hero blocks that need true planes use `box3d`.
+pub fn bevel_block(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, ramp: Ramp, look: openhub.ui.look.Look,
+    rim_on: bool = false, ink_w: f32 = 2.0,
+) {
+    if w <= 1.0 || h <= 1.0 { return }
+    let inkc = object_ink(look)
+    let rr = std.num.max<f32>(std.num.min<f32>(r, std.num.min<f32>(w, h) / 2.0), 0.0)
+    if rim_on { plate_fill(mut c, x - ink_w - openhub.ui.tokens.IRON_STICKER_RIM, y - ink_w - openhub.ui.tokens.IRON_STICKER_RIM, w + (ink_w + openhub.ui.tokens.IRON_STICKER_RIM) * 2.0, h + (ink_w + openhub.ui.tokens.IRON_STICKER_RIM) * 2.0, rr + ink_w + openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    plate_fill(mut c, x - ink_w, y - ink_w, w + ink_w * 2.0, h + ink_w * 2.0, rr + ink_w, inkc)
+    plate_fill(mut c, x, y, w, h, rr, colour(ramp.shadow))
+    plate_fill(mut c, x, y, w, h * 0.86, rr * 0.86, colour(ramp.base))
+    let band_h = std.num.max<f32>(2.0, h * 0.16)
+    if band_h < h * 0.5 {
+        plate_fill(mut c, x + ink_w, y + ink_w * 0.6, w - ink_w * 2.0, band_h, std.num.max<f32>(0.0, rr - ink_w), colour(ramp.light, 0.92))
+        let glint_w = std.num.max<f32>(2.0, w * 0.22)
+        rline(mut c, x + rr + ink_w, y + ink_w + band_h * 0.36, x + rr + ink_w + glint_w, y + ink_w + band_h * 0.36, std.num.max<f32>(1.0, band_h * 0.34), colour(ramp.spec, 0.95))
+    }
+    arc(mut c, x + w - rr, y + h - rr, rr * 0.82, 0.10, 1.35, std.num.max<f32>(0.9, ink_w * 0.65), colour(ramp.bounce, 0.65))
+}
+
+/// A 3D extruded box seen from the upper-left: front face (2 flat triangles), top face light (2), right face shade (2),
+/// then ink edges, a front glint and a front top bevel band. 6 triangles + about 11 strokes. `dx` right, `dy` up (positive).
+pub fn box3d(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, dx: f32, dy: f32, ramp: Ramp,
+    look: openhub.ui.look.Look, rim_on: bool = false, ink_w: f32 = 2.0,
+) {
+    if w <= 1.0 || h <= 1.0 { return }
+    let inkc = object_ink(look)
+    // triangles: front (base), top (light), right (shadow)
+    rect_flat(mut c, x, y, w, h, colour(ramp.base))
+    quad_flat(mut c, pt(x, y), pt(x + w, y), pt(x + w + dx, y - dy), pt(x + dx, y - dy), colour(ramp.light))
+    quad_flat(mut c, pt(x + w, y), pt(x + w + dx, y - dy), pt(x + w + dx, y + h - dy), pt(x + w, y + h), colour(ramp.shadow))
+    // strokes
+    let gr = openhub.ui.tokens.IRON_STICKER_RIM
+    if rim_on {
+        plate_line(mut c, x - ink_w - gr, y - ink_w - gr, w + ink_w * 2.0 + gr * 2.0, h + ink_w * 2.0 + gr * 2.0, ink_w * 1.4 + gr, gr, colour(openhub.ui.tokens.PRINT_PAPER))
+        let off = ink_w + gr + 0.5
+        rline(mut c, x + dx, y - dy - off, x + w + dx, y - dy - off, gr + 2.0, colour(openhub.ui.tokens.PRINT_PAPER))
+        rline(mut c, x + w + dx + off, y - dy, x + w + dx + off, y + h - dy, gr + 2.0, colour(openhub.ui.tokens.PRINT_PAPER))
+    }
+    // ink edges: front (4), top back (3), right back (2, sharing the top back-right corner edge)
+    rline(mut c, x, y, x + w, y, ink_w, inkc)
+    rline(mut c, x + w, y, x + w, y + h, ink_w, inkc)
+    rline(mut c, x + w, y + h, x, y + h, ink_w, inkc)
+    rline(mut c, x, y + h, x, y, ink_w, inkc)
+    rline(mut c, x, y, x + dx, y - dy, ink_w, inkc)
+    rline(mut c, x + dx, y - dy, x + w + dx, y - dy, ink_w, inkc)
+    rline(mut c, x + w + dx, y - dy, x + w, y, ink_w, inkc)
+    rline(mut c, x + w + dx, y - dy, x + w + dx, y + h - dy, ink_w, inkc)
+    rline(mut c, x + w + dx, y + h - dy, x + w, y + h, ink_w, inkc)
+    // front light lip + glint
+    let band = std.num.max<f32>(1.6, h * 0.12)
+    rline(mut c, x + ink_w * 1.6, y + band * 0.9, x + w - ink_w * 1.6, y + band * 0.9, std.num.max<f32>(1.2, band * 0.75), colour(ramp.light, 0.88))
+    rline(mut c, x + ink_w * 2.2, y + band * 1.9, x + w * 0.42, y + band * 1.9, std.num.max<f32>(0.9, ink_w * 0.6), colour(ramp.spec, 0.75))
+}
+
+/// A 3D accent tile: extruded box in the user's accent ramp (6 flat triangles), ink edges, inner beveled seat ring,
+/// glint and two brass bolts. ~17 strokes + 6 triangles. On a night plate it carries a paper sticker rim.
+pub fn accent_tile(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, s: f32, accent: u32, look: openhub.ui.look.Look,
+    rim_on: bool = false, ink_w: f32 = 2.0, working: bool = false,
+) {
+    if s <= 2.0 { return }
+    let ramp = ramp_of(accent)
+    let inkc = object_ink(look)
+    let depth = s * 0.15
+    box3d(mut c, x, y, s, s, depth, depth, ramp, look, rim_on, ink_w)
+    // inner seat ring and hub dot (drawn above the front face)
+    let cx = x + s * 0.5
+    let cy = y + s * 0.54
+    ring(mut c, cx, cy, s * 0.28, ink_w * 0.9, inkc)
+    circle(mut c, cx, cy, s * 0.16, colour(ramp.shadow))
+    circle(mut c, cx - s * 0.015, cy - s * 0.02, s * 0.12, colour(if working { openhub.ui.tokens.IRON_CYAN } else { ramp.light }))
+    rline(mut c, x + s * 0.20, y + s * 0.20, x + s * 0.44, y + s * 0.185, std.num.max<f32>(1.3, s * 0.045), colour(ramp.spec, 0.92))
+    // two brass corner bolts, three strokes each
+    let br = ramp_gold()
+    bolt3(mut c, x + s * 0.175, y + s * 0.825, std.num.max<f32>(2.0, s * 0.062), br, look)
+    bolt3(mut c, x + s * 0.825, y + s * 0.825, std.num.max<f32>(2.0, s * 0.062), br, look)
+}
+
+/// A smallest brass bolt: ink disc, gold disc and one specular dot (3 strokes).
+pub fn bolt3(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ramp: Ramp, look: openhub.ui.look.Look) {
+    let inkc = object_ink(look)
+    circle(mut c, x, y, r + std.num.max<f32>(0.8, r * 0.26), inkc)
+    circle(mut c, x, y, r, colour(ramp.base))
+    circle(mut c, x - r * 0.30, y - r * 0.32, r * 0.36, colour(ramp.spec))
+}
+
+/// A plug/socket: brass ring, dark socket well, pin dots, glint. 9–10 strokes.
+pub fn socket(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, brass: Ramp, look: openhub.ui.look.Look,
+    rim_on: bool = false, live: bool = false, ink_w: f32 = 1.8,
+) {
+    if r <= 1.0 { return }
+    let inkc = object_ink(look)
+    if rim_on { ring(mut c, x, y, r + ink_w + openhub.ui.tokens.IRON_STICKER_RIM * 0.5, openhub.ui.tokens.IRON_STICKER_RIM, colour(openhub.ui.tokens.PRINT_PAPER)) }
+    circle(mut c, x, y, r + ink_w, inkc)
+    circle(mut c, x, y, r, colour(brass.shadow))
+    circle(mut c, x - r * 0.04, y - r * 0.05, r * 0.90, colour(brass.base))
+    arc(mut c, x, y, r * 0.82, -2.85, -1.70, r * 0.14, colour(brass.light))
+    arc(mut c, x, y, r * 0.82, 0.30, 1.45, r * 0.14, colour(brass.shadow))
+    circle(mut c, x, y, r * 0.58 + ink_w * 0.8, inkc)
+    circle(mut c, x, y, r * 0.58, colour(if live { openhub.ui.tokens.IRON_CYAN } else { openhub.ui.tokens.STUDIO_DEEP }))
+    if live { arc(mut c, x, y, r * 0.44, 0.3, 1.4, r * 0.10, colour(openhub.ui.tokens.PRINT_PAPER_LIGHT, 0.85)) }
+    circle(mut c, x - r * 0.18, y, r * 0.09, colour(brass.spec))
+    circle(mut c, x + r * 0.18, y, r * 0.09, colour(brass.spec))
+}

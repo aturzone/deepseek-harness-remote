@@ -1,0 +1,349 @@
+/// The INK & IRON 3D machine art (D-151): budgets, determinism, calm centres and zero drift.
+///
+/// Nothing here is an image golden; it proves what a frame declares for the hero machine and splash panel: stroke and
+/// triangle counts inside the art-bible budgets (`IRON_*_MAX_*`), zero dropped canvas primitives, static canvases that
+/// ask for no frame, deterministic output, a working tint that only changes ink, RTL mirroring, and a splash centre
+/// free of strokes so real text stays readable above it.
+namespace openhub.test.ui.art3d
+
+priv enum Msg { None }
+
+@derive(Copy)
+priv struct Case {
+    look: openhub.ui.look.Look
+    w: f32 = 300.0
+    h: f32 = 180.0
+    working: bool = false
+    splash: bool = false
+}
+
+priv fn look(mode: openhub.ui.tokens.Mode, rtl: bool, reduced: bool) -> openhub.ui.look.Look {
+    openhub.ui.look.Look {
+        colors: openhub.ui.tokens.palette(mode, openhub.ui.tokens.default_accent(mode))
+        sizes: openhub.ui.typography.Sizes.scaled(|sp| sp)
+        rtl
+        reduced
+    }
+}
+
+priv fn dark(rtl: bool) -> openhub.ui.look.Look { look(openhub.ui.tokens.Mode.Dark, rtl, false) }
+
+priv fn light(rtl: bool) -> openhub.ui.look.Look { look(openhub.ui.tokens.Mode.Light, rtl, false) }
+
+priv fn draw(c: Case, mut v: ui.View<Msg>) {
+    let root = v.open_stack("root", ui.Box.fixed(c.w, c.h))
+    let size = ui.Size.new(c.w, c.h)
+    if c.splash {
+        openhub.ui.components.splash_panel.draw(c.look, mut v, "splash", size)
+    } else {
+        openhub.ui.components.hero_machine.draw(c.look, mut v, "hero", "Hub engine", size, c.working)
+    }
+    v.end(move root)
+}
+
+priv fn scene(c: Case) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, c.w, c.h)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw)
+    w
+}
+
+@derive(Copy, Eq)
+priv struct Recount {
+    strokes: u64 = 0
+    tris: u64 = 0
+    dropped: u64 = 0
+}
+
+priv fn recount(w: ui.Scene<Msg>, index: u64) -> Recount {
+    let d = w.slab.v.decl
+    if index >= d.canvases.len() { return Recount {} }
+    let rec = d.canvases[index]
+    let nt: u64 = 0
+    for ti in 0..d.tris.len() {
+        if d.tris[ti].node == rec.node { nt += 1u64 }
+    }
+    Recount { strokes: (rec.to - rec.from).to_u64(), tris: nt, dropped: rec.dropped.to_u64() }
+}
+
+priv fn no_drift(w: ui.Scene<Msg>) -> bool {
+    let d = w.slab.v.decl
+    if d.drifting() || w.wants_frame_now() { return false }
+    for i in 0..d.canvases.len() {
+        if d.canvases[i].drifts { return false }
+    }
+    true
+}
+
+priv fn push_u(mut out: str, v: u64) {
+    std.text.push_u64(mut out, v)
+    out.push(" ")
+}
+
+priv fn push_i(mut out: str, v: f32) {
+    std.text.push_i64(mut out, std.f32.round(v * 100.0).to_i64())
+    out.push(" ")
+}
+
+priv fn push_c(mut out: str, v: f32) {
+    std.text.push_i64(mut out, std.f32.round(v * 1000.0).to_i64())
+    out.push(" ")
+}
+
+/// A full fingerprint of every canvas primitive, or only its geometry when `geometry_only` is true (positions and
+/// widths, no inks). Two frames with the same string are the same drawing.
+priv fn fingerprint(c: Case, geometry_only: bool) -> str {
+    let w = scene(c)
+    let d = w.slab.v.decl
+    let out: str = ""
+    for ci in 0..d.canvases.len() {
+        let rec = d.canvases[ci]
+        out.push("C")
+        push_u(mut out, rec.node.to_u64())
+        push_u(mut out, (rec.to - rec.from).to_u64())
+        out.push("D")
+        push_u(mut out, rec.dropped.to_u64())
+        for ti in 0..d.tris.len() {
+            let at = d.tris[ti]
+            if at.node == rec.node {
+                let t = at.tri
+                let a = std.simd.f32x2.to_array(t.a)
+                let b = std.simd.f32x2.to_array(t.b)
+                let e = std.simd.f32x2.to_array(t.c)
+                out.push("T")
+                push_i(mut out, a[0u64]); push_i(mut out, a[1u64])
+                push_i(mut out, b[0u64]); push_i(mut out, b[1u64])
+                push_i(mut out, e[0u64]); push_i(mut out, e[1u64])
+                if !geometry_only {
+                    push_ink(mut out, t.ink_a); push_ink(mut out, t.ink_b); push_ink(mut out, t.ink_c)
+                }
+            }
+        }
+        for si in rec.from..rec.to {
+            let s = d.strokes[si]
+            let ctrl = std.simd.f32x4.to_array(s.ctrl)
+            let ew = std.simd.f32x4.to_array(s.end_w)
+            let ar = std.simd.f16x4.to_array(s.arc)
+            let meta = std.simd.u32x4.to_array(s.meta)
+            out.push("S")
+            push_u(mut out, meta[3].to_u64())
+            push_u(mut out, meta[2].to_u64())
+            push_i(mut out, ctrl[0u64]); push_i(mut out, ctrl[1u64])
+            push_i(mut out, ctrl[2u64]); push_i(mut out, ctrl[3u64])
+            push_i(mut out, ew[0u64]); push_i(mut out, ew[1u64])
+            push_i(mut out, ew[2u64])
+            if !geometry_only { push_ink(mut out, s.ink) }
+            let _ = ar
+        }
+    }
+    out
+}
+
+priv fn push_ink(mut out: str, ink: simd<f16, 4>) {
+    let q = std.simd.f16x4.to_array(ink)
+    push_c(mut out, q[0u64].to_f32())
+    push_c(mut out, q[1u64].to_f32())
+    push_c(mut out, q[2u64].to_f32())
+    push_c(mut out, q[3u64].to_f32())
+}
+
+/// True when point (px, py) lies inside the rectangle.
+priv fn inside(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    px > rx && px < rx + rw && py > ry && py < ry + rh
+}
+
+priv fn cross(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+/// True when a segment crosses the rectangle's boundary or starts/ends inside it.
+priv fn seg_in_rect(x0: f32, y0: f32, x1: f32, y1: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    if inside(x0, y0, rx, ry, rw, rh) || inside(x1, y1, rx, ry, rw, rh) { return true }
+    let x2 = rx + rw
+    let y2 = ry + rh
+    let d1 = cross(x0, y0, x1, y1, rx, ry)
+    let d2 = cross(x0, y0, x1, y1, x2, ry)
+    let d3 = cross(x0, y0, x1, y1, x2, y2)
+    let d4 = cross(x0, y0, x1, y1, rx, y2)
+    // any rectangle corner on a different side of the segment and any edge crossing
+    if !((d1 > 0.0 && d2 > 0.0 && d3 > 0.0 && d4 > 0.0) || (d1 < 0.0 && d2 < 0.0 && d3 < 0.0 && d4 < 0.0)) {
+        // reject segments that pass beside the rectangle: test the four rectangle edges against the segment
+        if edge_cross(x0, y0, x1, y1, rx, ry, x2, ry) { return true }
+        if edge_cross(x0, y0, x1, y1, x2, ry, x2, y2) { return true }
+        if edge_cross(x0, y0, x1, y1, x2, y2, rx, y2) { return true }
+        if edge_cross(x0, y0, x1, y1, rx, y2, rx, ry) { return true }
+    }
+    false
+}
+
+priv fn edge_cross(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32) -> bool {
+    let d1 = cross(ax, ay, bx, by, cx, cy)
+    let d2 = cross(ax, ay, bx, by, dx, dy)
+    let d3 = cross(cx, cy, dx, dy, ax, ay)
+    let d4 = cross(cx, cy, dx, dy, bx, by)
+    ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
+/// True when any stroke (not the field fill, which is triangles) reaches into the central rectangle. Straight strokes
+/// are tested as exact thick capsules against the expanded rectangle; curved strokes and arcs by their bounding box.
+priv fn strokes_touch(w: ui.Scene<Msg>, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    let d = w.slab.v.decl
+    for si in 0..d.strokes.len() {
+        let s = d.strokes[si]
+        let ctrl = std.simd.f32x4.to_array(s.ctrl)
+        let ew = std.simd.f32x4.to_array(s.end_w)
+        let meta = std.simd.u32x4.to_array(s.meta)
+        let half = ew[2u64].abs() + 1.0
+        if meta[3] == 0u32 {
+            if seg_in_rect(ctrl[0u64], ctrl[1u64], ew[0u64], ew[1u64], rx - half, ry - half, rw + half * 2.0, rh + half * 2.0) {
+                return true
+            }
+        } else {
+            let lo_x: f32 = if meta[3] == 2u32 {
+                ctrl[0u64] - ew[0u64].abs() - half
+            } else {
+                std.num.min<f32>(ctrl[0u64], std.num.min<f32>(ctrl[2u64], ew[0u64])) - half
+            }
+            let hi_x: f32 = if meta[3] == 2u32 {
+                ctrl[0u64] + ew[0u64].abs() + half
+            } else {
+                std.num.max<f32>(ctrl[0u64], std.num.max<f32>(ctrl[2u64], ew[0u64])) + half
+            }
+            let lo_y: f32 = if meta[3] == 2u32 {
+                ctrl[1u64] - ew[0u64].abs() - half
+            } else {
+                std.num.min<f32>(ctrl[1u64], std.num.min<f32>(ctrl[3u64], ew[1u64])) - half
+            }
+            let hi_y: f32 = if meta[3] == 2u32 {
+                ctrl[1u64] + ew[0u64].abs() + half
+            } else {
+                std.num.max<f32>(ctrl[1u64], std.num.max<f32>(ctrl[3u64], ew[1u64])) + half
+            }
+            if hi_x > rx && lo_x < rx + rw && hi_y > ry && lo_y < ry + rh { return true }
+        }
+    }
+    false
+}
+
+// --- Hero budgets and rest
+
+test "the hub engine hero fits its two canvas budgets in every look, size and language, with zero drops and no frames" {
+    let modes = [openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.Mode.Light]
+    let sizes: [(f32, f32); 2] = [(300.0, 180.0), (180.0, 110.0)]
+    for mode in modes {
+        for rtl in [false, true] {
+            for wh in sizes {
+                for working in [false, true] {
+                    let c = Case {
+                        look: look(mode, rtl, false), w: wh.0, h: wh.1, working
+                    }
+                    let w = scene(c)
+                    let d = w.slab.v.decl
+                    assert d.canvases.len() == 2u64
+                    let cover = recount(w, 0u64)
+                    let engine = recount(w, 1u64)
+                    // Art-bible ledgers: cover <= 210 strokes / 64 tris, machine <= 200 strokes / 72 tris.
+                    assert cover.strokes <= openhub.ui.tokens.IRON_COVER_MAX_STROKES
+                    assert cover.tris <= openhub.ui.tokens.IRON_COVER_MAX_TRIS
+                    assert engine.strokes <= openhub.ui.tokens.IRON_MACHINE_MAX_STROKES
+                    assert engine.tris <= openhub.ui.tokens.IRON_MACHINE_MAX_TRIS
+                    assert cover.dropped == 0u64 && engine.dropped == 0u64
+                    // Rich, not a flat fallback: countable dots, planes, blades, gauge, tile and pearls.
+                    assert cover.strokes >= 110u64 && cover.tris >= 48u64
+                    assert engine.strokes >= 140u64 && engine.tris >= 50u64
+                    // Static at rest, working tint included.
+                    assert no_drift(w)
+                }
+            }
+        }
+    }
+}
+
+test "the hub engine hero is deterministic, mirrors in RTL, and working only tints ink" {
+    for l in [dark(false), light(false)] {
+        let base = Case { look: l }
+        assert fingerprint(base, false) == fingerprint(base, false)
+        let tinted = Case { working: true, ..base }
+        // Working changes highlights (ink) but not one vertex, stroke width or primitive count.
+        assert fingerprint(base, true) == fingerprint(tinted, true)
+        assert fingerprint(base, false) != fingerprint(tinted, false)
+        // Light mode adds paper sticker rims on the night cover; RTL mirrors the machine.
+        let rt = Case { look: openhub.ui.look.Look { rtl: true, ..l } }
+        assert fingerprint(base, true) != fingerprint(rt, true)
+    }
+    // Dark and light differ in field, frame ink and sticker rims.
+    assert fingerprint(Case { look: dark(false) }, true) != fingerprint(Case { look: light(false) }, true)
+    // Compact 180 x 110 keeps the same budget and determinism.
+    let tiny = Case { look: dark(false), w: 180.0, h: 110.0 }
+    assert fingerprint(tiny, false) == fingerprint(tiny, false)
+    // Reduced motion still draws the full static picture.
+    let reduced = Case { look: look(openhub.ui.tokens.Mode.Dark, false, true) }
+    assert fingerprint(reduced, true) == fingerprint(Case { look: dark(false) }, true)
+}
+
+// --- Splash panel budgets, calm centre and determinism
+
+test "the splash panel fits its budget, is deterministic, mirrors, and leaves the central text area free of strokes" {
+    let modes = [openhub.ui.tokens.Mode.Dark, openhub.ui.tokens.Mode.Light]
+    let sizes: [(f32, f32); 3] = [(366.0, 196.0), (360.0, 560.0), (180.0, 110.0)]
+    for mode in modes {
+        for rtl in [false, true] {
+            for wh in sizes {
+                let c = Case {
+                    look: look(mode, rtl, false), w: wh.0, h: wh.1, splash: true
+                }
+                let w = scene(c)
+                assert w.slab.v.decl.canvases.len() == 1u64
+                let rec = recount(w, 0u64)
+                assert rec.strokes <= openhub.ui.tokens.IRON_COVER_MAX_STROKES
+                assert rec.tris <= openhub.ui.tokens.IRON_COVER_MAX_TRIS
+                assert rec.dropped == 0u64
+                assert rec.strokes >= 160u64 && rec.tris >= 50u64
+                assert no_drift(w)
+                // Typical centred text area: no stroke enters the middle block (the field itself is triangles only).
+                let safe_x = wh.0 * 0.30
+                let safe_y = wh.1 * 0.28
+                let safe_w = wh.0 * 0.40
+                let safe_h = wh.1 * 0.44
+                assert !strokes_touch(w, safe_x, safe_y, safe_w, safe_h)
+                // Deterministic: the same case draws the same bytes.
+                assert fingerprint(c, false) == fingerprint(c, false)
+            }
+        }
+    }
+    // RTL mirrors the corners (not the same geometry as LTR).
+    let ltr = Case { look: dark(false), w: 366.0, h: 196.0, splash: true }
+    let rtl = Case { look: dark(true), w: 366.0, h: 196.0, splash: true }
+    assert fingerprint(ltr, true) != fingerprint(rtl, true)
+    // Dark paper and light navy differ.
+    let nav = Case { look: light(false), w: 366.0, h: 196.0, splash: true }
+    assert fingerprint(ltr, true) != fingerprint(nav, true)
+}
+
+test "the new inks and material ramps are concrete colours and never pure black or white" {
+    let colours: [u32; 12] = [
+        openhub.ui.tokens.IRON_MAGENTA, openhub.ui.tokens.IRON_CYAN, openhub.ui.tokens.IRON_COBALT,
+        openhub.ui.tokens.IRON_ORANGE, openhub.ui.tokens.IRON_LIME, openhub.ui.tokens.IRON_YELLOW,
+        openhub.ui.tokens.STUDIO_NAVY, openhub.ui.tokens.STUDIO_DEEP, openhub.ui.tokens.PRINT_PAPER,
+        openhub.ui.tokens.INK_PLUM, openhub.ui.tokens.INK_NIGHT, openhub.ui.tokens.GOLD_SPEC,
+    ]
+    for rgb in colours {
+        assert rgb != 0x000000u32 && rgb != 0xFFFFFFu32
+    }
+    // Hue-shifted ramps stay distinct from black.
+    for ramp in [
+        openhub.ui.system.machine_art.ramp_gold(), openhub.ui.system.machine_art.ramp_chrome(),
+        openhub.ui.system.machine_art.ramp_steel(), openhub.ui.system.machine_art.ramp_pearl(),
+        openhub.ui.system.machine_art.ramp_orange(), openhub.ui.system.machine_art.ramp_cobalt(),
+        openhub.ui.system.machine_art.ramp_magenta(), openhub.ui.system.machine_art.ramp_lime(),
+        openhub.ui.system.machine_art.ramp_yellow(), openhub.ui.system.machine_art.ramp_violet(),
+        openhub.ui.system.machine_art.ramp_leather(), openhub.ui.system.machine_art.ramp_paper(),
+    ] {
+        assert ramp.base != 0x000000u32 && ramp.shadow != 0x000000u32 && ramp.light != 0x000000u32
+        assert ramp.base != 0xFFFFFFu32 && ramp.spec != 0xFFFFFFu32
+    }
+    // The accent tile derives its ramp from any user accent without changing the accent itself.
+    let r = openhub.ui.system.machine_art.ramp_of(0xDFAE61u32)
+    assert r.base == 0xDFAE61u32
+    assert r.light != r.base && r.shadow != r.base
+}
