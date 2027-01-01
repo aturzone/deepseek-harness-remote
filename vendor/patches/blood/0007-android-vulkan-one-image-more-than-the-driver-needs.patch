@@ -1,0 +1,54 @@
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
+@@ -393,10 +393,14 @@
+     };
+ }
+ 
+-// Keep triple-buffering when minImageCount < 3 without allocating an extra
+-// buffer on drivers that already require 3 or more (e.g. 4 on Adreno).
++// Ask for one image more than the driver needs, and at least 3. With only
++// minImageCount images, one late frame is enough that every later frame gets an
++// image which the display still shows. The idle GPU waits for it, and since
++// present may block until the GPU is done with the frame before, the CPU waits
++// too and the next frame starts late. The extra image is free by then.
+ static uint32_t vk_pick_image_count(const VkSurfaceCapabilitiesKHR *caps) {
+-    uint32_t want = caps->minImageCount < 3u ? 3u : caps->minImageCount;
++    uint32_t want = caps->minImageCount + 1u;
++    if (want < 3u) want = 3u;
+     if (caps->maxImageCount > 0u && want > caps->maxImageCount) want = caps->maxImageCount;
+     if (want < caps->minImageCount) want = caps->minImageCount;
+     return want;
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
+@@ -4802,19 +4802,25 @@
+                           r_on.width_px, r_on.height_px);
+     CHECK(size.width == 48u && size.height == 96u);
+ 
+-    // Swapchain image count keeps triple-buffering for min < 3 and avoids an extra buffer for min >= 3.
++    // One image more than the least the driver works with, at least 3, within what the surface allows.
++    caps.minImageCount = 1u; caps.maxImageCount = 0u;
++    CHECK(vk_pick_image_count(&caps) == 3u);
+     caps.minImageCount = 2u; caps.maxImageCount = 0u;
+     CHECK(vk_pick_image_count(&caps) == 3u);
+     caps.minImageCount = 2u; caps.maxImageCount = 2u;
+     CHECK(vk_pick_image_count(&caps) == 2u);
+-    caps.minImageCount = 3u; caps.maxImageCount = 8u;
++    caps.minImageCount = 3u; caps.maxImageCount = 64u;
++    CHECK(vk_pick_image_count(&caps) == 4u);
++    caps.minImageCount = 3u; caps.maxImageCount = 3u;
+     CHECK(vk_pick_image_count(&caps) == 3u);
+     caps.minImageCount = 4u; caps.maxImageCount = 8u;
+-    CHECK(vk_pick_image_count(&caps) == 4u);
++    CHECK(vk_pick_image_count(&caps) == 5u);
+     caps.minImageCount = 4u; caps.maxImageCount = 0u;
+-    CHECK(vk_pick_image_count(&caps) == 4u);
++    CHECK(vk_pick_image_count(&caps) == 5u);
+     caps.minImageCount = 4u; caps.maxImageCount = 3u;
+     CHECK(vk_pick_image_count(&caps) == 4u);
++    caps.minImageCount = UINT32_MAX; caps.maxImageCount = 0u;
++    CHECK(vk_pick_image_count(&caps) == UINT32_MAX);
+ 
+     // Vertex buffer memory selection prefers HOST_COHERENT | HOST_CACHED and never drops HOST_COHERENT.
+     VkPhysicalDeviceMemoryProperties mp = { .memoryTypeCount = 4u };

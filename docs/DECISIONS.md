@@ -1990,6 +1990,45 @@ Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip 
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`.
 
+### D-143 A fourth image, so that the GPU need not wait for the display (patch 7)
+
+2027-01-01, wave 10, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
+
+**Found in the recordings of the phone.** With patches 1–5 or 1–6 at 120 Hz, 58 to 67% of the scrolled frames wait for more than 1.5 ms, mostly 4.5 to 7 ms, although free ones are done 4 to 5 ms after their vsync. S-6c recorded the GPU and each wait by itself and shows why:
+
+- `vkQueuePresentKHR` of this phone does not return before the GPU is done with the frame before. That holds in every way of S-6c, with 3 images and with 4.
+- With a light picture and 3 images (way i) the GPU begins 3.7 ms after it got the work and stands still for 4.3 ms before. It waits for the display to let go of the image. With 4 images (way l) it begins after 0.4 ms.
+
+So with 3 images a frame waits for the display by way of the GPU, and the next one starts late. In the logs of wave 9 one vsync without a new frame usually ends it.
+
+| Topic | Decision |
+| --- | --- |
+| Patch | `0007-android-vulkan-one-image-more-than-the-driver-needs.patch`: `vk_pick_image_count` asks for `minImageCount` + 1, at least 3, and never more than the surface allows. On the reference phone 4 instead of 3. One function; its tests of upstream say the new numbers |
+| Already seen on the phone | 4 images in FIFO are way k of S-6c, with the heavier picture of then: `over` 4.08% against 6.41% with 3 images (way d), refreshes lost on the display 0.71 against 0.64%, the same 31 ms from vsync to display. One run each. There the GPU had no time to spare, and the waits stayed |
+| Pixels | No shader, blend state or drawing order changes |
+| Cost | One more full image: 1080 × 2400 × 4 bytes, 10.4 MB of graphics memory on the reference phone. It counts for P-8. Several slow frames in one fling can leave the display one refresh further behind than before |
+| Patch 6 | Stays. Its rule acted 3 and 6 times in the two runs of wave 9, and the queue was free afterwards 0 times in the first and 5 in the second. A build without it is ready to compare |
+| Mailbox | Not taken. Way l has 0.21% in P-5, because frames that the display never shows count as shown: it lost 4.49% of the refreshes on the display |
+
+**Not enough for P-5 at 120 Hz.** A replay of the recorded frames gives back the four results of wave 9 within 0.3 points. The same replay without any waiting gives the best that this patch can do:
+
+| Run of wave 9 | Measured | Replay | Without waiting | And without the rests at the end of a fling |
+| --- | ---: | ---: | ---: | ---: |
+| Patches 1–5, run 1 | 8.81% | 8.94% | 4.50% | 3.68% |
+| Patches 1–5, run 2 | 8.96% | 9.02% | 4.30% | 3.25% |
+| Patches 1–6, run 1 | 7.49% | 7.73% | 3.41% | 2.64% |
+| Patches 1–6, run 2 | 14.84% | 14.96% | 6.47% | 5.67% |
+
+What remains then:
+
+- **Single slow frames.** Making a frame takes more than 3 ms of processor time in 50 to 94 of about 1,600 frames, mostly where rows enter the window of D-138, and in 26 to 42 the thread does not get a processor for more than 2 ms.
+- **Starting late**: 1.65 ms from the vsync to Blood in a free frame, over two threads, and 1.0 ms from a late frame to the next.
+- **The rests at the end of a fling**, 13 to 18 `missed` in a run. At 120 Hz the curve of Android moves less than a pixel in a refresh there, so the picture rests for one or two refreshes and then moves once more. Taking the last pixels one a refresh removes them, but it changes the motion, and D-139 asks for the same visuals. So it is **not** in the series: `reports/wave10/patches/optional/` has it, tested, for the owner to decide.
+
+So 1% at 120 Hz on a warm phone is **not** in reach of the patches so far, and of no change that wave 10 could prove on a host.
+
+The probe of `tools/measure/build` now also records, for each frame, the processor time in Vulkan, each wait by itself, the time without a processor, when the main thread began, and the number of images (PERFORMANCE §7). **Not run on a phone.**
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
