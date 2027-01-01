@@ -1,3 +1,5 @@
+> **ARCHIVED 2027-01-01** — kept for later reference; not merged. References: Overkill UI <https://finktheartist.tech/overkill> / <https://github.com/finktheartist/overkill-ui>; Sakuga VFX <https://sakuga-vfx.vercel.app/gallery/> / <https://github.com/finktheartist/sakuga-vfx>. See `docs/ARCHIVE-OVERKILL-UI.md`.
+
 # Living Machine: Overkill UI × Spider-Verse/Arcane redesign
 
 Branch `team/overkill-ui` (D-151). This plan replaces the *Docked Islands* look (black/white/neutral grey, flat squircles, no colour of our own) with a painted, inked, mechanical art direction drawn entirely in Blood.
