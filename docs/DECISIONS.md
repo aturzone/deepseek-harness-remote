@@ -1990,7 +1990,7 @@ Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip 
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`. **Corrected by D-143:** most of these waits are probably for an image that the display still shows, not for a slow GPU.
 
-**Wave 11 phone note (2027-01-01).** The first wave 11 `patches1-8` phone runs raised `missed_vsyncs` from the wave 10 patches 1–7 range of 31–43 to 75–76 at 120 Hz, and failed 60 Hz at 3.54% over with 29 missed (late 0) where patches 1–7 passed at 0.12–0.48%. Patch 6's `FrameBacklog.skip` was not the cause: in the saved logs it matched at most 0–2 of the 75 missed frames; the misses are mostly single omitted refreshes (2.0-period gaps) during the drags. The fix is in patch 8 (D-145); patch 6 is unchanged and its rule stays. A wave 11 probe with the skip rule disabled (`reports/wave11/measure/…-patches1-8-fix3-noskip.apk`, and its earlier fix2 counterpart kept in `measure/`) was built to compare on the phone; it is a diagnostic variant, not a change to the series.
+**Wave 11 phone note (2027-01-01).** The first wave 11 `patches1-8` phone runs raised `missed_vsyncs` from the wave 10 patches 1–7 range of 31–43 to 75–76 at 120 Hz, and failed 60 Hz at 3.54% over with 29 missed (late 0) where patches 1–7 passed at 0.12–0.48%. Patch 6's `FrameBacklog.skip` was not the cause: in the saved logs it matched at most 0–2 of the 75 missed frames; the misses are mostly single omitted refreshes (2.0-period gaps) during the drags. The fix is in patch 8 (D-145); patch 6 is unchanged and its rule stays. A wave 11 probe with the skip rule disabled (`reports/wave11/measure/…-patches1-8-fix3-noskip.apk`, and its earlier fix2 counterpart kept in `measure/`) was built to compare on the phone; it is a diagnostic variant, not a change to the series. The `fix4` probe leaves patch 6 unchanged. Candidate gaps stayed 0–6 across all four rounds and 0 in every 60 Hz log.
 
 ### D-143 A fourth image, so that the GPU need not wait for the display (patch 7)
 
@@ -2035,8 +2035,8 @@ The probe of `tools/measure/build` now also records, for each frame, the process
 
 ### D-145 Frames start on the render thread's own Choreographer (patch 8)
 
-2027-01-01, wave 11, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387. **Built and proved on the host;
-not run on a phone; P-5 at 120 Hz remains open.**
+2027-01-01, wave 11, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387. **Built and proved on the host
+after three phone rounds; `fix4` not run on a phone; P-5 at 120 Hz remains open.**
 
 **Found.** The wave 10 phone logs (`reports/wave10/phone/`, new probe) separate the parts of every scrolled frame. With patches
 1–7 at 120 Hz, `start` (vsync to Blood) was 1.90–2.00 ms at the median and 5.1–5.8 ms at p95; `main_us` (vsync to the main thread
@@ -2052,7 +2052,7 @@ frame itself.
 | Main thread | Keeps the Activity/View lifecycle, touch/key collection, editor sync, rate voting, accessibility updates and the IME `WindowInsetsAnimation` callbacks. After a frame is presented, the render thread posts one runnable for that UI work; the next frame no longer waits for it |
 | Input order | Coalesced touch moves still stay on the main thread. If one is waiting when a vsync arrives, the render thread lets the main thread flush it (`flushMove`) and only then starts the tick, preserving the old `flushMove` → `handleTouch` → tick order. `dispatch` and `handleTouch` run on the render thread as before |
 | IME | Frames while an IME animation or IME step is active keep the main-thread `Choreographer` callback ordering (`postVsyncCallback` before the insets callback, `flushDeferred` after `doFrame`, `advanceImeStep` on the main thread). `drawInsetsFrame` still waits a bounded time for the worker and commits the editor. Rare-path behavior is preserved on paper but was not run on a phone |
-| Pre-arm and backlog | A frame arms the next vsync before it does its work, so a refresh that passes during a slow frame is not lost. A callback that arrives after the previous frame ended is the catch-up frame; `FrameBacklog.skip` still decides whether to leave one vsync out (D-142). `activeInput` keeps one callback armed during a drag so a move posted at the vsync boundary does not miss a refresh |
+| Pre-arm and backlog | A frame arms the next vsync before it does its work, so a refresh that passes during a slow frame is not lost. A callback that arrives after the previous frame ended is the catch-up frame; `FrameBacklog.skip` still decides whether to leave one vsync out (D-142). While a drag is moving, a handled touch event keeps the next frame pending and defers its flush to main so a move arriving just after the vsync is drawn at that refresh, not dropped |
 | Pixels | No drawing code changes. The view presents the same frames and keeps the same idle behavior: after a frame with no input, movement, timer or wake, no vsync callback remains |
 | Upstream | `pkg/ui/android/java/org/bloodlang/ui/BloodView.java` only; upstream tests and the Java build stay green. The change is ready to offer with the earlier patches |
 
@@ -2131,6 +2131,35 @@ frame work) gives the same 6/13 frames, same page and 0 idle; `HeldMove 60/120` 
 Lifecycle and the three replays (3.21 / 3.39 / 4.24%) are unchanged. Corrected probes: `…-fix3.apk` (SHA-256
 `3ec61ddc…`) and `…-fix3-noskip.apk` (`9e5598d6…`, patch 6's `skip` returns false); both 5,547,406 bytes. Their phone
 result remains open.
+
+**Fourth correction after the `fix3` phone runs (2027-01-01).** `fix3` (`patches1-8-fix3`, SHA-256 `3ec61ddc…`) still
+showed one or two 2-period gaps per fling in the 120 ms drag: at 60 Hz **1.57%** over (late 2, missed **11** of 816
+scrolled frames; baseline patches 1–7 passed at 0.12–0.48%) and at 120 Hz **11.05%** (late 108, missed **72** of 1,557
+frames) against the adjacent baseline run 5 at 10.41% (late 126, missed 45 of 1,597). In the first 60 Hz fling the
+frames came at +13.1 (flags 2), +29.7, +46.4 (work 7.3 ms), then +79.7: the +62.9 refresh had `pending=false` and
+`moveWaiting=false` because the next MOVE reached main just after the render-thread vsync. `onRenderVsync` returned
+without drawing or re-arming, and the MOVE then requested +79.7. The old main-thread view drew that refresh because
+input dispatch and the frame callback shared main; `fix3` had armed the next vsync on `activeInput` but without a
+pending frame, and its callback either found a move or dropped the refresh. A pending tick alone is not enough either:
+Blood presents only when the tick has an unshown frame, so the refresh must include the move that arrives just after
+the vsync.
+
+`fix4` in patch 8: `handleTouch` marks `dragInputSinceTick` for a DOWN or MOVE while touching; `drawFrameOnWorker`
+consumes it and, at the frame end, when `hadDragInput && activeInput` sets `pending=true` and `dragFrameWaiting=true`.
+`onRenderVsync` consumes that flag: if `moveWaiting` is set it keeps the existing `deferForMove` path; otherwise, for
+the drag frame it calls `deferForDragFrame`, which posts `flushDragFrame` to main. Main flushes `latestMove` (waiting
+one 1 ms main-loop turn once if none has arrived yet), then the render thread continues to `finishClaimedFrame` with
+that move in the tick. `dragInputSinceTick` is cleared on ACTION_UP, cancel and stop, so a stationary hold draws
+nothing after the last move and idle stays 0 frames; `moveFlushPending`/`nextMove` and the other fixes stay.
+
+JVM proof after `fix4`: `DragAfterVsync 60/120` (the third move reaches main just after the render-thread vsync)
+fails `fix3` with one dropped refresh (`[0, 1, 7, 1]` gaps `0 1 2 1 1 1 1` at 60 Hz; `[0, 1, 14, 1]` gaps `0 1 2 1 …`
+at 120 Hz) and passes `fix4` with every refresh (`[0, 0, 8, 0]` / `[0, 0, 15, 0]`, gaps all 1, page 2968, idle 0).
+`Hold 60/120` draws 0 frames during a stationary hold after four moves, resumes on the next move and stays idle
+after lift. `Drag 60/120`, `DragRender 60/120`, `HeldMove 60/120`, `Lifecycle` and frame-for-frame `Fling` are
+unchanged; the three replays are 3.33 / 3.39 / 4.24% (the first +2 late frames from the one 1 ms retry against
+3.21% before; missed unchanged). New probe: `…-patches1-8-fix4.apk`, SHA-256
+`f616d44252c4e9e1fe4c566b48cf9fe0ef8853af806ecd1bba988feda3b86268`, 5,547,406 bytes. Its phone result remains open.
 
 ### D-146 A narrower trailing transcript window, and indexed row settling
 
