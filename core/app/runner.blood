@@ -118,6 +118,7 @@ priv struct Kept {
     name: str
     adapter: str
     hub: str = ""
+    hub_name: str = ""
     kind: str = ""
     manage: i64 = 0
     addresses: Vec<str>
@@ -746,12 +747,16 @@ priv fn Runner.take_reply(mut r: Runner, mut app: openhub.app.headless.App, sour
             .Random { id, size } => {
                 if !r.send(openhub.port.frame.VAULT_RANDOM, openhub.port.vault.random(size.to_u32()), Job.Random { source: source.clone(), id }) { unsent.push(id) }
             }
-            .Keep { .. } => ()
+            .Keep { .. } | .Attach { .. } => ()
         }
     }
     for event in reply.events { r.ingest(mut app, event, now) }
     for need in reply.needs {
-        if need is .Keep(setup) { r.keep(mut app, source, setup, now) }
+        match need {
+            .Keep { setup } => r.keep(mut app, source, setup, now),
+            .Attach { binding } => r.attach(mut app, source, binding, now),
+            _ => ()
+        }
     }
     for id in unsent {
         r.deliver(mut app, source, id, openhub.model.wire.Event.Failed(openhub.model.wire.Why.TooLarge), now)
@@ -1028,16 +1033,28 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
     }
     let stored = false
     let has_requests = false
+    let old_hub = ""
+    let old_hub_name = ""
+    let old_kind = ""
+    let old_manage = 0i64
     if r.kept_at(id) is .Some(k) {
         has_requests = r.kept[k].has_requests
         // The user may have named it.
         name = r.kept[k].name.clone()
         stored = r.kept[k].stored
+        old_hub = r.kept[k].hub.clone()
+        old_hub_name = r.kept[k].hub_name.clone()
+        old_kind = r.kept[k].kind.clone()
+        old_manage = r.kept[k].manage
         let _ = r.kept.remove(k) catch { NotFound {} => return }
     }
+    let hub = if setup.hub != "" { setup.hub.clone() } else if old_hub != "" { old_hub.clone() } else { openhub.model.hub.id_for(id.clone()) }
+    let hub_name = if setup.hub_name != "" { setup.hub_name.clone() } else { old_hub_name }
+    let kind = if setup.kind != "" { setup.kind.clone() } else if old_kind != "" { old_kind.clone() } else { adapter.clone() }
+    let manage = if setup.manage == openhub.model.hub.Manage.Gateway || old_manage == 1 { 1i64 } else { 0i64 }
     r.kept.push(Kept {
         id: id.clone(), name: name.clone(), adapter: adapter.clone(), addresses: setup.addresses.clone(), capabilities
-        contact: setup.last_contact, credential: setup.credential.clone(), stored, has_requests
+        hub, hub_name, kind, manage, contact: setup.last_contact, credential: setup.credential.clone(), stored, has_requests
     })
     if setup.credential == "" {
         r.save_source(id, [])
@@ -1047,7 +1064,13 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
     }
     r.start(mut app, id, now)
     if !known {
-        let info = openhub.model.source.Source { id: id.clone(), name, adapter }
+        let .Some(k) = r.kept_at(id) else { return }
+        let info = openhub.model.source.Source {
+            id: id.clone(), name: name.clone(), adapter: adapter.clone(),
+            hub: r.kept[k].hub.clone(), hub_name: r.kept[k].hub_name.clone(),
+            kind: r.kept[k].kind.clone(),
+            manage: if r.kept[k].manage == 1 { openhub.model.hub.Manage.Gateway } else { openhub.model.hub.Manage.Direct }
+        }
         let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info, capabilities }, now)
         return
     }
@@ -1063,6 +1086,38 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
     }
 }
 
+/// A harness that the hub gateway started. It becomes a normal binding under the same hub, with its own
+/// sealed credential, runtime and id; the gateway source remains the hub's management channel.
+priv fn Runner.attach(mut r: Runner, mut app: openhub.app.headless.App, from: str, binding: openhub.adapter.contract.Attached, now: Clock) {
+    let .Some(g) = r.kept_at(from) else { return }
+    let hub = if r.kept[g].hub != "" { r.kept[g].hub.clone() } else { openhub.model.hub.id_for(from.clone()) }
+    let hub_name = if r.kept[g].hub_name != "" { r.kept[g].hub_name.clone() } else { "" }
+    let .Some(descriptor) = openhub.adapter.registry.find(binding.adapter.clone()) else { return }
+    let id = "s${now.wall}"
+    let unique = id.clone()
+    while r.kept_at(unique) is .Some(_) { unique = "${unique}a" }
+    let capabilities = descriptor.capabilities
+    let addresses: Vec<str> = []
+    if binding.address != "" { addresses.push(binding.address.clone()) }
+    r.kept.push(Kept {
+        id: unique.clone(), name: binding.name.clone(), adapter: binding.adapter.clone(), addresses,
+        capabilities, hub: hub.clone(), hub_name: hub_name.clone(), kind: binding.kind.clone(), manage: 1i64,
+        contact: .Some(now.wall), credential: binding.credential.clone(), stored: false, has_requests: false
+    })
+    if binding.credential == "" {
+        r.save_source(unique.clone(), [])
+    } else {
+        let payload = openhub.port.vault.call(unique.clone(), place_of(unique.clone()), binding.credential.clone())
+        if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.Seal(unique.clone())) { r.save_failed = true }
+    }
+    r.start(mut app, unique.clone(), now)
+    let info = openhub.model.source.Source {
+        id: unique.clone(), name: binding.name.clone(), adapter: binding.adapter.clone(),
+        hub, hub_name, kind: binding.kind.clone(), manage: openhub.model.hub.Manage.Gateway
+    }
+    let _ = r.dispatch(mut app, openhub.state.hub.Msg.AddSource { info, capabilities }, now)
+}
+
 /// A sealed value opens only for the same table, column and row.
 priv fn place_of(source: str) -> str { "sources.credential.$source" }
 
@@ -1071,7 +1126,9 @@ priv fn Runner.start(mut r: Runner, mut app: openhub.app.headless.App, source: s
     let .Some(k) = r.kept_at(source) else { return }
     let setup = openhub.adapter.contract.Setup {
         name: r.kept[k].name.clone(), addresses: r.kept[k].addresses.clone(), credential: r.kept[k].credential.clone()
-        last_contact: r.kept[k].contact
+        last_contact: r.kept[k].contact, hub: r.kept[k].hub.clone(), hub_name: r.kept[k].hub_name.clone()
+        kind: r.kept[k].kind.clone()
+        manage: if r.kept[k].manage == 1 { openhub.model.hub.Manage.Gateway } else { openhub.model.hub.Manage.Direct }
     }
     r.kept[k].credential = ""
     let .Some(runtime) = openhub.adapter.registry.open(r.kept[k].adapter, source, setup) else { return }
@@ -1091,8 +1148,9 @@ priv fn Runner.save_source(mut r: Runner, source: str, sealed: Vec<u8>) {
     r.kept[k].hub = hub.clone()
     r.kept[k].kind = kind.clone()
     let statements: Vec<openhub.port.db.Statement> = []
+    let hub_name = if r.kept[k].hub_name != "" { r.kept[k].hub_name.clone() } else { r.kept[k].name.clone() }
     statements.push(openhub.store.queries.insert_hub(openhub.store.queries.HubRow {
-        id: hub.clone(), name: r.kept[k].name.clone(), sample: false
+        id: hub.clone(), name: hub_name, sample: false
     }))
     for each in openhub.store.queries.put_binding(openhub.store.queries.BindingRow {
         id: source.clone(), hub: hub.clone(), kind: kind.clone(), name: r.kept[k].name.clone(),

@@ -1,0 +1,113 @@
+/// Add a harness to a hub through its gateway. Every action changes the computer, so it needs a second
+/// deliberate press and the phone's allow-changes permission on the gateway binding.
+namespace openhub.screen.add_harness
+
+pub enum Msg {
+    Back
+    Pick { kind: str }
+    Confirm { kind: str }
+    Cancel
+    OpenGateway { source: str }
+    DismissProblem
+}
+
+pub struct View {
+    pub hub: openhub.state.hub.State
+    pub hub_id: str
+    pub marks: openhub.screen.common.Marks
+    pub offers: Vec<openhub.model.hub.HarnessOffer> = Vec.new()
+    pub gateway_source: str = ""
+    pub gateway_live: bool = false
+    pub changes: bool = false
+    pub busy: bool = false
+    pub asked: str = ""
+    pub attached: Vec<str> = Vec.new()
+    pub now: i64 = 0
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language,
+) {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let opened = openhub.screen.common.opening(look, mut v, .AddHarness)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
+        title: words.add_harness_title.clone()
+        note: view.hub.sources.hub_name(view.hub_id.clone())
+    })
+    v.end(move head)
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    let main = openhub.ui.system.layout.column_open(look, mut v, "main")
+    openhub.screen.common.problem_notice(look, mut v, view.hub, view.gateway_source.clone(), words, Msg.DismissProblem)
+    if view.gateway_source == "" {
+        openhub.ui.components.notice.draw(
+            look, mut v, "no_gateway", words.add_harness_no_gateway, openhub.ui.tokens.Signal.Needs, "", .None,
+        )
+        v.end(move main)
+        v.end(move deck)
+        v.end(move page)
+        v.end(move scroll)
+        return
+    }
+    if !view.changes {
+        openhub.ui.components.notice.draw(
+            look, mut v, "changes", words.add_harness_changes, openhub.ui.tokens.Signal.Needs,
+            words.action_settings.clone(), .Some(Msg.OpenGateway { source: view.gateway_source.clone() }),
+        )
+        v.end(move main)
+        v.end(move deck)
+        v.end(move page)
+        v.end(move scroll)
+        return
+    }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "offers", words.hub_harnesses, opened, 0)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let note = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    let inset = v.open_col("note", ui.Box { pad: ui.Insets { left: openhub.ui.tokens.SPACE_16, right: openhub.ui.tokens.SPACE_16 } })
+    openhub.ui.bidi.text(mut v, "text", words.add_harness_note.clone(), .Fill, .Hug, note)
+    v.end(move inset)
+    if view.busy {
+        openhub.ui.components.skeleton.draw(look, mut v, "loading", words.loading, 2)
+    } else if view.offers.len() == 0 {
+        let said = openhub.ui.components.item_row.Words { title: words.add_harness_none.clone() }
+        openhub.ui.components.item_row.draw(look, mut v, "none", said, .Icon { icon: .New }, .None, .None)
+    }
+    let i: u64 = 0
+    for offer in view.offers {
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let status = if view.attached.contains(offer.kind) { words.add_harness_added.clone() }
+            else if offer.running { words.add_harness_running.clone() }
+            else if offer.installed { words.add_harness_installed.clone() }
+            else { words.add_harness_missing.clone() }
+        let signal = if view.attached.contains(offer.kind) || offer.running { openhub.ui.tokens.Signal.Done }
+            else if offer.installed { openhub.ui.tokens.Signal.Quiet } else { openhub.ui.tokens.Signal.Needs }
+        let said = openhub.ui.components.row.Words { title: offer.name.clone(), note: status.clone(), signal }
+        let live = !view.attached.contains(offer.kind) && !view.busy
+        openhub.screen.common.marked_row(
+            look, mut v, "row$i", said,
+            if live { .Some(Msg.Pick { kind: offer.kind.clone() }) } else { .None },
+            view.marks.find(offer.kind.clone()), openhub.ui.shape.MarkState.Docked, "",
+        )
+        if view.asked == offer.kind {
+            openhub.ui.components.row.rule(look, mut v, "rule_confirm")
+            let ask = openhub.text.format.fill(words.add_harness_ask, "{harness}", offer.name.clone())
+            let confirm = openhub.ui.components.confirm.Words {
+                ask, cancel: words.action_cancel.clone(), go: words.add_harness_go.clone()
+            }
+            openhub.ui.components.confirm.draw(
+                look, mut v, "confirm", confirm, Msg.Cancel, .Some(Msg.Confirm { kind: offer.kind.clone() }),
+            )
+        }
+        i += 1
+    }
+    v.end(move panel)
+    v.end(move section)
+    v.end(move main)
+    v.end(move deck)
+    v.end(move page)
+    v.end(move scroll)
+}

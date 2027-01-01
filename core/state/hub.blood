@@ -77,6 +77,8 @@ pub enum Msg {
     Persona { msg: openhub.state.persona.Msg }
     /// A part of one session goes to another one.
     Handoff { msg: openhub.state.handoff.Msg }
+    /// What a hub gateway reported about the harnesses it can run.
+    Gateway { msg: openhub.state.gateway.Msg }
 }
 
 @derive(Eq)
@@ -97,6 +99,7 @@ pub struct State {
     pub tally: openhub.state.tally.State = openhub.state.tally.State {}
     pub personas: openhub.state.persona.State = openhub.state.persona.State {}
     pub handoff: openhub.state.handoff.State = openhub.state.handoff.State {}
+    pub gateway: openhub.state.gateway.State = openhub.state.gateway.State {}
     /// Minutes that the clock of the phone is ahead of UTC.
     pub zone: i64 = 0
     /// Increases once for each message that changed something visible.
@@ -303,8 +306,9 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             let _ = openhub.state.persona.on(mut s.personas, openhub.state.persona.Msg.RemoveSource { source: source.clone() })
             if openhub.state.editor.on(mut s.editor, openhub.state.editor.Msg.RemoveSource { source: source.clone() }, mut asks, false, steady) { h = true }
             if s.hand(openhub.state.handoff.Msg.RemoveSource { source: source.clone() }, mut asks, mut links, now, steady) { h = true }
-            let _ = openhub.state.picture.on(mut s.pictures, openhub.state.picture.Msg.RemoveSource { source }, false, mut asks)
-            changed = a || b || c || d || e || f || g || h
+            let _ = openhub.state.picture.on(mut s.pictures, openhub.state.picture.Msg.RemoveSource { source: source.clone() }, false, mut asks)
+            let i = s.gateway.forget(source.clone())
+            changed = a || b || c || d || e || f || g || h || i
         }
         .Fact { source, fact } => {
             // The session that was started for a handover opens no screen, and is no news for the others.
@@ -661,6 +665,7 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             }
         }
         .Handoff { msg } => { if s.hand(move msg, mut asks, mut links, now, steady) { changed = true } }
+        .Gateway { msg } => { if openhub.state.gateway.on(mut s.gateway, move msg) { changed = true } }
         .ConnectEnded { source, end } => {
             if openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Ended { source, end }, mut asks, now) {
                 changed = true
@@ -716,6 +721,57 @@ priv fn after(s: State, source: str, command: openhub.adapter.contract.Command) 
 
 // --- Facts
 
+// --- Hub views
+
+@derive(Eq)
+pub struct AgentLine {
+    pub hub: str
+    pub binding: str
+    pub agent: str
+    pub name: str
+    pub binding_name: str
+}
+
+/// Agents known for a hub, aggregated across its harness bindings without merging equal names from
+/// different bindings. Catalogs and items are the source; sessions add where they reported an agent.
+pub fn State.agents_of(s: State, hub: str) -> Vec<AgentLine> {
+    let out: Vec<AgentLine> = []
+    for entry in s.sources.harnesses_of(hub.clone()) {
+        for item in s.catalog.items_of(entry.id.clone()) {
+            if item.kind != openhub.model.item.Kind.Agent { continue }
+            add_agent(mut out, hub.clone(), entry.clone(), item.id.clone(), if item.name != "" { item.name.clone() } else { item.id.clone() })
+        }
+        for choices in s.catalog.choices {
+            if choices.source != entry.id { continue }
+            for choice in choices.agents {
+                add_agent(mut out, hub.clone(), entry.clone(), choice.id.clone(), if choice.name != "" { choice.name.clone() } else { choice.id.clone() })
+            }
+        }
+        for row in s.sessions.sessions {
+            if row.source != entry.id || row.session.agent == "" { continue }
+            add_agent(mut out, hub.clone(), entry.clone(), row.session.agent.clone(), row.session.agent.clone())
+        }
+    }
+    out
+}
+
+priv fn add_agent(mut out: Vec<AgentLine>, hub: str, entry: openhub.state.source.Entry, agent: str, name: str) {
+    for row in out {
+        if row.binding == entry.id && row.agent == agent { return }
+    }
+    out.push(AgentLine { hub: hub.clone(), binding: entry.id.clone(), agent: agent.clone(), name: name.clone(), binding_name: entry.name.clone() })
+}
+
+/// The hub a session belongs to, from the session if it carried it, otherwise from its binding.
+pub fn State.hub_of_session(s: State, source: str, session: openhub.model.session.Session) -> str {
+    if session.hub != "" { session.hub.clone() } else { s.sources.hub_of(source) }
+}
+
+/// The selected harness name for a hub gateway binding, if any.
+pub fn State.gateway_of(s: State, hub: str) -> Option<openhub.state.source.Entry> {
+    s.sources.channel_of(hub)
+}
+
 /// A session that came from an adapter does not know its hub yet; the binding's hub is authoritative.
 /// Values that a source did send (agent/model) stay as received (I-10).
 priv fn stamp_sessions(hub: str, binding: str, sessions: Vec<openhub.model.session.Session>) -> Vec<openhub.model.session.Session> {
@@ -755,6 +811,12 @@ fn apply_fact(
                     fact: openhub.adapter.contract.Fact.Failed { failure }
                 }, mut asks, now)
             }
+            .HubInfo { id, name } => {
+                return openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Fact {
+                    source: source.clone()
+                    fact: openhub.adapter.contract.Fact.HubInfo { id, name }
+                }, mut asks, now)
+            }
             _ => return false
         }
     }
@@ -773,6 +835,16 @@ fn apply_fact(
             let _ = openhub.state.picture.on(mut s.pictures, openhub.state.picture.Msg.Lost { source: source.clone() }, false, mut asks)
             let lost = openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.OutputsLost { source: source.clone() }, mut asks, now)
             changed || live_changed || freed || lost
+        }
+        .HubInfo { id, name } => openhub.state.connect.on(mut s.connect, openhub.state.connect.Msg.Fact {
+            source: source.clone()
+            fact: openhub.adapter.contract.Fact.HubInfo { id, name }
+        }, mut asks, now),
+        .GatewayOffers { offers } => {
+            let hub = s.sources.hub_of(source.clone())
+            openhub.state.gateway.on(mut s.gateway, openhub.state.gateway.Msg.Offers {
+                source: source.clone(), hub, offers
+            })
         }
         .Found { version, capabilities } => {
             let a = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Fact {

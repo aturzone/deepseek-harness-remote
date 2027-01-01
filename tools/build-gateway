@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Builds the hub gateway openhubd (D-150, #193) and joins the harness provider descriptors from
+# core/adapter/*/host-provider.json into dist/gateway-providers.json. No test artifacts enter dist.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$ROOT"
+BLOOD="${BLOOD:-/home/atur/.blood/bin/blood}"
+[[ -x "$BLOOD" ]] || { echo "error: Blood is missing at $BLOOD" >&2; exit 1; }
+mkdir -p dist
+(cd gateway && "$BLOOD" build openhub.gateway.main --release -o "$ROOT/dist/openhubd")
+python3 - <<'PY'
+import glob, json, pathlib
+providers = []
+seen = set()
+for name in sorted(glob.glob("core/adapter/*/host-provider.json")):
+    p = json.loads(pathlib.Path(name).read_text())
+    for key in ("kind", "name", "adapter", "program", "mode"):
+        if not isinstance(p.get(key), str) or not p[key]:
+            raise SystemExit(f"{name}: missing {key}")
+    if p["kind"] in seen:
+        raise SystemExit(f"{name}: duplicate provider kind {p['kind']}")
+    seen.add(p["kind"])
+    providers.append(p)
+if not providers:
+    raise SystemExit("no host providers found")
+pathlib.Path("dist/gateway-providers.json").write_text(json.dumps({"providers": providers}, indent=2) + "\n")
+print(f"gateway: {len(providers)} provider(s) -> dist/gateway-providers.json")
+PY

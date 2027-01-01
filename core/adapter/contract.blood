@@ -182,6 +182,15 @@ pub enum Command {
     SendForm { form: str, subject: openhub.model.form.Subject, answers: Vec<openhub.model.request.Answer> }
     /// Nobody wants it any more. What was begun for it ends.
     CloseForm { form: str, subject: openhub.model.form.Subject }
+
+    // A gateway manages the harnesses of its hub (D-150, #193). Each needs `hub_manage`.
+
+    /// What the hub gateway reports it can run or already runs.
+    GatewayCatalog
+    /// Add, start or ensure one harness on the hub.
+    GatewayAdd { kind: str }
+    /// Stop and forget one harness on the hub. This never deletes the phone's binding by itself.
+    GatewayRemove { kind: str }
 }
 
 /// Whether a source with these capabilities may get the command. The caller asks before it sends; an
@@ -257,6 +266,7 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .RunItem { .. } => has.items && has.run_items
         .ExportSession { .. } => has.export
         .OpenForm { subject, .. } | .SendForm { subject, .. } | .CloseForm { subject, .. } => fills(has, subject)
+        .GatewayCatalog | .GatewayAdd { .. } | .GatewayRemove { .. } => has.hub_manage == .Some(true)
         _ => true
     }
 }
@@ -434,6 +444,10 @@ pub enum Fact {
     FormShown { form: openhub.model.form.Form }
     /// It is done. This can come long after its last call has ended, when the rest happens elsewhere.
     FormEnded { form: str }
+    /// Identity and name of the hub behind a hub gateway. No address and no secret.
+    HubInfo { id: str, name: str }
+    /// The harnesses that a hub gateway offers or runs, from its host.
+    GatewayOffers { offers: Vec<openhub.model.hub.HarnessOffer> }
     /// The one end of a call. Results come before it.
     Ended { call: u64, end: End }
     /// Something went wrong outside a call.
@@ -458,6 +472,13 @@ pub struct Setup {
     pub credential: str
     /// Unix milliseconds of the last contact, for a source with cached data.
     pub last_contact: Option<i64> = Option.None
+    /// The hub this binding belongs to. Empty means the single direct hub named by the binding id.
+    pub hub: str = ""
+    /// The hub's display name when the adapter brings a new hub with it.
+    pub hub_name: str = ""
+    /// The harness kind, separate from the transport adapter. Empty means the adapter id.
+    pub kind: str = ""
+    pub manage: openhub.model.hub.Manage = openhub.model.hub.Manage.Direct
 }
 
 /// What an adapter asks the app to do for it.
@@ -473,6 +494,20 @@ pub enum Need {
     Random { id: u64, size: u64 }
     /// Signing in succeeded. Keep this and open the source with it.
     Keep { setup: Setup }
+    /// An adapter on a hub started another harness and hands the phone its connection. The runner seals the
+    /// credential and opens the new binding under the same hub; the secret never enters product state.
+    Attach { binding: Attached }
+}
+
+/// One harness binding that a gateway started for this phone.
+pub struct Attached {
+    pub kind: str
+    pub name: str
+    pub adapter: str
+    /// Base address of the harness endpoint that worked.
+    pub address: str
+    /// Its credential, sealed by the runner like any other source credential.
+    pub credential: str
 }
 
 pub struct Reply {

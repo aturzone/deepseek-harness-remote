@@ -370,7 +370,7 @@ The deck of `core/screen/connect.blood` holds `ways`, `step`, `another` and `lea
 
 **Widgets.** Attention 4×2, Hub 2×2, New 2×1. They use the app's mode (§3.2) with the user's accent for that mode, show the time of their data and open the app; they never approve. Attention is built (D-131); the other two come with M3.
 
-Attention is one island. Its head has the Hub mark, one sentence and the time at which it was true; below it stand as many whole rows as fit, each with the tile of its state, title, word and source, in the order of the Hub and without quiet sessions. At two cells of little height only the head is left. The sentence is one of: how many requests need the user; "Nothing needs you", under the same condition as on the Hub; "Not up to date"; "No sources yet". While a sample is a source it has the badge "Sample data". Words that are too wide become smaller first and are cut only then; with large letters there are fewer rows, never half of one.
+Attention is one island. Its head has the Hub mark, one sentence and the time at which it was true; below it stand as many whole rows as fit, each with the tile of its state, title, word and source, in the order of the Hub and without quiet sessions. At two cells of little height only the head is left. The sentence is one of: how many requests need the user; "Nothing needs you", under the same condition as on the Hub; "Not up to date"; "No hubs yet". While a sample is a source it has the badge "Sample data". Words that are too wide become smaller first and are cut only then; with large letters there are fewer rows, never half of one.
 
 ## 10. States
 

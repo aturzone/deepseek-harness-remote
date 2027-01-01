@@ -2209,6 +2209,22 @@ other agents. OpenHub's Blood core is the professional integration layer for thi
 | Tracking | Epic #189; children #190 (HUB-MODEL), #191 (HUB-UI), #192 (HUB-MULTI), #193 (HUB-REMOTE). Full audit, target architecture, UX, security and acceptance matrix: `docs/plans/HUB-CORE.md`. |
 | Status | **Design and review recorded; no behaviour changed yet.** Do not add further harness adapters in the old source-centric shape. #190 can start first; #191/#192/#193 follow as in the plan. |
 
+### D-152 Hub model and local gateway in the app (early, owner direction)
+
+2027-01-02, under D-150 and the owner's direct request to finish the hub model, UI, multi-agent and remote
+setup in one pass. The core, UI and a local hub gateway are implemented together before the original M5
+milestone gate; D-93's "no product gateway code before M5" is lifted only for this private-address gateway.
+
+| Topic | Decision |
+| --- | --- |
+| Hub/binding model | `hubs`, `hub_agents`, binding columns on `sources`, attribution columns on `sessions` (schema v9); existing sources keep their ids as binding ids and get one `h:<source>` hub. Hub names are insert-only on binding saves; forgetting the last binding removes the hub; removing a binding under a shared hub keeps the hub. |
+| Agent attribution | A session records binding, agent and model where its harness reports them (OpenCode, DSH; Pi model only). Sessions without a report keep them empty; nothing is guessed. Hub views aggregate agents across bindings with qualified ids and never merge equal names from different bindings. |
+| UI | Hub screen lists Hubs (with harness count and aggregate state) and filterable sessions with `Hub · Harness · Agent` attribution; hub detail lists harnesses, agents and the gateway; Add harness is a separate consented screen; new session chooses Hub → Harness → Agent (Hub collapsed when there is one); Settings groups hubs and harnesses. Strict monochrome/tokens/RTL/Persian/200%/TalkBack rules and existing gates stay unchanged. |
+| Gateway transport | `openhubd` is a Blood host program under `gateway/`; the phone browser-style adapter is `core/adapter/gateway/`. It uses private-address HTTP/1.1 on the computer with a random 256-bit bearer token in the pairing code, refuses Origin/Sec-Fetch/CORS requests, and never prints the token in `serve` output. The pairing JSON can be scanned as a QR or pasted into Connect; the token is sent only to the adapter and never kept in the visible address. |
+| Harness lifecycle | Provider descriptors live with each adapter (`core/adapter/<id>/host-provider.json`) and are joined into `dist/gateway-providers.json` by `tools/build-gateway`. `GET /v1/hub`/`/v1/harnesses` report installed/running offers; `POST /v1/harnesses/add` starts a configured harness (pi-web bearer token, OpenCode password, DSH cookie) and returns a binding setup; the phone seals the credential and opens the real adapter. `POST /v1/harnesses/remove` stops it. No harness names live in shared screens/state; the gateway binary names no harness. |
+| Remote setup scope | **Local/LAN gateway only.** Tunnel/relay transport and the OGP v1 Noise channel are not implemented and must not be exposed publicly until reviewed. Installing OpenHub through the first harness from the phone (harness-run bootstrap) is still open in #193; the current flow scans/attaches a gateway that is already running on the computer. |
+| Evidence | `core/test/gateway_tests.blood`, `core/test/hub_model_tests.blood`, updated store/runner/adapter recorded fixtures (sessions now carry attributed agent/model where reported), and phone QA on Xiaomi 2209116AG with a real `openhubd`, DSH and OpenCode under one hub. |
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

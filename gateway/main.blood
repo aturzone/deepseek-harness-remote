@@ -1,0 +1,203 @@
+/// openhubd: the hub gateway on the user's computer (D-150, #193). It owns the hub identity, starts
+/// harness servers on request, and reports their setup to the phone over the local/LAN HTTP channel.
+/// It names no harness itself; providers come from the generated provider file.
+namespace openhub.gateway
+
+const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let code = 1u8
+        try {
+            code = run()?
+        } catch {
+            std.sys.IoError { path, .. } => say_err("openhubd: ${path}"),
+            std.Malformed { .. } => say_err("openhubd: bad input"),
+        }
+        code
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("${text}\n").view_of()) catch { _ => () }
+}
+
+priv fn say_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv struct Flags {
+    bind: str = "127.0.0.1"
+    port: u16 = 47800
+    name: str = ""
+    providers: str = "gateway-providers.json"
+    home: str = ""
+}
+
+priv fn flags(args: Vec<str>) -> Flags needs { std.sys.Env } {
+    let f = Flags {}
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        let key = args[i]
+        let value = args[i + 1]
+        if key == "--bind" { f.bind = value.clone() }
+        else if key == "--port" {
+            let n = std.text.parse_u64(value) catch { _ => 0 }
+            if n > 0 && n < 65536 { f.port = n.to_u16() }
+        }
+        else if key == "--name" { f.name = value.clone() }
+        else if key == "--providers" { f.providers = value.clone() }
+        else if key == "--home" { f.home = value.clone() }
+        i += 2
+    }
+    if f.home == "" {
+        let base = match std.sys.Env.var("OPENHUB_GATEWAY_HOME") {
+            .Some(v) => if v != "" { v } else { default_home() },
+            .None => default_home(),
+        }
+        f.home = base
+    }
+    f
+}
+
+priv fn default_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/.local/share/openhub-gateway",
+        .None => "./openhub-gateway",
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "serve".clone() }
+    let f = flags(args)
+    std.sys.Fs.make_dir_all(f.home.clone())?
+    let own = openhub.gateway.state.load(f.home.clone(), f.name.clone())?
+    if command == "pairing" {
+        let line = openhub.gateway.state.pairing(own, f.bind.clone(), f.port)
+        std.sys.Stdio.write_out(std.bytes.of_str("${line}
+").view_of())?
+        return 0u8
+    }
+    if command == "forget" {
+        let row = openhub.gateway.state.Own {
+            hub: "h:gw:${openhub.gateway.text.hex(openhub.gateway.state.random_bytes(8))}"
+            name: if f.name != "" { f.name.clone() } else { own.name.clone() }
+            token: openhub.gateway.text.hex(openhub.gateway.state.random_bytes(32))
+        }
+        openhub.gateway.state.save(f.home.clone(), row)?
+        std.sys.Stdio.write_out(std.bytes.of_str("openhubd: new hub identity; pair the phones again
+").view_of())?
+        return 0u8
+    }
+    if command != "serve" {
+        say_err("usage: openhubd serve|pairing|forget [--bind IP] [--port N] [--name NAME] [--providers FILE] [--home DIR]")
+        return 2u8
+    }
+    let providers = openhub.gateway.providers.load(f.providers.clone())?
+    let hub = openhub.gateway.harness.Hub {
+        home: f.home.clone(), bind: f.bind.clone(), base_port: f.port
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("openhubd ${VERSION}: hub ${own.hub} '${own.name}' on http://${f.bind}:${f.port}
+").view_of()) catch { _ => () }
+    std.sys.Stdio.write_out(std.bytes.of_str("pairing code: run 'openhubd pairing' on this computer and scan it on the phone
+").view_of()) catch { _ => () }
+    let addr = std.sys.SocketAddr.parse("${f.bind}:${f.port}") catch {
+        _ => fail std.Malformed { at: 0 },
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    while true {
+        let client = std.sys.Net.accept(listener)?
+        let .Some(req) = openhub.gateway.http.read_client(client) else {
+            openhub.gateway.http.respond(move client, 400, "")
+            continue
+        }
+        if rejected(req) {
+            openhub.gateway.http.respond(move client, 403, "")
+            continue
+        }
+        if openhub.gateway.http.header(req.headers.clone(), "authorization") != "Bearer ${own.token}" {
+            openhub.gateway.http.respond(move client, 401, "{\"error\":\"unauthorized\"}")
+            continue
+        }
+        let host = host_of(req)
+        let (status, json) = route(req, own, providers, mut hub, host)
+        openhub.gateway.http.respond(move client, status, json)
+    }
+    0u8
+}
+
+priv fn rejected(req: openhub.gateway.http.Request) -> bool {
+    if openhub.gateway.http.header_any(req.headers.clone(), "origin") { return true }
+    if openhub.gateway.http.header_any(req.headers.clone(), "sec-fetch-site") { return true }
+    if openhub.gateway.http.header_any(req.headers.clone(), "sec-fetch-mode") { return true }
+    for h in req.headers { if openhub.gateway.text.lower(h.name).starts_with("access-control-request-") { return true } }
+    false
+}
+
+priv fn host_of(req: openhub.gateway.http.Request) -> str {
+    let raw = openhub.gateway.http.header(req.headers, "host")
+    if raw == "" { return "127.0.0.1" }
+    if raw.starts_with("[") {
+        let close = std.text.find(raw.clone(), "]") catch { _ => return raw.clone() }
+        return raw[1..close].clone()
+    }
+    let colon = std.text.find(raw.clone(), ":") catch { _ => return raw.clone() }
+    raw[0..colon].clone()
+}
+
+priv fn route(
+    req: openhub.gateway.http.Request, own: openhub.gateway.state.Own,
+    providers: Vec<openhub.gateway.providers.Provider>, mut hub: openhub.gateway.harness.Hub, host: str,
+) -> (u32, str) needs { std.sys.Host } {
+    if req.method == "GET" && req.path == "/v1/hub" {
+        let offers = hub.offers(providers.clone())
+        let out = "{\"v\":1,\"hub\":${openhub.gateway.text.quote(own.hub)},\"name\":${openhub.gateway.text.quote(own.name)},\"version\":\"${VERSION}\",\"harnesses\":${offers_json(offers)}}"
+        return (200u32, out)
+    }
+    if req.method == "GET" && req.path == "/v1/harnesses" {
+        let offers = hub.offers(providers.clone())
+        return (200u32, "{\"v\":1,\"harnesses\":${offers_json(offers)}}")
+    }
+    if req.method == "POST" && req.path == "/v1/harnesses/add" {
+        let body = std.text.from_utf8_slice(req.body) catch { _ => "" }
+        let kind = json_text(body, "kind")
+        if kind == "" { return (400u32, "{\"ok\":false,\"error\":\"kind is required\"}") }
+        let added = hub.add(providers.clone(), kind, host.clone())
+        if !added.ok {
+            return (409u32, "{\"ok\":false,\"error\":${openhub.gateway.text.quote(added.error)}}")
+        }
+        let address = "http://${host}:${added.port}"
+        return (200u32, "{\"ok\":true,\"kind\":${openhub.gateway.text.quote(added.kind)},\"name\":${openhub.gateway.text.quote(added.name)},\"adapter\":${openhub.gateway.text.quote(added.adapter)},\"address\":${openhub.gateway.text.quote(address)},\"credential\":${openhub.gateway.text.quote(added.credential)}}")
+    }
+    if req.method == "POST" && req.path == "/v1/harnesses/remove" {
+        let body = std.text.from_utf8_slice(req.body) catch { _ => "" }
+        let kind = json_text(body, "kind")
+        if kind == "" { return (400u32, "{\"ok\":false,\"error\":\"kind is required\"}") }
+        if !hub.remove(kind) { return (404u32, "{\"ok\":false,\"error\":\"no such harness\"}") }
+        return (200u32, "{\"ok\":true}")
+    }
+    (404u32, "")
+}
+
+priv fn json_text(body: str, key: str) -> str {
+    let c = std.json.Cursor.new(body)
+    try {
+        c.str_or(key, "")?
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+priv fn offers_json(offers: Vec<openhub.gateway.harness.Offer>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for o in offers {
+        if i > 0 { out.push(",") }
+        out.push("{\"kind\":${openhub.gateway.text.quote(o.kind)},\"name\":${openhub.gateway.text.quote(o.name)},\"installed\":${if o.installed { "true" } else { "false" }},\"running\":${if o.running { "true" } else { "false" }},\"detail\":${openhub.gateway.text.quote(o.detail)}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}

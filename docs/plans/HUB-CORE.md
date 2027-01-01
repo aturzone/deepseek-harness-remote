@@ -1,6 +1,6 @@
 # Hub core: the machine owns harnesses, agents and sessions
 
-Status: **owner direction D-150, 2027-01-01. Design review and implementation plan; no behaviour has changed yet.**
+Status: **owner direction D-150, 2027-01-01. Implementation in progress on `team/hub-model`; issues stay open under `status/deep-review`.**
 Epic [#189](https://github.com/aturzone/openhub/issues/189). Child issues:
 [#190 HUB-MODEL](https://github.com/aturzone/openhub/issues/190) ·
 [#191 HUB-UI](https://github.com/aturzone/openhub/issues/191) ·
@@ -162,6 +162,32 @@ tests. Exact architecture decisions of this slice:
   flows for new hub vs attach binding with identity confirmation; adding/removing hub/binding through runner messages;
   UI attribution/filters/new-session hierarchy (#191), multi-agent (#192), gateway (#193). No UI or gate changed by
   this slice.
+
+### 2.5 Implementation landed (2027-01-02)
+
+The first full core/UI/gateway slice is in `team/hub-model` (unreleased; issues stay open for deep review):
+
+- **Model/store (#190):** schema v9 tables and migration; hub/source/binding/agent/session attribution; runner loads and
+  saves hubs/bindings, sessions carry agent/model where reported (OpenCode and DSH agent/model, Pi model);
+  `hub_name` never renamed by binding saves; orphan hubs cleaned on forget. Recorded OpenCode/DSH/Pi fixtures were
+  updated for the new attributed session JSON and the extra `IndexDelta` when opening a session fills agent/model.
+- **Gateway (#193, local scope):** `gateway/` Blood program `openhubd` (pairing, provider discovery/start via
+  OpenCode password, pi-web bearer token, DSH token URL → cookie, stop/remove, HTTP `/v1/*` with bearer auth and
+  browser-header refusal); `core/adapter/gateway/` with pairing JSON parser, probe/keep, `GatewayCatalog`,
+  `GatewayAdd`, `GatewayRemove`, `Need.Attach`; `tools/build-gateway` builds `dist/openhubd` and joins provider
+  descriptors from `core/adapter/*/host-provider.json`. The channel is private-address HTTP with a random token:
+  **no tunnel, no relay, no OGP Noise sealing yet** (D-152).
+- **UI (#191):** Hub screen shows Hubs (aggregate state, harness count) and hub-filtered session list with
+  `Hub · Harness · Agent` attribution; Hub detail shows harnesses, agents and gateway management; Add harness has
+  explicit consent and allow-changes gate; New session chooses Hub → Harness → Agent (hub collapsed when only one);
+  Settings groups Hubs & harnesses; session header shows Hub · Harness · Agent; copy uses hub-first wording.
+- **Phone QA:** release APK on Xiaomi 2209116AG; pairing JSON pasted into Connect (camera aim not tested), gateway
+  token never shown in address; allowed changes; started DeepSeek Harness and OpenCode through the real `openhubd`
+  and saw both Connected under `Atur Studio` with aggregated DSH agents. Light/Persian/long-session checks still to
+  run for the final note.
+- **Open:** harness-run bootstrap that sets up `openhubd` from the first direct harness on the computer; OGP
+  sealed channel/tunnel; attach-existing-endpoint UI with identity confirmation; hub-level agent alias/default editing;
+  stop/remove harness control surfaced in hub detail; full test/check run and final phone QA record.
 
 ## 3. Target architecture
 

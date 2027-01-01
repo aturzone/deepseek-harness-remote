@@ -1,0 +1,212 @@
+/// Hub gateway transport and hub-first state rules (D-150, #192/#193).
+namespace openhub.test.gateway
+
+priv const URL: str = "http://127.0.0.1:47800"
+priv fn token() -> str { "test-token-1234567890abcdef" }
+
+priv fn code() -> str {
+    "{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"url\":\"$URL\",\"token\":\"${token()}\"}"
+}
+
+priv fn hub_body() -> str {
+    "{\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[{\"kind\":\"one\",\"name\":\"Harness One\",\"installed\":true,\"running\":true,\"detail\":\"running on port 47811\"},{\"kind\":\"two\",\"name\":\"Harness Two\",\"installed\":true,\"running\":false,\"detail\":\"installed\"}]}"
+}
+
+priv fn offers_body() -> str { hub_body() }
+
+priv fn header(list: Vec<openhub.model.wire.Header>, name: str) -> str {
+    for h in list { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+priv fn ended(events: Vec<openhub.adapter.contract.Event>, call: u64) -> Option<openhub.adapter.contract.End> {
+    for e in events {
+        if e.fact is .Ended { call: own, end } && own == call { return .Some(end.clone()) }
+    }
+    .None
+}
+
+priv fn head(status: u32) -> openhub.model.wire.Event {
+    openhub.model.wire.Event.Head { status, headers: [] }
+}
+
+priv fn chunk(body: str) -> openhub.model.wire.Event {
+    openhub.model.wire.Event.Chunk { bytes: std.bytes.of_str(body) }
+}
+
+test "a gateway pairing code is recognised without leaking the token into its address" {
+    let .Some(pair) = openhub.adapter.gateway.reach.parse(code()) else { assert false; return }
+    assert pair.hub == "h:gw:test01" && pair.name == "Studio" && pair.url == URL && pair.token == token()
+    assert openhub.adapter.gateway.reach.parse("{\"openhub\":\"gateway\",\"v\":2,\"hub\":\"h:x\",\"name\":\"X\",\"url\":\"$URL\",\"token\":\"${token()}\"}").is_none()
+    assert openhub.adapter.gateway.reach.parse("{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:x\",\"name\":\"X\",\"url\":\"$URL/a?b=1\",\"token\":\"${token()}\"}").is_none()
+    assert openhub.adapter.gateway.reach.parse("{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:x\",\"name\":\"X\",\"url\":\"$URL\",\"token\":\"short\"}").is_none()
+    let reading = openhub.adapter.registry.read_code(code())
+    assert reading is .Some(r) && r.name == "OpenHub hub" && r.addresses.len() == 1 && r.addresses[0] == URL && r.secret
+    assert openhub.adapter.registry.recognise(code()) == ["gateway"]
+    assert openhub.adapter.registry.find("gateway") is .Some(d)
+        && d.capabilities.hub_manage == .Some(true) && d.capabilities.create == false
+}
+
+test "probe, catalog and add travel over the gateway HTTP API" {
+    let mut0 = openhub.adapter.gateway.open("s1", openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let reply = openhub.adapter.contract.Adapter.run(mut mut0, 1, openhub.adapter.contract.Command.Probe(code()), 100)
+    assert reply.needs.len() == 1
+    let .Start { id, request } = reply.needs[0] else { assert false; return }
+    assert id == 1 && request.method == "GET" && request.url == "$URL/v1/hub" && header(request.headers, "Authorization") == "Bearer ${token()}"
+    let r1 = openhub.adapter.contract.Adapter.receive(mut mut0, id, head(200), 101)
+    let r2 = openhub.adapter.contract.Adapter.receive(mut mut0, id, chunk(hub_body()), 102)
+    let r3 = openhub.adapter.contract.Adapter.receive(mut mut0, id, openhub.model.wire.Event.Done, 103)
+    let events = r1.events.clone()
+    for e in r2.events { events.push(e.clone()) }
+    for e in r3.events { events.push(e.clone()) }
+    assert ended(events.clone(), 1) == .Some(openhub.adapter.contract.End.Done)
+    let kept = false
+    for need in r3.needs {
+        if need is .Keep(setup) {
+            assert setup.hub == "h:gw:test01" && setup.hub_name == "Studio" && setup.kind == "gateway"
+                && setup.manage == openhub.model.hub.Manage.Gateway && setup.credential == token()
+                && setup.addresses == [URL]
+            kept = true
+        }
+    }
+    assert kept
+    let found = false
+    let info = false
+    let offers = false
+    for e in events {
+        if e.fact is .Found { .. } { found = true }
+        if e.fact is .HubInfo { id: _, name: _ } { info = true }
+        if e.fact is .GatewayOffers { offers: list } { if list.len() == 2 { offers = true } }
+    }
+    assert found && info && offers
+}
+
+test "a stored gateway reports live, lists offers and hands a started harness to the runner" {
+    let setup = openhub.adapter.contract.Setup {
+        name: "Studio", addresses: [URL], credential: token(), hub: "h:gw:test01", hub_name: "Studio"
+        kind: "gateway", manage: openhub.model.hub.Manage.Gateway
+    }
+    let st = openhub.adapter.gateway.open("g1", setup)
+    let watch = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.WatchIndex, 100)
+    assert watch.needs.len() >= 1
+    // Feed the open hub request.
+    let wid = match watch.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, wid, head(200), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, wid, chunk(hub_body()), 102)
+    let live = openhub.adapter.contract.Adapter.receive(mut st, wid, openhub.model.wire.Event.Done, 103)
+    let saw_live = false
+    let saw_offers = false
+    for e in live.events {
+        if e.fact is .SourceState(s) { if s is .Live { saw_live = true } }
+        if e.fact is .GatewayOffers { offers: list } { if list.len() == 2 { saw_offers = true } }
+    }
+    assert saw_live && saw_offers
+
+    let cat = openhub.adapter.contract.Adapter.run(mut st, 2, openhub.adapter.contract.Command.GatewayCatalog, 110)
+    assert cat.needs.len() == 1
+    let cid = match cat.needs[0] { .Start { id, request } => { assert request.url == "$URL/v1/harnesses"; id }, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, cid, head(200), 111)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, cid, chunk(offers_body()), 112)
+    let got = openhub.adapter.contract.Adapter.receive(mut st, cid, openhub.model.wire.Event.Done, 113)
+    assert ended(got.events.clone(), 2) == .Some(openhub.adapter.contract.End.Done)
+
+    let add = openhub.adapter.contract.Adapter.run(mut st, 3, openhub.adapter.contract.Command.GatewayAdd { kind: "one".clone() }, 120)
+    let aid = match add.needs[0] { .Start { id, request } => {
+        assert request.method == "POST" && request.url == "$URL/v1/harnesses/add"
+        assert openhub.adapter.gateway.api.text(std.json.Cursor.new(std.text.from_utf8_slice(request.body) catch { _ => "" }), "kind") == "one"
+        id
+    }, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, aid, head(200), 121)
+    let body = "{\"ok\":true,\"kind\":\"one\",\"name\":\"Harness One\",\"adapter\":\"one\",\"address\":\"http://127.0.0.1:47811\",\"credential\":\"secret-one\"}"
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, aid, chunk(body), 122)
+    let added = openhub.adapter.contract.Adapter.receive(mut st, aid, openhub.model.wire.Event.Done, 123)
+    assert ended(added.events.clone(), 3) == .Some(openhub.adapter.contract.End.Done)
+    let attached = false
+    for need in added.needs {
+        if need is .Attach { binding } {
+            assert binding.kind == "one" && binding.name == "Harness One" && binding.adapter == "one"
+                && binding.address == "http://127.0.0.1:47811" && binding.credential == "secret-one"
+            attached = true
+        }
+    }
+    assert attached
+}
+
+test "a gateway refusal and an expired token end honestly" {
+    let st = openhub.adapter.gateway.open("g1", openhub.adapter.contract.Setup {
+        name: "Studio", addresses: [URL], credential: token(), hub: "h:gw:test01", hub_name: "Studio"
+    })
+    let cat = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.GatewayCatalog, 100)
+    let id = match cat.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id, head(409), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id, chunk("{\"ok\":false,\"error\":\"missing binary\"}"), 102)
+    let done = openhub.adapter.contract.Adapter.receive(mut st, id, openhub.model.wire.Event.Done, 103)
+    assert ended(done.events, 1) == .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Refused { words: "missing binary".clone() }))
+
+    let pair = openhub.adapter.gateway.open("c", openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let probe = openhub.adapter.contract.Adapter.run(mut pair, 1, openhub.adapter.contract.Command.Probe(code()), 100)
+    let pid = match probe.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut pair, pid, head(401), 101)
+    let expired = openhub.adapter.contract.Adapter.receive(mut pair, pid, openhub.model.wire.Event.Done, 102)
+    assert ended(expired.events, 1) == .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.ExpiredSignIn))
+    let kept = false
+    for need in expired.needs { if need is .Keep(_) { kept = true } }
+    assert !kept
+}
+
+test "state.gateway stores offers per hub and forgets them with the binding" {
+    let s = openhub.state.gateway.State {}
+    let offers: Vec<openhub.model.hub.HarnessOffer> = [
+        openhub.model.hub.HarnessOffer { kind: "one".clone(), name: "One", installed: true, running: false },
+        openhub.model.hub.HarnessOffer { kind: "two".clone(), name: "Two", installed: false, running: false }
+    ]
+    assert openhub.state.gateway.on(mut s, openhub.state.gateway.Msg.Offers { source: "g1", hub: "h:one", offers: offers.clone() })
+    assert !openhub.state.gateway.on(mut s, openhub.state.gateway.Msg.Offers { source: "g1", hub: "h:one", offers: offers.clone() })
+    assert s.offers("h:one").len() == 2 && s.knows("h:one") && s.source_of("h:one") == "g1"
+    assert s.offers("h:two").len() == 0 && !s.knows("h:two")
+    assert s.forget("g1") && s.offers("h:one").len() == 0
+}
+
+test "harness bindings group under one hub and agents aggregate without merging equal names" {
+    let hub = openhub.state.hub.State {}
+    let g = openhub.model.source.Source {
+        id: "g1", name: "Studio gateway", adapter: "gateway", hub: "h:studio", hub_name: "Studio"
+        kind: "gateway", manage: openhub.model.hub.Manage.Gateway
+    }
+    let one = openhub.model.source.Source {
+        id: "s1", name: "One", adapter: "one", hub: "h:studio", kind: "one", manage: openhub.model.hub.Manage.Gateway
+    }
+    let two = openhub.model.source.Source {
+        id: "s2", name: "Two", adapter: "two", hub: "h:studio", kind: "two", manage: openhub.model.hub.Manage.Gateway
+    }
+    let caps = openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.AddSource { info: g, capabilities: caps }, 1, 1)
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.AddSource { info: one, capabilities: openhub.model.capability.Capabilities { items: true, create: true } }, 2, 2)
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.AddSource { info: two, capabilities: openhub.model.capability.Capabilities { items: true, create: true } }, 3, 3)
+    assert hub.sources.hubs.len() == 1 && hub.sources.hubs[0].name == "Studio"
+    assert hub.sources.bindings_of("h:studio".clone()).len() == 3
+    assert hub.sources.harnesses_of("h:studio".clone()).len() == 2
+    assert hub.sources.channel_of("h:studio".clone()) is .Some(c) && c.id == "g1"
+    // Agents from items and from a session, same id on both bindings kept twice.
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.Fact {
+        source: "s1"
+        fact: openhub.adapter.contract.Fact.Items { items: [
+            openhub.model.item.Item { kind: .Agent, id: "coder".clone(), name: "Coder", detail: "", state: .On }
+        ], missing: [] }
+    }, 4, 4)
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.Fact {
+        source: "s2"
+        fact: openhub.adapter.contract.Fact.IndexSnapshot { projects: [], sessions: [
+            openhub.model.session.Session { id: "x", project: .None, title: "X", state: .Idle, last_activity: .None, agent: "coder" }
+        ] }
+    }, 5, 5)
+    let agents = hub.agents_of("h:studio".clone())
+    assert agents.len() == 2
+    assert agents[0].agent == "coder" && agents[1].agent == "coder" && agents[0].binding != agents[1].binding
+    assert hub.sources.hub_state("h:studio") == openhub.model.source.State.Idle
+    let _ = openhub.state.hub.on(mut hub, openhub.state.hub.Msg.Fact {
+        source: "s2"
+        fact: openhub.adapter.contract.Fact.SourceState { state: openhub.model.source.State.Live }
+    }, 6, 6)
+    assert hub.sources.hub_state("h:studio") == openhub.model.source.State.Live
+}

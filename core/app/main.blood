@@ -19,6 +19,8 @@ pub enum Msg {
     ScreenSession { msg: openhub.screen.session.Msg }
     ScreenManage { msg: openhub.screen.manage.Msg }
     ScreenScan { msg: openhub.screen.scan.Msg }
+    ScreenHubDetail { msg: openhub.screen.hub_detail.Msg }
+    ScreenAddHarness { msg: openhub.screen.add_harness.Msg }
     EditorSubmit { id: u64 }
     ClockTick
     /// The beat of the pressed search field is over.
@@ -105,6 +107,12 @@ pub struct Model {
     /// The line of an exact text that the user wants to see. Nothing while it is 0.
     priv wanted_line: u64 = 0
     priv pages: u64 = 1
+    /// The hub chosen for a new session.
+    priv start_hub: str = ""
+    /// The harness chosen to be started in the Add harness screen.
+    priv harness_asked: str = ""
+    /// The hub whose sessions the Hub shows; empty means every hub.
+    priv hub_filter: str = ""
     /// The source a new session is for, once the user or the screen has chosen it.
     priv start_source: str = ""
     priv start_model: str = ""
@@ -160,6 +168,8 @@ impl ui.App<Msg> for Model {
             .ScreenSession { msg } => s.on_session(msg, mut cmds)
             .ScreenManage { msg } => s.on_manage(msg, mut cmds)
             .ScreenScan { msg } => s.on_scan(msg, mut cmds)
+            .ScreenHubDetail { msg } => s.on_hub_detail(msg, mut cmds)
+            .ScreenAddHarness { msg } => s.on_add_harness(msg, mut cmds)
             .EditorSubmit { id } => s.on_editor_submit(id, mut cmds)
             .ClockTick => {
                 s.clock_armed = false
@@ -396,6 +406,7 @@ priv fn Model.enter(mut s: Model) {
     let typed = s.note.clone()
     s.note = ""
     s.picked = ""
+    s.harness_asked = ""
     s.with_files = true
     s.paint = openhub.screen.persona.Paint {}
     s.against = openhub.model.change.Against.Commit
@@ -435,6 +446,7 @@ priv fn Model.enter(mut s: Model) {
             let sources = openhub.screen.start.able(s.app.hub)
             if sources.len() > 0 { s.start_source = sources[0].id.clone() }
         }
+        s.start_hub = if s.start_source != "" { s.app.hub.sources.hub_of(s.start_source.clone()) } else { "" }
         s.forget_start()
         s.suggest_folder()
     }
@@ -554,6 +566,9 @@ priv fn Model.leave(mut s: Model) {
 /// Asks once for what the screen shows: when it opens, when its source is heard again, when a turn starts or ends, and
 /// when something was changed. What failed is asked again only by the user.
 priv fn Model.read_screen(mut s: Model) {
+    let route = s.app.route.current()
+    if route is .HubDetail { hub } { s.read_hub(hub); return }
+    if route is .AddHarness { hub } { s.read_hub(hub); return }
     let (source, session) = s.subject()
     if source == "" { return }
     if s.app.route.current() is .Handoff { .. } && !s.app.hub.handoff.is_about(source, session) && !s.app.hub.handoff.in_flight() {
@@ -665,6 +680,69 @@ priv fn Model.read_once(mut s: Model, key: str, source: str, move command: openh
     s.act(source, move command)
 }
 
+/// Reads the harness offers and agent catalogs of one hub once per screen visit.
+priv fn Model.read_hub(mut s: Model, hub: str) {
+    match s.app.hub.sources.channel_of(hub.clone()) {
+        .Some(channel) => {
+            if s.app.hub.live(channel.id.clone()) && s.app.hub.capabilities(channel.id.clone()).hub_manage == .Some(true) {
+                s.read_once("offers ${hub}", channel.id.clone(), openhub.adapter.contract.Command.GatewayCatalog)
+            }
+        }
+        .None => ()
+    }
+    for each in s.app.hub.sources.harnesses_of(hub.clone()) {
+        if s.app.hub.live(each.id.clone()) && s.app.hub.capabilities(each.id.clone()).items {
+            s.read_once("hub_items ${each.id}", each.id.clone(), openhub.adapter.contract.Command.ReadItems { session: "" })
+        }
+    }
+}
+
+priv fn Model.on_hub_detail(mut s: Model, msg: openhub.screen.hub_detail.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Back => { let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds) }
+        .OpenSource { source } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
+        }
+        .AddHarness => {
+            let hub = match s.app.route.current() { .HubDetail { hub } => hub.clone(), _ => return }
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.AddHarness { hub } }, mut cmds)
+        }
+        .Connect => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds) }
+        .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+    }
+}
+
+priv fn Model.on_add_harness(mut s: Model, msg: openhub.screen.add_harness.Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Back => {
+            s.harness_asked = ""
+            let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+        .Pick { kind } => {
+            s.harness_asked = kind.clone()
+            s.app.revision += 1
+        }
+        .Cancel => {
+            s.harness_asked = ""
+            s.app.revision += 1
+        }
+        .OpenGateway { source } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
+        }
+        .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .Confirm { kind } => {
+            let hub = match s.app.route.current() { .AddHarness { hub } => hub.clone(), _ => return }
+            let channel = match s.app.hub.sources.channel_of(hub) { .Some(e) => e.id.clone(), .None => return }
+            if !s.app.hub.live(channel.clone()) || !s.app.hub.access.allows_changes(channel.clone()) { return }
+            if s.app.hub.catalog.busy(channel.clone()) { return }
+            s.harness_asked = ""
+            s.act(channel, openhub.adapter.contract.Command.GatewayAdd { kind: kind.clone() })
+            s.emit(openhub.port.system.haptic(false))
+            let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds)
+        }
+    }
+}
+
 priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: ui.Cmds<Msg>) {
     let (source, session) = s.subject()
     match msg {
@@ -747,9 +825,22 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         .ShowAll { kind } => if !s.shown_all.contains(kind) { s.shown_all.push(kind) }
         .Run => s.run_command(false)
         .Pin { on } => s.carry_out(source, openhub.adapter.contract.Command.Pin { session, on })
+        .PickHub { hub } => {
+            let picked = ""
+            for each in openhub.screen.start.able(s.app.hub) {
+                if s.app.hub.sources.hub_of(each.id.clone()) == hub { picked = each.id.clone(); break }
+            }
+            if picked != "" {
+                if s.start_source != picked { s.forget_start() }
+                s.start_hub = hub.clone()
+                s.start_source = picked
+                s.suggest_folder()
+            }
+        }
         .PickSource { source: other } => {
             if s.start_source != other { s.forget_start() }
             s.start_source = other.clone()
+            s.start_hub = s.app.hub.sources.hub_of(other.clone())
             s.suggest_folder()
         }
         .PickFolder { folder } => s.folder = folder.clone()
@@ -1186,6 +1277,12 @@ priv fn Model.on_hub(mut s: Model, msg: openhub.screen.hub.Msg, mut cmds: ui.Cmd
             s.dispatch_hub(openhub.state.hub.Msg.OpenSession { source: source.clone(), session: session.clone() }, mut cmds)
         }
         .OpenNew => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.New { source: "" } }, mut cmds) }
+        .OpenHub { hub } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.HubDetail { hub: hub.clone() } }, mut cmds)
+        }
+        .Filter { hub } => {
+            if s.hub_filter != hub { s.hub_filter = hub.clone(); s.app.revision += 1; s.app.hub.revision += 1 }
+        }
         .OpenSource { source } => {
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
         }
@@ -1298,6 +1395,9 @@ priv fn Model.on_settings(mut s: Model, msg: openhub.screen.settings.Msg, mut cm
             }, mut cmds)
         }
         .OpenConnect => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds) }
+        .OpenHub { hub } => {
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.HubDetail { hub: hub.clone() } }, mut cmds)
+        }
         .OpenSource { source } => {
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
         }
@@ -1880,12 +1980,38 @@ priv fn source_marks(s: Model, page: str) -> openhub.screen.common.Marks {
                 items.push(openhub.screen.common.SourceMark {
                     id: entry.id.clone()
                     name: entry.name.clone()
+                    kind_name: d.name.clone()
                     mark: d.mark.clone()
                     slot: d.mark_color
                     emblem: if entry.id == page { .Some(emblem_of(entry.adapter)) } else { .None }
                 })
             }
             .None => ()
+        }
+    }
+    openhub.screen.common.Marks { items }
+}
+
+/// Marks of harness offers, keyed by their kind. The registry knows the drawing; the gateway only reports kinds.
+priv fn offer_marks(offers: Vec<openhub.model.hub.HarnessOffer>) -> openhub.screen.common.Marks {
+    let items: Vec<openhub.screen.common.SourceMark> = []
+    for offer in offers {
+        match openhub.adapter.registry.mark_for(offer.kind.clone()) {
+            .Some(m) => {
+                let slot = match openhub.adapter.registry.find(offer.kind.clone()) {
+                    .Some(d) => d.mark_color,
+                    .None => 1u8,
+                }
+                items.push(openhub.screen.common.SourceMark {
+                    id: offer.kind.clone(), name: offer.name.clone(), kind_name: offer.name.clone(), mark: m, slot
+                })
+            }
+            .None => {
+                items.push(openhub.screen.common.SourceMark {
+                    id: offer.kind.clone(), name: offer.name.clone(), kind_name: offer.name.clone()
+                    mark: openhub.adapter.neutral.mark(), slot: 1u8
+                })
+            }
         }
     }
     openhub.screen.common.Marks { items }
@@ -2016,6 +2142,16 @@ priv fn draw_app(s: Model, mut v: ui.View<Msg>) {
                 openhub.screen.scan.draw(look, mut sv, s.app.hub.scan, words)
             })
         }
+        .HubDetail { hub } => {
+            v.scope("route", |move m| Msg.ScreenHubDetail { msg: m }, |mut sv| {
+                draw_hub_detail_route(mut sv, s, hub.clone(), look, words, lang)
+            })
+        }
+        .AddHarness { hub } => {
+            v.scope("route", |move m| Msg.ScreenAddHarness { msg: m }, |mut sv| {
+                draw_add_harness_route(mut sv, s, hub.clone(), look, words, lang)
+            })
+        }
         .Session { source, session } => {
             v.scope("route", |move m| Msg.ScreenSession { msg: m }, |mut sv| {
                 draw_session_route(mut sv, s, source, session, look, words, lang)
@@ -2111,9 +2247,22 @@ priv fn Model.editor_edit(mut s: Model, focus: ui.Id, ev: ui.engine.HostEvent, d
                     }
                 }
                 .Address => {
-                    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
-                        msg: openhub.state.connect.Msg.Edit { text: value }
-                    })
+                    match openhub.adapter.gateway.reach.parse(value.clone()) {
+                        .Some(pair) => {
+                            // A pasted pairing code goes the same way as a scanned one: the address is
+                            // kept without its secret and the full code only goes to the adapter.
+                            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
+                                msg: openhub.state.connect.Msg.Read {
+                                    source: openhub.app.runner.CONNECTING.clone(), text: value, address: pair.url.clone()
+                                }
+                            })
+                        }
+                        .None => {
+                            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
+                                msg: openhub.state.connect.Msg.Edit { text: value }
+                            })
+                        }
+                    }
                 }
                 .Composer { source, session } => {
                     let _ = s.apply_hub_quiet(openhub.state.hub.Msg.ComposeSet { source, session, text: value })
@@ -2920,8 +3069,55 @@ priv fn draw_hub_route(mut sv: ui.View<openhub.screen.hub.Msg>, s: Model, look: 
         can_connect: openhub.adapter.registry.descriptors().len() > 0
         recovered: s.app.recovered
         save_failed: s.runner.save_failed
+        filter: s.hub_filter.clone()
     }
     openhub.screen.hub.draw(look, mut sv, view, words, lang, s.wall_ms)
+}
+
+priv fn draw_hub_detail_route(mut sv: ui.View<openhub.screen.hub_detail.Msg>, s: Model, hub: str, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let channel = match s.app.hub.sources.channel_of(hub.clone()) {
+        .Some(entry) => entry, .None => openhub.state.source.Entry { id: "", name: "", adapter: "" }
+    }
+    let gateway_source = if channel.id != "" { channel.id.clone() } else { "" }
+    let gateway_live = channel.state is .Live
+    let changes = gateway_source != "" && s.app.hub.access.allows_changes(gateway_source.clone())
+    let view = openhub.screen.hub_detail.View {
+        hub: s.app.hub.clone()
+        hub_id: hub.clone()
+        marks: source_marks(s, "")
+        gateway_source: gateway_source.clone()
+        gateway_live
+        changes
+        offers: s.app.hub.gateway.offers(hub.clone())
+        busy: gateway_source != "" && s.app.hub.catalog.busy(gateway_source)
+        now: s.wall_ms
+    }
+    openhub.screen.hub_detail.draw(look, mut sv, view, words, lang)
+}
+
+priv fn draw_add_harness_route(mut sv: ui.View<openhub.screen.add_harness.Msg>, s: Model, hub: str, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
+    let gateway = match s.app.hub.sources.channel_of(hub.clone()) {
+        .Some(entry) => entry.id.clone(), .None => ""
+    }
+    let offers = s.app.hub.gateway.offers(hub.clone())
+    let attached: Vec<str> = []
+    for entry in s.app.hub.sources.harnesses_of(hub.clone()) { attached.push(entry.kind.clone()) }
+    let changes = gateway != "" && s.app.hub.access.allows_changes(gateway.clone())
+    let live = match s.app.hub.sources.entry(gateway.clone()) { .Some(e) => e.state is .Live, .None => false }
+    let view = openhub.screen.add_harness.View {
+        hub: s.app.hub.clone()
+        hub_id: hub.clone()
+        marks: offer_marks(offers.clone())
+        offers
+        gateway_source: gateway.clone()
+        gateway_live: live
+        changes
+        busy: gateway != "" && s.app.hub.catalog.busy(gateway)
+        asked: s.harness_asked.clone()
+        attached
+        now: s.wall_ms
+    }
+    openhub.screen.add_harness.draw(look, mut sv, view, words, lang)
 }
 
 priv fn draw_settings_route(mut sv: ui.View<openhub.screen.settings.Msg>, s: Model, look: openhub.ui.look.Look, words: openhub.text.format.Words, lang: openhub.text.format.Language) {
@@ -2946,6 +3142,7 @@ priv fn draw_settings_route(mut sv: ui.View<openhub.screen.settings.Msg>, s: Mod
     let view = openhub.screen.settings.View {
         settings: s.app.hub.settings
         sources: s.app.hub.sources.entries.clone()
+        hub_state: s.app.hub.clone()
         any_sample: s.app.hub.any_sample()
         marks: source_marks(s, "")
         edit
@@ -3066,6 +3263,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         seek: s.seek
         asked: s.asked
         shown_all: s.shown_all.clone()
+        pick_hub: s.start_hub.clone()
         folder: s.folder.clone()
         model: s.start_model.clone()
         agent: s.start_agent.clone()
@@ -3126,6 +3324,7 @@ priv fn draw_manage_route(mut sv: ui.View<openhub.screen.manage.Msg>, s: Model, 
         .Persona { .. } => openhub.screen.persona.draw(look, mut sv, view, words, lang)
         .Link { .. } => openhub.screen.link.draw(look, mut sv, view, words)
         // These have a message of their own (`draw_app`).
+        .HubDetail { .. } | .AddHarness { .. } => ()
         .Hub | .Connect | .Session { .. } | .Settings | .Scan => ()
     }
 }

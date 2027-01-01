@@ -1,0 +1,91 @@
+/// The pairing code of a hub gateway: one JSON object printed on the computer. The token in it is a secret
+/// and is never shown, logged or put in an address.
+namespace openhub.adapter.gateway.reach
+
+pub struct Pairing {
+    pub hub: str
+    pub name: str
+    /// Without a slash at the end.
+    pub url: str
+    pub token: str
+}
+
+priv const MAX_TEXT: u64 = 8192
+priv const MOST_NAME: u64 = 120
+
+pub fn parse(text: str) -> Option<Pairing> {
+    let clean = text.trim().clone()
+    if clean.len() == 0 || clean.len() > MAX_TEXT || clean.byte(0) != '{' { return .None }
+    try { read(clean)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn read(text: str) -> Option<Pairing> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(text)
+    let _ = c.raw()?
+    if c.str_or("openhub", "")? != "gateway" { return .None }
+    if c.u64_or("v", 0)? != 1 { return .None }
+    let hub = c.str_or("hub", "")?
+    let name = c.str_or("name", "")?
+    let url = c.str_or("url", "")?
+    let token = c.str_or("token", "")?
+    if !is_hub(hub) || !is_name(name) || !is_url(url) || !is_token(token) { return .None }
+    let out = url.trim()
+    while out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    .Some(Pairing { hub: hub.clone(), name: name.clone(), url: out, token: token.clone() })
+}
+
+priv fn is_hub(s: str) -> bool {
+    if s.len() < 4 || s.len() > 128 || !s.starts_with("h:") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == ':' || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_name(s: str) -> bool {
+    let n = s.trim().len()
+    if n == 0 || n > MOST_NAME { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 && c != '\t' { return false }
+    }
+    true
+}
+
+priv fn is_url(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    if !lower.starts_with("http://") && !lower.starts_with("https://") { return false }
+    if s.len() > 512 || s.contains("@") || s.contains("?") || s.contains("#") { return false }
+    let at = (std.text.find(s, "://") catch { NotFound {} => return false }) + 3
+    if at >= s.len() { return false }
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c >= 127 || c == 92 { return false }
+    }
+    // A host is required before the path.
+    let rest = s[at..s.len()].clone()
+    let host = rest.split("/")[0]
+    host.len() > 0
+}
+
+priv fn is_token(s: str) -> bool {
+    if s.len() < 16 || s.len() > 512 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The address without any path or secret, for a failure sentence.
+pub fn name_of(url: str) -> str {
+    let at = (std.text.find(url, "://") catch { NotFound {} => return url.clone() }) + 3
+    let rest = url[at..url.len()].clone()
+    let host = rest.split("/")[0]
+    host.clone()
+}

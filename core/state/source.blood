@@ -82,7 +82,8 @@ pub fn State.add(mut s: State, info: openhub.model.source.Source, capabilities: 
         manage: info.manage
     })
     if s.hub(hub.clone()) is .None {
-        s.hubs.push(openhub.model.hub.Hub { id: hub, name: info.name.clone(), sample: info.sample })
+        let name = if info.hub_name != "" { info.hub_name.clone() } else { info.name.clone() }
+        s.hubs.push(openhub.model.hub.Hub { id: hub, name, sample: info.sample })
     }
     true
 }
@@ -101,6 +102,66 @@ pub fn State.hub_of(s: State, source: str) -> str {
         if entry.id == source { return if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(source) } }
     }
     openhub.model.hub.id_for(source)
+}
+
+/// Name of a hub, or its id when hub rows have not arrived yet.
+pub fn State.hub_name(s: State, id: str) -> str {
+    for hub in s.hubs { if hub.id == id { return hub.name.clone() } }
+    // A view built by hand without hubs still names the machine after its first binding.
+    for entry in s.entries {
+        let own = if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(entry.id.clone()) }
+        if own == id { return entry.name.clone() }
+    }
+    id.clone()
+}
+
+/// One state for a whole hub from the states of its bindings: anything live makes it live; otherwise sign-in
+/// and refusal are more useful than silence; else a stale binding keeps its age; else it is idle. A gateway
+/// channel alone does not make a hub live on its own when it is only an idle binding.
+pub fn State.hub_state(s: State, hub: str) -> openhub.model.source.State {
+    let any = false
+    let connecting = false
+    let sign_in = false
+    let refused: Option<openhub.model.source.State> = .None
+    let stale: Option<i64> = .None
+    for entry in s.entries {
+        let own = if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(entry.id.clone()) }
+        if own != hub { continue }
+        any = true
+        if entry.state is .Live { return openhub.model.source.State.Live }
+        if entry.state is .NeedsSignIn { sign_in = true }
+        if entry.state is .Connecting { connecting = true }
+        if entry.state is .Stale { since } {
+            let older = match stale { .Some(old) => old < since, .None => true }
+            if older { stale = .Some(since) }
+        }
+        if entry.state is .Refused { failure } && refused is .None { refused = .Some(entry.state.clone()) }
+    }
+    if sign_in { return openhub.model.source.State.NeedsSignIn }
+    if connecting { return openhub.model.source.State.Connecting }
+    if refused is .Some(why) { return why }
+    if stale is .Some(since) { return openhub.model.source.State.Stale { since } }
+    if any { return openhub.model.source.State.Idle }
+    openhub.model.source.State.Idle
+}
+
+/// Harness bindings of a hub, without its gateway management channel.
+pub fn State.harnesses_of(s: State, hub: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for entry in s.entries {
+        let own = if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(entry.id.clone()) }
+        if own == hub && !openhub.model.hub.is_channel(entry.adapter.clone()) { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// The gateway channel binding of a hub, if one exists.
+pub fn State.channel_of(s: State, hub: str) -> Option<Entry> {
+    for entry in s.entries {
+        let own = if entry.hub != "" { entry.hub.clone() } else { openhub.model.hub.id_for(entry.id.clone()) }
+        if own == hub && openhub.model.hub.is_channel(entry.adapter.clone()) { return .Some(entry.clone()) }
+    }
+    .None
 }
 
 /// The bindings of a hub, in insertion order.

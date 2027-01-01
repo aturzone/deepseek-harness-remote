@@ -1,0 +1,169 @@
+/// A small HTTP/1.1 client and server on raw TCP sockets, enough for the gateway on a local address.
+/// The phone uses its ordinary transports; the gateway needs no web framework and no JavaScript.
+namespace openhub.gateway.http
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+pub struct Reply {
+    pub status: u32
+    pub headers: Vec<Header> = []
+    pub body: Vec<u8> = []
+}
+
+pub fn header(list: Vec<Header>, name: str) -> str {
+    let wanted = openhub.gateway.text.lower(name)
+    for h in list {
+        if openhub.gateway.text.lower(h.name) == wanted { return h.value.clone() }
+    }
+    ""
+}
+
+pub fn header_any(list: Vec<Header>, name: str) -> bool {
+    let wanted = openhub.gateway.text.lower(name)
+    for h in list { if openhub.gateway.text.lower(h.name) == wanted { return true } }
+    false
+}
+
+pub fn head_starting(list: Vec<Header>, prefix: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let wanted = openhub.gateway.text.lower(prefix)
+    for h in list {
+        if openhub.gateway.text.lower(h.name).starts_with(wanted) { out.push(h.clone()) }
+    }
+    out
+}
+
+/// One blocking request. No TLS here: the gateway is reached on a private address, as D-17 allows,
+/// and the computer can put its own TLS proxy in front when it needs one.
+pub fn fetch(host: str, port: u16, method: str, path: str, headers: Vec<Header>, body: str) -> Option<Reply> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse("${host}:${port}") catch { _ => return .None }
+    let fd = std.sys.Net.connect(addr, Option.None) catch { _ => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let out = "${method} ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n"
+    for h in headers { out.push("${h.name}: ${h.value}\r\n") }
+    if body.len() > 0 { out.push("Content-Length: ${body.len()}\r\n") }
+    out.push("\r\n")
+    out.push(body)
+    let payload = std.bytes.of_str(out)
+    std.sys.Net.send(fd, payload.view_of()) catch { _ => return .None }
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 16384) catch { _ => break }
+        if got == 0 { break }
+        if raw.len() > 4_000_000 { break }
+    }
+    parse(raw.view_of())
+}
+
+pub fn parse(raw: [u8]) -> Option<Reply> {
+    let text = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    let split = std.text.find(text, "\r\n\r\n") catch { _ => return .None }
+    let head = text[0..split].clone()
+    let body_text = text[split + 4..text.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let status_line = lines[0]
+    let parts = status_line.split(" ")
+    if parts.len() < 2 { return .None }
+    let status = std.text.parse_u64(parts[1]) catch { _ => return .None }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let at = std.text.find(line, ":") catch { _ => continue }
+        headers.push(Header {
+            name: line[0..at].trim().clone(), value: line[at + 1..line.len()].trim().clone()
+        })
+    }
+    let body: Vec<u8> = []
+    for i in split + 4..text.len() { body.push(text.byte(i)) }
+    .Some(Reply { status: status.to_u32(), headers, body })
+}
+
+pub fn body_text(r: Reply) -> str {
+    std.text.from_utf8_slice(r.body) catch { _ => "" }
+}
+
+priv fn content_length(raw: [u8], from: u64) -> u64 {
+    let text = std.text.from_utf8_slice(raw) catch { _ => return 0 }
+    let split = std.text.find(text, "\r\n\r\n") catch { _ => return 0 }
+    let head = text[0..split].clone()
+    for line in head.split("\r\n") {
+        let lower = openhub.gateway.text.lower(line)
+        if lower.starts_with("content-length:") {
+            let n = line[15..line.len()].trim()
+            return std.text.parse_u64(n) catch { _ => 0 }
+        }
+    }
+    0
+}
+
+pub fn parse_request(raw: [u8]) -> Option<Request> {
+    let text = std.text.from_utf8_slice(raw) catch { _ => return .None }
+    let split = std.text.find(text, "\r\n\r\n") catch { _ => return .None }
+    let head = text[0..split].clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return .None }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let at = std.text.find(line, ":") catch { _ => continue }
+        headers.push(Header {
+            name: line[0..at].trim().clone(), value: line[at + 1..line.len()].trim().clone()
+        })
+    }
+    let body: Vec<u8> = []
+    for i in split + 4..text.len() { body.push(text.byte(i)) }
+    .Some(Request { method: parts[0].clone(), path: parts[1].clone(), headers, body })
+}
+
+priv fn send(fd: std.os.Fd, status: u32, json: str) needs { std.sys.Net } {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+    let body = json
+    let head = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${body}"
+    let bytes = std.bytes.of_str(head)
+    std.sys.Net.send(fd, bytes.view_of()) catch { _ => () }
+}
+
+/// Reads one request from a client socket. The caller closes the socket.
+pub fn read_client(client: std.os.Fd) -> Option<Request> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    while true {
+        let got = std.sys.Net.recv_upto(client, mut raw, 16384) catch { _ => return .None }
+        if got == 0 { return .None }
+        if raw.len() > 2_000_000 { return .None }
+        let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => continue }
+        let split = std.text.find(text, "\r\n\r\n") catch { _ => continue }
+        let need = split + 4 + content_length(raw.view_of(), split + 4)
+        if raw.len() >= need { return parse_request(raw.view_of()) }
+    }
+    .None
+}
+
+/// Sends one JSON answer and closes the connection.
+pub fn respond(move client: std.os.Fd, status: u32, json: str) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move client)
+    send(client, status, json)
+}

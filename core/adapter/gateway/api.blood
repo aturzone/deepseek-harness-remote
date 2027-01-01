@@ -1,0 +1,93 @@
+/// Requests and replies of the hub gateway HTTP API. The token goes in the Authorization header only.
+namespace openhub.adapter.gateway.api
+
+pub struct Door {
+    pub url: str
+    pub token: str
+}
+
+pub fn get(door: Door, path: str) -> openhub.model.wire.Request {
+    request(door, "GET", path, "")
+}
+
+pub fn post(door: Door, path: str, body: str) -> openhub.model.wire.Request {
+    request(door, "POST", path, body)
+}
+
+priv fn request(door: Door, method: str, path: str, body: str) -> openhub.model.wire.Request {
+    let headers: Vec<openhub.model.wire.Header> = []
+    headers.push(openhub.model.wire.Header { name: "Accept", value: "application/json" })
+    if door.token != "" {
+        headers.push(openhub.model.wire.Header { name: "Authorization", value: "Bearer ${door.token}" })
+    }
+    let bytes: Vec<u8> = []
+    if body.len() > 0 {
+        headers.push(openhub.model.wire.Header { name: "Content-Type", value: "application/json" })
+        bytes.push_bytes(body)
+    }
+    openhub.model.wire.Request {
+        method: method.clone(), url: "${door.url}$path", headers, body: bytes, silence: 15000
+    }
+}
+
+pub fn add_body(kind: str) -> str { "{\"kind\":${quote(kind)}}" }
+pub fn remove_body(kind: str) -> str { "{\"kind\":${quote(kind)}}" }
+
+pub fn quote(text: str) -> str {
+    let out = "\""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 0x20 { continue } else {
+            // Keep UTF-8 bytes of a multi-byte character together.
+            let n = if c < 0x80 { 1u64 } else if c < 0xE0 { 2u64 } else if c < 0xF0 { 3u64 } else { 4u64 }
+            let end = i + n
+            if end > text.len() { break }
+            out.push(text[i..end].clone())
+            i = end - 1
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn text(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") catch { std.json.Bad { .. } => "" }
+}
+
+pub fn flag(c: std.json.Cursor, key: str) -> bool {
+    c.bool_or(key, false) catch { std.json.Bad { .. } => false }
+}
+
+pub fn offers(body: str) -> Vec<openhub.model.hub.HarnessOffer> {
+    try {
+        let found = read_offers(body)?
+        match found {
+            .Some(list) => list,
+            .None => Vec.new<openhub.model.hub.HarnessOffer>(),
+        }
+    } catch {
+        std.json.Bad { .. } => Vec.new<openhub.model.hub.HarnessOffer>(),
+    }
+}
+
+priv fn read_offers(body: str) -> Option<Vec<openhub.model.hub.HarnessOffer>> fails { std.json.Bad } {
+    let out: Vec<openhub.model.hub.HarnessOffer> = []
+    let c = std.json.Cursor.new(body)
+    let .Some(got) = c.opt_field("harnesses")? else { return .None }
+    let items = got
+    while items.next_elem()? is .Some(each) {
+        let kind = text(each, "kind")
+        if kind == "" { continue }
+        let name = text(each, "name")
+        out.push(openhub.model.hub.HarnessOffer {
+            kind: kind.clone(), name: if name == "" { kind.clone() } else { name }
+            installed: flag(each, "installed"), running: flag(each, "running"), detail: text(each, "detail")
+        })
+    }
+    .Some(out)
+}

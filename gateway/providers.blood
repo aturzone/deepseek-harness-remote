@@ -1,0 +1,68 @@
+/// The harness providers that this gateway knows. Each adapter owns its descriptor under
+/// core/adapter/<id>/host-provider.json; the build joins them into one file that the gateway reads.
+/// The gateway itself names no harness.
+namespace openhub.gateway.providers
+
+pub struct Provider {
+    pub kind: str
+    pub name: str
+    pub adapter: str
+    pub program: str
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    /// How the phone gets a working credential: "bearer", "password" or "token_url".
+    pub mode: str
+    pub ready_path: str = "/"
+}
+
+pub fn load(path: str) -> Vec<Provider> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let body = std.sys.Fs.read_text(path)?
+    try {
+        read(body)?
+    } catch {
+        std.json.Bad { .. } => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn read(body: str) -> Vec<Provider> fails { std.json.Bad } {
+    let out: Vec<Provider> = []
+    let root = std.json.Cursor.new(body)
+    let .Some(list) = root.opt_field("providers")? else { return out }
+    let at = list
+    while at.next_elem()? is .Some(each) {
+        let kind = each.str_or("kind", "")?
+        let name = each.str_or("name", "")?
+        let adapter = each.str_or("adapter", "")?
+        let program = each.str_or("program", "")?
+        let mode = each.str_or("mode", "")?
+        let ready = each.str_or("ready_path", "/")?
+        if kind == "" || adapter == "" || program == "" || mode == "" { continue }
+        out.push(Provider {
+            kind: kind.clone(), name: if name == "" { kind.clone() } else { name }, adapter, program
+            args: strings(each, "args")?, env: strings(each, "env")?, mode, ready_path: ready
+        })
+    }
+    out
+}
+
+priv fn strings(row: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(list) = row.opt_field(key)? else { return out }
+    let at = list
+    while at.next_elem()? is .Some(each) { out.push(each.as_str()?) }
+    out
+}
+
+pub fn find(all: Vec<Provider>, kind: str) -> Option<Provider> {
+    for p in all { if p.kind == kind { return .Some(p.clone()) } }
+    .None
+}
+
+/// The harness binary can be placed elsewhere without editing the descriptor.
+pub fn program_of(p: Provider) -> str needs { std.sys.Env } {
+    let key = "OPENHUB_PROVIDER_${openhub.gateway.text.upper(p.kind)}_BIN"
+    match std.sys.Env.var(key) {
+        .Some(path) => if path != "" { path } else { p.program.clone() },
+        .None => p.program.clone(),
+    }
+}

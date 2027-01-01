@@ -1,0 +1,395 @@
+/// The hub gateway adapter: one management channel for a hub. It never reports sessions of its own; it
+/// probes the gateway, lists the harnesses the gateway can run, asks it to start one, and hands the phone
+/// the new binding (Need.Attach) so the runner seals its credential and opens the real harness adapter.
+namespace openhub.adapter.gateway
+
+priv const MAX_BODY: u64 = 524288
+priv const RETRY: i64 = 15000
+
+@derive(Eq)
+priv enum Use {
+    Other
+    Pair { call: u64 }
+    Hub { call: u64 }
+    Watch
+    Catalog { call: u64 }
+    Add { call: u64, kind: str }
+    Remove { call: u64, kind: str }
+}
+
+priv struct Open {
+    id: u64
+    use: Use
+    status: u32 = 0
+    body: Vec<u8> = []
+}
+
+priv struct Pair {
+    pairing: openhub.adapter.gateway.reach.Pairing
+    call: u64
+}
+
+pub struct State {
+    priv source: str
+    priv setup: openhub.adapter.contract.Setup
+    priv next: u64 = 1
+    priv open: Vec<Open> = []
+    priv pair: Option<Pair> = Option.None
+    priv live: bool = false
+    priv retry_at: i64 = 0
+    priv last_contact: Option<i64> = Option.None
+    priv hub: str = ""
+    priv hub_name: str = ""
+}
+
+pub fn open(source: str, setup: openhub.adapter.contract.Setup) -> State {
+    State {
+        source: source.clone()
+        setup: openhub.adapter.contract.Setup {
+            name: setup.name.clone(), addresses: setup.addresses.clone(), credential: setup.credential.clone()
+            last_contact: setup.last_contact, hub: setup.hub.clone(), hub_name: setup.hub_name.clone()
+            kind: setup.kind.clone(), manage: setup.manage
+        }
+        hub: setup.hub.clone()
+        hub_name: setup.hub_name.clone()
+        last_contact: setup.last_contact
+    }
+}
+
+priv struct Out {
+    now: i64
+    events: Vec<openhub.adapter.contract.Event> = []
+    needs: Vec<openhub.adapter.contract.Need> = []
+}
+
+impl openhub.adapter.contract.Adapter for State {
+    fn run(mut a: State, call: u64, move command: openhub.adapter.contract.Command, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        if !openhub.adapter.contract.allows(openhub.adapter.gateway.about.capabilities(), command) {
+            a.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+        } else {
+            a.carry_out(call, move command, mut out)
+        }
+        a.reply(move out)
+    }
+
+    fn wake(mut a: State, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        if !a.live && a.retry_at > 0 && now >= a.retry_at && a.setup.addresses.len() > 0 {
+            let request = openhub.adapter.gateway.api.get(a.door(), "/v1/hub")
+            let _ = a.start(Use.Watch, move request, mut out)
+        }
+        a.reply(move out)
+    }
+
+    fn receive(mut a: State, id: u64, move event: openhub.model.wire.Event, now: i64) -> openhub.adapter.contract.Reply {
+        let out = Out { now }
+        a.arrived(id, event, mut out)
+        a.reply(move out)
+    }
+}
+
+priv fn State.door(s: State) -> openhub.adapter.gateway.api.Door {
+    openhub.adapter.gateway.api.Door {
+        url: if s.setup.addresses.len() > 0 { s.setup.addresses[0].clone() } else { "" }
+        token: s.setup.credential.clone()
+    }
+}
+
+priv fn State.reply(s: State, move out: Out) -> openhub.adapter.contract.Reply {
+    let due: Option<i64> = .None
+    if !s.live && s.retry_at > 0 {
+        due = .Some(if s.retry_at > out.now { s.retry_at - out.now } else { 0 })
+    }
+    openhub.adapter.contract.Reply { events: std.mem.take(mut out.events), needs: std.mem.take(mut out.needs), wake_in: due }
+}
+
+priv fn State.tell(s: State, move fact: openhub.adapter.contract.Fact, mut out: Out) {
+    out.events.push(openhub.adapter.contract.Event { source: s.source.clone(), fact })
+}
+
+priv fn State.finish(s: State, call: u64, move end: openhub.adapter.contract.End, mut out: Out) {
+    if call > 0 { s.tell(openhub.adapter.contract.Fact.Ended { call, end }, mut out) }
+}
+
+priv fn failed(why: openhub.model.failure.Failure) -> openhub.adapter.contract.End {
+    openhub.adapter.contract.End.Failed(why.clone())
+}
+
+priv fn State.start(mut s: State, move use: Use, move request: openhub.model.wire.Request, mut out: Out) -> u64 {
+    let id = s.next
+    s.next += 1
+    s.open.push(Open { id, use })
+    out.needs.push(openhub.adapter.contract.Need.Start { id, request })
+    id
+}
+
+priv fn call_of(use: Use) -> u64 {
+    match use {
+        .Pair { call } | .Hub { call } | .Catalog { call } | .Add { call, .. } | .Remove { call, .. } => call
+        _ => 0
+    }
+}
+
+priv fn State.carry_out(mut s: State, call: u64, move command: openhub.adapter.contract.Command, mut out: Out) {
+    let done = openhub.adapter.contract.End.Done
+    match command {
+        .Probe(address) => s.probe(call, address, mut out)
+        .SignIn(_) => s.finish(call, done, mut out)
+        .WatchIndex => {
+            if s.setup.addresses.len() == 0 {
+                s.finish(call, done, mut out)
+                return
+            }
+            let request = openhub.adapter.gateway.api.get(s.door(), "/v1/hub")
+            let _ = s.start(Use.Watch, move request, mut out)
+            s.finish(call, done, mut out)
+        }
+        .Abort(target) => {
+            let found = false
+            for i in 0..s.open.len() {
+                if s.open[i].id == target {
+                    let gone = s.open.remove(i) catch { NotFound {} => break }
+                    out.needs.push(openhub.adapter.contract.Need.Stop { id: gone.id })
+                    s.finish(call_of(gone.use), openhub.adapter.contract.End.Cancelled, mut out)
+                    found = true
+                    break
+                }
+            }
+            let _ = found
+            s.finish(call, done, mut out)
+        }
+        .Pause | .Resume => s.finish(call, done, mut out),
+        .GatewayCatalog => {
+            let request = openhub.adapter.gateway.api.get(s.door(), "/v1/harnesses")
+            let _ = s.start(Use.Catalog { call }, move request, mut out)
+        }
+        .GatewayAdd { kind } => {
+            let body = openhub.adapter.gateway.api.add_body(kind.clone())
+            let request = openhub.adapter.gateway.api.post(s.door(), "/v1/harnesses/add", body)
+            let _ = s.start(Use.Add { call, kind }, move request, mut out)
+        }
+        .GatewayRemove { kind } => {
+            let body = openhub.adapter.gateway.api.remove_body(kind.clone())
+            let request = openhub.adapter.gateway.api.post(s.door(), "/v1/harnesses/remove", body)
+            let _ = s.start(Use.Remove { call, kind }, move request, mut out)
+        }
+        _ => s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
+    }
+}
+
+priv fn State.probe(mut s: State, call: u64, text: str, mut out: Out) {
+    let .Some(pairing) = openhub.adapter.gateway.reach.parse(text) else {
+        let why = failed(openhub.model.failure.Failure.NotThisServer)
+        s.finish(call, why, mut out)
+        return
+    }
+    s.pair = .Some(Pair { pairing: pairing.clone(), call })
+    let door = openhub.adapter.gateway.api.Door { url: pairing.url.clone(), token: pairing.token.clone() }
+    let request = openhub.adapter.gateway.api.get(door, "/v1/hub")
+    let _ = s.start(Use.Pair { call }, move request, mut out)
+}
+
+priv fn State.arrived(mut s: State, id: u64, move event: openhub.model.wire.Event, mut out: Out) {
+    let at: Option<u64> = .None
+    for i in 0..s.open.len() {
+        if s.open[i].id == id { at = .Some(i); break }
+    }
+    let .Some(index) = at else { return }
+    match event {
+        .Head { status, .. } => s.open[index].status = status
+        .Chunk { bytes } => {
+            if s.open[index].body.len() + bytes.len() > MAX_BODY {
+                out.needs.push(openhub.adapter.contract.Need.Stop { id })
+                let gone = s.open.remove(index) catch { NotFound {} => return }
+                s.over(gone, mut out)
+                return
+            }
+            for byte in bytes { s.open[index].body.push(byte) }
+        }
+        .Done => {
+            let gone = s.open.remove(index) catch { NotFound {} => return }
+            s.done(gone, mut out)
+        }
+        .Failed { why } => {
+            let gone = s.open.remove(index) catch { NotFound {} => return }
+            let _ = why
+            let failure = openhub.model.failure.Failure.Unreachable
+            s.fail(gone, failure, mut out)
+        }
+        _ => ()
+    }
+}
+
+priv fn State.over(s: State, gone: Open, mut out: Out) {
+    let call = call_of(gone.use)
+    s.finish(call, failed(openhub.model.failure.Failure.Protocol("gateway")), mut out)
+}
+
+priv fn State.fail(mut s: State, gone: Open, failure: openhub.model.failure.Failure, mut out: Out) {
+    let call = call_of(gone.use)
+    match gone.use {
+        .Pair { .. } => {
+            s.pair = .None
+            s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+            s.finish(call, failed(failure), mut out)
+        }
+        .Hub { .. } => s.finish(call, failed(failure), mut out),
+        .Catalog { .. } | .Add { .. } | .Remove { .. } => s.finish(call, failed(failure), mut out),
+        .Watch => {
+            s.live = false
+            s.retry_at = out.now + RETRY
+            s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Stale {
+                since: s.last_contact ?? out.now
+            }), mut out)
+        }
+        .Other => ()
+    }
+}
+
+priv fn State.done(mut s: State, gone: Open, mut out: Out) {
+    let body = std.text.from_utf8_slice(gone.body) catch { std.Malformed { .. } => "" }
+    let status = gone.status
+    let call = call_of(gone.use)
+    match gone.use {
+        .Pair { .. } => s.paired(call, status, body, mut out),
+        .Hub { .. } => {
+            if status == 200 {
+                s.live = true
+                s.retry_at = 0
+                s.note_hub(body, mut out)
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            } else {
+                let failure = status_failure(status)
+                s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+                s.finish(call, failed(failure), mut out)
+            }
+        }
+        .Watch => {
+            if status == 200 {
+                s.live = true
+                s.retry_at = 0
+                s.last_contact = .Some(out.now)
+                s.note_hub(body, mut out)
+                s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Live), mut out)
+                s.tell(openhub.adapter.contract.Fact.GatewayOffers {
+                    offers: openhub.adapter.gateway.api.offers(body)
+                }, mut out)
+            } else {
+                s.live = false
+                s.retry_at = out.now + RETRY
+                s.tell(openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Refused {
+                    failure: status_failure(status)
+                }), mut out)
+            }
+        }
+        .Catalog { call } => {
+            if status == 200 {
+                s.tell(openhub.adapter.contract.Fact.GatewayOffers {
+                    offers: openhub.adapter.gateway.api.offers(body)
+                }, mut out)
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            } else {
+                s.finish(call, failed(refusal(status, body)), mut out)
+            }
+        }
+        .Add { call, .. } => s.added(call, status, body, mut out),
+        .Remove { call, .. } => {
+            if status == 200 {
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            } else {
+                s.finish(call, failed(refusal(status, body)), mut out)
+            }
+        }
+        .Other => ()
+    }
+}
+
+priv fn State.note_hub(mut s: State, body: str, mut out: Out) {
+    let c = std.json.Cursor.new(body)
+    let id = openhub.adapter.gateway.api.text(c, "hub")
+    let name = openhub.adapter.gateway.api.text(c, "name")
+    if id != "" && name != "" {
+        if s.hub != id || s.hub_name != name {
+            s.hub = id.clone()
+            s.hub_name = name.clone()
+            s.setup.hub = id.clone()
+            s.setup.hub_name = name.clone()
+        }
+        s.tell(openhub.adapter.contract.Fact.HubInfo { id, name }, mut out)
+    }
+}
+
+priv fn State.paired(mut s: State, call: u64, status: u32, body: str, mut out: Out) {
+    let pair = std.mem.replace(mut s.pair, Option.None)
+    let .Some(now) = move pair else { return }
+    if status != 200 {
+        let failure = status_failure(status)
+        s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+        s.finish(now.call, failed(failure), mut out)
+        return
+    }
+    let c = std.json.Cursor.new(body)
+    let hub = openhub.adapter.gateway.api.text(c, "hub")
+    let name = openhub.adapter.gateway.api.text(c, "name")
+    let version = openhub.adapter.gateway.api.text(c, "version")
+    if hub == "" || name == "" || version == "" {
+        let failure = openhub.model.failure.Failure.Protocol("gateway")
+        s.tell(openhub.adapter.contract.Fact.Failed(failure.clone()), mut out)
+        s.finish(now.call, failed(failure), mut out)
+        return
+    }
+    let addresses: Vec<str> = []
+    addresses.push(now.pairing.url.clone())
+    s.hub = hub.clone()
+    s.hub_name = name.clone()
+    s.live = true
+    s.last_contact = .Some(out.now)
+    s.tell(openhub.adapter.contract.Fact.Found {
+        version, capabilities: openhub.adapter.gateway.about.capabilities()
+    }, mut out)
+    s.tell(openhub.adapter.contract.Fact.HubInfo { id: hub.clone(), name: name.clone() }, mut out)
+    s.tell(openhub.adapter.contract.Fact.GatewayOffers {
+        offers: openhub.adapter.gateway.api.offers(body)
+    }, mut out)
+    out.needs.push(openhub.adapter.contract.Need.Keep { setup: openhub.adapter.contract.Setup {
+        name: name.clone(), addresses, credential: now.pairing.token.clone(), last_contact: .Some(out.now)
+        hub, hub_name: name, kind: "gateway".clone(), manage: openhub.model.hub.Manage.Gateway
+    } })
+    s.tell(openhub.adapter.contract.Fact.SignIn(openhub.adapter.contract.SignInStep.Done), mut out)
+    s.finish(now.call, openhub.adapter.contract.End.Done, mut out)
+}
+
+priv fn State.added(mut s: State, call: u64, status: u32, body: str, mut out: Out) {
+    let c = std.json.Cursor.new(body)
+    let ok = openhub.adapter.gateway.api.flag(c, "ok")
+    let kind = openhub.adapter.gateway.api.text(c, "kind")
+    let name = openhub.adapter.gateway.api.text(c, "name")
+    let adapter = openhub.adapter.gateway.api.text(c, "adapter")
+    let address = openhub.adapter.gateway.api.text(c, "address")
+    let credential = openhub.adapter.gateway.api.text(c, "credential")
+    if status != 200 || !ok || kind == "" || name == "" || adapter == "" || address == "" {
+        let failure = refusal(status, body)
+        s.finish(call, failed(failure), mut out)
+        return
+    }
+    out.needs.push(openhub.adapter.contract.Need.Attach { binding: openhub.adapter.contract.Attached {
+        kind, name, adapter, address, credential
+    } })
+    s.finish(call, openhub.adapter.contract.End.Done, mut out)
+}
+
+priv fn status_failure(status: u32) -> openhub.model.failure.Failure {
+    if status == 401 || status == 403 { return openhub.model.failure.Failure.ExpiredSignIn }
+    if status == 404 { return openhub.model.failure.Failure.NotThisServer }
+    if status == 429 { return openhub.model.failure.Failure.RateLimited(.None) }
+    if status >= 500 || status == 0 { return openhub.model.failure.Failure.Unreachable }
+    openhub.model.failure.Failure.Protocol("gateway")
+}
+
+priv fn refusal(status: u32, body: str) -> openhub.model.failure.Failure {
+    let c = std.json.Cursor.new(body)
+    let words = openhub.adapter.gateway.api.text(c, "error")
+    if words != "" { return openhub.model.failure.Failure.Refused { words } }
+    status_failure(status)
+}

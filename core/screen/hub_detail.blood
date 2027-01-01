@@ -1,0 +1,173 @@
+/// One hub: the machine, its harnesses, its agents and the gateway that manages them. Harnesses are
+/// bindings; the gateway channel is shown only as the hub's management connection, never as a harness.
+namespace openhub.screen.hub_detail
+
+pub enum Msg {
+    Back
+    OpenSource { source: str }
+    AddHarness
+    Connect
+    DismissProblem
+}
+
+pub struct View {
+    pub hub: openhub.state.hub.State
+    pub hub_id: str
+    pub marks: openhub.screen.common.Marks
+    pub gateway_source: str = ""
+    pub gateway_live: bool = false
+    pub changes: bool = false
+    pub offers: Vec<openhub.model.hub.HarnessOffer> = Vec.new()
+    pub busy: bool = false
+    pub now: i64 = 0
+}
+
+pub fn draw(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language,
+) {
+    v.key(.Escape, ui.Mods {}, Msg.Back)
+    let opened = openhub.screen.common.opening(look, mut v, .HubDetail)
+    let head = openhub.ui.system.layout.bar_open(look, mut v)
+    openhub.screen.common.back(look, mut v, words.action_back, Msg.Back)
+    openhub.screen.common.bar_words(look, mut v, openhub.screen.common.Bar {
+        title: view.hub.sources.hub_name(view.hub_id.clone())
+        sample: if view.hub.any_sample() { words.sample_data.clone() } else { "" }
+    })
+    v.end(move head)
+    let scroll = openhub.ui.system.layout.scroll_open(look, mut v)
+    let page = openhub.ui.system.layout.page_open(look, mut v)
+    let deck = openhub.ui.system.layout.deck_open(look, mut v, false)
+    let main = openhub.ui.system.layout.column_open(look, mut v, "main")
+    openhub.screen.common.problem_notice(look, mut v, view.hub, view.gateway_source.clone(), words, Msg.DismissProblem)
+    about(look, mut v, view, words, lang, opened)
+    harnesses(look, mut v, view, words, lang, opened)
+    agents(look, mut v, view, words, opened)
+    v.end(move main)
+    v.end(move deck)
+    v.end(move page)
+    v.end(move scroll)
+}
+
+priv fn about(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, opened: f32,
+) {
+    let state = view.hub.sources.hub_state(view.hub_id.clone())
+    let name = view.hub.sources.hub_name(view.hub_id.clone())
+    let bindings = view.hub.sources.harnesses_of(view.hub_id.clone())
+    let group = openhub.ui.system.layout.group_open(mut v, "about", opened, 0)
+    openhub.ui.components.island.draw(look, mut v, "island", |mut v| {
+        let g = v.open_col("say", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+        let style = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+        openhub.ui.bidi.text(mut v, "state", openhub.screen.common.source_word(state, name, view.now, lang, words), .Fill, .Hug, style)
+        let quiet = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        let count = openhub.text.format.count(lang, bindings.len(), words.hub_harness_count_one, words.hub_harness_count_many)
+        openhub.ui.bidi.text(mut v, "count", count, .Fill, .Hug, quiet)
+        let mode = if view.gateway_source != "" && view.gateway_live { words.hub_managed.clone() } else { words.hub_direct.clone() }
+        openhub.ui.bidi.text(mut v, "mode", mode, .Fill, .Hug, quiet)
+        v.end(move g)
+    })
+    v.end(move group)
+}
+
+priv fn harnesses(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, opened: f32,
+) {
+    let list = view.hub.sources.harnesses_of(view.hub_id.clone())
+    let section = openhub.ui.system.layout.section_open(look, mut v, "harnesses", words.hub_harnesses, opened, 1)
+    let island = v.open_col("island", openhub.ui.components.notch_island.shell(look, mut v))
+    let body = v.open_col("list", ui.Box { pad: ui.Insets.all(openhub.ui.tokens.SPACE_8) })
+    if list.len() == 0 {
+        let row = openhub.ui.components.row.Words { title: words.hub_no_harnesses.clone() }
+        openhub.ui.components.row.draw(look, mut v, "none", row, .None, |mut v| {})
+    }
+    let i: u64 = 0
+    for entry in list {
+        let item = entry.clone()
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let state = item.state.clone()
+        let said = openhub.ui.components.row.Words {
+            title: item.name.clone()
+            note: openhub.screen.common.source_word(state.clone(), item.name.clone(), view.now, lang, words)
+            value: if item.manage == openhub.model.hub.Manage.Gateway { words.hub_managed.clone() } else { "" }
+            signal: openhub.screen.common.source_signal(state.clone())
+            below: true
+        }
+        openhub.screen.common.marked_row(
+            look, mut v, "row$i", said, .Some(Msg.OpenSource { source: item.id.clone() }),
+            view.marks.find(item.id.clone()), openhub.screen.common.source_mark(state), "",
+        )
+        i += 1
+    }
+    // The management connection comes after the harnesses, and the Add action is part of it.
+    if view.gateway_source != "" {
+        openhub.ui.components.row.rule(look, mut v, "rule_gateway")
+        if view.changes {
+            let can = view.gateway_live && !view.busy
+            let said = openhub.ui.components.item_row.Words { title: words.hub_add_harness.clone() }
+            openhub.ui.components.item_row.draw(
+                look, mut v, "add_harness", said, .Icon { icon: .New }, .Open,
+                if can { .Some(Msg.AddHarness) } else { .None },
+            )
+        } else {
+            let said = openhub.ui.components.item_row.Words {
+                title: words.hub_add_harness.clone(), note: words.hub_add_harness_allow.clone()
+            }
+            openhub.ui.components.item_row.draw(
+                look, mut v, "add_harness", said, .Icon { icon: .Shield }, .Open,
+                .Some(Msg.OpenSource { source: view.gateway_source.clone() }),
+            )
+        }
+        openhub.ui.components.row.rule(look, mut v, "rule_manage")
+        let state = if view.gateway_live { openhub.model.source.State.Live } else { openhub.model.source.State.Idle }
+        let said = openhub.ui.components.item_row.Words {
+            title: words.hub_gateway.clone()
+            note: openhub.screen.common.source_word(state.clone(), words.hub_gateway.clone(), view.now, lang, words)
+            value: words.hub_manage.clone()
+            signal: openhub.screen.common.source_signal(state.clone())
+        }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "link", said, .Icon { icon: .Device }, .Open,
+            .Some(Msg.OpenSource { source: view.gateway_source.clone() }),
+        )
+    } else {
+        openhub.ui.components.row.rule(look, mut v, "rule_no_gateway")
+        let said = openhub.ui.components.item_row.Words {
+            title: words.hub_no_gateway.clone()
+        }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "connect_gateway", said, .Icon { icon: .New }, .Open, .Some(Msg.Connect),
+        )
+    }
+    v.end(move body)
+    v.end(move island)
+    v.end(move section)
+}
+
+priv fn agents(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    opened: f32,
+) {
+    let list = view.hub.agents_of(view.hub_id.clone())
+    let section = openhub.ui.system.layout.section_open(look, mut v, "agents", words.hub_agents, opened, 2)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    if list.len() == 0 {
+        let said = openhub.ui.components.item_row.Words { title: words.hub_no_agents.clone() }
+        openhub.ui.components.item_row.draw(look, mut v, "none", said, .Icon { icon: .Agent }, .None, .None)
+    }
+    let i: u64 = 0
+    for row in list {
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let note = row.binding_name.clone()
+        let said = openhub.ui.components.item_row.Words { title: row.name.clone(), note }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "row$i", said, .Icon { icon: .Agent }, .Open,
+            .Some(Msg.OpenSource { source: row.binding.clone() }),
+        )
+        i += 1
+    }
+    v.end(move panel)
+    v.end(move section)
+}

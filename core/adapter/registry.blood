@@ -9,6 +9,7 @@ pub fn descriptors() -> Vec<openhub.adapter.contract.Descriptor> {
     openhub.adapter.opencode.about.describe(mut all)
     openhub.adapter.dsh.about.describe(mut all)
     openhub.adapter.pi.about.describe(mut all)
+    openhub.adapter.gateway.about.describe(mut all)
     openhub.adapter.demo.about.describe(mut all) // demo only
     all
 }
@@ -25,6 +26,7 @@ pub fn find(id: str) -> Option<openhub.adapter.contract.Descriptor> {
 /// does not say what answers there, so every adapter knows it, and the first one that finds its server has it.
 pub fn recognise(text: str) -> Vec<str> {
     let ids: Vec<str> = []
+    if openhub.adapter.gateway.about.recognise(text) { ids.push(openhub.adapter.gateway.about.ID.clone()); return ids }
     if openhub.adapter.demo.about.recognise(text) { ids.push("demo"); return ids } // demo only
     // A link with a token or a code belongs to one kind of server and is shown to no other.
     if openhub.adapter.dsh.about.is_certain(text) { ids.push(openhub.adapter.dsh.about.ID.clone()); return ids }
@@ -41,6 +43,12 @@ pub fn read_code(text: str) -> Option<openhub.model.scan.Reading> {
     let clean = text.trim().clone()
     let lower = std.text.ascii_lower_str(clean)
     if !clean.starts_with("{") && !lower.starts_with("http://") && !lower.starts_with("https://") { return .None }
+    if openhub.adapter.gateway.about.recognise(clean) {
+        let .Some(pairing) = openhub.adapter.gateway.reach.parse(clean) else { return .None }
+        return .Some(openhub.model.scan.Reading {
+            name: name_of(openhub.adapter.gateway.about.ID), addresses: [pairing.url.clone()], secret: true
+        })
+    }
     if openhub.adapter.dsh.about.is_certain(clean) {
         let .Some(reach) = openhub.adapter.dsh.reach.parse(clean) else { return .None }
         return .Some(openhub.model.scan.Reading { name: name_of(openhub.adapter.dsh.about.ID), addresses: [reach.address.clone()], secret: true })
@@ -175,6 +183,7 @@ pub struct Runtime {
     priv opencode: Option<openhub.adapter.opencode.State> = Option.None
     priv dsh: Option<openhub.adapter.dsh.State> = Option.None
     priv pi: Option<openhub.adapter.pi.State> = Option.None
+    priv hubgw: Option<openhub.adapter.gateway.State> = Option.None
     /// While an address is looked at: the adapters that have not been asked yet, the address, and the call.
     priv others: Vec<str> = []
     priv address: str = ""
@@ -196,12 +205,15 @@ priv fn Runtime.enter(mut r: Runtime, adapter: str, setup: openhub.adapter.contr
     r.opencode = .None
     r.dsh = .None
     r.pi = .None
+    r.hubgw = .None
     if adapter == openhub.adapter.opencode.about.ID {
         r.opencode = .Some(openhub.adapter.opencode.open(r.source, setup))
     } else if adapter == openhub.adapter.dsh.about.ID {
         r.dsh = .Some(openhub.adapter.dsh.open(r.source, setup))
     } else if adapter == openhub.adapter.pi.about.ID {
         r.pi = .Some(openhub.adapter.pi.open(r.source, setup))
+    } else if adapter == openhub.adapter.gateway.about.ID {
+        r.hubgw = .Some(openhub.adapter.gateway.open(r.source, setup))
     } else {
         return false
     }
@@ -271,6 +283,11 @@ priv fn Runtime.pass(mut r: Runtime, call: u64, move command: openhub.adapter.co
         r.pi = .Some(move held)
         return reply
     }
+    if std.mem.replace(mut r.hubgw, .None) is .Some(held) {
+        let reply = openhub.adapter.contract.Adapter.run(mut held, call, move command, now)
+        r.hubgw = .Some(move held)
+        return reply
+    }
     let result = nothing()
     let state = std.mem.replace(mut r.demo, .None) // demo only
     match move state { .Some(demo) => { result = openhub.adapter.contract.Adapter.run(mut demo, call, command, now); r.demo = .Some(move demo) }, .None => () } // demo only
@@ -293,6 +310,11 @@ pub fn Runtime.wake(mut r: Runtime, now: i64) -> openhub.adapter.contract.Reply 
         r.pi = .Some(move held)
         return reply
     }
+    if std.mem.replace(mut r.hubgw, .None) is .Some(held) {
+        let reply = openhub.adapter.contract.Adapter.wake(mut held, now)
+        r.hubgw = .Some(move held)
+        return reply
+    }
     let result = nothing()
     let state = std.mem.replace(mut r.demo, .None) // demo only
     match move state { .Some(demo) => { result = openhub.adapter.contract.Adapter.wake(mut demo, now); r.demo = .Some(move demo) }, .None => () } // demo only
@@ -311,6 +333,9 @@ pub fn Runtime.receive(mut r: Runtime, id: u64, move event: openhub.model.wire.E
     } else if std.mem.replace(mut r.pi, .None) is .Some(held) {
         reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
         r.pi = .Some(move held)
+    } else if std.mem.replace(mut r.hubgw, .None) is .Some(held) {
+        reply = openhub.adapter.contract.Adapter.receive(mut held, id, move event, now)
+        r.hubgw = .Some(move held)
     }
     r.settle(move reply, now)
 }

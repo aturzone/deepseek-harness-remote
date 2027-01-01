@@ -5,6 +5,8 @@ pub enum Msg {
     OpenSettings
     OpenConnect
     OpenNew
+    OpenHub { hub: str }
+    Filter { hub: str }
     OpenSource { source: str }
     DismissProblem
     OpenSession { source: str, session: str }
@@ -25,6 +27,8 @@ pub struct View {
     pub side: f32 = 0.0
     /// The step of the figure that reads.
     pub beat: u64 = 0
+    /// Hub filter of the session list. Empty shows every hub.
+    pub filter: str = ""
 }
 
 /// The row whose figure reads: that of the first session at work whose source can be heard. While someone waits for the user
@@ -37,6 +41,20 @@ pub fn reader(hub: openhub.state.hub.State) -> Option<u64> {
         at += 1
     }
     .None
+}
+
+/// Hubs to show on the Hub. The state keeps hubs when sources are added; a view built by hand
+/// without them still gets one row per machine instead of dropping the section.
+priv fn hubs_of(state: openhub.state.source.State) -> Vec<openhub.model.hub.Hub> {
+    if state.hubs.len() > 0 { return state.hubs.clone() }
+    let out: Vec<openhub.model.hub.Hub> = []
+    for entry in state.entries {
+        let id = state.hub_of(entry.id.clone())
+        let seen = false
+        for each in out { if each.id == id { seen = true } }
+        if !seen { out.push(openhub.model.hub.Hub { id: id.clone(), name: state.hub_name(id.clone()), sample: entry.sample }) }
+    }
+    out
 }
 
 pub fn draw(
@@ -59,7 +77,7 @@ pub fn draw(
     // What waits for the user has a column of its own, with the lists beside it. Without it the sources stand beside the
     // sessions. A sentence above two columns would belong to neither, so then the lists stay together.
     let wide = !nothing && openhub.ui.system.layout.is_wide(look, mut v)
-    let apart = wide && !asks && !told && view.hub.sources.entries.len() > 0
+    let apart = wide && !asks && !told && hubs_of(view.hub.sources).len() > 0
     let deck = openhub.ui.system.layout.deck_open(look, mut v, wide && (asks || apart))
     if asks || nothing || told {
         let needs = openhub.ui.system.layout.column_open(look, mut v, "needs")
@@ -76,11 +94,11 @@ pub fn draw(
         let room = openhub.ui.system.layout.room(mut v, view.side, wide && (asks || apart))
         summary(look, mut v, view, words, lang, room, std.num.min<f32>(opened, counted))
         sessions(look, mut v, view, words, lang, now, opened)
-        if !apart { sources(look, mut v, view, words, lang, now, opened) }
+        if !apart { hubs(look, mut v, view, words, lang, now, opened) }
         v.end(move rest)
         if apart {
             let more = openhub.ui.system.layout.column_open(look, mut v, "more")
-            sources(look, mut v, view, words, lang, now, opened)
+            hubs(look, mut v, view, words, lang, now, opened)
             v.end(move more)
         }
     }
@@ -308,6 +326,21 @@ priv fn sessions(
 ) {
     let ordered = view.hub.sessions.ordered()
     let section = openhub.ui.system.layout.section_open(look, mut v, "sessions", words.title_sessions, opened, 1)
+    let listed_hubs = hubs_of(view.hub.sources)
+    if listed_hubs.len() > 1 {
+        let labels: Vec<str> = []
+        let ids: Vec<str> = []
+        labels.push(words.hubs_all.clone())
+        let selected: u64 = 0
+        for hub in listed_hubs {
+            ids.push(hub.id.clone())
+            labels.push(hub.name.clone())
+            if hub.id == view.filter { selected = labels.len() - 1 }
+        }
+        openhub.ui.components.chip.segments(look, mut v, "filter", labels, selected, |at| Msg.Filter {
+            hub: if at == 0 { "" } else if at - 1 < ids.len() { ids[at - 1].clone() } else { "" }
+        })
+    }
     // Before the first source has answered nobody knows whether there are sessions.
     if ordered.len() == 0 && is_coming(view) {
         openhub.ui.components.skeleton.draw(look, mut v, "loading", words.loading, 3)
@@ -334,11 +367,20 @@ priv fn sessions(
                 heard = source_entry.state.clone()
             }
         }
+        let hub_of = view.hub.hub_of_session(entry.source.clone(), entry.session.clone())
+        if view.filter != "" && hub_of != view.filter { continue }
         let state = entry.session.state.clone()
         let persona = view.hub.personas.look(entry.source, entry.session.id)
+        let origin = openhub.screen.common.origin(
+            view.hub, view.marks, hub_of, entry.source.clone(), entry.session.agent.clone(), words
+        )
+        let note = if persona.name != "" {
+            let line = openhub.text.format.fill(words.source_line, "{source}", persona.name.clone())
+            openhub.text.format.fill(line, "{state}", origin)
+        } else { origin }
         let item = openhub.ui.components.row.Words {
             title: entry.session.title.clone()
-            note: openhub.screen.common.named(persona.name, source_name, words)
+            note
             value: openhub.screen.common.session_word(state.clone(), lang, words)
             signal: openhub.screen.common.session_signal(state.clone())
             // "2 waiting to start" is a sentence, and beside the title it would squeeze it.
@@ -398,17 +440,38 @@ priv fn is_coming(view: View) -> bool {
     some
 }
 
-priv fn sources(
+priv fn hubs(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     lang: openhub.text.format.Language, now: i64, opened: f32,
 ) {
-    if view.hub.sources.entries.len() == 0 { return }
-    let section = openhub.ui.system.layout.section_open(look, mut v, "sources", words.settings_sources, opened, 2)
-    let connect: Option<Msg> = if view.can_connect { .Some(Msg.OpenConnect) } else { .None }
-    openhub.screen.common.sources_island(
-        look, mut v, view.hub.sources.entries.clone(), view.marks, words, lang, now, opened, move connect,
-        // A new session is the main action of the Hub, once there can be one. A page has one main action.
-        |move source| Msg.OpenSource { source }, !can_start(view),
-    )
+    let listed = hubs_of(view.hub.sources)
+    if listed.len() == 0 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "sources", words.hubs_title, opened, 2)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let i: u64 = 0
+    for hub in listed {
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let state = view.hub.sources.hub_state(hub.id.clone())
+        let harnesses = view.hub.sources.harnesses_of(hub.id.clone())
+        let count = openhub.text.format.count(lang, harnesses.len(), words.hub_harness_count_one, words.hub_harness_count_many)
+        let said = openhub.ui.components.item_row.Words {
+            title: hub.name.clone()
+            note: count.clone()
+            value: openhub.screen.common.source_word(state.clone(), hub.name.clone(), now, lang, words)
+            signal: openhub.screen.common.source_signal(state.clone())
+        }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "hub$i", said, .Icon { icon: .Device }, .Open, .Some(Msg.OpenHub { hub: hub.id.clone() }),
+        )
+        i += 1
+    }
+    if view.can_connect {
+        openhub.ui.components.row.rule(look, mut v, "rule_connect")
+        let said = openhub.ui.components.item_row.Words { title: words.hub_connect.clone() }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "connect", said, .Icon { icon: .New }, .Open, .Some(Msg.OpenConnect),
+        )
+    }
+    v.end(move panel)
     v.end(move section)
 }
