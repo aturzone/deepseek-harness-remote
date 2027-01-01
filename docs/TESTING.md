@@ -152,9 +152,10 @@ From M4, each milestone adds the tool surfaces it names in ECOSYSTEM §7 to its 
 | `tools/check guards` | Version lock, guards and measurement tools with their self-tests; needs only Python and Git |
 | `tools/check golden` | Component and app frames, and the state of the image goldens |
 | `tools/measure/size` | P-9 of the built `release` and `sample` APK, by part; needs no phone |
-| `tools/measure/build [CASE]` | The sample app with a frame probe, for the next two. A measurement build, never a product build |
+| `tools/measure/build [CASE]` | The sample app with the probes, for the next three. A measurement build, never a product build |
 | `tools/measure/frames scroll\|idle\|tap` | P-5, P-7 or P-3 on the phone, through Agent Phone |
 | `tools/measure/start` | P-1 on the phone; for information until M1 |
+| `tools/measure/widget [open\|killed]` | P-13 on the phone, by default both with the app open and from a killed app; needs a placed Attention widget |
 
 The measuring commands print a number only when its data is complete. Otherwise they print "not measured" with the reason and exit with 2; over target is 1.
 

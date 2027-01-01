@@ -7,9 +7,10 @@ TREE is a copy made by tools/measure/build. The product has no counter: nothing 
 
 - shows the sample case CASE of fixtures/demo/ instead of the usual one;
 - adds a counter to Blood's Android host, at the only two places where BloodView enters it. The vendored tree of the
-  repository stays as it is (I-14), and the pin of the copy is written again for the changed files.
+  repository stays as it is (I-14), and the pin of the copy is written again for the changed files;
+- adds the probe of a widget's repaint, which _widget_probe.py describes.
 
-The probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one line to the log, also
+The frame probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one line to the log, also
 when nothing was drawn: a line whose count did not move is the proof of an idle second, and no line is no proof.
 A line holds numbers only. The format is read by _measure.py.
 """
@@ -17,6 +18,9 @@ import hashlib
 import re
 import sys
 from pathlib import Path
+
+import _measure as measure
+import _widget_probe as widget
 
 HOST = "vendor/blood/pkg/ui/android/host/"
 TAG = "OpenHubMeasure"
@@ -167,7 +171,7 @@ def replace(path, old, new):
     text = path.read_text(encoding="utf-8")
     if text.count(old) != 1:
         raise SystemExit(f"{path}: expected one place with {old.splitlines()[0]!r}, found {text.count(old)}. "
-                         "The pinned Blood changed; the probe has to be fitted again.")
+                         "The code changed; the probe has to be fitted again.")
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
@@ -198,6 +202,7 @@ def patch(tree, case):
     replace(view, "    s->ui_thread = pthread_self();\n", "    s->ui_thread = pthread_self();\n    probe_start();\n")
     replace(tree / "core/adapter/registry.blood", '    name = "needs_you" // demo only',
             f'    name = "{case}" // demo only')
+    widget.patch(tree, replace)
 
 
 def pin(tree):
@@ -222,7 +227,8 @@ def self_test():
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory() as folder:
         tree = Path(folder)
-        for name in (HOST + "native_activity.c", HOST + "view_jni.inc", "core/adapter/registry.blood", "tools/toolchain.toml"):
+        for name in (HOST + "native_activity.c", HOST + "view_jni.inc", "core/adapter/registry.blood", "tools/toolchain.toml",
+                     *widget.FILES):
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_bytes((root / name).read_bytes())
         patch(tree, "calm")
@@ -232,7 +238,15 @@ def self_test():
     for name in (HOST + "native_activity.c", HOST + "view_jni.inc"):
         if TAG in (root / name).read_text(encoding="utf-8"):
             raise SystemExit(f"self-test failed: the probe is in the repository: {name}")
-    print("tools/measure: the probe fits the pinned host")
+    for path in [root / widget.MANIFEST, *(root / widget.SOURCE).rglob("*.java")]:
+        if re.search(r"\bMeasure(Activity)?\b", path.read_text(encoding="utf-8")):
+            raise SystemExit(f"self-test failed: the widget probe is in the repository: {path}")
+    wanted = {"send": measure.SEND, "done": (*measure.DONE, "laps"), "end": measure.END}
+    written = {kind: tuple(re.findall(r'[" ](\w+)=', text)) for source in (widget.MEASURE, widget.TRIGGER)
+               for kind, text in re.findall(r'"w1 (\w+)(.*?)\);\n', source, re.S)}
+    if written != wanted or widget.TAG != measure.WIDGET_TAG:
+        raise SystemExit(f"self-test failed: the widget probe writes other fields than _measure.py reads: {written}")
+    print("tools/measure: the probes fit the pinned host and the widget")
 
 
 if __name__ == "__main__":

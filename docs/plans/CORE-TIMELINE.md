@@ -155,7 +155,7 @@ Gate (2 weeks): voice protocol, licence of the model that hears the end of a tur
 
 | Blocker | Holds up | Way out | Who |
 | --- | --- | --- | --- |
-| **Slow filled cards** (D-33) | M0, so everything | 1. Run spike S-6b, which reads GPU timestamps (built, D-127). 2. Issue upstream (drafted, with a patch). 3. A newer Blood version, or another way to draw a card in our own code. 4. Else the owner decides on another design of cards | Lead, then upstream or owner |
+| **Slow filled cards** (D-33) | M0, so everything | 1. S-6b has run: the GPU sets the pace, and it waits between frames (D-132). Run S-6c (built). 2. Issue upstream (drafted, with three patches). 3. A newer Blood version, or another way to draw a card in our own code. 4. Else the owner decides on another design of cards | Lead, then upstream or owner |
 | **Order of mixed text** (D-34) | M0 | Check D-130 on the phone. Issue upstream (drafted) | Lead, owner |
 | **Acceptance on the phone** | Every milestone | One short list per milestone, prepared so that an hour is enough | Owner |
 | **Battery in Link mode** | M3 | Measure early. A longer pause, or push first | Lead |

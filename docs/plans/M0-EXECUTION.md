@@ -94,7 +94,7 @@ Common rules:
 - **Record.** Presented frames in (a) and (d), frame-time distribution, share over budget, tap to presented frame.
 - **Pass.** 0 frames in (a) and while in background in (d); at most 1% over budget in (b); median at most 50 ms in (c).
 - **Fail.** Upstream issue with the minimal case; M0 stops. A lower frame rate is not a pass.
-- **Result, 2026-12-30: fail.** (a), (c) and (d) met their gates; (b) was 63.56% over budget at 60 Hz and 89.29% at 120 Hz. Numbers, caveats and what is blocked: [D-33](../DECISIONS.md). A workaround (D-127) and spike S-6b wait for the phone.
+- **Result, 2026-12-30: fail.** (a), (c) and (d) met their gates; (b) was 63.56% over budget at 60 Hz and 89.29% at 120 Hz. Numbers, caveats and what is blocked: [D-33](../DECISIONS.md). The workaround D-127 helps and is not enough. Cause and next spike, S-6c: D-132.
 
 ### S-4 Text
 
@@ -205,6 +205,7 @@ Format of TESTING §3. All text is written for this purpose; none comes from a r
 | `session_1000` | 1,000 blocks from a fixed seed; used for P-5 |
 | `stream` | Reply appended in pieces with recorded times |
 | `offline_stale` | One source offline for 3 h with cached rows |
+| `offline` | The only source offline for 3 h; the widget says when it was last heard |
 | `connect_steps` | `Address`, `Form`, `Code`, `Waiting`, `Done` |
 | `connect_failures` | One case per failure class of ADAPTERS §11 |
 | `empty` | Successful load with no sessions |

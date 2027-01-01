@@ -28,7 +28,7 @@ Budgets are release gates (I-12). **Every number is a target unless a decision r
 | P-12 | Link mode battery, 3 sources, 8 h screen off | ≤ 2% | M3 |
 | P-13 | Widget repaint | ≤ 100 ms, no GPU context | M3 |
 
-P-13 is at risk: a headless run from a killed app took 129 ms at the median before measuring and painting (D-37, D-131). It has not been measured with them.
+P-13 is at risk: a headless run from a killed app took 129 ms at the median before measuring and painting (D-37, D-131). `tools/measure/widget` measures the whole since wave 6 (§7); it has not run on a phone yet.
 
 P-12 is the least certain number and may need a decision after the first measurement.
 
@@ -90,7 +90,7 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 
 ## 7. Measurement
 
-`tools/measure/` runs on the reference device through Agent Phone and writes to `reports/measure/`. It has tools for P-1, P-3, P-5, P-7 and P-9; the others come with the milestone that needs them.
+`tools/measure/` runs on the reference device through Agent Phone and writes to `reports/measure/`. It has tools for P-1, P-3, P-5, P-7, P-9 and P-13; the others come with the milestone that needs them.
 
 Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree. It records each frame that Blood's host hands to the display and writes numbers to the log once a second. `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
 
@@ -104,6 +104,15 @@ Frames are counted by a probe that `tools/measure/build` puts into a copy of the
 | P-8 | PSS after opening a 1,000-block fixture and after 10 min |
 | P-10 | Round trips counted on the fake server with added latency |
 | P-12 | Battery statistics overnight, against a night with the app stopped |
+| P-13 | `tools/measure/widget`: 20 broadcasts to a killed app and 20 with the app open; the median of each must be within target |
+
+**P-13** runs from just before `APPWIDGET_UPDATE` is sent to the return of the last `updateAppWidget` of that broadcast. From a killed app this includes Android's broadcast queue and the start of the process.
+
+- The same build holds the trigger: a small screen in a process of its own. It ends the app's process with a plain kill, waits 1.5 s, and sends the widget the same explicit broadcast as Android's widget service. The product's receiver does the rest. A force stop is not used: after it no widget is updated.
+- The parts are `to_process` (to the fork, in steps of 10 ms), `to_receiver`, `thread`, `sizes`, `load` (the library), `blood`, `data` (waiting for the database), `text` (measuring, with loading the fonts), `paint` and `update`. Medians of parts do not add up to the median of the whole.
+- No GPU context: a killed app holds no open file of the GPU driver after painting. The trigger has a window and must find such a file in its own process, or the zero counts for nothing. With the app open its view holds one; there the tool only checks that painting adds none.
+- Not in the number: what the launcher does with the picture, and a start with cold file caches, as after a restart of the phone.
+- A line that is missing, damaged or out of order, a process that was not new, or any other painting in between gives "not measured".
 
 Rules for a valid result:
 

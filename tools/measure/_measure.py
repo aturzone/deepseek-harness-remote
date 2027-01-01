@@ -4,6 +4,7 @@
     tools/measure/frames motion            an animation that runs by itself (spike S-1)
     tools/measure/start                    P-1, for information until M1
     tools/measure/size                     P-9, needs no phone
+    tools/measure/widget                   P-13, from a killed app and with the app open
 
 A number is printed only when the data for it is complete. Everything else is "not measured", with the reason.
 Exit codes: 0 within target, 1 over target, 2 not measured or wrong use.
@@ -31,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = "ir.aturzone.openhub"
 ACTIVITY = PACKAGE + "/.HubActivity"
 TAG = "OpenHubMeasure"
+WIDGET_TAG = "OpenHubWidget"
+WIDGET_TRIGGER = PACKAGE + "/.surface.MeasureActivity"
 PHONE = os.environ.get("AGENT_PHONE", "/home/atur/Workspace/agent-phone/bin/agent-phone.mjs")
 
 SCROLLED, TOUCHED, WANTS_MORE = 1, 2, 4
@@ -40,6 +43,7 @@ TARGET_OVER_PCT = 1.0       # P-5
 TARGET_IDLE_FRAMES = 0      # P-7
 TARGET_IDLE_S = 10.0
 TARGET_START_MS = 700.0     # P-1
+TARGET_WIDGET_MS = 100.0    # P-13
 TARGET_SIZE = 6_000_000     # P-9. Decimal megabytes: the stricter way to read "6 MB".
 
 
@@ -282,6 +286,109 @@ def size(path):
     }
 
 
+# --- P-13 -------------------------------------------------------------------------------------------
+
+SEND = ("batch", "run", "runs", "killed", "pid", "old", "widgets", "gpu", "sent")
+DONE = ("batch", "run", "pid", "nth", "clash", "widgets", "updated", "pictures", "gpu", "sent", "forked", "entered", "end")
+END = ("batch", "run", "pid", "why")
+# From the receiver to the last update, one after the other (tools/measure/_widget_probe.py).
+LAPS = ("thread", "sizes", "load", "blood", "data", "text", "paint", "update")
+STOPPED = {1: "no Attention widget is on the home screen", 2: "the screen of the trigger left the front",
+           3: "the app could not be ended, or was not open"}
+TICK_US = 11_000  # Linux counts the start of a process in steps of 10 ms, and two clocks are compared for it.
+
+
+def words(names):
+    return " ".join(rf"{name}=(-?\d+)" for name in names)
+
+
+WIDGET_LINE = re.compile(r"^\S+ \S+ +(\d+) +\d+ I " + WIDGET_TAG + r" *: w1 (?:"
+                         rf"(send) {words(SEND)}|(done) {words(DONE)} laps=(\d+(?:\.\d+){{{len(LAPS) - 1}}})|(end) {words(END)})$")
+
+
+def widget_lines(text):
+    """Every line with the tag, in the order of the log. One that cannot be read ends the measurement."""
+    lines = []
+    for raw in text.splitlines():
+        if WIDGET_TAG not in raw:
+            continue
+        found = WIDGET_LINE.match(raw.rstrip())
+        if not found:
+            raise NotMeasured("a line of the widget probe is damaged")
+        values = [value for value in found.groups()[1:] if value is not None]
+        kind = values.pop(0)
+        laps = [int(lap) for lap in values.pop().split(".")] if kind == "done" else []
+        line = dict(zip({"send": SEND, "done": DONE, "end": END}[kind], map(int, values)), kind=kind, laps=laps)
+        if line["pid"] != int(found[1]):
+            raise NotMeasured("a line of the widget probe names another process than the one that wrote it")
+        lines.append(line)
+    return lines
+
+
+def widget(lines, batch, runs, killed):
+    """From just before the broadcast is sent to the return of the last `updateAppWidget` of that broadcast.
+
+    Everything between is in the number: the queue of Android, and from a killed app the start of its process. What the
+    launcher does with the picture is not in it.
+    """
+    def need(right, reason):
+        if not right:
+            raise NotMeasured(reason)
+
+    begin = next((i for i, line in enumerate(lines) if line["batch"] == batch), None)
+    need(begin is not None, f"no line with the tag {WIDGET_TAG}: is the build of tools/measure/build installed?")
+    lines = lines[begin:]
+    if lines[-1]["kind"] == "end" and lines[-1]["why"]:
+        raise NotMeasured(STOPPED.get(lines[-1]["why"], "the trigger stopped"))
+    need([line["kind"] for line in lines] == ["send", "done"] * runs + ["end"]
+         and [line["run"] for line in lines] == [run for run in range(1, runs + 1) for _ in "sd"] + [runs]
+         and all(line["batch"] == batch for line in lines),
+         "lines of the widget probe are missing, doubled or mixed, or something else painted the widget meanwhile")
+    sends, dones = lines[:-1:2], lines[1::2]
+    trigger, before = lines[-1]["pid"], None
+    for send, done in zip(sends, dones):
+        run = f"run {send['run']}: "
+        need(send["pid"] == trigger != done["pid"] and send["runs"] == runs and send["killed"] == killed, run + "not the run that was asked for")
+        need(done["sent"] == send["sent"] and not done["clash"], run + "two broadcasts at the same time")
+        need(before is None or (send["old"] == before["pid"] and send["sent"] > before["end"]), run + "the app was started in between")
+        need(done["widgets"] == done["updated"] == send["widgets"] > 0 < done["pictures"], run + "not every widget was painted")
+        need(send["sent"] <= done["entered"] and done["entered"] + sum(done["laps"]) == done["end"], run + "the times do not add up")
+        need(send["gpu"] > 0, run + "the trigger has a window and no GPU file was found, so a zero elsewhere proves nothing")
+        need(done["gpu"] >= 0, run + "the open files could not be read")
+        if killed:
+            need(done["pid"] != send["old"] and done["nth"] == 1 and send["sent"] - TICK_US <= done["forked"] <= done["entered"] + TICK_US,
+                 run + "the process was not new")
+        else:
+            need(done["pid"] == send["old"] and done["forked"] < send["sent"], run + "the app was not open all the time")
+            need(done["gpu"] > 0, run + "the app holds no GPU file, so its screen was not open")
+        before = done
+    need(len({(done["widgets"], done["pictures"]) for done in dones}) == 1, "the widgets changed during the measurement")
+
+    def part(get):
+        return spread([get(done) / 1000 for done in dones])
+
+    total = part(lambda done: done["end"] - done["sent"])
+    result = {
+        "measure": "P-13", "mode": "app killed" if killed else "app open", "runs": runs, "widgets": dones[0]["widgets"],
+        "pictures": dones[0]["pictures"], "to_update_ms": total,
+    }
+    if killed:
+        result["from_process_ms"] = part(lambda done: done["end"] - done["forked"])
+        result["to_process_ms"] = part(lambda done: max(0, done["forked"] - done["sent"]))
+        result["to_receiver_ms"] = part(lambda done: done["entered"] - max(done["forked"], done["sent"]))
+    else:
+        result["to_receiver_ms"] = part(lambda done: done["entered"] - done["sent"])
+    for i, name in enumerate(LAPS):
+        result[name + "_ms"] = part(lambda done: done["laps"][i])
+    files = [done["gpu"] for done in dones]
+    result["gpu_files"] = max(files)
+    clean = max(files) == 0 if killed else max(files) == files[0]
+    return {
+        **result, "target": f"median <= {TARGET_WIDGET_MS:.0f} ms, no GPU context",
+        "within_target": statistics.median(done["end"] - done["sent"] for done in dones) <= TARGET_WIDGET_MS * 1000 and clean,
+    }
+
+
 # --- The phone --------------------------------------------------------------------------------------
 
 
@@ -429,6 +536,38 @@ def run_start(options):
     return [starts(values, options.runs)]
 
 
+def run_widget(options):
+    results = []
+    for killed in {"both": (False, True), "open": (False,), "killed": (True,)}[options.mode]:
+        # With the app open its screen stays behind the trigger, which is see-through. Otherwise the launcher does.
+        if killed:
+            phone("key", "KEYCODE_HOME")
+        else:
+            phone("intent", "start", "--component", ACTIVITY)
+        time.sleep(5)
+        now = phone("intent", "current")
+        if not now.get("screenOn") or now.get("locked") or (now.get("packageName") == PACKAGE) == killed:
+            raise NotMeasured(f"not the right screen in front: {now.get('activity')}")
+        phone("logs", "logcat", "--clear")
+        batch = time.time_ns() // 1_000_000 % 1_000_000_000 + 1
+        phone("intent", "start", "--component", WIDGET_TRIGGER, "--extra-int", f"batch={batch}",
+              "--extra-int", f"runs={options.runs}", "--extra-int", f"killed={int(killed)}")
+        until = time.monotonic() + 60 + 8 * options.runs
+        time.sleep(8 + 4 * options.runs)  # Reading the log is work for the phone, so not before it is over.
+        while True:
+            time.sleep(3)
+            answer = phone("logs", "logcat", "--tag", WIDGET_TAG, "--lines", "400")
+            lines = widget_lines(answer.get("output", ""))
+            if any(line["kind"] == "end" and line["batch"] == batch for line in lines):
+                break
+            if time.monotonic() > until:
+                raise NotMeasured("the trigger did not come to its end")
+        if answer.get("truncated"):
+            raise NotMeasured("the log is longer than Agent Phone hands over")
+        results.append(widget(lines, batch, options.runs, killed))
+    return results
+
+
 def show(results, facts, name, out):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report = {"at": stamp, "conditions": facts, "results": results}
@@ -464,6 +603,9 @@ def arguments(tool, words):
         main.add_argument("apk", nargs="*", type=Path, help="default: dist/openhub-*-{release,sample}.apk")
     elif tool == "start":
         main.add_argument("--runs", type=int, default=10)
+    elif tool == "widget":
+        main.add_argument("mode", nargs="?", choices=("both", "open", "killed"), default="both")
+        main.add_argument("--runs", type=int, default=20, choices=range(10, 41), metavar="10..40")
     else:
         main.add_argument("--package", default=PACKAGE, help="another app with the probe, such as a spike")
         kinds = main.add_subparsers(dest="kind")
@@ -499,8 +641,8 @@ def main(tool, words):
                 raise NotMeasured("no release or sample APK in dist/; run tools/build")
             return show([size(path) for path in paths], None, "size", options.out)
         facts = conditions(getattr(options, "package", PACKAGE))
-        name = tool if tool == "start" else options.kind
-        run = {"start": run_start, "scroll": run_scroll, "idle": run_idle, "motion": run_motion, "tap": run_tap}[name]
+        name = options.kind if tool == "frames" else tool
+        run = {"start": run_start, "widget": run_widget, "scroll": run_scroll, "idle": run_idle, "motion": run_motion, "tap": run_tap}[name]
         return show(run(options), facts, name, options.out)
     except NotMeasured as reason:
         print(f"not measured: {reason}", file=sys.stderr)
@@ -619,6 +761,68 @@ def self_test():
     case("ten starts", starts([400] * 9 + [900], 10)["first_frame_ms"] == [400.0, 900, 900])
     case("a missing start is refused", refused(starts, [400] * 9, 10))
 
+    # P-13: what the trigger and the painting process write, in the order of the log.
+    def painted(killed=True, runs=3, over=0, **other):
+        """A good batch. `other` changes fields of the second paint."""
+        out, old = [], 0 if killed else 500
+        for run in range(1, runs + 1):
+            sent, pid = 10_000_000 + run * 4_000_000, 500 + run if killed else 500
+            laps = [200, 1_500, 15_000 if killed else 2, 4_000, 6_000, 9_000, 12_000, 2_000 + over]
+            entered = sent + (60_000 if killed else 1_500)
+            done = {"batch": 9, "run": run, "pid": pid, "nth": 1 if killed else run + 1, "clash": 0, "widgets": 1,
+                    "updated": 1, "pictures": 1, "gpu": 0 if killed else 1, "sent": sent,
+                    "forked": sent + 15_000 if killed else 1_000_000, "entered": entered, "end": entered + sum(laps)}
+            done.update(other if run == 2 else {})
+            out.append(f"01-01 10:00:00.000   90   91 I {WIDGET_TAG}: w1 send batch=9 run={run} runs={runs} "
+                       f"killed={int(killed)} pid=90 old={old} widgets=1 gpu=1 sent={sent}")
+            out.append(f"01-01 10:00:00.100  {done['pid']}  600 I {WIDGET_TAG}: w1 done "
+                       + " ".join(f"{key}={value}" for key, value in done.items()) + " laps=" + ".".join(map(str, laps)))
+            old = pid
+        return out + [f"01-01 10:00:09.000   90   91 I {WIDGET_TAG}: w1 end batch=9 run={runs} pid=90 why=0"]
+
+    def repaint(log, killed=True, runs=3, batch=9):
+        return widget(widget_lines("\n".join(log)), batch, runs, killed)
+
+    def unpainted(log, **options):
+        return refused(lambda: repaint(log, **options))
+
+    cold, warm = repaint(painted()), repaint(painted(False), killed=False)
+    case("a repaint from a killed app, from the broadcast to the last update",
+         cold["to_update_ms"] == [109.7] * 3 and cold["from_process_ms"] == [94.7] * 3)
+    case("a repaint of 109.7 ms is over target", not cold["within_target"])
+    case("a repaint with the app open is within target", warm["within_target"] and warm["to_update_ms"] == [36.2] * 3)
+    case("the parts are read back", cold["load_ms"] == [15] * 3 and cold["text_ms"] == [9] * 3 and cold["update_ms"] == [2] * 3)
+    case("a slow update is over target", not repaint(painted(False, over=70_000), killed=False)["within_target"])
+    good = painted()
+    case("lines of an earlier batch do not count",
+         repaint([line.replace("batch=9", "batch=8") for line in good] + good)["runs"] == 3)
+    case("no widget line is refused", unpainted([]))
+    for number, name in enumerate(("send", "done", "send", "done", "send", "done", "end")):
+        case(f"without line {number + 1}, a {name}, it is refused", unpainted(good[:number] + good[number + 1:]))
+    case("a line twice is refused", unpainted(good[:2] + good[1:]))
+    case("two lines in the wrong order are refused", unpainted([*good[:2], good[3], good[2], *good[4:]]))
+    case("two updates at the same time are refused", unpainted([good[0], good[2], good[1], *good[3:]]))
+    case("a line that is cut off is refused", unpainted([*good[:3], good[3][:-3], *good[4:]])
+         and unpainted([*good[:3], good[3][:60], *good[4:]]))
+    case("another number of runs is refused", unpainted(good, runs=4))
+    case("the other kind of run is refused", unpainted(good, killed=False))
+    case("a batch that stopped early is refused", unpainted([*good[:-1], good[-1].replace("why=0", "why=2")]))
+    case("a line of another process is refused", unpainted([*good[:3], good[3].replace("  502  ", "  777  "), *good[4:]]))
+    for name, other in (
+            ("a process that is not new", {"pid": 501}), ("the process of the trigger", {"pid": 90}),
+            ("a second paint of the process", {"nth": 2}), ("a process from before the broadcast", {"forked": 17_900_000}),
+            ("a paint that nobody asked for", {"batch": 0, "run": 0}), ("two broadcasts at once", {"clash": 1}),
+            ("a widget that was not painted", {"updated": 0}), ("another number of widgets", {"widgets": 2, "updated": 2}),
+            ("another number of pictures", {"pictures": 2}), ("another time of sending", {"sent": 17_999_999}),
+            ("an end before the last part", {"end": 18_000_000}), ("unknown GPU files", {"gpu": -1})):
+        case(f"{name} is refused", unpainted(painted(**other)))
+    case("a new process with the app open is refused", unpainted(painted(False, pid=501), killed=False))
+    case("an app without a view is refused", unpainted(painted(False, gpu=0), killed=False))
+    case("a blind search for GPU files is refused", unpainted([line.replace("gpu=1 sent", "gpu=0 sent") for line in good]))
+    case("a GPU file in a killed app is over target", repaint(painted(gpu=1))["gpu_files"] == 1
+         and not repaint(painted(gpu=1))["within_target"])
+    case("a GPU file more with the app open is over target", not repaint(painted(False, gpu=2), killed=False)["within_target"])
+
     import tempfile
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "a.apk"
@@ -645,6 +849,6 @@ def self_test():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in ("frames", "start", "size"):
-        raise SystemExit("run tools/measure/frames, tools/measure/start or tools/measure/size")
+    if len(sys.argv) < 2 or sys.argv[1] not in ("frames", "start", "size", "widget"):
+        raise SystemExit("run tools/measure/frames, start, size or widget")
     sys.exit(main(sys.argv[1], sys.argv[2:]))

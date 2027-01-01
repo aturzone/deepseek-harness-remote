@@ -1,0 +1,142 @@
+/// Writing in the whole app, as the text field of the phone reports it: its whole text, and the selection in bytes.
+namespace openhub.test.app
+
+priv fn edit(mut p: Phone, field: ui.Id, revision: u64, text: str, anchor: u64, caret: u64) needs { Host } {
+    let data: Vec<u8> = []
+    data.push_u64_le(field.bits)
+    data.push_u64_le(revision)
+    data.push_bytes(text)
+    send(mut p, ui.android.EV_EDIT, 0, anchor.to_i32(), caret.to_i32(), data)
+}
+
+/// What the text field of the phone is told: revision, both ends of the selection, and the hint with the text behind it.
+priv fn told(p: Phone) -> (u64, u64, u64, str) {
+    let out: Vec<u8> = []
+    for _ in 0u64..4096u64 { out.push(0u8) }
+    let size: u64 = 0
+    change(p, |mut s| { size = s.write_editor(mut out) })
+    assert size >= 96 && size <= 4096
+    (
+        std.bytes.load_u64_le(out, 8), std.bytes.load_u32_le(out, 16).to_u64(), std.bytes.load_u32_le(out, 20).to_u64()
+        std.text.from_utf8_slice(out[96..size]) catch { std.Malformed { .. } => "" }
+    )
+}
+
+priv fn sent(p: Phone) -> Vec<str> {
+    look(p, |s| {
+        let out: Vec<str> = []
+        if s.model.app.hub.sessions.transcript("studio", "water") is .Some(talk) {
+            for block in talk.blocks { if block.author == .User && block.body is .Text { markdown } { out.push(markdown.clone()) } }
+            for each in talk.queue { out.push(each.text.clone()) }
+        }
+        out
+    }) ?? []
+}
+
+priv fn draft(p: Phone) -> str { look(p, |s| s.model.app.hub.compose.draft("studio", "water")) ?? "?" }
+
+/// Opens the first session of the sample from its card, as a user does, and goes to its field.
+priv fn composing(mut p: Phone) -> ui.Id needs { Host } {
+    let _ = run(mut p, SETTLED)
+    tap(mut p, deck().child("needs").child("request").index(0).child("bottom").child("corner").child("notch").child("seat").child("tile"))
+    let _ = run(mut p, SETTLED)
+    let field = openhub.screen.fields.composer()
+    tap(mut p, field)
+    let _ = run(mut p, SETTLED)
+    assert look(p, |s| s.surface.inner.window.focused() == field) == .Some(true)
+    field
+}
+
+test "mixed text is kept, drawn in its field and sent byte for byte, and the selection stays where it is" {
+    // Persian with a path, joiners, marks that were pasted, letters beyond the first plane, and lines.
+    let texts = [
+        "فایل core/app/main.blood می‌شود، دستور tools/check fast را اجرا کنید", "a\u{200F}\u{2067}ب\u{2069}\u{202E}c"
+        "😀 e\u{301} 👩‍👩‍👧 ۱۲٬۵", "یک\nدو\r\n\tthree  ",
+    ]
+    provide { Host } {
+        for text in texts {
+            let p = phone(openhub.app.open([]), false)
+            let field = composing(mut p)
+            let (revision, _, _, _) = told(p)
+            // The caret stands at every byte once; inside of a character it goes to its beginning.
+            for at in 0..text.len() + 1 {
+                edit(mut p, field, revision, text, 0, at)
+                let _ = run(mut p, 1)
+                let (now, anchor, caret, all) = told(p)
+                let begins = at == text.len() || (text.byte(at) & 192u8) != 128u8
+                assert now == revision && anchor == 0 && caret <= at && at - caret < 4 && (!begins || caret == at)
+                assert all.ends_with(text)
+            }
+            assert draft(p) == text
+            assert look(p, |s| str.from_utf8(s.surface.inner.window.slab.v.decl.bytes.clone()) ?? "") is .Some(drawn) && drawn.contains(text)
+            let before = sent(p).len()
+            let data: Vec<u8> = []
+            data.push_u64_le(field.bits)
+            data.push_u64_le(revision)
+            send(mut p, ui.android.EV_SUBMIT, 0, 0, 0, data)
+            // A word that the keyboard finishes after that belongs to the message that has gone.
+            edit(mut p, field, revision, "$text!", 0, 0)
+            let _ = run(mut p, SETTLED)
+            let all = sent(p)
+            assert all.len() == before + 1 && all[before] == text && draft(p) == ""
+            let (next, _, _, left) = told(p)
+            assert next > revision && !left.contains(text)
+            assert openhub.app.close(p.handle)
+        }
+    }
+}
+
+test "blanks alone are not sent" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        let field = composing(mut p)
+        let (revision, _, _, _) = told(p)
+        let before = sent(p).len()
+        for text in [" ", "\n\n", " \t\r\n "] {
+            edit(mut p, field, revision, text, text.len(), text.len())
+            let data: Vec<u8> = []
+            data.push_u64_le(field.bits)
+            data.push_u64_le(revision)
+            send(mut p, ui.android.EV_SUBMIT, 0, 0, 0, data)
+            let _ = run(mut p, SETTLED)
+            assert sent(p).len() == before && draft(p) == text
+        }
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "the selection of a hidden text stands between the same characters as in the text" {
+    provide { Host } {
+        for text in ["hush", "رمز۱", "😀a😀"] {
+            let p = phone(openhub.app.open([]), false)
+            allowed(mut p, false)
+            let sign_in = wanted(.Provider, .SignIn, "acme")
+            open_screen(mut p, .Form { source: "s1", session: "", subject: sign_in.clone() })
+            let form = a_form("f1", sign_in, ["m0.key"])
+            form.asks = false
+            form.secrets = ["m0.key"]
+            tell(p, .Fact { source: "s1", fact: .FormShown { form } })
+            heard(mut p)
+            let field = openhub.screen.fields.form_field(0)
+            tap(mut p, field)
+            let _ = run(mut p, SETTLED)
+            let (revision, _, _, _) = told(p)
+            let at: u64 = 0
+            let count: u64 = 0
+            for c in text.chars() {
+                edit(mut p, field, revision, text, at, at)
+                let _ = run(mut p, 2)
+                let drawn = look(p, |s| {
+                    let out = ui.doc.Selection {}
+                    for each in s.surface.inner.window.slab.v.fields { if each.id == field { out = each.selection } }
+                    out
+                }) ?? ui.doc.Selection { anchor: 999, caret: 999 }
+                // A dot has three bytes.
+                assert drawn.anchor == count * 3 && drawn.caret == count * 3
+                at += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+                count += 1
+            }
+            assert openhub.app.close(p.handle)
+        }
+    }
+}

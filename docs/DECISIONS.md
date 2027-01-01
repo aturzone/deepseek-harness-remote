@@ -1709,6 +1709,8 @@ Not taken over: the lines that the block says when it is poked, and its glances 
 
 **Phone S-6b, 2027-01-01.** True 60 Hz (`hz=60.000004`) and 120 Hz (`hz=120.00001`): median GPU µs / missed % — 60 Hz: as-is 30,049/50.18, ground triangle 18,390/2.71, cards triangles 8,757/0.98, upstream patch 9,197/1.01, no cards 4,067/1.32; 120 Hz: 30,053/75.03, 18,417/57.56, 7,310/22.25, 7,658/7.17, 4,046/6.90. The ground triangle is a real gain and stays, but P-5 still misses; at 120 Hz even no cards misses 6.90% (interval 8.408 ms vs 8.333 ms, wait 4.96 ms). Full table and caveats: `docs/acceptance/2027-01-01-wave4-qa.md`; S-6/D-33 remains open.
 
+**Corrected by D-132:** the missed % above are rounded gap by gap. By time, the product of today loses 19% of the refreshes at 60 Hz, not 2.71%.
+
 ### D-128 Small debts of wave 3
 
 | Topic | Decision | Reason |
@@ -1815,6 +1817,59 @@ In a Persian paragraph a link now breaks only behind "/" or "?", which differs a
 
 **Phone, 2027-01-01.** Partial real-launcher run on Xiaomi 2209116AG: added through MIUI's widget picker; fresh install unknown state; sample needs-you dark/light with count, time, Sample-data badge and rows; head opens Hub; row opens its session and Back returns Hub; Persian mirrored with Persian digits/date/badge; release over sample repainted to clean empty state; no crash. Remaining checklist items (calm/stale, System/accent, resize, 200%, TalkBack, P-13, S-3) open. Details: `docs/acceptance/2027-01-01-wave5-qa.md`.
 
+### D-132 What is left at 120 Hz: the GPU waits between frames
+
+2027-01-01. Read from the code, from the phone runs of S-6 and S-6b counted again, and from tests on the host. **Nothing here has run on the phone. D-33 stays open, M0 stays blocked, no gate changes.**
+
+**S-6b counted too well.** It rounded each gap between frames to whole refreshes, so a steady 20.3 ms at 60 Hz counted as on time. By time over the whole run:
+
+| Refreshes without a new frame | 60 Hz, as reported | 60 Hz, by time | 120 Hz, as reported | 120 Hz, by time |
+| --- | ---: | ---: | ---: | ---: |
+| As it was | 50.18% | 49.1% | 75.03% | 74.5% |
+| **Ground as a triangle, the product (D-127)** | **2.71%** | **19.2%** | 57.56% | 59.6% |
+| Ground and cards as triangles | 0.98% | 0.4% | 22.25% | 24.7% |
+| Short shader (upstream patch) | 1.01% | 0.7% | **7.17%** | **14.4%** |
+| Ground as a triangle, no cards | 1.32% | 1.2% | 6.90% | 5.0% |
+| Box ground, no cards | 0.39% | 0.3% | 49.63% | 41.5% |
+
+P-5 in `tools/measure` takes its gaps from vsync to vsync and does not have this fault.
+
+**Cause of the floor for heavy frames [V in the code, [I] for its size on the phone].** Blood has two fences for three images. The image of a frame was last used three frames ago, but its fence has moved on and belongs to the frame just before. So the CPU waits until the GPU has finished, and only then hands over the next frame; the GPU has nothing to do in between. In every S-6b row where the GPU sets the pace, a frame lasts its GPU time plus 1.6 to 2.5 ms. A test with Blood's own code and stubs shows the wait with 3 images and not with 2 or 4.
+
+**The 5% without cards are not explained.** S-6b also counted the finger, the pauses between flings and one gap of 98 ms. How much is left without them only S-6c can say.
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Product | No change | Image count, present mode and fences are fixed inside Blood's host. Its Java already asks for the peak rate, a hint session and a high thread priority. No setting of ours reaches the wait (I-14) |
+| Upstream | Three patches in order: short shader; no wait for the frame before; an opaque ground as the clear colour. Drafted with tests, not posted | The first alone is not enough for 120 Hz: 7.7 ms on the GPU plus the gap is 9.2 ms. Pixels of the third are equal on three host drivers, for all 256 greys |
+| Spike S-6c | One APK, twelve ways, each patch by itself and together, other image count and present mode, real times of the display. Counts only running flings. **Built, not run** | Says whether the patches are enough and whether there is a floor beyond the GPU |
+| Cards as triangles in our code | Not built | They would bring 60 Hz within reach now (8.8 ms instead of 18.4), but edges differ by up to 3 of 255. That is a change of the drawing, so the owner decides (D-05) |
+| Carrying the patches ourselves | Not done | It needs a change of I-14, which only the owner can make |
+
+### D-133 P-13 is measured from the broadcast to the last `updateAppWidget`
+
+2027-01-01. Built and tested on the host. **Not run on a phone, so there is no P-13 number yet.**
+
+| Topic | Decision | Reason |
+| --- | --- | --- |
+| Tool | `tools/measure/widget`, in the build of `tools/measure/build`. The product has neither clock nor trigger | As D-129 |
+| Trigger | A small screen of that build, in a process of its own, sends the widget the same explicit broadcast as Android's widget service | Neither the shell nor Agent Phone may send `APPWIDGET_UPDATE` |
+| What counts | From just before the broadcast is sent; so Android's queue and the start of the process count. What the launcher does with the picture does not | It is what we cause and can measure |
+| Judged | The median of 20 from a killed app, and of 20 with the app open; each at most 100 ms | P-1 and P-3 use the median too |
+| Killed | A plain end of the process, and a new process each time. Not a force stop | After a force stop no widget is updated |
+| No GPU context | A killed app holds no open file of the GPU driver after painting, while the trigger finds one in its own process | A zero alone could be a search that fails |
+| Anything missing, doubled, damaged or mixed | "Not measured" | As D-129 |
+
+**Risk.** In S-2 about 115 of 129 ms passed before our code was entered. If the phone confirms that, faster painting cannot bring a killed app to 100 ms. The parts the tool prints will say so; then the owner decides.
+
+### D-134 The widget's run beside the view
+
+2027-01-01. The view and the headless run of the widget (D-131) can run Blood at the same time. Read from the code: each has its own thread and its own state in Blood, the run reaches neither window, fonts nor GPU, and one run at a time is let in. On the host, with the real library, bridge and Java of the app and a stand-in for the database: 277,822 runs beside 60,000 frames, none wrong. **Open on the phone:** spike S-3w, which does the same while a list scrolls.
+
+Spike S-3 does not answer this. It asks whether the hub may live on a thread of its own, and waits for S-6 (b).
+
+Found on the way: the selection in a hidden field counted the bytes of the real text and not of its dots. Fixed, with a test.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
@@ -1841,6 +1896,6 @@ None of these blocks M0 planning. Each has a default that applies unless the own
 | Blood threads, clearing secrets from memory | **[U]**; threads are the M0 spike S-3, secrets clearing is in SECURITY §4. Blood accessibility nodes are verified at spike level by S-5/D-36 through the native `BloodView` path; human TalkBack speech, double-tap and focus-after-change checks remain open. |
 | Blood on Android: headless run | Verified at spike level by S-2 (D-37). The widget measures its text through Java (D-131), proven on the host only. Thread safety beside a view and a start by broadcast remain **[U]**. |
 | Blood on Android: notch rendering | Unproven; the M0 spike S-1 decides (ROADMAP §3). |
-| Blood on Android: frame pacing | Measured 2026-12-30 and failed (D-33). The GPU sets the pace; that the cause is the long shader for boxes is **[I]** (D-127). |
+| Blood on Android: frame pacing | Measured 2026-12-30 and failed (D-33). The GPU sets the pace and stands still between frames; that these two and the shader are the whole cause is **[I]** until S-6c has run (D-127, D-132). |
 | Every performance number | A target. Only the S-6 spike has been measured (D-33), not the product. |
 | DSH protocol facts | **[V]** for both versions against isolated servers since D-49. The owner's own server and a QR ticket stay **[U]** (ADAPTERS §4). |
