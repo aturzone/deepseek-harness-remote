@@ -73,8 +73,9 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 | Memory a frame, mean | 37.7 KB | 8.0 KB |
 | Largest step | 21.7 dp | 9.6 dp |
 
+- At 120 Hz the GPU sets the pace (D-140). The budget is pixels: a large opaque card costs little inside and much at its border, corners and shade (D-141), so a card that is see-through or has a gradient is the expensive kind.
 - Filled boxes are what the GPU of the reference phone is slow at (D-33, D-127). The ground is a triangle, and boxes together cover the display at most 1.25 times on any screen; a test counts them. Only the shade behind an open sheet comes on top of that.
-- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Other lists are not virtual yet.
+- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Other lists are not virtual yet (#188): a folder shows 100 entries and sessions come in pages, both with a button for more; the changes of a project have no limit.
 - A frame that only scrolls draws nothing anew, and still costs time for **every** node of the tree, on the screen or not. So the number of nodes is a budget: a transcript of 1,000 messages stays below 420, and a test counts them.
 
 Scrolling `session_1000`, build host, release build, with a stand-in for the GPU (D-138). Not measured on a phone:
