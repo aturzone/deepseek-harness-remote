@@ -2074,6 +2074,8 @@ again; the frame could skip another refresh. The fix claims the frame's request 
 the one main-thread flush, continues to `finishClaimedFrame` without testing `moveWaiting` again; a newer move keeps its own
 request for the next frame. `flushMove → handleTouch → tick` order and the pre-arm/backlog path are unchanged.
 
+**Phone after four fixes (2027-01-01, provisional, cable/warm):** at **60 Hz** `patches1-8-fix4` P-5 **passes: over 0.24%, late 2, missed 0** (827 frames; wave 10 baseline 0.12–0.48% pass), after `fix3` 1.57% (11 missed), `fix2` 1.95% (14), first patch 8 3.39% (26). At **120 Hz** the fix4 run was at 45.5 °C throttled: fix4 35.88% (late 412, missed 170) against adjacent baseline 47.99% (late 571, missed 206) — both far above the cool-ish 8.8–11% rounds and not comparable; a cool 120 Hz pair is still needed and 120 Hz P-5 remains open. No gate/formula change. Logs: `reports/wave11/phone/`, `docs/acceptance/2027-01-01-wave11-qa.md`.
+
 Proved on the JVM view harness after the fix: the new 60 Hz synthetic drag with a move every 1 ms and 1 ms / 0.5 ms thread
 wake costs now draws every refresh like the old view (7 frames, `[0, 0, 7, 0]`), where the first patch 8 drew 4 frames at
 refreshes 0, 1, 4, 6 (`[3, 3, 4, 3]`); the synthetic fling is frame-for-frame identical to the old view and to the first
