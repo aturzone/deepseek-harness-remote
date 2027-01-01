@@ -24,7 +24,7 @@ State on 2027-01-01, version `0.0.15`. **M0 is not accepted.** S-6b, the D-34 ph
 | --- | --- |
 | S-1 Notch | **Partial phone run 2027-01-01.** Code 30 stills clean at 4x in dark/light and mirrored RTL; code 31/32 captured. Motion 63.0% over, scroll 63.35% over at 60 Hz (provisional, cable+warm; boxes not triangle ground, D-33). 120 Hz not run; animation gate not passed |
 | S-2 Headless | Passed (D-37). Widget text measurement is open |
-| S-3 Threads | **Built, never run.** With fills off it can be measured now. Its pass criterion is S-6 (b), so a pass waits for D-33 |
+| S-3 Threads | **Partial phone run 2027-01-01.** 10 s each mode: baseline ran; one-thread/two-thread/slices all grew revision, torn=0 backwards=0 busy=0, no crash (two-thread `seen` trailed `revision` by 0–4). `tools/measure/frames scroll` failed because a probe line exceeded logcat's 1024-byte limit (issue #183); no frame-pacing number, no long 150-fling run, no 120 Hz. Still open; also depends on S-6(b)/D-33 |
 | S-4 Text | Failed (D-34); see below |
 | S-5 Accessibility | Native path passed (D-36). TalkBack by a person is open |
 | S-6 Frame pacing | Failed (D-33); see below |
@@ -39,7 +39,7 @@ D-127 stays (clear gain, same pixels), but the workaround does not pass P-5 alon
 
 **Rows 2, 3, 7 verified on the phone 2027-01-01; input checks still open.** Since D-130 every word that can start a line carries unseen direction marks; what is copied, sent and read aloud stays the original. Host: 0 wrong in 99,971 random texts vs ICU. Phone QA (dark/light, English/Persian, 100% and 200%): A/B/C and row-3 strings match Android/ICU order, no boxes or extra gaps; hidden-character approval shows `⟨U+202E⟩`, `⏎`, `⟨U+200B⟩` and Allow closes it. The un-isolated path can show Android's own neutral order (`Workspace//~`); row 3 with isolates keeps `~/Workspace/` intact. Details: `docs/acceptance/2027-01-01-wave4-qa.md`, `D-34/phone-plan.md`.
 
-Open: S-4 input checks (caret, selection, IME typing in both languages), copy B/paste, TalkBack reading, light + 200% together. The marks do not cover words wider than a line, `@` links, numbers broken behind `/`, or text with its own embeddings/isolates (#175). D-34 rows pass; S-4 is not formally accepted until the input checks and owner decision.
+Open: S-4 input checks partly done on the product composer (partial phone run 2027-01-01: ASCII and Persian via clipboard paste produced `Hello سلام `; tapping moved the caret; `X` inserted at the caret and `KEYCODE_DEL` removed it; field moved above the keyboard). Not tested: selection handles, cut/copy/paste menu, IME composing in Persian/English (no Persian Gboard subtype on the phone), copy B/paste, TalkBack reading, light + 200% together. The marks do not cover words wider than a line, `@` links, numbers broken behind `/`, or text with its own embeddings/isolates (#175). D-34 rows pass; S-4 is not formally accepted until the input checks and owner decision.
 
 ## 2. Files of ROADMAP §3 that do not exist
 
