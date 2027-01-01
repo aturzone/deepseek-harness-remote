@@ -101,6 +101,7 @@ FOUND="$(javac -version 2>&1)"
 FOUND="$(tr -d '[:space:]' < vendor/blood/UPSTREAM-COMMIT)" || die "vendor/blood/UPSTREAM-COMMIT is missing"
 [[ "$FOUND" == "$PIN_BLOOD_COMMIT" ]] || mismatch "vendor/blood" "$PIN_BLOOD_COMMIT" "$FOUND"
 
+# What is compiled: a copy with the patches of tools/toolchain.toml (D-136), made below. vendor/blood is only read.
 BLOOD_UI=vendor/blood/pkg/ui
 for file in AndroidApp.h host/native_activity.c java/org/bloodlang/ui/BloodView.java; do
   [[ -f "$BLOOD_UI/android/$file" ]] || die "$BLOOD_UI/android/$file is missing.
@@ -123,6 +124,7 @@ for i in "${!FONTS[@]}"; do
   check_hash "assets/fonts/${FONTS[i]}" "${FONT_HASHES[i]}" "${FOUND%% *}" sha256
 done
 (( WRONG == 0 )) || die "review the files above, then record their hashes in tools/toolchain.toml"
+python3 -B tools/guard/_vendor.py check "$ROOT" || die "vendor/blood or its patches differ from tools/toolchain.toml"
 if [[ "$VARIANT" == pins ]]; then
   echo "the host matches tools/toolchain.toml"
   exit 0
@@ -136,7 +138,12 @@ APK="$ROOT/dist/openhub-$VERSION_NAME-$VARIANT.apk"
 MAIN="$ROOT/android/app/src/main"
 rm -rf "$WORK"
 rm -f "$APK"
-mkdir -p "$STAGE/vendor/blood" "$WORK"/{lib,obj,gen,classes,dex,assets/fonts,assets/licenses} "$ROOT/dist"
+mkdir -p "$STAGE/vendor" "$WORK"/{lib,obj,gen,classes,dex,assets/fonts,assets/licenses} "$ROOT/dist"
+
+step "Patched copy of Blood"
+python3 -B tools/guard/_vendor.py stage "$ROOT" "$STAGE/vendor/blood"
+# From here on the C host, the shaders, the Java view and the Blood packages all come from that copy.
+BLOOD_UI="$STAGE/vendor/blood/pkg/ui"
 
 step "Blood to native library ($VARIANT)"
 # The C sources of a Blood package must lie inside it, so the package is assembled in a copy.
@@ -150,7 +157,6 @@ if [[ "$VARIANT" == release ]]; then
 else
   python3 -B tools/demo_data.py data > "$STAGE/core/adapter/demo/data.blood"
 fi
-cp -R vendor/blood/pkg "$STAGE/vendor/blood/pkg"
 mkdir -p "$STAGE/core/android" "$STAGE/core/mac" "$STAGE/core/native"
 cp "$BLOOD_UI/android/AndroidApp.h" "$STAGE/core/android/"
 cp -R "$BLOOD_UI/android/host" "$STAGE/core/android/host"
@@ -173,7 +179,7 @@ done
 step "Resources"
 for font in "${FONTS[@]}"; do cp "assets/fonts/$font" "$WORK/assets/fonts/"; done
 cp assets/fonts/OFL.txt "$WORK/assets/licenses/Vazirmatn.txt"
-cp vendor/blood/LICENSE "$WORK/assets/licenses/Blood.txt"
+cp "$STAGE/vendor/blood/LICENSE" "$WORK/assets/licenses/Blood.txt"
 cp LICENSE "$WORK/assets/licenses/OpenHub.txt"
 "$TOOLS/aapt2" compile --dir "$MAIN/res" -o "$WORK/resources.zip"
 "$TOOLS/aapt2" link "${AAPT_MODE[@]}" \

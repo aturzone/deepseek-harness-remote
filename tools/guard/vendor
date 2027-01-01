@@ -1,95 +1,163 @@
 #!/usr/bin/env python3
-"""I-14: vendor/blood is exactly the pinned upstream tree.
+"""I-14, D-136: vendor/blood is exactly the pinned upstream tree, and only listed patches go on its staged copy.
 
-Compares UPSTREAM-COMMIT with [blood] commit and the tree with [blood] tree_sha256 in
-tools/toolchain.toml. The hash is the one tools/build computes:
+The tree: UPSTREAM-COMMIT equals [blood] commit, and the folder equals [blood] tree_sha256 in tools/toolchain.toml.
+The hash is the one tools/build computes:
 
     find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
 
 It reads the folder, not Git's list, so a file that .gitignore hides fails in a clean checkout, where it
 is missing. A single hash cannot say which file differs; compare with the upstream commit to find it.
+
+The patches: vendor/patches/ holds exactly the files of [[blood.patches.series]], in their order and with their sums;
+each has an upstream issue and a decision record that names it; each changes only pkg/ui/android/host/ and fits
+without fuzz or offset; together they give [blood.patches] patched_tree_sha256. _vendor.py does the work, and the
+builds use the same code.
+
 vendor/tinyasr gets the same check when it arrives (M2).
 """
 import hashlib
-import os
 import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from _lib import REPOSITORY, TOOLCHAIN, Failure, Violation, main, toolchain
-
-TREE = "vendor/blood"
-COMMIT = TREE + "/UPSTREAM-COMMIT"
-
-
-def tree_sha256(folder):
-    names = []
-    for parent, _, files in os.walk(os.fsencode(folder)):
-        for name in files:
-            path = os.path.join(parent, name)
-            if not os.path.islink(path):  # As `find -type f`.
-                names.append(b"./" + os.path.relpath(path, os.fsencode(folder)))
-    total = hashlib.sha256()
-    for name in sorted(names):
-        if b"\n" in name or b"\\" in name:
-            raise Failure(f"{TREE}: sha256sum would escape the name {name!r}")
-        with open(os.path.join(os.fsencode(folder), name), "rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        total.update(digest.encode() + b"  " + name + b"\n")
-    return total.hexdigest()
-
-
-def check(root):
-    pins = toolchain(root)["blood"]
-    if not (root / TREE).is_dir():
-        return [Violation(TREE, 1, "I-14 the vendored tree is missing")]
-    found = []
-    commit = root / COMMIT
-    recorded = commit.read_text().strip() if commit.is_file() else "nothing"
-    if recorded != pins["commit"]:
-        found.append(Violation(COMMIT, 1, f"I-14 expected commit {pins['commit']}, found {recorded}"))
-    digest = tree_sha256(root / TREE)
-    if digest != pins["tree_sha256"]:
-        found.append(Violation(TREE, 1, f"I-14 the tree differs from its pin: expected {pins['tree_sha256']}, found {digest}"))
-    return found
+from _lib import REPOSITORY, TOOLCHAIN, Failure, main, toolchain
+from _vendor import COMMIT, DECISIONS, PATCHES, TREE, added_shaders, check, stage, tree_sha256, without_patches
 
 
 def self_test():
-    """Changes a copy of the real tree and puts it back after every case."""
+    """Changes a copy of the real files and puts them back after every case."""
     problems = []
     with tempfile.TemporaryDirectory(prefix="openhub-guard-") as folder:
         root = Path(folder)
-        tree = root / TREE
-        (root / "tools").mkdir()
-        shutil.copyfile(REPOSITORY / TOOLCHAIN, root / TOOLCHAIN)
-        shutil.copytree(REPOSITORY / TREE, tree, symlinks=True)
+        for name in (TOOLCHAIN, DECISIONS):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPOSITORY / name, root / name)
+        for name in (TREE, PATCHES):
+            if (REPOSITORY / name).exists():
+                shutil.copytree(REPOSITORY / name, root / name, symlinks=True)
         # copytree keeps modes, and a vendored file may be read-only.
-        victim = tree / "LICENSE"
-        victim.chmod(0o644)
-        original = victim.read_bytes()
+        for path in [root / TREE, *(root / TREE).rglob("*")]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        pins = root / TOOLCHAIN
 
-        def expect(label, clean):
-            if (not check(root)) != clean:
-                problems.append(f"{label}: wanted {'no violation' if clean else 'a violation'}")
+        def expect(label, wanted):
+            """`wanted` is a part of the message that must come, or None for a clean result."""
+            found = [f"{v.path}: {v.message}" for v in check(root)]
+            good = any(wanted in line for line in found) if wanted else not found
+            if not good:
+                problems.append(f"{label}: wanted {wanted or 'no violation'}, got {found}")
 
-        expect("equal tree", True)
-        victim.write_bytes(bytes([original[0] ^ 1]) + original[1:])
-        expect("one changed byte", False)
-        victim.unlink()
-        expect("one missing file", False)
-        victim.write_bytes(original)
-        added = tree / "added.txt"
-        added.write_bytes(b"")
-        expect("one added file", False)
-        added.unlink()
-        expect("restored tree", True)
-        commit = root / COMMIT
-        commit.chmod(0o644)
-        commit.write_text("0" * 40 + "\n")
-        if not any(v.path == COMMIT for v in check(root)):
-            problems.append("another commit: wanted a violation")
+        def changed(label, wanted, edits):
+            """Each edit is (path, new bytes, or None to remove the file)."""
+            before = {path: path.read_bytes() if path.exists() else None for path, _ in edits}
+            try:
+                for path, data in edits:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.unlink() if data is None else path.write_bytes(data)
+                expect(label, wanted)
+            finally:
+                for path, data in before.items():
+                    path.unlink(missing_ok=True) if data is None else path.write_bytes(data)
+
+        def pinned(old, new, count=1):
+            text = pins.read_text()
+            if text.count(old) < 1:
+                raise Failure(f"self-test: {TOOLCHAIN} has no {old!r}")
+            return pins, text.replace(old, new, count).encode()
+
+        # The clean tree.
+        expect("the repository as it is", None)
+        licence, commit = root / TREE / "LICENSE", root / COMMIT
+        original = licence.read_bytes()
+        changed("one changed byte", "differs from its pin", [(licence, bytes([original[0] ^ 1]) + original[1:])])
+        changed("one missing file", "differs from its pin", [(licence, None)])
+        changed("one added file", "differs from its pin", [(root / TREE / "added.txt", b"")])
+        changed("another commit", "expected commit", [(commit, b"0" * 40 + b"\n")])
+
+        # The staged patches (D-136).
+        series = toolchain(root)["blood"].get("patches", {}).get("series", [])
+        if len(series) < 2:
+            return problems + ["the cases for patches need at least two in the repository"]
+        one, two = series[0], series[1]
+        first, second = root / one["path"], root / two["path"]
+        text = first.read_bytes()
+        target = "pkg/ui/android/host/vulkan_android.c"
+
+        def rewritten(data, *more):
+            """The first patch with other content and its own right sum, so that only its content can be wrong."""
+            return [(first, data), pinned(one["sha256"], hashlib.sha256(data).hexdigest()), *more]
+
+        def block(entry):
+            parts = pins.read_text().split("[[blood.patches.series]]")
+            return next(part.split("\n[android]")[0] for part in parts[1:] if entry["path"] in part)
+
+        changed("a listed patch is missing", "is missing", [(first, None)])
+        changed("a changed patch", "differs from its pin", [(first, text + b"\n")])
+        changed("an unlisted patch", "not listed", [(root / PATCHES / "blood/0003-more.patch", text)])
+        changed("an unlisted file beside the folder", "not listed", [(root / PATCHES / "notes.txt", b"x")])
+        a, b = block(one), block(two)
+        both = pins.read_text()
+        swapped = both.replace(a, "@").replace(b, a).replace("@", b)
+        changed("reordered entries", "order", [(pins, swapped.encode())])
+        renumbered = swapped.replace("order = 2", "order = 0").replace("order = 1", "order = 2").replace("order = 0", "order = 1")
+        changed("reordered entries with new numbers", "order", [(pins, renumbered.encode())])
+        changed("the same patch twice", "order", [(pins, both.replace(b, a).encode())])
+        changed("no issue", "issue", [pinned(f'issue = "{one["issue"]}"\n', "")])
+        changed("an issue of another project", "issue", [pinned(one["issue"], "https://github.com/someone/else/issues/1")])
+        changed("no decision", "decision", [pinned(f'decision = "{one["decision"]}"\n', "")])
+        changed("a decision that does not exist", "decision", [pinned(f'"{one["decision"]}"', '"D-9999"')])
+        changed("a decision about something else", "decision", [pinned(f'"{one["decision"]}"', '"D-14"')])
+        changed("a path outside vendor/patches", "must be a file in", [pinned(one["path"], "docs/" + first.name)])
+        changed("a path that climbs out", "must be a file in", [pinned(one["path"], "vendor/patches/blood/../0001-a.patch")])
+        changed("an unknown key", "unknown key", [pinned("order = 1\n", "order = 1\nfuzz = 2\n")])
+        for label, name in (
+            ("another folder", "pkg/ui/android/java/org/bloodlang/ui/BloodView.java"), ("the licence", "LICENSE"),
+            ("a way out", "pkg/ui/android/host/../../../../LICENSE"), ("a place outside the tree", "../../tools/build"),
+        ):
+            changed(f"a patch that changes {label}", "may only change", rewritten(text.replace(target.encode(), name.encode())))
+        changed("a patch with fuzz", "does not fit", rewritten(text.replace(b' #include "image_store.h"\n', b' #include "image_stone.h"\n')))
+        changed("a patch with an offset", "does not fit", rewritten(text.replace(b"@@ -59,6 +59,7 @@", b"@@ -60,6 +60,7 @@")))
+        changed("a patch that is cut off", "is damaged", rewritten(text[:text.rindex(b"@@ -")] + b"@@ -5180,6 +5227,7 @@\n     if\n"))
+        changed("a patch for a file that is not there", "is not in", rewritten(text.replace(target.encode(), b"pkg/ui/android/host/gone.c")))
+        changed("a test file that is vendored after all", "not_vendored", [pinned("vulkan_android_test.c", "vulkan_android.c")])
+        digest = toolchain(root)["blood"]["patches"]["patched_tree_sha256"]
+        changed("another patched tree", "patched tree", [pinned(digest, "0" * 64)])
+        changed("no sum of the patched tree", "patched_tree_sha256", [pinned(f'patched_tree_sha256 = "{digest}"\n', "")])
+        bare = without_patches(both).encode()
+        changed("patches without a list", "not listed", [(pins, bare)])
+        changed("no patches at all", None, [(pins, bare), (first, None), (second, None)])
+
+        # What the inspection of the APK looks for: whole SPIR-V, which begins with its magic number.
+        shaders = added_shaders(root)
+        if list(shaders) != ["pkg/ui/android/host/shaders_fill_spv.h"] or any(
+                not words.startswith(b"\x03\x02\x23\x07") or len(words) < 1000 for words in shaders.values()):
+            problems.append(f"the shader of the first patch: wanted its words, got {({k: len(v) for k, v in shaders.items()})}")
+
+        # The copy that is built.
+        stage(root, root / "staged")
+        if tree_sha256(root / "staged") != digest or tree_sha256(root / TREE) != toolchain(root)["blood"]["tree_sha256"]:
+            problems.append("the staged copy: wanted the patched tree there and the clean tree in vendor/")
+        for label, edits in (
+            ("a changed patch", [(first, text + b"\n")]), ("a changed tree", [(licence, b"x")]),
+            ("another patched tree", [pinned(digest, "0" * 64)]),
+        ):
+            before = [(path, path.read_bytes()) for path, _ in edits]
+            for path, data in edits:
+                path.write_bytes(data)
+            try:
+                stage(root, root / "refused")
+                problems.append(f"staging with {label}: wanted a refusal")
+            except Failure:
+                pass
+            if (root / "refused").exists():
+                problems.append(f"staging with {label}: left a copy behind")
+                shutil.rmtree(root / "refused")
+            for path, data in before:
+                path.write_bytes(data)
+        expect("everything put back", None)
     return problems
 
 

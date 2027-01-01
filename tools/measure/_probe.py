@@ -7,7 +7,8 @@ TREE is a copy made by tools/measure/build. The product has no counter: nothing 
 
 - shows the sample case CASE of fixtures/demo/ instead of the usual one;
 - adds a counter to Blood's Android host, at the only two places where BloodView enters it. The vendored tree of the
-  repository stays as it is (I-14), and the pin of the copy is written again for the changed files;
+  repository stays as it is (I-14). tools/measure/build has put the patches of D-136 on the copy before, and the pin of
+  the copy is written again for both;
 - adds the probe of a widget's repaint, which _widget_probe.py describes.
 
 The frame probe draws nothing and asks for no frame. Its own thread wakes once a second and writes one or more short
@@ -15,12 +16,13 @@ lines to the log, also when nothing was drawn: a last line whose count did not m
 and no line is no proof. Each line stays well below Android's 1024-byte log message limit, so a fast scroll does not
 lose the end of a second. A line holds numbers only. The format is read by _measure.py.
 """
-import hashlib
 import re
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "guard"))
 import _measure as measure
+import _vendor as vendor
 import _widget_probe as widget
 
 HOST = "vendor/blood/pkg/ui/android/host/"
@@ -224,16 +226,11 @@ def patch(tree, case):
 
 
 def pin(tree):
-    """The sum of tools/build over the copy, written into the pins of the copy."""
-    folder = tree / "vendor/blood"
-    names = sorted(str(path.relative_to(folder)).encode() for path in folder.rglob("*") if path.is_file())
-    total = hashlib.sha256()
-    for name in names:
-        digest = hashlib.sha256((folder / name.decode()).read_bytes()).hexdigest()
-        total.update(digest.encode() + b"  ./" + name + b"\n")
+    """The sum over the patched and probed Blood of the copy, written into the pins of the copy. Its list of patches goes:
+    they are in that tree already."""
     pins = tree / "tools/toolchain.toml"
-    text, count = re.subn(r'^tree_sha256 = "[0-9a-f]{64}"$', f'tree_sha256 = "{total.hexdigest()}"',
-                          pins.read_text(encoding="utf-8"), flags=re.M)
+    text, count = re.subn(r'^tree_sha256 = "[0-9a-f]{64}"$', f'tree_sha256 = "{vendor.tree_sha256(tree / vendor.TREE)}"',
+                          vendor.without_patches(pins.read_text(encoding="utf-8")), flags=re.M)
     if count != 1:
         raise SystemExit(f"{pins}: tree_sha256 was not found")
     pins.write_text(text, encoding="utf-8")
@@ -245,14 +242,16 @@ def self_test():
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryDirectory() as folder:
         tree = Path(folder)
-        for name in (HOST + "native_activity.c", HOST + "view_jni.inc", "core/adapter/registry.blood", "tools/toolchain.toml",
-                     *widget.FILES):
+        vendor.stage(root, tree / vendor.TREE)
+        for name in ("core/adapter/registry.blood", "tools/toolchain.toml", *widget.FILES):
             (tree / name).parent.mkdir(parents=True, exist_ok=True)
             (tree / name).write_bytes((root / name).read_bytes())
         patch(tree, "calm")
         pin(tree)
         if (tree / "tools/toolchain.toml").read_bytes() == (root / "tools/toolchain.toml").read_bytes():
             raise SystemExit("self-test failed: the pin of the copy was not written again")
+        if problems := vendor.check(tree):
+            raise SystemExit(f"self-test failed: tools/build would refuse the copy: {problems}")
     for name in (HOST + "native_activity.c", HOST + "view_jni.inc"):
         if TAG in (root / name).read_text(encoding="utf-8"):
             raise SystemExit(f"self-test failed: the probe is in the repository: {name}")

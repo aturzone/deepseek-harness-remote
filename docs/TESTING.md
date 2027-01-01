@@ -111,7 +111,7 @@ fixtures/<id>/<case>/
 | `secrets` | Keys, tokens, key files, unredacted fixtures | I-9 |
 | `tokens` | Raw colour, size, radius, duration or font outside the three token files. The user's accent passes as a value from settings, never as a literal | I-11 |
 | `dependencies` | A Java library, or an import outside the JDK, Android SDK and this package | I-13 |
-| `vendor` | Vendored tree differs from its pinned commit, or a listed staged patch differs/is missing/changed/reordered/touches a forbidden path | I-14, D-136 |
+| `vendor` | `vendor/blood` differs from its pinned commit or sum. A patch in `vendor/patches/` that is unlisted, missing, changed, out of order, without upstream issue, or not named by its decision record. A patch that touches anything outside `pkg/ui/android/host/`, or fits only with fuzz or an offset. A patched tree with another sum than `patched_tree_sha256` | I-14, D-136 |
 | `imports` | An import against AGENTS §4 | – |
 | `ops` | Op numbers or failure codes differ between Blood and Java, or are declared elsewhere in `core/` | – |
 | `text` | Different keys in `en` and `fa`; literal text in screens | – |
@@ -121,6 +121,8 @@ fixtures/<id>/<case>/
 - `vendor/`, `fixtures/` and `docs/` are excluded where a name is legitimate, except from `secrets`.
 - `tools/toolchain.toml` and `core/adapter/registry.blood` are the only listed exceptions for names. Adding one needs a decision record.
 - Each guard states its exact scope at the top of its file. `tools/guard/<name>` checks the repository, `tools/guard/<name> <folder>` another tree, and `tools/guard/<name> --self-test` runs its examples in temporary folders. Files there that start with `_` are shared code, the version lock (D-29), the APK inspection and the SQL check (§2).
+- `vendor` shares `tools/guard/_vendor.py` with the builds. `tools/build`, the component and app frames of `tools/check`, and `tools/measure/build` all take Blood from the staged copy it makes: clean tree verified, patches applied, result verified. So what is tested is what ships. The parts of a patch for upstream's own tests are left out, because those are not vendored; `not_vendored` in `tools/toolchain.toml` names them, and any other missing file is an error.
+- The APK inspection also looks for the words of every shader that a listed patch adds in `libopenhub.so`.
 - `dependencies` and the APK inspection accept one vendored Java package, `org.bloodlang.ui`: the Android view of the pinned Blood, compiled from `vendor/blood`.
 - `tokens` has no exception for the app any more. It does not cover `android/app/src/main/res/`: Android draws the launcher icon and the launch window before Blood runs, so their colours are resources that repeat the dark defaults (D-40).
 - `manifest` reads a reason from a comment in the manifest: `<!-- reason(<android:name>): <why> (D-nn) -->`, naming an existing decision record. The launcher activity needs none.

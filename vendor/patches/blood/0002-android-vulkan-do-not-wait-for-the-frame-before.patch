@@ -1,0 +1,160 @@
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2027-01-01 09:27:45.728418254 +0330
++++ b/pkg/ui/android/host/vulkan_android.c	2027-01-01 09:27:45.728418254 +0330
+@@ -243,6 +243,9 @@
+     VkFramebuffer *framebuffers;
+     VkSemaphore *render_finished;
+     VkFence *images_in_flight;
++    // The fences are reused. `image_use` holds the number of the frame that last drew into an image, so that a fence
++    // which has moved on to a later frame is not waited for.
++    uint64_t *image_use, submitted;
+     VkRenderPass render_pass;
+     VkPipelineLayout pipeline_layout;
+     VkDescriptorSetLayout pixel_layout;
+@@ -992,8 +995,8 @@
+         if (r->image_views && r->image_views[i] != VK_NULL_HANDLE) r->vk.DestroyImageView(r->device, r->image_views[i], NULL);
+         if (r->render_finished && r->render_finished[i] != VK_NULL_HANDLE) r->vk.DestroySemaphore(r->device, r->render_finished[i], NULL);
+     }
+-    free(r->framebuffers); free(r->image_views); free(r->render_finished); free(r->images_in_flight);
+-    r->framebuffers = NULL; r->image_views = NULL; r->render_finished = NULL; r->images_in_flight = NULL;
++    free(r->framebuffers); free(r->image_views); free(r->render_finished); free(r->images_in_flight); free(r->image_use);
++    r->image_use = NULL; r->framebuffers = NULL; r->image_views = NULL; r->render_finished = NULL; r->images_in_flight = NULL;
+     r->image_count = 0u; r->extent = (VkExtent2D){ 0u, 0u };
+     r->swapchain_format = VK_FORMAT_UNDEFINED;
+     if (r->swapchain != VK_NULL_HANDLE) {
+@@ -1142,8 +1145,9 @@
+     r->framebuffers = vk_alloc_n(n, sizeof(*r->framebuffers));
+     r->render_finished = vk_alloc_n(n, sizeof(*r->render_finished));
+     r->images_in_flight = vk_alloc_n(n, sizeof(*r->images_in_flight));
++    r->image_use = vk_alloc_n(n, sizeof(*r->image_use));
+     r->image_count = n;
+-    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight) goto fail;
++    if (!imgs || !r->image_views || !r->framebuffers || !r->render_finished || !r->images_in_flight || !r->image_use) goto fail;
+     rc = r->vk.GetSwapchainImagesKHR(r->device, r->swapchain, &n, imgs);
+     if (rc != VK_SUCCESS || n != r->image_count) { if (rc != VK_SUCCESS) vk_note_err(r, rc); goto fail; }
+ 
+@@ -2219,6 +2223,7 @@
+             free(r->image_views);
+             free(r->render_finished);
+             free(r->images_in_flight);
++            free(r->image_use);
+         }
+     }
+     if (safe_to_destroy) {
+@@ -2609,7 +2614,9 @@
+         goto drop;
+     }
+     bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
+-    if (r->images_in_flight[img_idx] != VK_NULL_HANDLE && r->images_in_flight[img_idx] != f->in_flight) {
++    // This frame has waited for its own slot, so everything up to BLOOD_VK_FRAMES frames ago is done.
++    bool image_busy = r->image_use[img_idx] + BLOOD_VK_FRAMES > r->submitted + 1u;
++    if (image_busy && r->images_in_flight[img_idx] != VK_NULL_HANDLE && r->images_in_flight[img_idx] != f->in_flight) {
+         w0 = vk_now_ns();
+         rc = r->vk.WaitForFences(r->device, 1u, &r->images_in_flight[img_idx], VK_TRUE, UINT64_MAX);
+         vk_add_wait_ns(r, w0);
+@@ -2621,6 +2628,7 @@
+         }
+     }
+     r->images_in_flight[img_idx] = f->in_flight;
++    r->image_use[img_idx] = r->submitted + 1u;
+ 
+     if (!vk_record_frame(r, f, r->frame_index, img_idx, &draws, &tprep)) {
+         (void)vk_recover_sync(r, f, false);
+@@ -2648,6 +2656,7 @@
+         if (!r->device_lost) r->swapchain_dirty = true;
+         goto drop;
+     }
++    r->submitted++;
+     for (uint32_t i = 0u; i < VK_MAX_CARDS; i++) {
+         r->card.slots[i].content = r->card.slots[i].pending;
+     }
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 09:27:45.728418254 +0330
++++ b/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 09:27:45.732420254 +0330
+@@ -3380,6 +3380,7 @@
+ static VkImageView g_views[1];
+ static VkSemaphore g_sems[1];
+ static VkFence g_img_fences[1];
++static uint64_t g_img_uses[1];
+ static VkQuadGpu g_vb_storage[2][9];
+ static uint32_t draw_first[8], draw_vertices[8];
+ static bool saw_icon;
+@@ -3721,6 +3722,8 @@
+     r->image_views = g_views;
+     r->render_finished = g_sems;
+     r->images_in_flight = g_img_fences;
++    r->image_use = g_img_uses;
++    g_img_uses[0] = 0u;
+     for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+         BloodVkFrame *f = &r->frames[i];
+         f->cmd_pool = FAKE_HANDLE(VkCommandPool, 20u + i);
+@@ -5141,6 +5144,61 @@
+     return 0;
+ }
+ 
++static VkFence pace_waited[16];
++static uint32_t pace_waits, pace_next, pace_images;
++
++static VKAPI_ATTR VkResult VKAPI_CALL stub_pace_wait(
++    VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout) {
++    (void)device; (void)all; (void)timeout;
++    for (uint32_t i = 0u; i < count; i++) if (pace_waits < 16u) pace_waited[pace_waits++] = fences[i];
++    return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL stub_pace_acquire(
++    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t *ix) {
++    (void)device; (void)swapchain; (void)timeout; (void)semaphore; (void)fence;
++    *ix = pace_next;
++    return VK_SUCCESS;
++}
++
++// A frame may wait for the last frame that used its image, not for the frame before it.
++static int run_pace_tests(void) {
++    g_text_ok = true;
++    g_text_device_lost = false;
++    g_text_total_quads = g_text_band0 = 0;
++    QuadInst q = make_valid_quad();
++    for (pace_images = 2u; pace_images <= 4u; pace_images++) {
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        VkFramebuffer fbs[4] = { g_fbs[0], g_fbs[0], g_fbs[0], g_fbs[0] };
++        VkSemaphore sems[4] = { g_sems[0], g_sems[0], g_sems[0], g_sems[0] };
++        VkFence fences[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
++        uint64_t uses[4] = { 0u, 0u, 0u, 0u };
++        r.framebuffers = fbs; r.render_finished = sems; r.images_in_flight = fences; r.image_use = uses;
++        r.image_count = pace_images;
++        r.vk.WaitForFences = stub_pace_wait;
++        r.vk.AcquireNextImageKHR = stub_pace_acquire;
++        for (uint32_t n = 0u; n < 12u; n++) {
++            pace_next = n % pace_images;
++            pace_waits = 0u;
++            VkFence own = r.frames[r.frame_index].in_flight, other = r.frames[1u - r.frame_index].in_flight;
++            CHECK(present_frame(&r, &q, 1u) != 0u);
++            CHECK(pace_waits >= 1u && pace_waited[0] == own);
++            for (uint32_t i = 1u; i < pace_waits; i++) CHECK(pace_waited[i] != other);
++        }
++        // The same image twice in a row really is in use by the frame before.
++        VkFence before = r.frames[1u - r.frame_index].in_flight;
++        bool waited = false;
++        pace_waits = 0u;
++        CHECK(present_frame(&r, &q, 1u) != 0u);
++        for (uint32_t i = 0u; i < pace_waits; i++) waited |= pace_waited[i] == before;
++        CHECK(waited);
++        free(r.quad_scratch);
++    }
++    printf("vulkan_android_test[pace]: ok\n");
++    return 0;
++}
++
+ static int run_scene_tests(void) {
+     AndroidImages store = {0};
+     uint8_t rgba[4] = { 250, 140, 20, 255 };
+@@ -5228,6 +5286,7 @@
+     if (test_card_pixel_snap()) return 1;
+     if (run_renderer_tests()) return 1;
+     if (run_fill_tests()) return 1;
++    if (run_pace_tests()) return 1;
+     return run_scene_tests();
+ }
+ 

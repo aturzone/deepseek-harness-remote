@@ -176,7 +176,7 @@ Examples are written to a temporary folder by each guard's own test, because a c
 | `secrets` | A private-key header or token assembled at test time; a `.jks` file | `TEST-ONLY` stand-in in a fixture |
 | `tokens` | `#161616`, `radius: 28` or `280ms` in `core/ui/components/`; a default accent literal in `core/state/settings.blood` | `tokens.accent`, `motion.island`; the user's accent as a value from settings state |
 | `dependencies` | `import androidx.core.app.*;`; a `.jar` under `android/` | `import java.util.*;` |
-| `vendor` | One changed byte, one added or one missing file in a copy of `vendor/blood` | Tree equal to `tree_sha256` |
+| `vendor` | One changed byte, one added or one missing file in a copy of `vendor/blood`; for the patches of D-136 one case for each way to be wrong (TESTING §6) | Tree equal to `tree_sha256`, and the listed patches on its copy equal to `patched_tree_sha256` |
 | `imports` | `core/ui/shape.blood` importing `core/state/hub` | `core/screen/hub.blood` importing `core/state/hub` |
 | `ops` | `DB_QUERY` with different numbers in Blood and Java; an op or failure code on one side only; an op declared outside `core/port/frame.blood` | Equal tables |
 | `text` | Key only in `en`; placeholder missing in `fa`; `"Settings"` literal in a screen | Same keys and placeholders |

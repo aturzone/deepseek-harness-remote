@@ -1,0 +1,599 @@
+diff -ruN a/pkg/ui/android/host/shaders/quad_fill.frag b/pkg/ui/android/host/shaders/quad_fill.frag
+--- a/pkg/ui/android/host/shaders/quad_fill.frag	1970-01-01 03:30:00.000000000 +0330
++++ b/pkg/ui/android/host/shaders/quad_fill.frag	2026-12-31 23:24:28.958056974 +0330
+@@ -0,0 +1,99 @@
++#version 450
++
++// Plain fills only: quad.frag without borders, shadows, gradients, glows, images and strokes.
++// The renderer picks it for quads that have none of them; the pixels are the same.
++layout(push_constant) uniform Pc {
++    vec2 viewport_dp;
++    float scale;
++    uint flags;
++} pc;
++
++layout(location = 0) in vec2 v_pt;
++layout(location = 1) flat in vec4 v_rect;
++layout(location = 2) flat in vec4 v_clip;
++layout(location = 3) flat in vec4 v_radii;
++layout(location = 4) flat in vec4 v_border;
++layout(location = 5) in vec4 v_fill;
++layout(location = 6) flat in vec4 v_second_ink;
++layout(location = 7) flat in vec4 v_shadow;
++layout(location = 8) flat in uvec2 v_meta;
++layout(location = 9) flat in vec4 v_clip_radii;
++
++layout(location = 0) out vec4 out_color;
++
++const uint QUAD_RECT = 0u;
++const uint QUAD_VIBRANCY = 1u;
++const uint QUAD_GLOW = 4u;
++const uint QUAD_GRADIENT = 5u;
++const uint QUAD_SQUIRCLE = 1u;
++
++float clip_coverage(vec4 c, vec4 cr, vec2 pt, float aa) {
++    if (all(equal(c, vec4(0.0)))) {
++        return 1.0;
++    }
++    float x0 = c.x;
++    float y0 = c.y;
++    float x1 = c.x + c.z;
++    float y1 = c.y + c.w;
++    if (!(c.z > 0.0 && c.w > 0.0 && c.z < 1e9 && c.w < 1e9) ||
++        !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) {
++        return 0.0;
++    }
++    float tl = (cr.x > 0.01 && cr.x < 1e9) ? cr.x : 0.0;
++    float tr = (cr.y > 0.01 && cr.y < 1e9) ? cr.y : 0.0;
++    float br = (cr.z > 0.01 && cr.z < 1e9) ? cr.z : 0.0;
++    float bl = (cr.w > 0.01 && cr.w < 1e9) ? cr.w : 0.0;
++    float max_r = max(max(tl, tr), max(br, bl));
++    if (max_r <= 0.01) {
++        return 1.0;
++    }
++    vec2 qbox = vec2(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));
++    float d = length(max(qbox, vec2(0.0))) + min(max(qbox.x, qbox.y), 0.0);
++    if (tl > 0.0 && pt.x < x0 + tl && pt.y < y0 + tl) {
++        d = max(d, length(pt - vec2(x0 + tl, y0 + tl)) - tl);
++    }
++    if (tr > 0.0 && pt.x > x1 - tr && pt.y < y0 + tr) {
++        d = max(d, length(pt - vec2(x1 - tr, y0 + tr)) - tr);
++    }
++    if (br > 0.0 && pt.x > x1 - br && pt.y > y1 - br) {
++        d = max(d, length(pt - vec2(x1 - br, y1 - br)) - br);
++    }
++    if (bl > 0.0 && pt.x < x0 + bl && pt.y > y1 - bl) {
++        d = max(d, length(pt - vec2(x0 + bl, y1 - bl)) - bl);
++    }
++    return clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
++}
++float quad_corner_radius(vec2 p, vec4 r) {
++    vec2 pair = (p.x > 0.0) ? r.yz : r.xw;
++    return max((p.y > 0.0) ? pair.y : pair.x, 0.0);
++}
++float sdf_rrect(vec2 p, vec2 half_size, float r, bool squircle) {
++    float min_half = min(half_size.x, half_size.y);
++    float rad = min(r, min_half);
++    vec2 q = abs(p) - (half_size - vec2(rad));
++    vec2 qp = max(q, vec2(0.0));
++    float outer;
++    if (squircle && rad > 1.5 && rad < min_half * 0.95 && qp.x > 0.0 && qp.y > 0.0) {
++        float ratio = rad / max(min_half, 1e-4);
++        float exp_p = mix(2.7, 2.0, smoothstep(0.55, 0.95, ratio));
++        vec2 n = qp / rad;
++        outer = pow(pow(n.x, exp_p) + pow(n.y, exp_p), 1.0 / exp_p) * rad;
++    } else {
++        outer = length(qp);
++    }
++    return outer + min(max(q.x, q.y), 0.0) - rad;
++}
++
++void main() {
++    float aa = 0.5 / max(pc.scale, 1.0);
++    float cov = clip_coverage(v_clip, v_clip_radii, v_pt, aa);
++    vec2 half_sz = v_rect.zw * 0.5;
++    vec2 p = v_pt - (v_rect.xy + half_sz);
++    float max_rad = max(max(v_radii.x, v_radii.y), max(v_radii.z, v_radii.w));
++    if (max_rad <= 0.01) {
++        cov *= (abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y) ? 1.0 : 0.0;
++    } else {
++        cov *= clamp(0.5 - sdf_rrect(p, half_sz, quad_corner_radius(p, v_radii), (v_meta.y & QUAD_SQUIRCLE) != 0u) / (2.0 * aa), 0.0, 1.0);
++    }
++    out_color = v_fill * cov;
++}
+diff -ruN a/pkg/ui/android/host/shaders_fill_spv.h b/pkg/ui/android/host/shaders_fill_spv.h
+--- a/pkg/ui/android/host/shaders_fill_spv.h	1970-01-01 03:30:00.000000000 +0330
++++ b/pkg/ui/android/host/shaders_fill_spv.h	2026-12-31 23:24:29.094124978 +0330
+@@ -0,0 +1,266 @@
++// Precompiled from shaders/quad_fill.frag:
++//   glslc --target-env=vulkan1.1 -O shaders/quad_fill.frag
++#pragma once
++
++#include <stdint.h>
++
++static const uint32_t k_blood_android_quad_fill_frag_spv[] = {
++    0x07230203u, 0x00010300u, 0x000d000au, 0x000004a0u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
++    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
++    0x000d000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000020eu, 0x0000020fu, 0x00000211u,
++    0x0000021cu, 0x00000228u, 0x00000253u, 0x00000268u, 0x00000269u, 0x00030010u, 0x00000004u, 0x00000007u,
++    0x00050048u, 0x00000202u, 0x00000000u, 0x00000023u, 0x00000000u, 0x00050048u, 0x00000202u, 0x00000001u,
++    0x00000023u, 0x00000008u, 0x00050048u, 0x00000202u, 0x00000002u, 0x00000023u, 0x0000000cu, 0x00030047u,
++    0x00000202u, 0x00000002u, 0x00030047u, 0x0000020eu, 0x0000000eu, 0x00040047u, 0x0000020eu, 0x0000001eu,
++    0x00000002u, 0x00030047u, 0x0000020fu, 0x0000000eu, 0x00040047u, 0x0000020fu, 0x0000001eu, 0x00000009u,
++    0x00040047u, 0x00000211u, 0x0000001eu, 0x00000000u, 0x00030047u, 0x0000021cu, 0x0000000eu, 0x00040047u,
++    0x0000021cu, 0x0000001eu, 0x00000001u, 0x00030047u, 0x00000228u, 0x0000000eu, 0x00040047u, 0x00000228u,
++    0x0000001eu, 0x00000003u, 0x00030047u, 0x00000253u, 0x0000000eu, 0x00040047u, 0x00000253u, 0x0000001eu,
++    0x00000008u, 0x00040047u, 0x00000268u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000269u, 0x0000001eu,
++    0x00000005u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
++    0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040017u, 0x00000009u, 0x00000006u,
++    0x00000002u, 0x00020014u, 0x00000018u, 0x0004002bu, 0x00000006u, 0x00000022u, 0x00000000u, 0x0007002cu,
++    0x00000007u, 0x00000023u, 0x00000022u, 0x00000022u, 0x00000022u, 0x00000022u, 0x00040017u, 0x00000024u,
++    0x00000018u, 0x00000004u, 0x0004002bu, 0x00000006u, 0x00000029u, 0x3f800000u, 0x00040015u, 0x0000002cu,
++    0x00000020u, 0x00000000u, 0x0004002bu, 0x0000002cu, 0x0000002du, 0x00000000u, 0x0004002bu, 0x0000002cu,
++    0x00000031u, 0x00000001u, 0x0004002bu, 0x0000002cu, 0x00000037u, 0x00000002u, 0x0004002bu, 0x0000002cu,
++    0x0000003eu, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000004fu, 0x4e6e6b28u, 0x0004002bu, 0x00000006u,
++    0x0000007du, 0x3c23d70au, 0x0005002cu, 0x00000009u, 0x000000e2u, 0x00000022u, 0x00000022u, 0x0004002bu,
++    0x00000006u, 0x0000017cu, 0x3f000000u, 0x0004002bu, 0x00000006u, 0x0000017eu, 0x40000000u, 0x0004002bu,
++    0x00000006u, 0x000001b9u, 0x3fc00000u, 0x0004002bu, 0x00000006u, 0x000001c0u, 0x3f733333u, 0x0004002bu,
++    0x00000006u, 0x000001d5u, 0x38d1b717u, 0x0004002bu, 0x00000006u, 0x000001d9u, 0x402ccccdu, 0x0004002bu,
++    0x00000006u, 0x000001dau, 0x3f0ccccdu, 0x0005001eu, 0x00000202u, 0x00000009u, 0x00000006u, 0x0000002cu,
++    0x00040020u, 0x00000203u, 0x00000009u, 0x00000202u, 0x0004003bu, 0x00000203u, 0x00000204u, 0x00000009u,
++    0x00040015u, 0x00000205u, 0x00000020u, 0x00000001u, 0x0004002bu, 0x00000205u, 0x00000206u, 0x00000001u,
++    0x00040020u, 0x00000207u, 0x00000009u, 0x00000006u, 0x00040020u, 0x0000020du, 0x00000001u, 0x00000007u,
++    0x0004003bu, 0x0000020du, 0x0000020eu, 0x00000001u, 0x0004003bu, 0x0000020du, 0x0000020fu, 0x00000001u,
++    0x00040020u, 0x00000210u, 0x00000001u, 0x00000009u, 0x0004003bu, 0x00000210u, 0x00000211u, 0x00000001u,
++    0x0004003bu, 0x0000020du, 0x0000021cu, 0x00000001u, 0x0004003bu, 0x0000020du, 0x00000228u, 0x00000001u,
++    0x00040020u, 0x00000229u, 0x00000001u, 0x00000006u, 0x00040017u, 0x00000251u, 0x0000002cu, 0x00000002u,
++    0x00040020u, 0x00000252u, 0x00000001u, 0x00000251u, 0x0004003bu, 0x00000252u, 0x00000253u, 0x00000001u,
++    0x00040020u, 0x00000254u, 0x00000001u, 0x0000002cu, 0x00040020u, 0x00000267u, 0x00000003u, 0x00000007u,
++    0x0004003bu, 0x00000267u, 0x00000268u, 0x00000003u, 0x0004003bu, 0x0000020du, 0x00000269u, 0x00000001u,
++    0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x00050041u,
++    0x00000207u, 0x00000208u, 0x00000204u, 0x00000206u, 0x0004003du, 0x00000006u, 0x00000209u, 0x00000208u,
++    0x0007000cu, 0x00000006u, 0x0000020au, 0x00000001u, 0x00000028u, 0x00000209u, 0x00000029u, 0x0004003du,
++    0x00000007u, 0x00000213u, 0x0000020eu, 0x0004003du, 0x00000007u, 0x00000215u, 0x0000020fu, 0x0004003du,
++    0x00000009u, 0x00000217u, 0x00000211u, 0x000300f7u, 0x000003d0u, 0x00000000u, 0x000300fbu, 0x0000002du,
++    0x0000028cu, 0x000200f8u, 0x0000028cu, 0x000500b4u, 0x00000024u, 0x0000028eu, 0x00000213u, 0x00000023u,
++    0x0004009bu, 0x00000018u, 0x0000028fu, 0x0000028eu, 0x000300f7u, 0x00000291u, 0x00000000u, 0x000400fau,
++    0x0000028fu, 0x00000290u, 0x00000291u, 0x000200f8u, 0x00000290u, 0x000200f9u, 0x000003d0u, 0x000200f8u,
++    0x00000291u, 0x00050051u, 0x00000006u, 0x00000293u, 0x00000213u, 0x00000000u, 0x00050051u, 0x00000006u,
++    0x00000295u, 0x00000213u, 0x00000001u, 0x00050051u, 0x00000006u, 0x00000299u, 0x00000213u, 0x00000002u,
++    0x00050081u, 0x00000006u, 0x0000029au, 0x00000293u, 0x00000299u, 0x00050051u, 0x00000006u, 0x0000029eu,
++    0x00000213u, 0x00000003u, 0x00050081u, 0x00000006u, 0x0000029fu, 0x00000295u, 0x0000029eu, 0x000500bau,
++    0x00000018u, 0x000002a2u, 0x00000299u, 0x00000022u, 0x000300f7u, 0x000002a7u, 0x00000000u, 0x000400fau,
++    0x000002a2u, 0x000002a3u, 0x000002a7u, 0x000200f8u, 0x000002a3u, 0x000500bau, 0x00000018u, 0x000002a6u,
++    0x0000029eu, 0x00000022u, 0x000200f9u, 0x000002a7u, 0x000200f8u, 0x000002a7u, 0x000700f5u, 0x00000018u,
++    0x000002a8u, 0x000002a2u, 0x00000291u, 0x000002a6u, 0x000002a3u, 0x000300f7u, 0x000002adu, 0x00000000u,
++    0x000400fau, 0x000002a8u, 0x000002a9u, 0x000002adu, 0x000200f8u, 0x000002a9u, 0x000500b8u, 0x00000018u,
++    0x000002acu, 0x00000299u, 0x0000004fu, 0x000200f9u, 0x000002adu, 0x000200f8u, 0x000002adu, 0x000700f5u,
++    0x00000018u, 0x000002aeu, 0x000002a8u, 0x000002a7u, 0x000002acu, 0x000002a9u, 0x000300f7u, 0x000002b3u,
++    0x00000000u, 0x000400fau, 0x000002aeu, 0x000002afu, 0x000002b3u, 0x000200f8u, 0x000002afu, 0x000500b8u,
++    0x00000018u, 0x000002b2u, 0x0000029eu, 0x0000004fu, 0x000200f9u, 0x000002b3u, 0x000200f8u, 0x000002b3u,
++    0x000700f5u, 0x00000018u, 0x000002b4u, 0x000002aeu, 0x000002adu, 0x000002b2u, 0x000002afu, 0x000400a8u,
++    0x00000018u, 0x000002b5u, 0x000002b4u, 0x000400a8u, 0x00000018u, 0x000002b6u, 0x000002b5u, 0x000300f7u,
++    0x000002d2u, 0x00000000u, 0x000400fau, 0x000002b6u, 0x000002b7u, 0x000002d2u, 0x000200f8u, 0x000002b7u,
++    0x00050051u, 0x00000006u, 0x000002b9u, 0x00000217u, 0x00000000u, 0x000500beu, 0x00000018u, 0x000002bbu,
++    0x000002b9u, 0x00000293u, 0x000300f7u, 0x000002c1u, 0x00000000u, 0x000400fau, 0x000002bbu, 0x000002bcu,
++    0x000002c1u, 0x000200f8u, 0x000002bcu, 0x000500bcu, 0x00000018u, 0x000002c0u, 0x000002b9u, 0x0000029au,
++    0x000200f9u, 0x000002c1u, 0x000200f8u, 0x000002c1u, 0x000700f5u, 0x00000018u, 0x000002c2u, 0x000002bbu,
++    0x000002b7u, 0x000002c0u, 0x000002bcu, 0x000300f7u, 0x000002c8u, 0x00000000u, 0x000400fau, 0x000002c2u,
++    0x000002c3u, 0x000002c8u, 0x000200f8u, 0x000002c3u, 0x00050051u, 0x00000006u, 0x000002c5u, 0x00000217u,
++    0x00000001u, 0x000500beu, 0x00000018u, 0x000002c7u, 0x000002c5u, 0x00000295u, 0x000200f9u, 0x000002c8u,
++    0x000200f8u, 0x000002c8u, 0x000700f5u, 0x00000018u, 0x000002c9u, 0x000002c2u, 0x000002c1u, 0x000002c7u,
++    0x000002c3u, 0x000300f7u, 0x000002cfu, 0x00000000u, 0x000400fau, 0x000002c9u, 0x000002cau, 0x000002cfu,
++    0x000200f8u, 0x000002cau, 0x00050051u, 0x00000006u, 0x000002ccu, 0x00000217u, 0x00000001u, 0x000500bcu,
++    0x00000018u, 0x000002ceu, 0x000002ccu, 0x0000029fu, 0x000200f9u, 0x000002cfu, 0x000200f8u, 0x000002cfu,
++    0x000700f5u, 0x00000018u, 0x000002d0u, 0x000002c9u, 0x000002c8u, 0x000002ceu, 0x000002cau, 0x000400a8u,
++    0x00000018u, 0x000002d1u, 0x000002d0u, 0x000200f9u, 0x000002d2u, 0x000200f8u, 0x000002d2u, 0x000700f5u,
++    0x00000018u, 0x000002d3u, 0x000002b5u, 0x000002b3u, 0x000002d1u, 0x000002cfu, 0x000300f7u, 0x000002d5u,
++    0x00000000u, 0x000400fau, 0x000002d3u, 0x000002d4u, 0x000002d5u, 0x000200f8u, 0x000002d4u, 0x000200f9u,
++    0x000003d0u, 0x000200f8u, 0x000002d5u, 0x00050051u, 0x00000006u, 0x000002d7u, 0x00000215u, 0x00000000u,
++    0x000500bau, 0x00000018u, 0x000002d8u, 0x000002d7u, 0x0000007du, 0x000300f7u, 0x000002ddu, 0x00000000u,
++    0x000400fau, 0x000002d8u, 0x000002d9u, 0x000002ddu, 0x000200f8u, 0x000002d9u, 0x000500b8u, 0x00000018u,
++    0x000002dcu, 0x000002d7u, 0x0000004fu, 0x000200f9u, 0x000002ddu, 0x000200f8u, 0x000002ddu, 0x000700f5u,
++    0x00000018u, 0x000002deu, 0x000002d8u, 0x000002d5u, 0x000002dcu, 0x000002d9u, 0x000600a9u, 0x00000006u,
++    0x0000049cu, 0x000002deu, 0x000002d7u, 0x00000022u, 0x00050051u, 0x00000006u, 0x000002e6u, 0x00000215u,
++    0x00000001u, 0x000500bau, 0x00000018u, 0x000002e7u, 0x000002e6u, 0x0000007du, 0x000300f7u, 0x000002ecu,
++    0x00000000u, 0x000400fau, 0x000002e7u, 0x000002e8u, 0x000002ecu, 0x000200f8u, 0x000002e8u, 0x000500b8u,
++    0x00000018u, 0x000002ebu, 0x000002e6u, 0x0000004fu, 0x000200f9u, 0x000002ecu, 0x000200f8u, 0x000002ecu,
++    0x000700f5u, 0x00000018u, 0x000002edu, 0x000002e7u, 0x000002ddu, 0x000002ebu, 0x000002e8u, 0x000600a9u,
++    0x00000006u, 0x0000049du, 0x000002edu, 0x000002e6u, 0x00000022u, 0x00050051u, 0x00000006u, 0x000002f5u,
++    0x00000215u, 0x00000002u, 0x000500bau, 0x00000018u, 0x000002f6u, 0x000002f5u, 0x0000007du, 0x000300f7u,
++    0x000002fbu, 0x00000000u, 0x000400fau, 0x000002f6u, 0x000002f7u, 0x000002fbu, 0x000200f8u, 0x000002f7u,
++    0x000500b8u, 0x00000018u, 0x000002fau, 0x000002f5u, 0x0000004fu, 0x000200f9u, 0x000002fbu, 0x000200f8u,
++    0x000002fbu, 0x000700f5u, 0x00000018u, 0x000002fcu, 0x000002f6u, 0x000002ecu, 0x000002fau, 0x000002f7u,
++    0x000600a9u, 0x00000006u, 0x0000049eu, 0x000002fcu, 0x000002f5u, 0x00000022u, 0x00050051u, 0x00000006u,
++    0x00000304u, 0x00000215u, 0x00000003u, 0x000500bau, 0x00000018u, 0x00000305u, 0x00000304u, 0x0000007du,
++    0x000300f7u, 0x0000030au, 0x00000000u, 0x000400fau, 0x00000305u, 0x00000306u, 0x0000030au, 0x000200f8u,
++    0x00000306u, 0x000500b8u, 0x00000018u, 0x00000309u, 0x00000304u, 0x0000004fu, 0x000200f9u, 0x0000030au,
++    0x000200f8u, 0x0000030au, 0x000700f5u, 0x00000018u, 0x0000030bu, 0x00000305u, 0x000002fbu, 0x00000309u,
++    0x00000306u, 0x000600a9u, 0x00000006u, 0x0000049fu, 0x0000030bu, 0x00000304u, 0x00000022u, 0x0007000cu,
++    0x00000006u, 0x00000314u, 0x00000001u, 0x00000028u, 0x0000049cu, 0x0000049du, 0x0007000cu, 0x00000006u,
++    0x00000317u, 0x00000001u, 0x00000028u, 0x0000049eu, 0x0000049fu, 0x0007000cu, 0x00000006u, 0x00000318u,
++    0x00000001u, 0x00000028u, 0x00000314u, 0x00000317u, 0x000500bcu, 0x00000018u, 0x0000031au, 0x00000318u,
++    0x0000007du, 0x000300f7u, 0x0000031cu, 0x00000000u, 0x000400fau, 0x0000031au, 0x0000031bu, 0x0000031cu,
++    0x000200f8u, 0x0000031bu, 0x000200f9u, 0x000003d0u, 0x000200f8u, 0x0000031cu, 0x00050051u, 0x00000006u,
++    0x0000031fu, 0x00000217u, 0x00000000u, 0x00050083u, 0x00000006u, 0x00000320u, 0x00000293u, 0x0000031fu,
++    0x00050083u, 0x00000006u, 0x00000324u, 0x0000031fu, 0x0000029au, 0x0007000cu, 0x00000006u, 0x00000325u,
++    0x00000001u, 0x00000028u, 0x00000320u, 0x00000324u, 0x00050051u, 0x00000006u, 0x00000328u, 0x00000217u,
++    0x00000001u, 0x00050083u, 0x00000006u, 0x00000329u, 0x00000295u, 0x00000328u, 0x00050083u, 0x00000006u,
++    0x0000032du, 0x00000328u, 0x0000029fu, 0x0007000cu, 0x00000006u, 0x0000032eu, 0x00000001u, 0x00000028u,
++    0x00000329u, 0x0000032du, 0x00050050u, 0x00000009u, 0x0000032fu, 0x00000325u, 0x0000032eu, 0x0007000cu,
++    0x00000009u, 0x00000331u, 0x00000001u, 0x00000028u, 0x0000032fu, 0x000000e2u, 0x0006000cu, 0x00000006u,
++    0x00000332u, 0x00000001u, 0x00000042u, 0x00000331u, 0x0007000cu, 0x00000006u, 0x00000337u, 0x00000001u,
++    0x00000028u, 0x00000325u, 0x0000032eu, 0x0007000cu, 0x00000006u, 0x00000338u, 0x00000001u, 0x00000025u,
++    0x00000337u, 0x00000022u, 0x00050081u, 0x00000006u, 0x00000339u, 0x00000332u, 0x00000338u, 0x000500bau,
++    0x00000018u, 0x0000033bu, 0x0000049cu, 0x00000022u, 0x000300f7u, 0x00000343u, 0x00000000u, 0x000400fau,
++    0x0000033bu, 0x0000033cu, 0x00000343u, 0x000200f8u, 0x0000033cu, 0x00050081u, 0x00000006u, 0x00000341u,
++    0x00000293u, 0x0000049cu, 0x000500b8u, 0x00000018u, 0x00000342u, 0x0000031fu, 0x00000341u, 0x000200f9u,
++    0x00000343u, 0x000200f8u, 0x00000343u, 0x000700f5u, 0x00000018u, 0x00000344u, 0x0000033bu, 0x0000031cu,
++    0x00000342u, 0x0000033cu, 0x000300f7u, 0x0000034cu, 0x00000000u, 0x000400fau, 0x00000344u, 0x00000345u,
++    0x0000034cu, 0x000200f8u, 0x00000345u, 0x00050081u, 0x00000006u, 0x0000034au, 0x00000295u, 0x0000049cu,
++    0x000500b8u, 0x00000018u, 0x0000034bu, 0x00000328u, 0x0000034au, 0x000200f9u, 0x0000034cu, 0x000200f8u,
++    0x0000034cu, 0x000700f5u, 0x00000018u, 0x0000034du, 0x00000344u, 0x00000343u, 0x0000034bu, 0x00000345u,
++    0x000300f7u, 0x0000035du, 0x00000000u, 0x000400fau, 0x0000034du, 0x0000034eu, 0x0000035du, 0x000200f8u,
++    0x0000034eu, 0x00050081u, 0x00000006u, 0x00000353u, 0x00000293u, 0x0000049cu, 0x00050081u, 0x00000006u,
++    0x00000356u, 0x00000295u, 0x0000049cu, 0x00050050u, 0x00000009u, 0x00000357u, 0x00000353u, 0x00000356u,
++    0x00050083u, 0x00000009u, 0x00000358u, 0x00000217u, 0x00000357u, 0x0006000cu, 0x00000006u, 0x00000359u,
++    0x00000001u, 0x00000042u, 0x00000358u, 0x00050083u, 0x00000006u, 0x0000035bu, 0x00000359u, 0x0000049cu,
++    0x0007000cu, 0x00000006u, 0x0000035cu, 0x00000001u, 0x00000028u, 0x00000339u, 0x0000035bu, 0x000200f9u,
++    0x0000035du, 0x000200f8u, 0x0000035du, 0x000700f5u, 0x00000006u, 0x00000488u, 0x00000339u, 0x0000034cu,
++    0x0000035cu, 0x0000034eu, 0x000500bau, 0x00000018u, 0x0000035fu, 0x0000049du, 0x00000022u, 0x000300f7u,
++    0x00000367u, 0x00000000u, 0x000400fau, 0x0000035fu, 0x00000360u, 0x00000367u, 0x000200f8u, 0x00000360u,
++    0x00050083u, 0x00000006u, 0x00000365u, 0x0000029au, 0x0000049du, 0x000500bau, 0x00000018u, 0x00000366u,
++    0x0000031fu, 0x00000365u, 0x000200f9u, 0x00000367u, 0x000200f8u, 0x00000367u, 0x000700f5u, 0x00000018u,
++    0x00000368u, 0x0000035fu, 0x0000035du, 0x00000366u, 0x00000360u, 0x000300f7u, 0x00000370u, 0x00000000u,
++    0x000400fau, 0x00000368u, 0x00000369u, 0x00000370u, 0x000200f8u, 0x00000369u, 0x00050081u, 0x00000006u,
++    0x0000036eu, 0x00000295u, 0x0000049du, 0x000500b8u, 0x00000018u, 0x0000036fu, 0x00000328u, 0x0000036eu,
++    0x000200f9u, 0x00000370u, 0x000200f8u, 0x00000370u, 0x000700f5u, 0x00000018u, 0x00000371u, 0x00000368u,
++    0x00000367u, 0x0000036fu, 0x00000369u, 0x000300f7u, 0x00000381u, 0x00000000u, 0x000400fau, 0x00000371u,
++    0x00000372u, 0x00000381u, 0x000200f8u, 0x00000372u, 0x00050083u, 0x00000006u, 0x00000377u, 0x0000029au,
++    0x0000049du, 0x00050081u, 0x00000006u, 0x0000037au, 0x00000295u, 0x0000049du, 0x00050050u, 0x00000009u,
++    0x0000037bu, 0x00000377u, 0x0000037au, 0x00050083u, 0x00000009u, 0x0000037cu, 0x00000217u, 0x0000037bu,
++    0x0006000cu, 0x00000006u, 0x0000037du, 0x00000001u, 0x00000042u, 0x0000037cu, 0x00050083u, 0x00000006u,
++    0x0000037fu, 0x0000037du, 0x0000049du, 0x0007000cu, 0x00000006u, 0x00000380u, 0x00000001u, 0x00000028u,
++    0x00000488u, 0x0000037fu, 0x000200f9u, 0x00000381u, 0x000200f8u, 0x00000381u, 0x000700f5u, 0x00000006u,
++    0x0000048bu, 0x00000488u, 0x00000370u, 0x00000380u, 0x00000372u, 0x000500bau, 0x00000018u, 0x00000383u,
++    0x0000049eu, 0x00000022u, 0x000300f7u, 0x0000038bu, 0x00000000u, 0x000400fau, 0x00000383u, 0x00000384u,
++    0x0000038bu, 0x000200f8u, 0x00000384u, 0x00050083u, 0x00000006u, 0x00000389u, 0x0000029au, 0x0000049eu,
++    0x000500bau, 0x00000018u, 0x0000038au, 0x0000031fu, 0x00000389u, 0x000200f9u, 0x0000038bu, 0x000200f8u,
++    0x0000038bu, 0x000700f5u, 0x00000018u, 0x0000038cu, 0x00000383u, 0x00000381u, 0x0000038au, 0x00000384u,
++    0x000300f7u, 0x00000394u, 0x00000000u, 0x000400fau, 0x0000038cu, 0x0000038du, 0x00000394u, 0x000200f8u,
++    0x0000038du, 0x00050083u, 0x00000006u, 0x00000392u, 0x0000029fu, 0x0000049eu, 0x000500bau, 0x00000018u,
++    0x00000393u, 0x00000328u, 0x00000392u, 0x000200f9u, 0x00000394u, 0x000200f8u, 0x00000394u, 0x000700f5u,
++    0x00000018u, 0x00000395u, 0x0000038cu, 0x0000038bu, 0x00000393u, 0x0000038du, 0x000300f7u, 0x000003a5u,
++    0x00000000u, 0x000400fau, 0x00000395u, 0x00000396u, 0x000003a5u, 0x000200f8u, 0x00000396u, 0x00050083u,
++    0x00000006u, 0x0000039bu, 0x0000029au, 0x0000049eu, 0x00050083u, 0x00000006u, 0x0000039eu, 0x0000029fu,
++    0x0000049eu, 0x00050050u, 0x00000009u, 0x0000039fu, 0x0000039bu, 0x0000039eu, 0x00050083u, 0x00000009u,
++    0x000003a0u, 0x00000217u, 0x0000039fu, 0x0006000cu, 0x00000006u, 0x000003a1u, 0x00000001u, 0x00000042u,
++    0x000003a0u, 0x00050083u, 0x00000006u, 0x000003a3u, 0x000003a1u, 0x0000049eu, 0x0007000cu, 0x00000006u,
++    0x000003a4u, 0x00000001u, 0x00000028u, 0x0000048bu, 0x000003a3u, 0x000200f9u, 0x000003a5u, 0x000200f8u,
++    0x000003a5u, 0x000700f5u, 0x00000006u, 0x0000048eu, 0x0000048bu, 0x00000394u, 0x000003a4u, 0x00000396u,
++    0x000500bau, 0x00000018u, 0x000003a7u, 0x0000049fu, 0x00000022u, 0x000300f7u, 0x000003afu, 0x00000000u,
++    0x000400fau, 0x000003a7u, 0x000003a8u, 0x000003afu, 0x000200f8u, 0x000003a8u, 0x00050081u, 0x00000006u,
++    0x000003adu, 0x00000293u, 0x0000049fu, 0x000500b8u, 0x00000018u, 0x000003aeu, 0x0000031fu, 0x000003adu,
++    0x000200f9u, 0x000003afu, 0x000200f8u, 0x000003afu, 0x000700f5u, 0x00000018u, 0x000003b0u, 0x000003a7u,
++    0x000003a5u, 0x000003aeu, 0x000003a8u, 0x000300f7u, 0x000003b8u, 0x00000000u, 0x000400fau, 0x000003b0u,
++    0x000003b1u, 0x000003b8u, 0x000200f8u, 0x000003b1u, 0x00050083u, 0x00000006u, 0x000003b6u, 0x0000029fu,
++    0x0000049fu, 0x000500bau, 0x00000018u, 0x000003b7u, 0x00000328u, 0x000003b6u, 0x000200f9u, 0x000003b8u,
++    0x000200f8u, 0x000003b8u, 0x000700f5u, 0x00000018u, 0x000003b9u, 0x000003b0u, 0x000003afu, 0x000003b7u,
++    0x000003b1u, 0x000300f7u, 0x000003c9u, 0x00000000u, 0x000400fau, 0x000003b9u, 0x000003bau, 0x000003c9u,
++    0x000200f8u, 0x000003bau, 0x00050081u, 0x00000006u, 0x000003bfu, 0x00000293u, 0x0000049fu, 0x00050083u,
++    0x00000006u, 0x000003c2u, 0x0000029fu, 0x0000049fu, 0x00050050u, 0x00000009u, 0x000003c3u, 0x000003bfu,
++    0x000003c2u, 0x00050083u, 0x00000009u, 0x000003c4u, 0x00000217u, 0x000003c3u, 0x0006000cu, 0x00000006u,
++    0x000003c5u, 0x00000001u, 0x00000042u, 0x000003c4u, 0x00050083u, 0x00000006u, 0x000003c7u, 0x000003c5u,
++    0x0000049fu, 0x0007000cu, 0x00000006u, 0x000003c8u, 0x00000001u, 0x00000028u, 0x0000048eu, 0x000003c7u,
++    0x000200f9u, 0x000003c9u, 0x000200f8u, 0x000003c9u, 0x000700f5u, 0x00000006u, 0x0000048fu, 0x0000048eu,
++    0x000003b8u, 0x000003c8u, 0x000003bau, 0x00050088u, 0x00000006u, 0x000003ccu, 0x00000029u, 0x0000020au,
++    0x00050088u, 0x00000006u, 0x000003cdu, 0x0000048fu, 0x000003ccu, 0x00050083u, 0x00000006u, 0x000003ceu,
++    0x0000017cu, 0x000003cdu, 0x0008000cu, 0x00000006u, 0x000003cfu, 0x00000001u, 0x0000002bu, 0x000003ceu,
++    0x00000022u, 0x00000029u, 0x000200f9u, 0x000003d0u, 0x000200f8u, 0x000003d0u, 0x000b00f5u, 0x00000006u,
++    0x00000490u, 0x00000029u, 0x00000290u, 0x00000022u, 0x000002d4u, 0x00000029u, 0x0000031bu, 0x000003cfu,
++    0x000003c9u, 0x0004003du, 0x00000007u, 0x0000021du, 0x0000021cu, 0x0007004fu, 0x00000009u, 0x0000021eu,
++    0x0000021du, 0x0000021du, 0x00000002u, 0x00000003u, 0x0005008eu, 0x00000009u, 0x0000021fu, 0x0000021eu,
++    0x0000017cu, 0x0007004fu, 0x00000009u, 0x00000223u, 0x0000021du, 0x0000021du, 0x00000000u, 0x00000001u,
++    0x00050081u, 0x00000009u, 0x00000225u, 0x00000223u, 0x0000021fu, 0x00050083u, 0x00000009u, 0x00000226u,
++    0x00000217u, 0x00000225u, 0x00050041u, 0x00000229u, 0x0000022au, 0x00000228u, 0x0000002du, 0x0004003du,
++    0x00000006u, 0x0000022bu, 0x0000022au, 0x00050041u, 0x00000229u, 0x0000022cu, 0x00000228u, 0x00000031u,
++    0x0004003du, 0x00000006u, 0x0000022du, 0x0000022cu, 0x0007000cu, 0x00000006u, 0x0000022eu, 0x00000001u,
++    0x00000028u, 0x0000022bu, 0x0000022du, 0x00050041u, 0x00000229u, 0x0000022fu, 0x00000228u, 0x00000037u,
++    0x0004003du, 0x00000006u, 0x00000230u, 0x0000022fu, 0x00050041u, 0x00000229u, 0x00000231u, 0x00000228u,
++    0x0000003eu, 0x0004003du, 0x00000006u, 0x00000232u, 0x00000231u, 0x0007000cu, 0x00000006u, 0x00000233u,
++    0x00000001u, 0x00000028u, 0x00000230u, 0x00000232u, 0x0007000cu, 0x00000006u, 0x00000234u, 0x00000001u,
++    0x00000028u, 0x0000022eu, 0x00000233u, 0x000500bcu, 0x00000018u, 0x00000236u, 0x00000234u, 0x0000007du,
++    0x000300f7u, 0x00000238u, 0x00000000u, 0x000400fau, 0x00000236u, 0x00000237u, 0x0000024bu, 0x000200f8u,
++    0x00000237u, 0x00050051u, 0x00000006u, 0x0000023au, 0x00000226u, 0x00000000u, 0x0006000cu, 0x00000006u,
++    0x0000023bu, 0x00000001u, 0x00000004u, 0x0000023au, 0x00050051u, 0x00000006u, 0x0000023du, 0x0000021fu,
++    0x00000000u, 0x000500bcu, 0x00000018u, 0x0000023eu, 0x0000023bu, 0x0000023du, 0x000300f7u, 0x00000240u,
++    0x00000000u, 0x000400fau, 0x0000023eu, 0x0000023fu, 0x00000240u, 0x000200f8u, 0x0000023fu, 0x00050051u,
++    0x00000006u, 0x00000242u, 0x00000226u, 0x00000001u, 0x0006000cu, 0x00000006u, 0x00000243u, 0x00000001u,
++    0x00000004u, 0x00000242u, 0x00050051u, 0x00000006u, 0x00000245u, 0x0000021fu, 0x00000001u, 0x000500bcu,
++    0x00000018u, 0x00000246u, 0x00000243u, 0x00000245u, 0x000200f9u, 0x00000240u, 0x000200f8u, 0x00000240u,
++    0x000700f5u, 0x00000018u, 0x00000247u, 0x0000023eu, 0x00000237u, 0x00000246u, 0x0000023fu, 0x000600a9u,
++    0x00000006u, 0x00000248u, 0x00000247u, 0x00000029u, 0x00000022u, 0x00050085u, 0x00000006u, 0x0000024au,
++    0x00000490u, 0x00000248u, 0x000200f9u, 0x00000238u, 0x000200f8u, 0x0000024bu, 0x0004003du, 0x00000007u,
++    0x0000024fu, 0x00000228u, 0x00050051u, 0x00000006u, 0x000003d8u, 0x00000226u, 0x00000000u, 0x000500bau,
++    0x00000018u, 0x000003d9u, 0x000003d8u, 0x00000022u, 0x000300f7u, 0x000003e0u, 0x00000000u, 0x000400fau,
++    0x000003d9u, 0x000003dau, 0x000003ddu, 0x000200f8u, 0x000003dau, 0x0007004fu, 0x00000009u, 0x000003dcu,
++    0x0000024fu, 0x0000024fu, 0x00000001u, 0x00000002u, 0x000200f9u, 0x000003e0u, 0x000200f8u, 0x000003ddu,
++    0x0007004fu, 0x00000009u, 0x000003dfu, 0x0000024fu, 0x0000024fu, 0x00000000u, 0x00000003u, 0x000200f9u,
++    0x000003e0u, 0x000200f8u, 0x000003e0u, 0x000700f5u, 0x00000009u, 0x00000491u, 0x000003dcu, 0x000003dau,
++    0x000003dfu, 0x000003ddu, 0x00050051u, 0x00000006u, 0x000003e3u, 0x00000226u, 0x00000001u, 0x000500bau,
++    0x00000018u, 0x000003e4u, 0x000003e3u, 0x00000022u, 0x000300f7u, 0x000003ebu, 0x00000000u, 0x000400fau,
++    0x000003e4u, 0x000003e5u, 0x000003e8u, 0x000200f8u, 0x000003e5u, 0x00050051u, 0x00000006u, 0x000003e7u,
++    0x00000491u, 0x00000001u, 0x000200f9u, 0x000003ebu, 0x000200f8u, 0x000003e8u, 0x00050051u, 0x00000006u,
++    0x000003eau, 0x00000491u, 0x00000000u, 0x000200f9u, 0x000003ebu, 0x000200f8u, 0x000003ebu, 0x000700f5u,
++    0x00000006u, 0x00000492u, 0x000003e7u, 0x000003e5u, 0x000003eau, 0x000003e8u, 0x0007000cu, 0x00000006u,
++    0x000003edu, 0x00000001u, 0x00000028u, 0x00000492u, 0x00000022u, 0x00050041u, 0x00000254u, 0x00000255u,
++    0x00000253u, 0x00000031u, 0x0004003du, 0x0000002cu, 0x00000256u, 0x00000255u, 0x000500c7u, 0x0000002cu,
++    0x00000257u, 0x00000256u, 0x00000031u, 0x000500abu, 0x00000018u, 0x00000258u, 0x00000257u, 0x0000002du,
++    0x00050051u, 0x00000006u, 0x000003f9u, 0x0000021fu, 0x00000000u, 0x00050051u, 0x00000006u, 0x000003fbu,
++    0x0000021fu, 0x00000001u, 0x0007000cu, 0x00000006u, 0x000003fcu, 0x00000001u, 0x00000025u, 0x000003f9u,
++    0x000003fbu, 0x0007000cu, 0x00000006u, 0x000003ffu, 0x00000001u, 0x00000025u, 0x000003edu, 0x000003fcu,
++    0x0006000cu, 0x00000009u, 0x00000401u, 0x00000001u, 0x00000004u, 0x00000226u, 0x00050050u, 0x00000009u,
++    0x00000404u, 0x000003ffu, 0x000003ffu, 0x00050083u, 0x00000009u, 0x00000405u, 0x0000021fu, 0x00000404u,
++    0x00050083u, 0x00000009u, 0x00000406u, 0x00000401u, 0x00000405u, 0x0007000cu, 0x00000009u, 0x00000408u,
++    0x00000001u, 0x00000028u, 0x00000406u, 0x000000e2u, 0x000500bau, 0x00000018u, 0x0000040bu, 0x000003ffu,
++    0x000001b9u, 0x000500a7u, 0x00000018u, 0x0000040cu, 0x00000258u, 0x0000040bu, 0x000300f7u, 0x00000412u,
++    0x00000000u, 0x000400fau, 0x0000040cu, 0x0000040du, 0x00000412u, 0x000200f8u, 0x0000040du, 0x00050085u,
++    0x00000006u, 0x00000410u, 0x000003fcu, 0x000001c0u, 0x000500b8u, 0x00000018u, 0x00000411u, 0x000003ffu,
++    0x00000410u, 0x000200f9u, 0x00000412u, 0x000200f8u, 0x00000412u, 0x000700f5u, 0x00000018u, 0x00000413u,
++    0x0000040cu, 0x000003ebu, 0x00000411u, 0x0000040du, 0x000300f7u, 0x00000418u, 0x00000000u, 0x000400fau,
++    0x00000413u, 0x00000414u, 0x00000418u, 0x000200f8u, 0x00000414u, 0x00050051u, 0x00000006u, 0x00000416u,
++    0x00000408u, 0x00000000u, 0x000500bau, 0x00000018u, 0x00000417u, 0x00000416u, 0x00000022u, 0x000200f9u,
++    0x00000418u, 0x000200f8u, 0x00000418u, 0x000700f5u, 0x00000018u, 0x00000419u, 0x00000413u, 0x00000412u,
++    0x00000417u, 0x00000414u, 0x000300f7u, 0x0000041eu, 0x00000000u, 0x000400fau, 0x00000419u, 0x0000041au,
++    0x0000041eu, 0x000200f8u, 0x0000041au, 0x00050051u, 0x00000006u, 0x0000041cu, 0x00000408u, 0x00000001u,
++    0x000500bau, 0x00000018u, 0x0000041du, 0x0000041cu, 0x00000022u, 0x000200f9u, 0x0000041eu, 0x000200f8u,
++    0x0000041eu, 0x000700f5u, 0x00000018u, 0x0000041fu, 0x00000419u, 0x00000418u, 0x0000041du, 0x0000041au,
++    0x000300f7u, 0x0000043du, 0x00000000u, 0x000400fau, 0x0000041fu, 0x00000420u, 0x0000043au, 0x000200f8u,
++    0x00000420u, 0x0007000cu, 0x00000006u, 0x00000423u, 0x00000001u, 0x00000028u, 0x000003fcu, 0x000001d5u,
++    0x00050088u, 0x00000006u, 0x00000424u, 0x000003ffu, 0x00000423u, 0x0008000cu, 0x00000006u, 0x00000426u,
++    0x00000001u, 0x00000031u, 0x000001dau, 0x000001c0u, 0x00000424u, 0x0008000cu, 0x00000006u, 0x00000427u,
++    0x00000001u, 0x0000002eu, 0x000001d9u, 0x0000017eu, 0x00000426u, 0x00050088u, 0x00000009u, 0x0000042bu,
++    0x00000408u, 0x00000404u, 0x00050051u, 0x00000006u, 0x0000042du, 0x0000042bu, 0x00000000u, 0x0007000cu,
++    0x00000006u, 0x0000042fu, 0x00000001u, 0x0000001au, 0x0000042du, 0x00000427u, 0x00050051u, 0x00000006u,
++    0x00000431u, 0x0000042bu, 0x00000001u, 0x0007000cu, 0x00000006u, 0x00000433u, 0x00000001u, 0x0000001au,
++    0x00000431u, 0x00000427u, 0x00050081u, 0x00000006u, 0x00000434u, 0x0000042fu, 0x00000433u, 0x00050088u,
++    0x00000006u, 0x00000436u, 0x00000029u, 0x00000427u, 0x0007000cu, 0x00000006u, 0x00000437u, 0x00000001u,
++    0x0000001au, 0x00000434u, 0x00000436u, 0x00050085u, 0x00000006u, 0x00000439u, 0x00000437u, 0x000003ffu,
++    0x000200f9u, 0x0000043du, 0x000200f8u, 0x0000043au, 0x0006000cu, 0x00000006u, 0x0000043cu, 0x00000001u,
++    0x00000042u, 0x00000408u, 0x000200f9u, 0x0000043du, 0x000200f8u, 0x0000043du, 0x000700f5u, 0x00000006u,
++    0x00000493u, 0x00000439u, 0x00000420u, 0x0000043cu, 0x0000043au, 0x00050051u, 0x00000006u, 0x00000440u,
++    0x00000406u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000442u, 0x00000406u, 0x00000001u, 0x0007000cu,
++    0x00000006u, 0x00000443u, 0x00000001u, 0x00000028u, 0x00000440u, 0x00000442u, 0x0007000cu, 0x00000006u,
++    0x00000444u, 0x00000001u, 0x00000025u, 0x00000443u, 0x00000022u, 0x00050081u, 0x00000006u, 0x00000445u,
++    0x00000493u, 0x00000444u, 0x00050083u, 0x00000006u, 0x00000447u, 0x00000445u, 0x000003ffu, 0x00050088u,
++    0x00000006u, 0x00000261u, 0x00000029u, 0x0000020au, 0x00050088u, 0x00000006u, 0x00000262u, 0x00000447u,
++    0x00000261u, 0x00050083u, 0x00000006u, 0x00000263u, 0x0000017cu, 0x00000262u, 0x0008000cu, 0x00000006u,
++    0x00000264u, 0x00000001u, 0x0000002bu, 0x00000263u, 0x00000022u, 0x00000029u, 0x00050085u, 0x00000006u,
++    0x00000266u, 0x00000490u, 0x00000264u, 0x000200f9u, 0x00000238u, 0x000200f8u, 0x00000238u, 0x000700f5u,
++    0x00000006u, 0x0000049bu, 0x0000024au, 0x00000240u, 0x00000266u, 0x0000043du, 0x0004003du, 0x00000007u,
++    0x0000026au, 0x00000269u, 0x0005008eu, 0x00000007u, 0x0000026cu, 0x0000026au, 0x0000049bu, 0x0003003eu,
++    0x00000268u, 0x0000026cu, 0x000100fdu, 0x00010038u,
++};
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2026-12-31 23:24:28.954054974 +0330
++++ b/pkg/ui/android/host/vulkan_android.c	2026-12-31 23:27:22.268673864 +0330
+@@ -59,6 +59,7 @@
+ #include "image_store.h"
+ #include "text_atlas_android.h"
+ #include "shaders_spv.h"
++#include "shaders_fill_spv.h"
+ #include "shaders_card_spv.h"
+ #include "vulkan_text_android.h"
+ 
+@@ -247,7 +248,9 @@
+     VkDescriptorSetLayout pixel_layout;
+     VkDescriptorPool pixel_pool;
+     const AndroidImages *images;
+-    VkPipeline pipeline;
++    // `fill_pipeline` draws quads that are only a fill; `plain` has one bit for each quad of the frame.
++    VkPipeline pipeline, fill_pipeline;
++    uint32_t plain[BLOOD_VK_MAX_QUADS / 32u];
+     BloodVkText *text_pass;
+     QuadInst *quad_scratch;
+     TextRun *text_run_scratch;
+@@ -714,9 +717,9 @@
+     return true;
+ }
+ 
+-static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card) {
++static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card, bool fill) {
+     const VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_vert) : sizeof(k_blood_android_quad_vert_spv), .pCode = card ? card_vert : k_blood_android_quad_vert_spv };
+-    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_frag) : sizeof(k_blood_android_quad_frag_spv), .pCode = card ? card_frag : k_blood_android_quad_frag_spv };
++    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_frag) : fill ? sizeof(k_blood_android_quad_fill_frag_spv) : sizeof(k_blood_android_quad_frag_spv), .pCode = card ? card_frag : fill ? k_blood_android_quad_fill_frag_spv : k_blood_android_quad_frag_spv };
+     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, mod_tmp = VK_NULL_HANDLE;
+     VkResult rc = r->vk.CreateShaderModule(r->device, &vci, NULL, &mod_tmp);
+     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+@@ -772,6 +775,7 @@
+     r->vk.DestroyShaderModule(r->device, vert, NULL);
+     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+     if (card) r->card.pipeline = pipe_tmp;
++    else if (fill) r->fill_pipeline = pipe_tmp;
+     else r->pipeline = pipe_tmp;
+     return true;
+ }
+@@ -922,7 +926,7 @@
+         VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+             .setLayoutCount = 1, .pSetLayouts = &c->bindings, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+         CARD_CREATE(CreatePipelineLayout, layout, layout);
+-        if (!vk_create_pipeline(r, true)) goto fail;
++        if (!vk_create_pipeline(r, true, false)) goto fail;
+     }
+ #undef CARD_CREATE
+     return true;
+@@ -1003,9 +1007,12 @@
+     bool had_card = r->card.pipeline != VK_NULL_HANDLE;
+     card_destroy(r);
+     if (r->pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->pipeline, NULL); r->pipeline = VK_NULL_HANDLE; }
++    if (r->fill_pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->fill_pipeline, NULL); r->fill_pipeline = VK_NULL_HANDLE; }
+     if (r->render_pass != VK_NULL_HANDLE) { r->vk.DestroyRenderPass(r->device, r->render_pass, NULL); r->render_pass = VK_NULL_HANDLE; }
+     r->view_format = VK_FORMAT_UNDEFINED;
+-    if (!vk_create_render_pass(r, view_fmt, false) || !vk_create_pipeline(r, false)) return false;
++    if (!vk_create_render_pass(r, view_fmt, false) || !vk_create_pipeline(r, false, false)) return false;
++    // Without it the general pipeline draws the plain fills too.
++    if (!vk_create_pipeline(r, false, true) && r->device_lost) return false;
+     r->view_format = view_fmt;
+     if (had_card && !card_ensure_pipeline(r) && r->device_lost) return false;
+     bool text_dev_lost = false;
+@@ -1404,6 +1411,23 @@
+             if (clips != NULL && ci < nc) draws->cards.clips[mi] = clips[ci];
+         }
+     }
++    memset(r->plain, 0, ((size_t)n + 31u) / 32u * sizeof(r->plain[0]));
++    // Read the source, not the mapped copy, which may be uncached. Card markers have left the list, so walk both.
++    const QuadInst *src = scratch;
++    for (uint32_t i = 0u, at = 0u; i < base + ov && at < n; i++) {
++        if (src[i].kind == VK_CARD_ROTATE || src[i].kind == VK_CARD_STRETCH) continue;
++        float rect[4], border[4], shadow[4], second[4];
++        memcpy(rect, &src[i].rect, sizeof(rect));
++        if (!vk_finite4(rect)) continue;
++        vk_unpack_f16x4(border, &src[i].border);
++        vk_unpack_f16x4(shadow, &src[i].shadow);
++        vk_unpack_f16x4(second, &src[i].second_ink);
++        bool other_kind = src[i].kind != 0u && src[i].kind < 64u;
++        bool has_border = border[0] > 0.01f && second[3] > 0.001f;
++        bool has_shadow = shadow[0] > 0.01f && shadow[3] > 0.001f;
++        if (!other_kind && !has_border && !has_shadow) r->plain[at / 32u] |= 1u << (at % 32u);
++        at++;
++    }
+     draws->first[TRIANGLE] = n;
+     ui_partition_tris_banded(tri, nt, nc, scratch, nt, &base, NULL, NULL, &ov, NULL, NULL);
+     const TriInst *tris = scratch;
+@@ -1932,6 +1956,8 @@
+     return out_n;
+ }
+ 
++static bool vk_is_plain(const BloodAndroidRenderer *r, uint32_t i) { return r->fill_pipeline != VK_NULL_HANDLE && (r->plain[i / 32u] >> (i % 32u) & 1u) != 0u; }
++
+ static bool vk_record_frame(
+     BloodAndroidRenderer *r, const BloodVkFrame *f, uint32_t frame_idx, uint32_t img_idx,
+     VkDraws *draws,
+@@ -2026,16 +2052,23 @@
+             for (uint32_t type = 0; type < DRAW_TYPES; type++) {
+                 uint32_t count = draws->counts[type][b];
+                 if (!count) continue;
+-                if (bound != 1u) {
+-                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->pipeline);
++                // Runs of plain fills go through the short shader. Runs keep their order.
++                for (uint32_t end = first[type] + count; first[type] < end;) {
++                uint32_t at = first[type], to = end;
++                bool fill = type == RECT && vk_is_plain(r, at);
++                if (type == RECT) for (to = at + 1u; to < end && vk_is_plain(r, to) == fill; to++) { }
++                uint32_t want = fill ? 3u : 1u;
++                if (bound != want) {
++                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, fill ? r->fill_pipeline : r->pipeline);
+                     r->vk.CmdPushConstants(f->cmd_buf, r->pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(pc), &pc);
+                     r->vk.CmdBindVertexBuffers(f->cmd_buf, 0u, 1u, &f->vb, &off);
+                     r->vk.CmdBindDescriptorSets(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                         r->pipeline_layout, 0, 1, &f->pixel_set, 0, NULL);
+-                    bound = 1u;
++                    bound = want;
++                }
++                r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, to - at, 0, at);
++                first[type] = to;
+                 }
+-                r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, count, 0, first[type]);
+-                first[type] += count;
+             }
+             if (tprep->band_counts[b] > 0u) {
+                 if (bound != 2u) {
+@@ -2161,6 +2194,7 @@
+             vk_destroy_swapchain(r);
+             card_destroy(r);
+             if (r->pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->pipeline, NULL);
++            if (r->fill_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->fill_pipeline, NULL);
+             if (r->pixel_pool) r->vk.DestroyDescriptorPool(r->device, r->pixel_pool, NULL);
+             if (r->pixel_layout) r->vk.DestroyDescriptorSetLayout(r->device, r->pixel_layout, NULL);
+             if (r->pipeline_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL) r->vk.DestroyPipelineLayout(r->device, r->pipeline_layout, NULL);
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2026-12-31 23:27:22.248663864 +0330
++++ b/pkg/ui/android/host/vulkan_android_test.c	2026-12-31 23:28:04.361711053 +0330
+@@ -5001,9 +5001,9 @@
+     CHECK(g_render_pass_format == VK_FORMAT_B8G8R8A8_SRGB);
+     CHECK(g_create_render_pass_calls == 1);
+     CHECK(g_destroy_render_pass_calls == 0);
+-    CHECK(g_create_shader_module_calls == 2);
+-    CHECK(g_destroy_shader_module_calls == 2);
+-    CHECK(g_create_graphics_pipelines_calls == 1);
++    CHECK(g_create_shader_module_calls == 4);
++    CHECK(g_destroy_shader_module_calls == 4);
++    CHECK(g_create_graphics_pipelines_calls == 2);
+     CHECK(g_destroy_pipeline_calls == 0);
+     CHECK(g_text_rebuild_calls == 0);
+ 
+@@ -5024,9 +5024,9 @@
+     CHECK(g_render_pass_format == VK_FORMAT_B8G8R8A8_SRGB);
+     CHECK(g_create_render_pass_calls == 1);
+     CHECK(g_destroy_render_pass_calls == 1);
+-    CHECK(g_create_shader_module_calls == 2);
+-    CHECK(g_destroy_shader_module_calls == 2);
+-    CHECK(g_create_graphics_pipelines_calls == 1);
++    CHECK(g_create_shader_module_calls == 4);
++    CHECK(g_destroy_shader_module_calls == 4);
++    CHECK(g_create_graphics_pipelines_calls == 2);
+     CHECK(g_destroy_pipeline_calls == 1);
+     CHECK(g_text_rebuild_calls == 1);
+     CHECK(vk_ensure_pipeline(&r_en, VK_FORMAT_B8G8R8A8_SRGB) == true);
+@@ -5094,6 +5094,53 @@
+     return 0;
+ }
+ 
++static VkPipeline fill_bound[8];
++static int fill_binds;
++
++static VKAPI_ATTR void VKAPI_CALL stub_fill_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline p) {
++    (void)cmd; (void)point;
++    if (fill_binds < 8) fill_bound[fill_binds] = p;
++    fill_binds++;
++}
++
++// Plain fills use the short shader, everything else the general one, and the order stays.
++static int run_fill_tests(void) {
++    g_text_ok = true;
++    g_text_device_lost = false;
++    g_text_total_quads = g_text_band0 = 0;
++    g_acquire_rc = VK_SUCCESS;
++    VkPipeline general = (VkPipeline)(uintptr_t)0x51, fill = (VkPipeline)(uintptr_t)0x52;
++    QuadInst q[5];
++    for (int i = 0; i < 5; i++) {
++        q[i] = make_valid_quad();
++        memset(&q[i].border, 0, sizeof(q[i].border));
++        memset(&q[i].second_ink, 0, sizeof(q[i].second_ink));
++        memset(&q[i].shadow, 0, sizeof(q[i].shadow));
++    }
++    set_f16_ones(&q[2].border);
++    set_f16_ones(&q[2].second_ink);
++    q[3].kind = 5;
++    for (int have = 0; have < 2; have++) {
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        r.vk.CmdBindPipeline = stub_fill_bind;
++        r.pipeline = general;
++        r.fill_pipeline = have ? fill : VK_NULL_HANDLE;
++        g_cmd_draw_calls = fill_binds = 0;
++        CHECK(present_frame(&r, q, 5));
++        if (have) {
++            CHECK(g_cmd_draw_calls == 3 && fill_binds == 3);
++            CHECK(draw_first[0] == 0 && draw_first[1] == 2 && draw_first[2] == 4 && g_last_draw_instances == 1);
++            CHECK(fill_bound[0] == fill && fill_bound[1] == general && fill_bound[2] == fill);
++        } else {
++            CHECK(g_cmd_draw_calls == 1 && fill_binds == 1 && fill_bound[0] == general && g_last_draw_instances == 5);
++        }
++        free(r.quad_scratch);
++    }
++    printf("vulkan_android_test[fill]: ok\n");
++    return 0;
++}
++
+ static int run_scene_tests(void) {
+     AndroidImages store = {0};
+     uint8_t rgba[4] = { 250, 140, 20, 255 };
+@@ -5180,6 +5227,7 @@
+     if (test_multi_card()) return 1;
+     if (test_card_pixel_snap()) return 1;
+     if (run_renderer_tests()) return 1;
++    if (run_fill_tests()) return 1;
+     return run_scene_tests();
+ }
+ 
