@@ -1,0 +1,137 @@
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2027-01-01 09:32:34.080530390 +0330
++++ b/pkg/ui/android/host/vulkan_android.c	2027-01-01 09:32:34.080530390 +0330
+@@ -254,6 +254,9 @@
+     // `fill_pipeline` draws quads that are only a fill; `plain` has one bit for each quad of the frame.
+     VkPipeline pipeline, fill_pipeline;
+     uint32_t plain[BLOOD_VK_MAX_QUADS / 32u];
++    // An opaque quad that covers the whole frame below everything else is the clear colour instead.
++    bool has_ground;
++    float ground[4];
+     BloodVkText *text_pass;
+     QuadInst *quad_scratch;
+     TextRun *text_run_scratch;
+@@ -1400,6 +1403,24 @@
+     memcpy(g->clip_radii, &clips[ix].radii, sizeof(g->clip_radii));
+ }
+ 
++// Is the first quad, which `plain` already calls a fill, an opaque ground without corners or a clip?
++static bool vk_take_ground(BloodAndroidRenderer *r, const QuadInst *q, const VkDraws *draws) {
++    if (r->has_ground || draws->cards.count || !draws->counts[RECT][0] || !(r->plain[0] & 1u)) return false;
++    if ((q->flags & (UI_FLAG_CLIP_INDEX | UI_FLAG_OVERLAY)) || vk_encoded(r->view_format)) return false;
++    float rect[4], clip[4], radii[4];
++    memcpy(rect, &q->rect, sizeof(rect));
++    memcpy(clip, &q->clip, sizeof(clip));
++    vk_unpack_f16x4(radii, &q->radii);
++    vk_unpack_f16x4(r->ground, &q->fill);
++    for (int i = 0; i < 4; i++) if (clip[i] != 0.0f || radii[i] != 0.0f) return false;
++    bool swap = vk_transform_swaps_axes(r->pre_transform);
++    float w = (float)(swap ? r->extent.height : r->extent.width), h = (float)(swap ? r->extent.width : r->extent.height), k = r->scale;
++    // As in the shader: a pixel belongs to the quad when its middle does.
++    return vk_finite4(rect) && rect[0] * k <= 0.5f && rect[1] * k <= 0.5f &&
++           (rect[0] + rect[2]) * k >= w - 0.5f && (rect[1] + rect[3]) * k >= h - 0.5f &&
++           r->ground[3] == 1.0f;
++}
++
+ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws *draws,
+     const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt, const ImageInst *images,
+     uint32_t nm, const StrokeInst *lines, uint32_t nl, const ClipRect *clips, uint32_t nc) {
+@@ -1432,6 +1453,11 @@
+         if (!other_kind && !has_border && !has_shadow) r->plain[at / 32u] |= 1u << (at % 32u);
+         at++;
+     }
++    if (n && vk_take_ground(r, src, draws)) {
++        r->has_ground = true;
++        draws->first[RECT] = 1u;
++        draws->counts[RECT][0]--;
++    }
+     draws->first[TRIANGLE] = n;
+     ui_partition_tris_banded(tri, nt, nc, scratch, nt, &base, NULL, NULL, &ov, NULL, NULL);
+     const TriInst *tris = scratch;
+@@ -2003,10 +2029,12 @@
+             if (area.height < cs->size.height) area.height += 1u;
+         }
+         const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, offscreen || r->translucent ? 0.0f : 1.0f } } };
++        VkClearValue ground = clear;
++        if (!offscreen && r->has_ground) memcpy(ground.color.float32, r->ground, sizeof(r->ground));
+         const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+             .renderPass = offscreen ? c->pass : r->render_pass,
+             .framebuffer = offscreen ? cs->framebuffer : r->framebuffers[img_idx],
+-            .renderArea = { .extent = area }, .clearValueCount = 1, .pClearValues = &clear };
++            .renderArea = { .extent = area }, .clearValueCount = 1, .pClearValues = &ground };
+         const VkViewport vp = { 0, 0, (float)size.width, (float)size.height, 0, 1 };
+         const VkRect2D sc = { .extent = size };
+         r->vk.CmdBeginRenderPass(f->cmd_buf, &rp, VK_SUBPASS_CONTENTS_INLINE);
+@@ -2554,6 +2582,7 @@
+     uint32_t fb_cn = (clips == NULL) ? 0u : (nc > UI_CLIP_CAP ? UI_CLIP_CAP : nc);
+     VkDraws draws = {0};
+     nq = dst_cap;
++    r->has_ground = false;
+     if (nt > BLOOD_VK_MAX_QUADS - nq) nt = BLOOD_VK_MAX_QUADS - nq;
+     if (nm > BLOOD_VK_MAX_QUADS - nq - nt) nm = BLOOD_VK_MAX_QUADS - nq - nt;
+     if (nl > BLOOD_VK_MAX_QUADS - nq - nt - nm) nl = BLOOD_VK_MAX_QUADS - nq - nt - nm;
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 09:32:34.084532389 +0330
++++ b/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 09:32:34.084532389 +0330
+@@ -5199,6 +5199,53 @@
+     return 0;
+ }
+ 
++// An opaque ground below everything becomes the clear colour; anything else stays a quad.
++static int run_ground_tests(void) {
++    g_text_ok = true;
++    g_text_device_lost = false;
++    g_text_total_quads = g_text_band0 = 0;
++    g_acquire_rc = VK_SUCCESS;
++    for (int way = 0; way < 11; way++) {
++        QuadInst q[2];
++        for (int i = 0; i < 2; i++) {
++            q[i] = make_valid_quad();
++            memset(&q[i].radii, 0, sizeof(q[i].radii));
++            memset(&q[i].border, 0, sizeof(q[i].border));
++            memset(&q[i].second_ink, 0, sizeof(q[i].second_ink));
++            memset(&q[i].shadow, 0, sizeof(q[i].shadow));
++        }
++        const uint16_t ink[4] = { 0x3400u, 0x3800u, 0x3A00u, way == 1 ? 0x3800u : 0x3C00u }; // 0.25, 0.5, 0.75
++        memcpy(&q[0].fill, ink, sizeof(ink));
++        // BloodView rounds its size down to 1/16 dp, so the ground may end a little before the last pixel does.
++        q[0].rect = (blood_f32x4){ 0.0f, 0.0f, way == 2 ? 63.4f : 63.9375f, 64.0f };
++        if (way == 3) set_f16_ones(&q[0].radii);
++        if (way == 4) q[0].clip = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 32.0f };
++        if (way == 5) q[0].kind = 5u;
++        if (way == 6) q[0].flags = UI_FLAG_CLIP_INDEX;
++        if (way == 7) q[0].flags = UI_FLAG_OVERLAY;
++        if (way == 8) { QuadInst t = q[0]; q[0] = q[1]; q[1] = t; }
++        if (way == 10) { set_f16_ones(&q[0].border); set_f16_ones(&q[0].second_ink); }
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        r.view_format = way == 9 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
++        g_cmd_draw_calls = 0;
++        CHECK(present_frame(&r, q, 2u));
++        const float *c = g_clear.color.float32;
++        if (way == 0) {
++            CHECK(c[0] == 0.25f && c[1] == 0.5f && c[2] == 0.75f && c[3] == 1.0f);
++            CHECK(g_cmd_draw_calls == 1 && draw_first[0] == 1u && g_last_draw_instances == 1u);
++            CHECK(present_frame(&r, NULL, 0u)); // The next frame does not inherit it.
++            CHECK(c[0] == 0.0f && c[3] == 1.0f);
++        } else {
++            CHECK(c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 1.0f);
++            CHECK(draw_first[0] == 0u);
++        }
++        free(r.quad_scratch);
++    }
++    printf("vulkan_android_test[ground]: ok\n");
++    return 0;
++}
++
+ static int run_scene_tests(void) {
+     AndroidImages store = {0};
+     uint8_t rgba[4] = { 250, 140, 20, 255 };
+@@ -5287,6 +5334,7 @@
+     if (run_renderer_tests()) return 1;
+     if (run_fill_tests()) return 1;
+     if (run_pace_tests()) return 1;
++    if (run_ground_tests()) return 1;
+     return run_scene_tests();
+ }
+ 

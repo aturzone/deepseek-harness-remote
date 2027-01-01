@@ -8,7 +8,7 @@ Checks what really ships, vendored code included:
   - no android/webkit name in the dex;
   - no class outside ir.aturzone.openhub, except org.bloodlang.ui: the Android view of the pinned Blood,
     compiled from the staged copy of vendor/blood;
-  - every shader that a listed patch adds to the staged Blood is in the native library (D-136);
+  - every shader and Java class that a listed patch adds to the staged Blood is in the native library and the dex (D-136);
   - permissions, exported components and version equal to the reviewed manifest and tools/toolchain.toml;
   - the Attention widget: its receiver, not exported, its class and its resources (D-131);
   - a file named *-release.apk holds no trace of the demo adapter (D-26). B3 must show that this check
@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from _vendor import added_shaders
+from _vendor import added
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("Lir/aturzone/openhub/", "Lorg/bloodlang/ui/")
@@ -119,7 +119,7 @@ def read_manifest(data):
 # --- Inspection -------------------------------------------------------------------------------------
 
 
-def inspect(apk, release, version, permissions, exported, shaders):
+def inspect(apk, release, version, permissions, exported, shaders, patched_classes):
     """Every problem of one APK."""
     problems = []
     with zipfile.ZipFile(apk) as archive:
@@ -135,9 +135,10 @@ def inspect(apk, release, version, permissions, exported, shaders):
             if f"L{WIDGET.replace('.', '/')};" not in classes:
                 problems.append(f"D-131 {name} lacks {WIDGET}")
             problems += [f"I-13 {name} defines {c}" for c in classes if not c.startswith(PACKAGES)]
+            problems += [f"D-136 {name} lacks {c}, which a listed patch adds" for c in patched_classes if c not in classes]
         library = archive.read(LIBRARY) if LIBRARY in names else b""
-        problems += [f"D-136 {LIBRARY} lacks the shader of {path}, which a listed patch adds"
-                     for path, words in shaders.items() if not words or words not in library]
+        problems += [f"D-136 {LIBRARY} lacks the shader {shader}, which a listed patch adds"
+                     for shader, words in shaders.items() if not words or words not in library]
         if release:
             for name in names:
                 if "/demo/" in f"/{name}" or any(mark in archive.read(name) for mark in DEMO):
@@ -221,14 +222,14 @@ def self_test():
             ("service", {"name": "ir.aturzone.openhub.A", "exported": False}), ("receiver", {"name": WIDGET, "exported": False})]
     own = ["Lir/aturzone/openhub/HubActivity;", "Lorg/bloodlang/ui/BloodView;", f"L{WIDGET.replace('.', '/')};"]
 
-    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False, widget=WIDGET_FILES, shaders=None):
+    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False, widget=WIDGET_FILES, shaders=None, patched=()):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as out:
             out.writestr("AndroidManifest.xml", make_manifest(elements, utf8))
             out.writestr("classes.dex", make_dex(classes, strings))
             for name, data in {**dict.fromkeys(widget, b"0"), **(extra or {})}.items():
                 out.writestr(name, data)
-        problems = inspect(archive, release, "0.0.15", set(), {hub}, shaders or {})
+        problems = inspect(archive, release, "0.0.15", set(), {hub}, shaders or {}, patched)
         good = any(wanted in p for p in problems) if wanted else not problems
         return [] if good else [f"{label}: wanted {wanted or 'no problem'}, got {problems}"]
 
@@ -252,6 +253,8 @@ def self_test():
         *run("patched shader in the library", None, extra={LIBRARY: b"..\3\2\x23\7.."}, shaders={"a_spv.h": b"\3\2\x23\7"}),
         *run("library without the patched shader", "D-136", extra={LIBRARY: b"...."}, shaders={"a_spv.h": b"\3\2\x23\7"}),
         *run("patched shader and no library", "D-136", shaders={"a_spv.h": b"\3\2\x23\7"}),
+        *run("patched class", None, patched=own[1:2]),
+        *run("no patched class", "D-136", patched=["Lorg/bloodlang/ui/FrameBacklog;"]),
     ]
 
 
@@ -266,10 +269,10 @@ if __name__ == "__main__":
     with open(ROOT / "tools/toolchain.toml", "rb") as pins:
         pinned = tomllib.load(pins)["app"]["version_name"]
     reviewed = reviewed_manifest()
-    patched = added_shaders(ROOT)
+    shaders, classes = added(ROOT)
     failed = False
     for file in arguments:
-        issues = inspect(file, file.endswith("-release.apk"), pinned, *reviewed, patched)
+        issues = inspect(file, file.endswith("-release.apk"), pinned, *reviewed, shaders, classes)
         print("\n".join(f"{file}: {issue}" for issue in issues) or f"{file}: ok")
         failed = failed or bool(issues)
     sys.exit(1 if failed else 0)

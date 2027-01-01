@@ -1,0 +1,125 @@
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
+@@ -254,7 +254,7 @@
+     // `fill_pipeline` draws quads that are only a fill; `plain` has one bit for each quad of the frame.
+     VkPipeline pipeline, fill_pipeline;
+     uint32_t plain[BLOOD_VK_MAX_QUADS / 32u];
+-    // An opaque quad that covers the whole frame below everything else is the clear colour instead.
++    // An opaque quad or triangle that covers the whole frame below everything else is the clear colour instead.
+     bool has_ground;
+     float ground[4];
+     BloodVkText *text_pass;
+@@ -1421,6 +1421,32 @@
+            r->ground[3] == 1.0f;
+ }
+ 
++// The same for a triangle that reaches over every corner of the frame, as a caller draws to keep its ground cheap.
++static bool vk_take_ground_tri(BloodAndroidRenderer *r, const TriInst *t, const VkDraws *draws) {
++    if (r->has_ground || draws->cards.count || draws->counts[RECT][0] || vk_encoded(r->view_format)) return false;
++    if (t->meta[0] != UI_NO_CLIP || (t->meta[1] & UI_FLAG_OVERLAY) || ui_tri_band(t) != 0u) return false;
++    if (memcmp(&t->ink_a, &t->ink_b, sizeof(t->ink_a)) || memcmp(&t->ink_a, &t->ink_c, sizeof(t->ink_a))) return false;
++    vk_unpack_f16x4(r->ground, &t->ink_a);
++    bool swap = vk_transform_swaps_axes(r->pre_transform);
++    float w = (float)(swap ? r->extent.height : r->extent.width), h = (float)(swap ? r->extent.width : r->extent.height);
++    const float at[3][2] = { { t->a[0], t->a[1] }, { t->b[0], t->b[1] }, { t->c[0], t->c[1] } };
++    // The middle of each corner pixel lies inside, and at least a hundredth of a pixel away from every edge.
++    int side = 0;
++    for (int e = 0; e < 3; e++) {
++        float ax = at[e][0] * r->scale, ay = at[e][1] * r->scale;
++        float dx = at[(e + 1) % 3][0] * r->scale - ax, dy = at[(e + 1) % 3][1] * r->scale - ay;
++        float need = 0.01f * hypotf(dx, dy);
++        for (int c = 0; c < 4; c++) {
++            float x = (c & 1) ? w - 0.5f : 0.5f, y = (c & 2) ? h - 0.5f : 0.5f;
++            float cross = dx * (y - ay) - dy * (x - ax);
++            int now = cross > need ? 1 : cross < -need ? -1 : 0;
++            if (!now || (side && now != side)) return false; // Also for a number that is not finite.
++            side = now;
++        }
++    }
++    return r->ground[3] == 1.0f;
++}
++
+ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws *draws,
+     const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt, const ImageInst *images,
+     uint32_t nm, const StrokeInst *lines, uint32_t nl, const ClipRect *clips, uint32_t nc) {
+@@ -1472,6 +1498,11 @@
+         vk_set_clip(g, clips, t->meta[0]);
+         draws->counts[TRIANGLE][(i < base ? 0 : 256) + ui_tri_band(t)]++;
+     }
++    if (base && vk_take_ground_tri(r, tris, draws)) {
++        r->has_ground = true;
++        draws->first[TRIANGLE]++;
++        draws->counts[TRIANGLE][0]--;
++    }
+     draws->first[IMAGE] = n;
+     ui_partition_images_banded(images, nm, nc, scratch, nm, &base, NULL, NULL, &ov, NULL, NULL);
+     const ImageInst *sorted = scratch;
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
+@@ -5246,6 +5246,56 @@
+     return 0;
+ }
+ 
++// A triangle that reaches over the whole frame is the clear colour too. Every other first triangle stays drawn.
++static int run_ground_tri_tests(void) {
++    g_text_ok = true;
++    g_text_device_lost = false;
++    g_text_total_quads = g_text_band0 = 0;
++    g_acquire_rc = VK_SUCCESS;
++    const uint16_t ink[4] = { 0x3400u, 0x3800u, 0x3A00u, 0x3C00u }; // 0.25, 0.5, 0.75, 1
++    for (int way = 0; way < 15; way++) {
++        TriInst t[2] = { { .a = { 0, 0 }, .b = { 256, 0 }, .c = { 0, 256 }, .meta = { UI_NO_CLIP } } };
++        memcpy(&t[0].ink_a, ink, sizeof(ink));
++        memcpy(&t[0].ink_b, ink, sizeof(ink));
++        memcpy(&t[0].ink_c, ink, sizeof(ink));
++        QuadInst q = make_valid_quad();
++        ClipRect clip = { .rect = { 0, 0, 64, 64 } };
++        uint32_t quads = 0u;
++        if (way == 1) { blood_f32x2 b = t[0].b; t[0].b = t[0].c; t[0].c = b; } // The other way round.
++        if (way == 3) ((uint16_t *)&t[0].ink_c)[0] = 0x3800u;
++        if (way == 4) for (int i = 0; i < 3; i++) ((uint16_t *)&t[0].ink_a + 4 * i)[3] = 0x3800u;
++        if (way == 5) t[0].meta[0] = 0u;
++        if (way == 6) t[0].meta[1] = UI_FLAG_OVERLAY;
++        if (way == 7) t[0].meta[1] = 1u << UI_TRI_BAND_SHIFT;
++        if (way == 8) quads = 1u; // Something lies below it.
++        if (way == 9) t[0].b = (blood_f32x2){ 126.9f, 0 }, t[0].c = (blood_f32x2){ 0, 126.9f }; // The far corner of 64 by 64 is just outside.
++        if (way == 10) t[0].a = (blood_f32x2){ 1, 1 };
++        if (way == 11) t[0].b = (blood_f32x2){ NAN, 0 };
++        if (way == 12) t[0].b = t[0].c;
++        if (way == 14) t[0].b = (blood_f32x2){ 128, 0 }, t[0].c = (blood_f32x2){ 0, 128 }; // Just enough.
++        t[1] = t[0];
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        r.view_format = way == 13 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
++        if (way == 2) r.pre_transform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
++        g_cmd_draw_calls = 0;
++        CHECK(blood_vk_present(&r, &q, quads, t, 2u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &clip, 1u, false));
++        const float *c = g_clear.color.float32;
++        if (way <= 2 || way == 14) {
++            CHECK(c[0] == 0.25f && c[1] == 0.5f && c[2] == 0.75f && c[3] == 1.0f);
++            CHECK(g_cmd_draw_calls == 1 && draw_first[0] == 1u && g_last_draw_instances == 1u && draw_vertices[0] == 3u);
++            CHECK(present_frame(&r, NULL, 0u)); // The next frame does not inherit it.
++            CHECK(c[0] == 0.0f && c[3] == 1.0f);
++        } else {
++            CHECK(c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f && c[3] == 1.0f);
++            CHECK(draw_first[0] == 0u && g_last_draw_instances == 2u);
++        }
++        free(r.quad_scratch);
++    }
++    printf("vulkan_android_test[ground-tri]: ok\n");
++    return 0;
++}
++
+ static int run_scene_tests(void) {
+     AndroidImages store = {0};
+     uint8_t rgba[4] = { 250, 140, 20, 255 };
+@@ -5335,6 +5385,7 @@
+     if (run_fill_tests()) return 1;
+     if (run_pace_tests()) return 1;
+     if (run_ground_tests()) return 1;
++    if (run_ground_tri_tests()) return 1;
+     return run_scene_tests();
+ }
+ 

@@ -1941,6 +1941,36 @@ Corrections before posting: remove the "DRAFT, not posted" banner; section 3 mus
 | Priorities | (1) Make 120 Hz P-5 pass without lowering gates/formulas: remaining late starts behind `present()`/display must be fixed in Blood's Android host/renderer (patch series), while keeping visuals identical. (2) Keep the 60 Hz P-5 pass with patches 1+2 and D-138 windowing. (3) Fix quality/performance issues found (e.g. widget thread contention, other long lists not windowed where safely testable). |
 | Evidence | Every Blood change keeps upstream tests (with sanitizers where available) and our checks green; phone results remain explicitly provisional/owner-accepted separately. |
 
+### D-140 The ground costs no fragments (patches 3 and 4)
+
+2027-01-01, wave 9, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
+
+**Found: the GPU is too slow for 120 Hz, and that is why the host waits.** Waves 7 and 8 read the late starts as blocking in `present()`. The blocking is the effect. With D-138 and patches 1 and 2, the time from one hand-over to the next is about 10.8 ms (median; 9.8–12.5 for the middle half) against 8.33, in almost every frame, whatever the phase to the vsync, and it follows the content. The costs that S-6c measured (short shader 2.04 ns for a pixel, long shader 8.10, ground triangle 1.7 ms) predict about 10.0 ms for the product's real frames. So the fix is fewer and cheaper pixels, not another wait.
+
+| Topic | Decision |
+| --- | --- |
+| Patches | `0003-android-vulkan-opaque-ground-as-clear-colour.patch`, byte for byte as offered upstream: a full, opaque, plain box at the bottom becomes the clear colour. `0004-android-vulkan-triangle-ground-as-clear-colour.patch`: the same for the triangle of D-127, which is what our product draws |
+| When not | Cards, a clip, a quad below it, more than one colour, an edge inside a corner pixel, or the encoded colour mode: then it is drawn as before |
+| D-127 | Stays. With the patches a box would do too, but the triangle is correct without them |
+| D-136 | Said patch 3 is not carried because it would do nothing for us. It is the base of patch 4, so it is carried now |
+
+Expected on the phone from the numbers of S-6c: about 1.7 ms less in every frame. **Not measured there.**
+
+### D-141 The inside of a large card is not blended (patch 5)
+
+2027-01-01, wave 9, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
+
+Patch 1 gave plain fills a short shader, but the product's cards have a border, and one border sends the whole card through the long shader.
+
+| Topic | Decision |
+| --- | --- |
+| Patch | `0005-android-vulkan-inside-of-large-quads-without-blending.patch`: a large opaque quad is drawn as its four edge strips, with the shader it always had, and its inside, with a shader that only writes the colour, without blending |
+| Same pixels | The inside is taken only where the long shader gives exactly the fill colour: behind border, corners and inner edges, with a margin. Nothing moves to another shader at an edge. That is why this is allowed where the triangle cards of D-135 were not |
+| Limits | From 16,384 pixels of inside, at most 32 in a frame, none in a frame with card markers |
+| Tried and dropped | Borders in the short shader: one pixel in 21 frames differed on one driver |
+
+Together with D-140 the same model expects a median of about 5.5 ms of GPU time for a scrolled frame instead of 10. It prices text like a short shader, which is a guess. **Not measured on the phone.**
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

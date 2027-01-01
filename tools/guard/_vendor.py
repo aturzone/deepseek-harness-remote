@@ -7,7 +7,7 @@ The `vendor` guard, tools/build, tools/check and tools/measure/build share this 
 tree. vendor/blood is only read.
 
 A patch is applied by the lines of its hunks and nothing else: each hunk must fit exactly where it says. No fuzz, no
-offset. It may change or add files in pkg/ui/android/host/, and never remove, rename or link one. `patch` and `git`
+offset. It may change or add files in the folders of TARGETS, and never remove, rename or link one. `patch` and `git`
 are not used: both accept a hunk that lies some lines away.
 """
 import hashlib
@@ -24,7 +24,10 @@ TREE = "vendor/blood"
 COMMIT = TREE + "/UPSTREAM-COMMIT"
 PATCHES = "vendor/patches"
 FOLDER = PATCHES + "/blood/"
-TARGET = "pkg/ui/android/host/"  # D-136. Widening it needs a decision, so it is not a key of toolchain.toml.
+# The C host (D-136). Widening it needs a decision, so it is not a key of toolchain.toml.
+TARGETS = ("pkg/ui/android/host/",)
+# Tests of upstream, which are not vendored.
+TESTS = re.compile(r"pkg/ui/android/host/\w+_test\.c")
 DECISIONS = "docs/DECISIONS.md"
 ISSUE = re.compile(r"https://github\.com/anomalyco/blood/issues/[1-9]\d*")
 KEYS = {"order", "path", "sha256", "issue", "decision"}
@@ -105,10 +108,10 @@ def apply(data, tree, changed, not_vendored):
     """Put one patch on `tree` as `changed` already alters it. `changed` gets the new content of each file."""
     for path, hunks in parts(data):
         clean = Path(path).as_posix() == path and ".." not in Path(path).parts
-        if not clean or not path.startswith(TARGET):
-            raise Refused(f"may only change files in {TARGET}, and it names {path}")
-        if path in not_vendored:
+        if clean and path in not_vendored:
             continue
+        if not clean or not path.startswith(TARGETS):
+            raise Refused(f"may only change files in {' and '.join(TARGETS)}, and it names {path}")
         file = tree / path
         if file.is_symlink() or file.is_dir():
             raise Refused(f"may only change plain files, and {path} is none")
@@ -212,8 +215,8 @@ def examine(root):
         wrong("[blood.patches] needs patched_tree_sha256")
     not_vendored = table.get("not_vendored", [])
     for path in not_vendored:
-        if not path.startswith(TARGET) or not path.endswith("_test.c") or (tree / path).exists():
-            wrong(f"not_vendored may name only tests of {TARGET} that {TREE} does not hold, and it names {path}")
+        if not TESTS.fullmatch(path) or (tree / path).exists():
+            wrong(f"not_vendored may name only upstream tests that {TREE} does not hold, and it names {path}")
     for number, entry in enumerate(series, 1):
         for message in entry_problems(root, entry, number):
             wrong(message)
@@ -259,15 +262,21 @@ def stage(root, to):
     return digest, len(pins.get("patches", {}).get("series", []))
 
 
-def added_shaders(root):
-    """{path: words as the library holds them} of every shader that the patches add, for the inspection of the APK."""
+def added(root):
+    """What the patches add and the APK must therefore hold: ({name of a shader: its words as the library holds them},
+    [descriptor of a Java class])."""
     _, changed = examine(root)
-    shaders = {}
+    shaders, classes = {}, []
     for path, data in changed.items():
-        if path.endswith("_spv.h") and not (root / TREE / path).exists():
-            words = re.findall(rb"\b(0x[0-9a-fA-F]+)[uU]?\b", data.split(b"{", 1)[1])
-            shaders[path] = b"".join(int(word, 16).to_bytes(4, "little") for word in words)
-    return shaders
+        if (root / TREE / path).exists():
+            continue
+        if path.endswith("_spv.h"):
+            for name, body in re.findall(rb"(\w+)\[\] = \{(.*?)\}", data, re.S):
+                words = re.findall(rb"\b(0x[0-9a-fA-F]+)[uU]?\b", body)
+                shaders[name.decode()] = b"".join(int(word, 16).to_bytes(4, "little") for word in words)
+        elif path.endswith(".java"):
+            classes.append(f"L{path.removeprefix('pkg/ui/android/java/').removesuffix('.java')};")
+    return shaders, classes
 
 
 if __name__ == "__main__":

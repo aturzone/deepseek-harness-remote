@@ -1,0 +1,501 @@
+diff -ruN a/pkg/ui/android/host/shaders/quad_solid.frag b/pkg/ui/android/host/shaders/quad_solid.frag
+--- a/pkg/ui/android/host/shaders/quad_solid.frag	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/shaders/quad_solid.frag	2027-01-01 00:00:00.000000000 +0000
+@@ -0,0 +1,10 @@
++#version 450
++
++// The inside of an opaque fill, where every coverage is 1. It runs with the vertex shader of quad.frag and without
++// blending, and the renderer's scissor keeps it away from corners, borders and clips.
++layout(location = 5) in vec4 v_fill;
++layout(location = 0) out vec4 out_color;
++
++void main() {
++    out_color = v_fill;
++}
+diff -ruN a/pkg/ui/android/host/shaders_fill_spv.h b/pkg/ui/android/host/shaders_fill_spv.h
+--- a/pkg/ui/android/host/shaders_fill_spv.h	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/shaders_fill_spv.h	2027-01-01 00:00:00.000000000 +0000
+@@ -1,5 +1,6 @@
+ // Precompiled from shaders/quad_fill.frag:
+ //   glslc --target-env=vulkan1.1 -O shaders/quad_fill.frag
++// and, the second one, from shaders/quad_solid.frag in the same way.
+ #pragma once
+ 
+ #include <stdint.h>
+@@ -264,3 +265,16 @@
+     0x0000026au, 0x00000269u, 0x0005008eu, 0x00000007u, 0x0000026cu, 0x0000026au, 0x0000049bu, 0x0003003eu,
+     0x00000268u, 0x0000026cu, 0x000100fdu, 0x00010038u,
+ };
++
++static const uint32_t k_blood_android_quad_solid_frag_spv[] = {
++    0x07230203u, 0x00010300u, 0x000d000au, 0x0000000du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
++    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
++    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x0000000bu, 0x00030010u,
++    0x00000004u, 0x00000007u, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000bu,
++    0x0000001eu, 0x00000005u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u,
++    0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u,
++    0x00000003u, 0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00040020u, 0x0000000au,
++    0x00000001u, 0x00000007u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x00050036u, 0x00000002u,
++    0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x00000007u, 0x0000000cu,
++    0x0000000bu, 0x0003003eu, 0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
++};
+diff -ruN a/pkg/ui/android/host/vulkan_android.c b/pkg/ui/android/host/vulkan_android.c
+--- a/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android.c	2027-01-01 00:00:00.000000000 +0000
+@@ -69,6 +69,8 @@
+ #define BLOOD_VK_ACQUIRE_TIMEOUT_NS         1000000000uLL
+ #define BLOOD_VK_MAX_RECREATE_FAILS         3u
+ #define BLOOD_VK_MAX_TEXT_PREPARE_FAILS     3u
++#define BLOOD_VK_MAX_SOLIDS                 32u
++#define BLOOD_VK_MIN_SOLID_PX               16384u // Below it the extra draws cost more than they save.
+ 
+ typedef struct VkQuadGpu {
+     float rect[4], clip[4], radii[4], border[4], fill[4], second_ink[4], shadow[4];
+@@ -217,6 +219,11 @@
+     float overflow_alpha[BLOOD_VK_TEXT_BUCKETS];
+ } CardMarkers;
+ 
++// Pixels, [x0, x1) by [y0, y1) in the unturned frame. Those of the quad `at` whose colour is its fill and nothing else are
++// `in`. It touches none outside `out`.
++typedef struct VkPixels { int32_t x0, y0, x1, y1; } VkPixels;
++typedef struct VkSolid { uint32_t at; VkPixels in, out; } VkSolid;
++
+ struct BloodAndroidRenderer {
+     Card card;
+     void *vk_lib;
+@@ -252,7 +259,10 @@
+     VkDescriptorPool pixel_pool;
+     const AndroidImages *images;
+     // `fill_pipeline` draws quads that are only a fill; `plain` has one bit for each quad of the frame.
+-    VkPipeline pipeline, fill_pipeline;
++    // `solid_pipeline` draws the insides of large opaque ones, with or without a border: `solids`, by rising `at`.
++    VkPipeline pipeline, fill_pipeline, solid_pipeline;
++    VkSolid solids[BLOOD_VK_MAX_SOLIDS];
++    uint32_t solid_count;
+     uint32_t plain[BLOOD_VK_MAX_QUADS / 32u];
+     // An opaque quad or triangle that covers the whole frame below everything else is the clear colour instead.
+     bool has_ground;
+@@ -723,9 +733,12 @@
+     return true;
+ }
+ 
+-static bool vk_create_pipeline(BloodAndroidRenderer *r, bool card, bool fill) {
++typedef enum VkQuadPipe { PIPE_QUAD, PIPE_CARD, PIPE_FILL, PIPE_SOLID } VkQuadPipe;
++
++static bool vk_create_pipeline(BloodAndroidRenderer *r, VkQuadPipe kind) {
++    const bool card = kind == PIPE_CARD, fill = kind == PIPE_FILL, solid = kind == PIPE_SOLID;
+     const VkShaderModuleCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_vert) : sizeof(k_blood_android_quad_vert_spv), .pCode = card ? card_vert : k_blood_android_quad_vert_spv };
+-    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_frag) : fill ? sizeof(k_blood_android_quad_fill_frag_spv) : sizeof(k_blood_android_quad_frag_spv), .pCode = card ? card_frag : fill ? k_blood_android_quad_fill_frag_spv : k_blood_android_quad_frag_spv };
++    const VkShaderModuleCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = card ? sizeof(card_frag) : fill ? sizeof(k_blood_android_quad_fill_frag_spv) : solid ? sizeof(k_blood_android_quad_solid_frag_spv) : sizeof(k_blood_android_quad_frag_spv), .pCode = card ? card_frag : fill ? k_blood_android_quad_fill_frag_spv : solid ? k_blood_android_quad_solid_frag_spv : k_blood_android_quad_frag_spv };
+     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, mod_tmp = VK_NULL_HANDLE;
+     VkResult rc = r->vk.CreateShaderModule(r->device, &vci, NULL, &mod_tmp);
+     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+@@ -762,7 +775,7 @@
+     const VkPipelineRasterizationStateCreateInfo rast = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.0f };
+     const VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+     const VkPipelineColorBlendAttachmentState batt = {
+-        .blendEnable = VK_TRUE,
++        .blendEnable = solid ? VK_FALSE : VK_TRUE, // A solid pixel replaces what is below it.
+         .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorBlendOp = VK_BLEND_OP_ADD,
+         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .alphaBlendOp = VK_BLEND_OP_ADD,
+         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+@@ -782,6 +795,7 @@
+     if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+     if (card) r->card.pipeline = pipe_tmp;
+     else if (fill) r->fill_pipeline = pipe_tmp;
++    else if (solid) r->solid_pipeline = pipe_tmp;
+     else r->pipeline = pipe_tmp;
+     return true;
+ }
+@@ -932,7 +946,7 @@
+         VkPipelineLayoutCreateInfo layout = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+             .setLayoutCount = 1, .pSetLayouts = &c->bindings, .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+         CARD_CREATE(CreatePipelineLayout, layout, layout);
+-        if (!vk_create_pipeline(r, true, false)) goto fail;
++        if (!vk_create_pipeline(r, PIPE_CARD)) goto fail;
+     }
+ #undef CARD_CREATE
+     return true;
+@@ -1014,11 +1028,13 @@
+     card_destroy(r);
+     if (r->pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->pipeline, NULL); r->pipeline = VK_NULL_HANDLE; }
+     if (r->fill_pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->fill_pipeline, NULL); r->fill_pipeline = VK_NULL_HANDLE; }
++    if (r->solid_pipeline != VK_NULL_HANDLE) { r->vk.DestroyPipeline(r->device, r->solid_pipeline, NULL); r->solid_pipeline = VK_NULL_HANDLE; }
+     if (r->render_pass != VK_NULL_HANDLE) { r->vk.DestroyRenderPass(r->device, r->render_pass, NULL); r->render_pass = VK_NULL_HANDLE; }
+     r->view_format = VK_FORMAT_UNDEFINED;
+-    if (!vk_create_render_pass(r, view_fmt, false) || !vk_create_pipeline(r, false, false)) return false;
+-    // Without it the general pipeline draws the plain fills too.
+-    if (!vk_create_pipeline(r, false, true) && r->device_lost) return false;
++    if (!vk_create_render_pass(r, view_fmt, false) || !vk_create_pipeline(r, PIPE_QUAD)) return false;
++    // Without them the general pipeline draws the plain fills too, and no inside is drawn apart.
++    if (!vk_create_pipeline(r, PIPE_FILL) && r->device_lost) return false;
++    if (!vk_create_pipeline(r, PIPE_SOLID) && r->device_lost) return false;
+     r->view_format = view_fmt;
+     if (had_card && !card_ensure_pipeline(r) && r->device_lost) return false;
+     bool text_dev_lost = false;
+@@ -1447,6 +1463,68 @@
+     return r->ground[3] == 1.0f;
+ }
+ 
++// How far inside a box with the largest corner `radius` a smaller box lies whose every point is at least `off` away
++// from the edge. A squircle reaches further into its corner than the circle that is counted with here.
++static float vk_inset(float radius, float off) {
++    float keep = radius - off;
++    return fmaxf(off, keep > 0.0f ? radius - keep * 0.70710677f : radius);
++}
++
++// Narrows [*lo, *hi) to the pixels whose middle lies at least `inset` inside `from` .. `from + size`, in dp.
++static void vk_narrow(int32_t *lo, int32_t *hi, float from, float size, float inset, float scale) {
++    const float slack = 1.0f / 64.0f; // Of a pixel: more than the rounding of a position between three corners.
++    float a = ceilf((from + inset) * scale - 0.5f + slack), b = floorf((from + size - inset) * scale + 0.5f - slack);
++    *lo = (int32_t)fminf(fmaxf(a, (float)*lo), (float)*hi);
++    *hi = (int32_t)fmaxf(fminf(b, (float)*hi), (float)*lo);
++}
++
++static bool vk_near(const float v[4]) { // False for a number that is not finite, too.
++    for (int i = 0; i < 4; i++) if (!(fabsf(v[i]) < 8192.0f)) return false;
++    return true;
++}
++
++// The pixels that the shaders give exactly the fill of a quad without a shadow: inside its corners, border and clip.
++static bool vk_find_solid(const BloodAndroidRenderer *r, const QuadInst *q, const float border[4], bool has_border,
++    const ClipRect *clips, uint32_t nc, VkSolid *out) {
++    float fill[4], rect[4], radii[4], clip[4], round[4] = { 0 };
++    vk_unpack_f16x4(fill, &q->fill);
++    if (r->solid_pipeline == VK_NULL_HANDLE || fill[3] != 1.0f || !(r->scale >= 1.0f) ||
++        fill[0] < 0.0f || fill[1] < 0.0f || fill[2] < 0.0f) return false;
++    memcpy(rect, &q->rect, sizeof(rect));
++    vk_unpack_f16x4(radii, &q->radii);
++    if (q->flags & UI_FLAG_CLIP_INDEX) {
++        uint32_t ci = q->flags >> 16u;
++        if (clips == NULL || ci >= nc) return false;
++        memcpy(clip, &clips[ci].rect, sizeof(clip));
++        memcpy(round, &clips[ci].radii, sizeof(round));
++    } else {
++        memcpy(clip, &q->clip, sizeof(clip));
++    }
++    if (!vk_near(rect) || !vk_near(radii) || !vk_near(clip) || !vk_near(round) || !(border[0] < 8192.0f)) return false;
++    bool swap = vk_transform_swaps_axes(r->pre_transform);
++    VkPixels s = { .x1 = (int32_t)(swap ? r->extent.height : r->extent.width), .y1 = (int32_t)(swap ? r->extent.width : r->extent.height) }, o = s;
++    const float aa = 0.5f / r->scale;
++    float corner = fmaxf(fmaxf(radii[0], radii[1]), fmaxf(radii[2], radii[3]));
++    corner = fmaxf(0.0f, fminf(corner, 0.5f * fminf(rect[2], rect[3])));
++    float inset = vk_inset(corner, has_border ? aa + border[0] : aa), beyond = -1.0f / r->scale; // A pixel further out has no coverage.
++    vk_narrow(&s.x0, &s.x1, rect[0], rect[2], inset, r->scale);
++    vk_narrow(&s.y0, &s.y1, rect[1], rect[3], inset, r->scale);
++    vk_narrow(&o.x0, &o.x1, rect[0], rect[2], beyond, r->scale);
++    vk_narrow(&o.y0, &o.y1, rect[1], rect[3], beyond, r->scale);
++    if (clip[0] != 0.0f || clip[1] != 0.0f || clip[2] != 0.0f || clip[3] != 0.0f) {
++        corner = fmaxf(fmaxf(round[0], round[1]), fmaxf(round[2], round[3]));
++        inset = corner > 0.0f ? vk_inset(corner, aa) : 0.0f;
++        vk_narrow(&s.x0, &s.x1, clip[0], clip[2], inset, r->scale);
++        vk_narrow(&s.y0, &s.y1, clip[1], clip[3], inset, r->scale);
++        vk_narrow(&o.x0, &o.x1, clip[0], clip[2], beyond, r->scale);
++        vk_narrow(&o.y0, &o.y1, clip[1], clip[3], beyond, r->scale);
++    }
++    if (s.x1 <= s.x0 || s.y1 <= s.y0 || (uint64_t)(s.x1 - s.x0) * (uint64_t)(s.y1 - s.y0) < BLOOD_VK_MIN_SOLID_PX) return false;
++    out->in = s;
++    out->out = o;
++    return true;
++}
++
+ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws *draws,
+     const QuadInst *q, uint32_t nq, const TriInst *tri, uint32_t nt, const ImageInst *images,
+     uint32_t nm, const StrokeInst *lines, uint32_t nl, const ClipRect *clips, uint32_t nc) {
+@@ -1477,6 +1555,9 @@
+         bool has_border = border[0] > 0.01f && second[3] > 0.001f;
+         bool has_shadow = shadow[0] > 0.01f && shadow[3] > 0.001f;
+         if (!other_kind && !has_border && !has_shadow) r->plain[at / 32u] |= 1u << (at % 32u);
++        // A card without room for its picture fades its quads later on, so beside cards every quad stays whole.
++        if (!other_kind && !has_shadow && !draws->cards.count && r->solid_count < BLOOD_VK_MAX_SOLIDS &&
++            vk_find_solid(r, &src[i], border, has_border, clips, nc, &r->solids[r->solid_count])) r->solids[r->solid_count++].at = at;
+         at++;
+     }
+     if (n && vk_take_ground(r, src, draws)) {
+@@ -2017,6 +2098,20 @@
+     return out_n;
+ }
+ 
++// Limits drawing to [x0, x1) by [y0, y1) of the unturned frame. False when that is empty.
++static bool vk_scissor(const BloodAndroidRenderer *r, VkCommandBuffer cmd, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
++    if (x1 <= x0 || y1 <= y0) return false;
++    int32_t w = (int32_t)r->extent.width, h = (int32_t)r->extent.height;
++    uint32_t rot = vk_transform_rot_bits(r->pre_transform); // As the vertex shader turns it.
++    VkRect2D at = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
++    if (rot & 1u) at.extent = (VkExtent2D){ (uint32_t)(y1 - y0), (uint32_t)(x1 - x0) };
++    if (rot == 1u) at.offset = (VkOffset2D){ w - y1, x0 };
++    else if (rot == 2u) at.offset = (VkOffset2D){ w - x1, h - y1 };
++    else if (rot == 3u) at.offset = (VkOffset2D){ y0, h - x1 };
++    r->vk.CmdSetScissor(cmd, 0, 1, &at);
++    return true;
++}
++
+ static bool vk_is_plain(const BloodAndroidRenderer *r, uint32_t i) { return r->fill_pipeline != VK_NULL_HANDLE && (r->plain[i / 32u] >> (i % 32u) & 1u) != 0u; }
+ 
+ static bool vk_record_frame(
+@@ -2078,7 +2173,7 @@
+         const VkQuadPushConstants pc = { { vp_w, vp_h }, s, rot | (vk_encoded(r->view_format) ? 4u : 0u) };
+         const BloodVkTextPush tpc = { { vp_w, vp_h }, s, rot };
+         const VkDeviceSize off = f->pixel_capacity;
+-        uint32_t bound = 0u, t_off = 0u;
++        uint32_t bound = 0u, t_off = 0u, solid = offscreen ? r->solid_count : 0u;
+         uint32_t first[DRAW_TYPES];
+         memcpy(first, draws->first, sizeof(first));
+         for (uint32_t b = 0u; b < BLOOD_VK_TEXT_BUCKETS; b++) {
+@@ -2120,6 +2215,12 @@
+                 uint32_t at = first[type], to = end;
+                 bool fill = type == RECT && vk_is_plain(r, at);
+                 if (type == RECT) for (to = at + 1u; to < end && vk_is_plain(r, to) == fill; to++) { }
++                const VkSolid *in = NULL;
++                if (type == RECT) {
++                    while (solid < r->solid_count && r->solids[solid].at < at) solid++;
++                    if (solid < r->solid_count && r->solids[solid].at == at) { in = &r->solids[solid]; to = at + 1u; }
++                    else if (solid < r->solid_count && r->solids[solid].at < to) to = r->solids[solid].at;
++                }
+                 uint32_t want = fill ? 3u : 1u;
+                 if (bound != want) {
+                     r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, fill ? r->fill_pipeline : r->pipeline);
+@@ -2129,7 +2230,22 @@
+                         r->pipeline_layout, 0, 1, &f->pixel_set, 0, NULL);
+                     bound = want;
+                 }
+-                r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, to - at, 0, at);
++                if (in) {
++                    // The same quad five times: around its inside as ever, and the inside by itself. Each pixel is
++                    // drawn once, and its place in the quad stays the same to the last bit.
++                    const VkPixels i = in->in, o = in->out;
++                    if (vk_scissor(r, f->cmd_buf, o.x0, o.y0, o.x1, i.y0)) r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, at);
++                    if (vk_scissor(r, f->cmd_buf, o.x0, i.y1, o.x1, o.y1)) r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, at);
++                    if (vk_scissor(r, f->cmd_buf, o.x0, i.y0, i.x0, i.y1)) r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, at);
++                    if (vk_scissor(r, f->cmd_buf, i.x1, i.y0, o.x1, i.y1)) r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, at);
++                    vk_scissor(r, f->cmd_buf, i.x0, i.y0, i.x1, i.y1);
++                    r->vk.CmdBindPipeline(f->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, r->solid_pipeline);
++                    r->vk.CmdDraw(f->cmd_buf, 6, 1, 0, at);
++                    r->vk.CmdSetScissor(f->cmd_buf, 0, 1, &sc);
++                    bound = 0u;
++                } else {
++                    r->vk.CmdDraw(f->cmd_buf, type == TRIANGLE ? 3 : 6, to - at, 0, at);
++                }
+                 first[type] = to;
+                 }
+             }
+@@ -2258,6 +2374,7 @@
+             card_destroy(r);
+             if (r->pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->pipeline, NULL);
+             if (r->fill_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->fill_pipeline, NULL);
++            if (r->solid_pipeline != VK_NULL_HANDLE && r->vk.DestroyPipeline != NULL) r->vk.DestroyPipeline(r->device, r->solid_pipeline, NULL);
+             if (r->pixel_pool) r->vk.DestroyDescriptorPool(r->device, r->pixel_pool, NULL);
+             if (r->pixel_layout) r->vk.DestroyDescriptorSetLayout(r->device, r->pixel_layout, NULL);
+             if (r->pipeline_layout != VK_NULL_HANDLE && r->vk.DestroyPipelineLayout != NULL) r->vk.DestroyPipelineLayout(r->device, r->pipeline_layout, NULL);
+@@ -2614,6 +2731,7 @@
+     VkDraws draws = {0};
+     nq = dst_cap;
+     r->has_ground = false;
++    r->solid_count = 0u;
+     if (nt > BLOOD_VK_MAX_QUADS - nq) nt = BLOOD_VK_MAX_QUADS - nq;
+     if (nm > BLOOD_VK_MAX_QUADS - nq - nt) nm = BLOOD_VK_MAX_QUADS - nq - nt;
+     if (nl > BLOOD_VK_MAX_QUADS - nq - nt - nm) nl = BLOOD_VK_MAX_QUADS - nq - nt - nm;
+diff -ruN a/pkg/ui/android/host/vulkan_android_test.c b/pkg/ui/android/host/vulkan_android_test.c
+--- a/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
++++ b/pkg/ui/android/host/vulkan_android_test.c	2027-01-01 00:00:00.000000000 +0000
+@@ -5004,9 +5004,9 @@
+     CHECK(g_render_pass_format == VK_FORMAT_B8G8R8A8_SRGB);
+     CHECK(g_create_render_pass_calls == 1);
+     CHECK(g_destroy_render_pass_calls == 0);
+-    CHECK(g_create_shader_module_calls == 4);
+-    CHECK(g_destroy_shader_module_calls == 4);
+-    CHECK(g_create_graphics_pipelines_calls == 2);
++    CHECK(g_create_shader_module_calls == 6);
++    CHECK(g_destroy_shader_module_calls == 6);
++    CHECK(g_create_graphics_pipelines_calls == 3);
+     CHECK(g_destroy_pipeline_calls == 0);
+     CHECK(g_text_rebuild_calls == 0);
+ 
+@@ -5027,9 +5027,9 @@
+     CHECK(g_render_pass_format == VK_FORMAT_B8G8R8A8_SRGB);
+     CHECK(g_create_render_pass_calls == 1);
+     CHECK(g_destroy_render_pass_calls == 1);
+-    CHECK(g_create_shader_module_calls == 4);
+-    CHECK(g_destroy_shader_module_calls == 4);
+-    CHECK(g_create_graphics_pipelines_calls == 2);
++    CHECK(g_create_shader_module_calls == 6);
++    CHECK(g_destroy_shader_module_calls == 6);
++    CHECK(g_create_graphics_pipelines_calls == 3);
+     CHECK(g_destroy_pipeline_calls == 1);
+     CHECK(g_text_rebuild_calls == 1);
+     CHECK(vk_ensure_pipeline(&r_en, VK_FORMAT_B8G8R8A8_SRGB) == true);
+@@ -5296,6 +5296,166 @@
+     return 0;
+ }
+ 
++typedef struct SolidDraw { VkPipeline pipe; VkRect2D at; uint32_t first, count; } SolidDraw;
++static SolidDraw solid_draws[64], solid_now;
++static uint32_t solid_n;
++
++static VKAPI_ATTR void VKAPI_CALL stub_solid_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline p) {
++    (void)cmd; (void)point;
++    solid_now.pipe = p;
++}
++
++static VKAPI_ATTR void VKAPI_CALL stub_solid_scissor(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkRect2D *at) {
++    (void)cmd; (void)first; (void)count;
++    solid_now.at = at[0];
++}
++
++static VKAPI_ATTR void VKAPI_CALL stub_solid_draw(VkCommandBuffer cmd, uint32_t vertices, uint32_t count, uint32_t v0, uint32_t first) {
++    (void)cmd; (void)vertices; (void)v0;
++    solid_now.first = first;
++    solid_now.count = count;
++    if (solid_n < 64u) solid_draws[solid_n] = solid_now;
++    solid_n++;
++}
++
++// Coverage as quad.frag has it for a box with one corner radius for all corners: of the whole box, or of what is
++// `border` inside its edge. Without squircles, which reach further out at a corner.
++static float solid_coverage(const float b[4], float radius, float border, float aa, float x, float y) {
++    float hx = b[2] / 2, hy = b[3] / 2, rad = fminf(radius, fminf(hx, hy));
++    float qx = fabsf(x - b[0] - hx) - (hx - rad), qy = fabsf(y - b[1] - hy) - (hy - rad);
++    float d = hypotf(fmaxf(qx, 0), fmaxf(qy, 0)) + fminf(fmaxf(qx, qy), 0) - rad;
++    if (radius <= 0.01f && border == 0.0f) return qx <= 0 && qy <= 0 ? 1 : 0;
++    return fminf(fmaxf(0.5f - (d + border) / (2 * aa), 0), 1);
++}
++
++static uint16_t solid_half(float v) { // Only for the whole numbers and halves of this test.
++    if (v == 0) return 0;
++    int e = 0;
++    float m = frexpf(v, &e);
++    return (uint16_t)((uint32_t)(e + 14) << 10 | ((uint32_t)(m * 2048) & 1023u));
++}
++
++static uint32_t solid_next(uint32_t *seed, uint32_t n) {
++    *seed = *seed * 1664525u + 1013904223u;
++    return (*seed >> 8) % n;
++}
++
++// Insides of large opaque boxes: only pixels with full coverage, each pixel of a box once, and everything in its order.
++static int run_solid_tests(void) {
++    g_text_ok = true;
++    g_text_device_lost = false;
++    g_text_total_quads = g_text_band0 = 0;
++    g_acquire_rc = VK_SUCCESS;
++    const VkPipeline general = FAKE_HANDLE(VkPipeline, 0x61), fill = FAKE_HANDLE(VkPipeline, 0x62), solid = FAKE_HANDLE(VkPipeline, 0x63);
++    const VkSurfaceTransformFlagBitsKHR turns[4] = { VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
++        VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR, VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR };
++    enum { SW = 400, SH = 600 };
++    static uint8_t drawn[SH][SW];
++    uint32_t seed = 7u, found = 0u;
++    for (uint32_t way = 0u; way < 600u; way++) {
++        QuadInst q = make_valid_quad();
++        memset(&q.second_ink, 0, sizeof(q.second_ink));
++        memset(&q.shadow, 0, sizeof(q.shadow));
++        float scale = (float[4]){ 1.0f, 1.5f, 2.625f, 2.75f }[solid_next(&seed, 4u)];
++        float box[4];
++        for (int i = 0; i < 4; i++) box[i] = i < 2 ? (float)solid_next(&seed, 900u) / 7 - 30 : (float)solid_next(&seed, 2000u) / 7 + 20;
++        float radius = (float)(solid_next(&seed, 5u)) * 7.5f, width = (float)(solid_next(&seed, 4u)) * 0.5f;
++        uint16_t half = solid_half(radius), radii[4] = { half, half, half, half }, border[4] = { solid_half(width) };
++        memcpy(&q.rect, box, sizeof(box));
++        memcpy(&q.radii, radii, sizeof(radii));
++        memcpy(&q.border, border, sizeof(border));
++        if (width > 0) set_f16_ones(&q.second_ink);
++        ClipRect clip = { 0 };
++        float cut[4] = { 0 }, cr = 0;
++        if (solid_next(&seed, 2u)) {
++            cut[0] = (float)(solid_next(&seed, 300u)) / 7; cut[1] = (float)(solid_next(&seed, 300u)) / 7;
++            cut[2] = (float)(solid_next(&seed, 1500u)) / 7 + 9; cut[3] = (float)(solid_next(&seed, 1500u)) / 7 + 9;
++            cr = (float)(solid_next(&seed, 3u)) * 6;
++            memcpy(&clip.rect, cut, sizeof(cut));
++            clip.radii = (blood_f32x4){ cr, cr, cr, cr };
++            q.flags = UI_FLAG_CLIP_INDEX;
++        }
++        uint32_t rot = solid_next(&seed, 4u);
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        r.scale = scale;
++        r.extent = (rot & 1u) ? (VkExtent2D){ SH, SW } : (VkExtent2D){ SW, SH };
++        r.pre_transform = turns[rot];
++        r.pipeline = general; r.fill_pipeline = fill; r.solid_pipeline = solid;
++        r.vk.CmdBindPipeline = stub_solid_bind; r.vk.CmdSetScissor = stub_solid_scissor; r.vk.CmdDraw = stub_solid_draw;
++        solid_n = 0u;
++        CHECK(blood_vk_present(&r, &q, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &clip, 1u, false));
++        CHECK(solid_now.at.extent.width == r.extent.width && solid_now.at.extent.height == r.extent.height); // For what comes next.
++        CHECK(solid_n == 1u || (solid_n >= 1u && solid_n <= 5u && r.solid_count == 1u));
++        memset(drawn, 0, sizeof(drawn));
++        for (uint32_t i = 0u; i < solid_n; i++) {
++            const SolidDraw *d = &solid_draws[i];
++            CHECK(d->first == 0u && d->count == 1u);
++            CHECK(d->pipe == (r.solid_count && i + 1u == solid_n ? solid : width > 0 ? general : fill));
++            CHECK(d->at.offset.x >= 0 && d->at.offset.y >= 0 && (uint32_t)d->at.offset.x + d->at.extent.width <= r.extent.width &&
++                  (uint32_t)d->at.offset.y + d->at.extent.height <= r.extent.height);
++            for (uint32_t v = 0u; v < d->at.extent.height; v++) for (uint32_t u = 0u; u < d->at.extent.width; u++) {
++                // Back to the unturned frame, the other way round from quad.vert.
++                int fx = d->at.offset.x + (int)u, fy = d->at.offset.y + (int)v;
++                int x = rot == 0 ? fx : rot == 1 ? fy : rot == 2 ? SW - 1 - fx : SW - 1 - fy;
++                int y = rot == 0 ? fy : rot == 1 ? SH - 1 - fx : rot == 2 ? SH - 1 - fy : fx;
++                CHECK(x >= 0 && x < SW && y >= 0 && y < SH && !drawn[y][x]);
++                drawn[y][x] = d->pipe == solid ? 2 : 1;
++            }
++        }
++        found += r.solid_count;
++        const float aa = 0.5f / scale;
++        for (int y = 0; y < SH; y++) for (int x = 0; x < SW; x++) {
++            float px = ((float)x + 0.5f) / scale, py = ((float)y + 0.5f) / scale;
++            float seen = solid_coverage(box, radius, 0, aa, px, py), inner = width > 0 ? solid_coverage(box, radius, width, aa, px, py) : 1;
++            float through = cut[2] > 0 ? solid_coverage(cut, cr, 0, aa, px, py) : 1;
++            if (drawn[y][x] == 2) CHECK(seen == 1 && inner == 1 && through == 1);
++            else if (seen > 0 && through > 0) CHECK(drawn[y][x] == 1);
++        }
++        free(r.quad_scratch);
++    }
++    CHECK(found > 200u);
++    // Neighbours keep their place, and what may not be split is not.
++    for (int way = 0; way < 10; way++) {
++        QuadInst q[3];
++        for (int i = 0; i < 3; i++) {
++            q[i] = make_valid_quad();
++            memset(&q[i].border, 0, sizeof(q[i].border));
++            memset(&q[i].second_ink, 0, sizeof(q[i].second_ink));
++            memset(&q[i].shadow, 0, sizeof(q[i].shadow));
++            q[i].rect = (blood_f32x4){ 10, 10, 20, 20 };
++        }
++        q[1].rect = (blood_f32x4){ 10, 10, 300, 300 };
++        uint16_t *ink = (uint16_t *)&q[1].fill;
++        if (way == 1) ink[3] = 0x3BFFu;
++        if (way == 2) q[1].kind = 5u;
++        if (way == 3) set_f16_ones(&q[1].shadow);
++        if (way == 4) q[1].rect = (blood_f32x4){ 10, 10, 120, 120 };
++        if (way == 5) q[1].rect = (blood_f32x4){ 10, 10, NAN, 300 };
++        if (way == 6) q[1].clip = (blood_f32x4){ 10, 10, INFINITY, 300 };
++        if (way == 7) ink[1] = 0xBC00u;
++        if (way == 9) q[2].kind = VK_CARD_ROTATE; // A card that finds no room fades its quads after they were looked at.
++        BloodAndroidRenderer r;
++        init_renderer(&r);
++        r.extent = (VkExtent2D){ SW, SH };
++        r.pipeline = general; r.fill_pipeline = fill; r.solid_pipeline = way == 8 ? VK_NULL_HANDLE : solid;
++        r.vk.CmdBindPipeline = stub_solid_bind; r.vk.CmdSetScissor = stub_solid_scissor; r.vk.CmdDraw = stub_solid_draw;
++        solid_n = 0u;
++        CHECK(present_frame(&r, q, 3u));
++        if (way == 0) {
++            CHECK(solid_n == 7u && solid_draws[0].first == 0u && solid_draws[0].pipe == fill);
++            for (uint32_t i = 1u; i < 6u; i++) CHECK(solid_draws[i].first == 1u && solid_draws[i].pipe == (i == 5u ? solid : fill));
++            CHECK(solid_draws[6].first == 2u && solid_draws[6].pipe == fill && solid_draws[6].at.extent.width == SW);
++        } else {
++            CHECK(r.solid_count == 0u);
++            for (uint32_t i = 0u; i < solid_n; i++) CHECK(solid_draws[i].pipe != solid);
++        }
++        free(r.quad_scratch);
++    }
++    printf("vulkan_android_test[solid]: ok\n");
++    return 0;
++}
++
+ static int run_scene_tests(void) {
+     AndroidImages store = {0};
+     uint8_t rgba[4] = { 250, 140, 20, 255 };
+@@ -5386,6 +5546,7 @@
+     if (run_pace_tests()) return 1;
+     if (run_ground_tests()) return 1;
+     if (run_ground_tri_tests()) return 1;
++    if (run_solid_tests()) return 1;
+     return run_scene_tests();
+ }
+ 
