@@ -1901,6 +1901,8 @@ Triangle cards fail strict P-5 at both rates without patches and are still worse
 | Guard | Fail on an unlisted, missing, changed or reordered patch, a missing issue link, or any path outside `pkg/ui/android/host/` (or the paths the decision lists); each case has a self-test. |
 | Limits | No product code workaround may duplicate the patch; no vendored fork; upstream licence notices stay; a new patch needs a new decision. The upstream issue (D-137) is linked in #22. |
 
+**Phone P-5 of the product, 2027-01-01 (provisional: cable, 42.8–44.2 °C).** `team/blood-patches` vs main probe, `session_1000`, 3 runs each: at 60 Hz unpatched `over%` 45.7–55.4 (missed 6.9–8.4%) → patched **20.5–27.3%** (missed 1.6–2.5%); at 120 Hz unpatched 99.8–100% (missed 53.8–54.3%) → patched **98.7–99.2%** (missed 32.9–34.4%). The gain is real at both rates, but P-5 (≤1%) still fails by a wide margin at both; at 120 Hz the product needs ~13 ms work/frame against 8.33 ms. The branch stays unmerged until the 22 Jan upstream condition and a passing/understood P-5; logs were not saved for the late-frame split. Details: `docs/acceptance/2027-01-01-wave7-qa.md`. Fixes #184–#186 (`fix/small`) were cherry-picked to `main` as `65c3dd0`.
+
 ### D-137 Post the Blood upstream issue now
 
 2027-01-01, decided by Claude under the owner's delegation. **Authorized now**, after the corrections below; one issue, no pull request, posted from the owner's GitHub account by the lead agent; send the owner the link.
