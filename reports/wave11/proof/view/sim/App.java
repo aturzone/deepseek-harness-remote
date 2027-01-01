@@ -24,6 +24,7 @@ public final class App {
     /** From the hand-over until the display can take it, and then until the next refresh. */
     public static long compose = 9_000_000L;
     public static int problems;
+    public static boolean scrollWants = true, downWants = true, upWants = true;
 
     static void wrong(String what) { problems++; System.err.println("WRONG at " + ms(Sim.now()) + ": " + what); }
 
@@ -35,10 +36,10 @@ public final class App {
             page += b;
             scrolled = true;
             LOG.add("scroll " + (mods >> 16 & 7) + "/" + (mods >> 19 & 7) + " " + b);
-            return FRAME;
+            return scrollWants ? FRAME : 0;
         }
-        if (kind == DOWN) { touched = true; LOG.add("down"); return FRAME; }
-        if (kind == UP) { LOG.add("up"); return FRAME; }
+        if (kind == DOWN) { touched = true; LOG.add("down"); return downWants ? FRAME : 0; }
+        if (kind == UP) { LOG.add("up"); return upWants ? FRAME : 0; }
         if (kind != TICK) { LOG.add("event " + kind); return kind == 268 || kind == 257 || kind == 265 ? FRAME : 0; }
         ticks++;
         if (ns < lastTick) wrong("a tick went back by " + (lastTick - ns));
