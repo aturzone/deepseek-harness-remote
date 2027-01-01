@@ -19,8 +19,8 @@ pub fn ink(look: openhub.ui.look.Look, tone: Tone) -> u32 {
 }
 
 /// The surface at `ready`: 0 is an empty seat, 1 the tone. The ground and the word on it take their colours from this one
-/// number, so the word can be read at every moment in between.
-priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, least: f32) -> ui.Style {
+/// number, so the word can be read at every moment in between. Painted like an ink-edged enamel pill (D-151).
+priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, radius: f32) -> ui.Style {
     let c = look.colors
     let fill: Option<u32> = match tone {
         .Accent => .Some(openhub.ui.tokens.mix(c.well, c.accent, ready))
@@ -28,20 +28,22 @@ priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, least: f32) 
         .Quiet => .Some(c.well)
         .Line | .Plain => .None
     }
-    let edge = match tone {
-        .Accent => openhub.ui.tokens.mix(c.line, c.accent, ready)
-        .Raised => openhub.ui.tokens.mix(c.line, c.raised, ready)
-        .Line | .Quiet | .Plain => c.line
-    }
     let bare = tone == Tone.Plain || tone == Tone.Quiet
-    // A pressed outline fills. A filled one only dims, because it has no stronger form left.
-    let pressed: Option<ui.Color> = if fill is .None { .Some(openhub.ui.look.paint(c.raised)) } else { .None }
+    let edge = if bare {
+        openhub.ui.system.surface.edge(look)
+    } else {
+        openhub.ui.tokens.mix(openhub.ui.system.surface.edge(look), c.inkline, ready)
+    }
+    // A pressed outline fills. A filled one dims and deepens, because it has no stronger form left.
+    let pressed: Option<ui.Color> = if fill is .Some(color) {
+        .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(color, c.inkline, 0.16)))
+    } else { .Some(openhub.ui.look.paint(c.raised)) }
     ui.Style {
         bg: .Some(if fill is .Some(color) { openhub.ui.look.paint(color) } else { ui.Color.clear() })
         pressed_bg: pressed
-        border_w: if bare { 0.0 } else { openhub.ui.tokens.HAIRLINE }
+        border_w: if bare { 0.0 } else if ready >= 0.5 { openhub.ui.tokens.INK_W } else { openhub.ui.tokens.HAIRLINE }
         border: if bare { .None } else { .Some(openhub.ui.look.paint(edge)) }
-        radius: corner(least)
+        radius
         squircle: true
         pad: ui.Insets.zero()
         pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
@@ -75,7 +77,7 @@ priv fn sized<Msg>(
     let ground = v.style(ui.Style {
         direction: look.direction()
         pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, openhub.ui.system.surface.pad_to(look, word, least))
-        ..surface(look, tone, ready, least)
+        ..surface(look, tone, ready, least / 2.0)
     })
     let g = v.open_col(key, ui.Box { w: wide, align: .Center, style: ground })
     if move msg is .Some(m) { v.on_click(move m) }
@@ -115,7 +117,8 @@ priv fn square<Msg>(
     let outer = v.style(ui.Style { scale })
     let side = ui.Sizing.Fixed { pt: least }
     let g = v.open_stack(key, ui.Box { w: side, h: side, style: outer })
-    let ground = v.style(surface(look, tone, ready, least))
+    let round = if least >= openhub.ui.tokens.TARGET_DECISION { openhub.ui.tokens.RADIUS_TILE } else { openhub.ui.tokens.RADIUS_CONTROL }
+    let ground = v.style(surface(look, tone, ready, round))
     if move msg is .Some(m) {
         v.button_box("press", "", .Fill, .Fill, ground, move m)
         v.describe_label(label)
@@ -123,6 +126,23 @@ priv fn square<Msg>(
         v.rect("press", ui.Box { h: .Fill, style: ground })
         v.describe_label(label)
         v.describe(ui.DISABLED, "")
+    }
+    // The docked hero tile and the accent squares are riveted: a hard inner rim and two brass bolts, static.
+    if tone == Tone.Accent && least >= openhub.ui.tokens.TARGET_DECISION {
+        let w = least
+        let rim = openhub.ui.tokens.mix(look.colors.accent, openhub.ui.tokens.PEARL_INK, 0.55)
+        let lit = ui.clamp01(ready)
+        v.canvas_static("hardware", ui.Size.new(w, w)) { mut c =>
+            let inset = openhub.ui.tokens.BOLT * 2.0
+            let radius = round - inset * 0.5
+            openhub.ui.system.material.round_rect(
+                mut c, inset, inset, w - inset * 2.0, w - inset * 2.0, radius,
+                openhub.ui.system.material.pen_of(rim, openhub.ui.tokens.HAIRLINE, 0.5 * lit),
+            )
+            openhub.ui.system.material.bolt(mut c, inset + openhub.ui.tokens.BOLT, inset + openhub.ui.tokens.BOLT, look, openhub.ui.tokens.BOLT * 0.6)
+            openhub.ui.system.material.bolt(mut c, w - inset - openhub.ui.tokens.BOLT, w - inset - openhub.ui.tokens.BOLT, look, openhub.ui.tokens.BOLT * 0.6)
+        }
+        v.decorative()
     }
     let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
     v.decorative()
@@ -133,6 +153,3 @@ priv fn square<Msg>(
     v.end(move g)
 }
 
-priv fn corner(least: f32) -> f32 {
-    if least >= openhub.ui.tokens.TARGET_DECISION { openhub.ui.tokens.RADIUS_TILE } else { openhub.ui.tokens.RADIUS_CONTROL }
-}

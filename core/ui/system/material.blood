@@ -1,0 +1,227 @@
+/// Painted, inked and printed surfaces (D-151). Everything here is geometry and tone for `ui.canvas` or a
+/// `ui.Style`; no component draws raw colours or sizes of its own.
+///
+/// The language is Overkill's painted object: one flat fill, a cel shadow tinted towards ink, a hard light band
+/// and a deep ink outline. Print marks from the owner's studio (halftone dots, hard plate offsets, round-brush
+/// bursts) are bounded and static at rest. Nothing here allocates or asks for a frame.
+namespace openhub.ui.system.material
+
+@derive(Copy)
+pub struct Paint {
+    pub fill: u32
+    /// The cel shadow: the fill mixed towards the deep ink of the mode.
+    pub shade: u32
+    /// The hard light: the fill mixed towards warm pearl.
+    pub light: u32
+    /// The deep line around it.
+    pub line: u32
+}
+
+pub fn paint_of(look: openhub.ui.look.Look, fill: u32) -> Paint {
+    let deep = look.colors.inkline
+    let share = if look.colors.mode == openhub.ui.tokens.Mode.Dark { 2.0 / 5.0 } else { 3.0 / 10.0 }
+    Paint {
+        fill
+        shade: openhub.ui.tokens.mix(fill, deep, share)
+        light: openhub.ui.tokens.mix(fill, openhub.ui.tokens.PEARL_INK, 2.0 / 5.0)
+        line: deep
+    }
+}
+
+/// The ink of a line on `look`, at `alpha`.
+pub fn ink(look: openhub.ui.look.Look, alpha: f32 = 1.0) -> ui.Color {
+    openhub.ui.look.paint(look.colors.inkline).with_alpha(alpha)
+}
+
+/// A round stroke in the ink line.
+pub fn pen(look: openhub.ui.look.Look, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: ink(look, alpha), caps: ui.CAP_ROUND }
+}
+
+/// A round stroke in any colour of the palette.
+pub fn pen_of(color: u32, width: f32, alpha: f32 = 1.0, caps: u32 = ui.CAP_ROUND) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: openhub.ui.look.paint(color).with_alpha(alpha), caps }
+}
+
+/// The full turn in radians.
+pub fn turn() -> f32 { openhub.ui.shape.quarter_turn() * 4.0 }
+
+/// A dot of radius `r`: one short round line, the cheapest filled circle a canvas has.
+pub fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, color: ui.Color) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: r * 2.0, ink: color, caps: ui.CAP_ROUND })
+}
+
+/// A complete ring of `width`.
+pub fn ring(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, width: f32, color: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x, y), r, 0.0, turn(), ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
+}
+
+/// Part of a ring, from `from` to `to` radians. With a drift it can turn with time.
+pub fn arc(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, from: f32, to: f32, width: f32, color: ui.Color,
+    drift: ui.canvas.Drift = ui.canvas.Drift.Still,
+) {
+    c.arc(ui.canvas.Pt.new(x, y), r, from, to, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND, drift })
+}
+
+/// A straight line between two points.
+pub fn segment(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), st)
+}
+
+/// The outline (or edge) of a rounded box, drawn while keeping inside `[x, x + w]` and `[y, y + h]`.
+pub fn round_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    let half = std.num.min<f32>(w, h) / 2.0
+    let radius = std.num.max<f32>(std.num.min<f32>(r, half), 0.0)
+    let quarter = openhub.ui.shape.quarter_turn()
+    let l = x + radius
+    let t = y + radius
+    let rr = x + w - radius
+    let b = y + h - radius
+    if radius <= 0.0 {
+        segment(mut c, x, y, x + w, y, st)
+        segment(mut c, x + w, y, x + w, y + h, st)
+        segment(mut c, x + w, y + h, x, y + h, st)
+        segment(mut c, x, y + h, x, y, st)
+        return
+    }
+    segment(mut c, l, y, rr, y, st)
+    c.arc(ui.canvas.Pt.new(rr, t), radius, -quarter, 0.0, st)
+    segment(mut c, x + w, t, x + w, b, st)
+    c.arc(ui.canvas.Pt.new(rr, b), radius, 0.0, quarter, st)
+    segment(mut c, rr, y + h, l, y + h, st)
+    c.arc(ui.canvas.Pt.new(l, b), radius, quarter, quarter * 2.0, st)
+    segment(mut c, x, b, x, t, st)
+    c.arc(ui.canvas.Pt.new(l, t), radius, quarter * 2.0, quarter * 3.0, st)
+}
+
+/// A bounded halftone field: a 45° grid of dots inside `(x, y, w, h)`. `most` caps the strokes so a canvas can
+/// never overflow its budget. The caller keeps it away from text and lists.
+pub fn halftone(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color, most: u64) {
+    let pitch = openhub.ui.tokens.HALFTONE_PITCH
+    let r = openhub.ui.tokens.HALFTONE_DOT
+    if w <= 0.0 || h <= 0.0 || most == 0u64 { return }
+    let cols = (w / pitch).to_u64() + 1u64
+    let rows = (h / pitch).to_u64() + 1u64
+    let count: u64 = 0
+    for row in 0u64..rows {
+        for col in 0u64..cols {
+            if count >= most { return }
+            let dx = if row % 2u64 == 0u64 { 0.0 } else { pitch / 2.0 }
+            let px = x + dx + col.to_f32() * pitch
+            let py = y + row.to_f32() * pitch
+            if px <= x + w && py <= y + h {
+                dot(mut c, px, py, r, color)
+                count += 1u64
+            }
+        }
+    }
+}
+
+/// A soft oval ground shadow under a small painted control: three flat round strokes, no blur and no frame cost.
+pub fn ground_shadow(mut c: ui.canvas.Ctx, cx: f32, cy: f32, wide: f32, look: openhub.ui.look.Look, alpha: f32 = 0.18) {
+    let high = wide * openhub.ui.tokens.FOOT_SHARE
+    let color = openhub.ui.look.paint(look.colors.inkline)
+    let passes: [f32; 3] = [1.0, 0.72, 0.42]
+    for i in 0u64..3u64 {
+        let share = passes[i]
+        let len = wide * share
+        let half = high * (0.55 + 0.22 * i.to_f32())
+        let a = alpha * (0.38 + 0.2 * (2u64 - i).to_f32())
+        c.line(
+            ui.canvas.Pt.new(cx - len / 2.0, cy), ui.canvas.Pt.new(cx + len / 2.0 - 0.01, cy),
+            ui.canvas.StrokeStyle { width: half, ink: color.with_alpha(a), caps: ui.CAP_ROUND },
+        )
+    }
+}
+
+/// A round-brush burst: `rays` strokes from `r0` to `r1` around `(cx, cy)`, each a little different.
+pub fn burst(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, rays: u64, st: ui.canvas.StrokeStyle) {
+    if rays == 0u64 { return }
+    for i in 0u64..rays {
+        let swing = if i % 2u64 == 0u64 { 0.0 } else { 0.14 }
+        let angle = turn() * i.to_f32() / rays.to_f32() + swing
+        let far = if i % 3u64 == 0u64 { r1 * 0.82 } else { r1 }
+        segment(
+            mut c, cx + std.f32.cos(angle) * r0, cy + std.f32.sin(angle) * r0,
+            cx + std.f32.cos(angle) * far, cy + std.f32.sin(angle) * far, st,
+        )
+    }
+}
+
+/// A small brass bolt with its hard glint.
+pub fn bolt(mut c: ui.canvas.Ctx, x: f32, y: f32, look: openhub.ui.look.Look, r: f32 = openhub.ui.tokens.BOLT) {
+    dot(mut c, x, y, r, openhub.ui.look.paint(look.colors.inkline))
+    dot(mut c, x - r * 0.28, y - r * 0.28, r * 0.38, openhub.ui.look.paint(openhub.ui.tokens.GOLD_LIGHT))
+}
+
+/// A painted pearl: pearl fill, cel shade at the lower right, hard highlight at the upper left.
+pub fn pearl(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, look: openhub.ui.look.Look) {
+    dot(mut c, x, y, r, openhub.ui.look.paint(look.colors.inkline))
+    dot(mut c, x, y, r * 0.82, openhub.ui.look.paint(openhub.ui.tokens.PEARL_INK))
+    let shade = openhub.ui.tokens.PEARL_INK
+    let shaded = openhub.ui.tokens.mix(shade, openhub.ui.tokens.BODY_PINK, 0.35)
+    arc(mut c, x, y, r * 0.58, 0.15, 2.0, r * 0.34, openhub.ui.look.paint(shaded).with_alpha(0.7))
+    dot(mut c, x - r * 0.32, y - r * 0.34, r * 0.22, openhub.ui.look.paint(openhub.ui.tokens.PEARL_INK))
+}
+
+/// A gear ring: notched arcs that can turn with a drift, with a hub. `spin` makes it work; `Still` rests it.
+pub fn gear(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, width: f32, color: ui.Color, spin: ui.canvas.Drift = ui.canvas.Drift.Still,
+) {
+    let teeth = openhub.ui.tokens.GEAR_TEETH
+    let gap = openhub.ui.tokens.HALFTONE_PITCH * 0.02
+    let whole = turn()
+    let step = whole / teeth.to_f32()
+    for i in 0u64..teeth {
+        let a0 = step * i.to_f32()
+        arc(mut c, x, y, r, a0 + gap, a0 + step - gap, width, color, spin)
+    }
+    ring(mut c, x, y, r * 0.52, width, color)
+    dot(mut c, x, y, width * 0.85, color)
+}
+
+/// A piston rod between two ends with its collar, drawn in steel and ink. Its length follows the caller's pose.
+pub fn piston(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, look: openhub.ui.look.Look, width: f32 = openhub.ui.tokens.ROD) {
+    let dark = openhub.ui.look.paint(look.colors.inkline)
+    let light = openhub.ui.look.paint(openhub.ui.tokens.STEEL_LIGHT)
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), ui.canvas.StrokeStyle { width: width * 2.0, ink: dark, caps: ui.CAP_ROUND })
+    c.line(
+        ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2),
+        ui.canvas.StrokeStyle { width: width * 1.2, ink: openhub.ui.look.paint(openhub.ui.tokens.STEEL), caps: ui.CAP_ROUND },
+    )
+    c.line(
+        ui.canvas.Pt.new(x1, y1 - width * 0.3), ui.canvas.Pt.new(x2, y2 - width * 0.3),
+        ui.canvas.StrokeStyle { width: width * 0.3, ink: light, caps: ui.CAP_ROUND },
+    )
+    dot(mut c, x1, y1, width * 1.25, dark)
+    dot(mut c, x2, y2, width * 1.25, dark)
+    dot(mut c, x1, y1, width * 0.7, openhub.ui.look.paint(openhub.ui.tokens.GOLD))
+    dot(mut c, x2, y2, width * 0.7, openhub.ui.look.paint(openhub.ui.tokens.GOLD))
+}
+
+/// The printed hero frame: a warm plate offset, the heavy ink edge and a second inner ink line, like the studio's
+/// hand-wobbled double border. Static, and only for the one hero object of a screen.
+pub fn print_frame(mut c: ui.canvas.Ctx, w: f32, h: f32, r: f32, look: openhub.ui.look.Look) {
+    let off = openhub.ui.tokens.PLATE_OFFSET
+    let inner = openhub.ui.tokens.PLATE_GAP
+    let heavy = openhub.ui.tokens.INK_W_HEAVY
+    let warm = openhub.ui.look.paint(openhub.ui.tokens.PLATE_WARM).with_alpha(0.85)
+    round_rect(mut c, off + 1.0, off + 1.0, w - off - 2.0, h - off - 2.0, r, ui.canvas.StrokeStyle { width: heavy, ink: warm, caps: ui.CAP_ROUND })
+    round_rect(mut c, 1.0, 1.0, w - 2.0, h - 2.0, r, pen(look, heavy))
+    round_rect(mut c, inner, inner, w - inner * 2.0, h - inner * 2.0, r - inner * 0.5, pen(look, openhub.ui.tokens.HAIRLINE, 0.8))
+}
+
+/// A painted sliver: a thin band of `paint`'s shade along the bottom edge of a control, for the cel shadow of a
+/// flat object that is drawn as a box rather than on a canvas. Kept as a style instead.
+pub fn plate(look: openhub.ui.look.Look, fill: u32, corner: f32, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        direction: look.direction()
+        bg: .Some(openhub.ui.look.paint(fill))
+        border_w: openhub.ui.tokens.INK_W
+        border: .Some(openhub.ui.look.paint(look.colors.inkline))
+        radius: corner
+        squircle: true
+        pad
+    }
+}

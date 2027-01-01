@@ -71,7 +71,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Design
 
-Curved, notched squircle islands in black, white and neutral grey, with values from OpenCode's grey scale; actions dock into the notch; components morph instead of cutting. Dark by default, with light and system modes to choose. The accent colour is yours: any colour, set separately for light and dark, with a neutral near-black and near-white pair as the default. Persian and English with full RTL, set in Vazirmatn. Motion is precise and a little playful, and never costs a frame. See [docs/DESIGN.md](docs/DESIGN.md).
+**Living Machine** (branch `team/overkill-ui`): painted, inked plates and hardware in the aturzone studio palette (Paper Machine light, Night Machine dark), where each control is ordinary at rest and unfolds its machine on intent, then packs away faster. Ochre is the default interaction accent; it is still yours in any colour, separately for light and dark. Painted agent orb, send orb, connection map/flow, bounded halftone and print marks on hero objects only. Persian and English with full RTL, set in Vazirmatn. Motion is springy and drawn, and never costs an idle frame. Inspired in part by the MIT works Overkill UI and Sakuga VFX by Justin Finkelman; all code and art here are original. See [docs/DESIGN.md](docs/DESIGN.md) and [docs/plans/OVERKILL-UI.md](docs/plans/OVERKILL-UI.md).
 
 ## Documentation
 
@@ -106,4 +106,4 @@ Curved, notched squircle islands in black, white and neutral grey, with values f
 
 ## Licence
 
-[MIT](LICENSE), the licence Anomaly's own repositories use; see D-22 in [docs/DECISIONS.md](docs/DECISIONS.md). Vendored code and bundled fonts keep their own licences (Vazirmatn: SIL OFL 1.1). The legacy app on branch `old` keeps the licence it was released under.
+[MIT](LICENSE), the licence Anomaly's own repositories use; see D-22 in [docs/DECISIONS.md](docs/DECISIONS.md). Vendored code and bundled fonts keep their own licences (Vazirmatn: SIL OFL 1.1). The Living Machine design direction is inspired in part by Overkill UI and Sakuga VFX by Justin Finkelman (MIT); no code, art or audio from them is copied. The legacy app on branch `old` keeps the licence it was released under.

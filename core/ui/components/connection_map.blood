@@ -1,0 +1,179 @@
+/// The connection map: how this phone reaches the machines it hears (D-151). Built from the sources and states
+/// OpenHub already knows, so it claims nothing that is not there (I-10). No schema change.
+///
+/// The header carries the phone and the one turbine: it turns only while a source is doing work, never at rest. Each
+/// line is an inked pipe to a painted socket with the mark and word of its source.
+namespace openhub.ui.components.connection_map
+
+pub struct Link {
+    pub name: str
+    pub mark: openhub.model.mark.Mark
+    pub state: openhub.ui.tokens.Signal
+    pub word: str
+    pub note: str = ""
+}
+
+pub struct Words {
+    pub title: str
+    pub this_phone: str
+    pub more: str = ""
+}
+
+pub const MOST_LINKS: u64 = 3u64
+
+pub fn draw<Msg>(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, words: Words, links: Vec<Link>, working: bool,
+) {
+    let style = v.style(openhub.ui.system.moving.entering(
+        look, openhub.ui.system.surface.island(look, openhub.ui.tokens.RADIUS_ISLAND, openhub.ui.tokens.SPACE_20),
+    ))
+    let g = v.open_col(key, ui.Box { gap: openhub.ui.tokens.SPACE_12, max_w: openhub.ui.tokens.ISLAND_MAX_W, style })
+    // The plate's own name is read by TalkBack as a heading through its text.
+    let head = v.open_row("head", ui.Box { gap: openhub.ui.tokens.SPACE_12, align: .Center })
+    machine(look, mut v, "machine", working)
+    let say = v.open_col("say", ui.Box { gap: openhub.ui.tokens.SPACE_4 })
+    let title = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Heading, look.colors.ink)
+    openhub.ui.bidi.text(mut v, "title", words.title, .Fill, .Hug, title)
+    v.describe_heading()
+    let phone = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+    openhub.ui.bidi.text(mut v, "phone", words.this_phone, .Fill, .Hug, phone)
+    v.end(move say)
+    v.end(move head)
+
+    let shown = std.num.min<u64>(links.len(), MOST_LINKS)
+    for i in 0u64..shown {
+        link(look, mut v, i, links[i].clone())
+    }
+    let rest = if links.len() > MOST_LINKS { links.len() - MOST_LINKS } else { 0u64 }
+    if rest > 0u64 && words.more != "" {
+        let more = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, look.colors.quiet)
+        openhub.ui.bidi.text(mut v, "more", words.more, .Fill, .Hug, more)
+    }
+    v.end(move g)
+}
+
+priv fn link<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, i: u64, item: Link) {
+    let row = v.open_row("link$i", ui.Box { gap: openhub.ui.tokens.SPACE_12, min_h: openhub.ui.tokens.LINK_H, align: .Center })
+    let ink = signal_ink(look, item.state)
+    // The pipe is static; only its socket carries the state.
+    v.canvas_static("pipe", ui.Size.new(openhub.ui.tokens.LINK_GLYPH_W, openhub.ui.tokens.LINK_GLYPH_H)) { mut c =>
+        pipe(look, mut c, item.state)
+    }
+    v.decorative()
+    if item.mark.is_valid() {
+        let mark_state = match item.state {
+            .Needs => openhub.ui.shape.MarkState.Detached
+            .Failed | .Quiet => openhub.ui.shape.MarkState.Offline
+            .Live | .Done => openhub.ui.shape.MarkState.Docked
+        }
+        openhub.ui.components.harness_mark.draw(
+            look, mut v, "mark", item.name.clone(), item.mark.clone(), mark_state, openhub.ui.tokens.MARK_MEDIUM,
+            look.colors.island, false,
+        )
+    }
+    let words = v.open_col("words", ui.Box {})
+    let name = openhub.ui.look.foreign(look, mut v, openhub.ui.typography.Style.Label, look.colors.ink, item.name)
+    openhub.ui.bidi.text(mut v, "name", item.name, .Fill, .Hug, name)
+    let note = if item.note == "" { item.word.clone() } else { item.note.clone() }
+    let state_text = openhub.ui.look.text(look, mut v, openhub.ui.typography.Style.Note, ink)
+    openhub.ui.bidi.text(mut v, "word", note, .Fill, .Hug, state_text)
+    v.end(move words)
+    v.end(move row)
+}
+
+priv fn signal_ink(look: openhub.ui.look.Look, signal: openhub.ui.tokens.Signal) -> u32 {
+    match signal {
+        .Quiet => look.colors.quiet
+        .Live => look.colors.ink
+        .Done => openhub.ui.tokens.STATUS_GOOD
+        .Needs => look.colors.accent_text
+        .Failed => openhub.ui.tokens.STATUS_BAD
+    }
+}
+
+priv fn machine<Msg>(look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, working: bool) {
+    let size = ui.Size.new(openhub.ui.tokens.MAP_HEAD, openhub.ui.tokens.MAP_HEAD)
+    // The plate is a printed machine, not a second loop: the page's one working mark already turns (D-151, P-7).
+    v.canvas_static(key, size) { mut c => head_paint(look, mut c, size, working && !look.reduced) }
+    v.decorative()
+}
+
+priv fn head_paint(look: openhub.ui.look.Look, mut c: ui.canvas.Ctx, size: ui.Size, live: bool) {
+    let w = size.w
+    let h = size.h
+    let ink = openhub.ui.system.material.ink(look)
+    let mid = h / 2.0
+    // A bounded halftone corner, never behind words: the glyph is beside the title, not under it.
+    openhub.ui.system.material.halftone(
+        mut c, w - 16.0, 2.0, 14.0, 12.0, openhub.ui.look.paint(look.colors.inkline).with_alpha(0.18), 8u64,
+    )
+    // The phone node.
+    let phone_x = 10.0
+    openhub.ui.system.material.segment(mut c, phone_x, mid - 7.0, phone_x, mid + 7.0, openhub.ui.system.material.pen_of(look.colors.inkline, 9.0))
+    openhub.ui.system.material.segment(mut c, phone_x, mid - 5.0, phone_x, mid + 4.0, openhub.ui.system.material.pen_of(look.colors.accent, 4.5))
+    // The pipe and its turbine.
+    let gear_x = w - 14.0
+    openhub.ui.system.material.segment(mut c, phone_x + 6.0, mid, gear_x - 7.0, mid, openhub.ui.system.material.pen_of(look.colors.inkline, 4.2))
+    openhub.ui.system.material.segment(mut c, phone_x + 6.0, mid, gear_x - 7.0, mid, openhub.ui.system.material.pen_of(openhub.ui.tokens.STEEL, 1.6))
+    let _ = live
+    let spin = ui.canvas.Drift.Still
+    openhub.ui.system.material.ring(mut c, gear_x, mid, 8.0, 2.0, ink)
+    openhub.ui.system.material.gear(
+        mut c, gear_x, mid, 6.8, 2.0, openhub.ui.look.paint(openhub.ui.tokens.GOLD), spin,
+    )
+    openhub.ui.system.material.dot(mut c, gear_x, mid, 2.0, openhub.ui.look.paint(openhub.ui.tokens.GOLD_LIGHT))
+}
+
+priv fn pipe(look: openhub.ui.look.Look, mut c: ui.canvas.Ctx, state: openhub.ui.tokens.Signal) {
+    let w = openhub.ui.tokens.LINK_GLYPH_W
+    let h = openhub.ui.tokens.LINK_GLYPH_H
+    let mid = h / 2.0
+    let socket = w - 12.0
+    let ink = openhub.ui.system.material.ink(look)
+    // The rail: ink under a steel rod, with two brass collars.
+    openhub.ui.system.material.segment(mut c, 4.0, mid, socket - 7.0, mid, openhub.ui.system.material.pen_of(look.colors.inkline, 4.6))
+    let broken = state == openhub.ui.tokens.Signal.Failed || state == openhub.ui.tokens.Signal.Quiet
+    if broken {
+        openhub.ui.system.material.segment(mut c, 8.0, mid, socket - 18.0, mid, openhub.ui.system.material.pen_of(openhub.ui.tokens.STEEL, 1.8))
+        openhub.ui.system.material.segment(mut c, socket - 11.0, mid, socket - 7.0, mid, openhub.ui.system.material.pen_of(openhub.ui.tokens.STEEL, 1.8))
+        openhub.ui.system.material.segment(mut c, socket - 16.0, mid - 3.0, socket - 13.0, mid + 3.0, openhub.ui.system.material.pen_of(look.colors.inkline, 1.4))
+    } else {
+        openhub.ui.system.material.segment(mut c, 4.0, mid, socket - 7.0, mid, openhub.ui.system.material.pen_of(openhub.ui.tokens.STEEL, 1.8))
+    }
+    for x in [16.0f32, 32.0] {
+        openhub.ui.system.material.dot(mut c, x, mid, 2.4, openhub.ui.look.paint(look.colors.inkline))
+        openhub.ui.system.material.dot(mut c, x, mid, 1.2, openhub.ui.look.paint(openhub.ui.tokens.GOLD))
+    }
+    // The socket: a painted ring whose inside and marks say the state, not colour alone.
+    let tone = match state {
+        .Live => openhub.ui.look.paint(look.colors.accent)
+        .Done => openhub.ui.look.paint(openhub.ui.tokens.STATUS_GOOD)
+        .Needs => openhub.ui.look.paint(openhub.ui.tokens.SIGNAL_YELLOW)
+        .Failed => openhub.ui.look.paint(openhub.ui.tokens.STATUS_BAD)
+        .Quiet => openhub.ui.look.paint(look.colors.well)
+    }
+    openhub.ui.system.material.ring(mut c, socket, mid, 8.5, 3.0, ink)
+    openhub.ui.system.material.ring(mut c, socket, mid, 8.5, 1.4, openhub.ui.look.paint(openhub.ui.tokens.GOLD))
+    match state {
+        .Live => openhub.ui.system.material.dot(mut c, socket, mid, 4.4, tone),
+        .Done => {
+            openhub.ui.system.material.dot(mut c, socket, mid, 4.4, tone)
+            openhub.ui.system.material.segment(mut c, socket - 2.4, mid, socket - 0.4, mid + 2.2, openhub.ui.system.material.pen_of(look.colors.inkline, 1.4))
+            openhub.ui.system.material.segment(mut c, socket - 0.4, mid + 2.2, socket + 2.8, mid - 2.0, openhub.ui.system.material.pen_of(look.colors.inkline, 1.4))
+        }
+        .Needs => {
+            openhub.ui.system.material.dot(mut c, socket, mid, 4.2, tone)
+            openhub.ui.system.material.burst(
+                mut c, socket, mid, 10.0, 14.5, 5u64, openhub.ui.system.material.pen_of(openhub.ui.tokens.SIGNAL_YELLOW, 1.8, 0.95),
+            )
+        }
+        .Failed => {
+            openhub.ui.system.material.segment(mut c, socket - 4.0, mid + 4.0, socket + 4.0, mid - 4.0, openhub.ui.system.material.pen_of(look.colors.inkline, 2.2))
+            openhub.ui.system.material.dot(mut c, socket, mid, 3.0, tone)
+        }
+        .Quiet => {
+            // Empty socket: only the ink ring says it is a place, not a live line.
+            openhub.ui.system.material.dot(mut c, socket, mid, 2.2, ink.with_alpha(0.4))
+        }
+    }
+}
