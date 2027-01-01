@@ -1988,18 +1988,18 @@ Together with D-140 the same model expects a median of about 5.5 ms of GPU time 
 
 Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip healed the queue: way d 6.4 → 2.5%, e 6.7 → 3.1%, h 4.9 → 1.5%, k 4.1 → 1.6%, i 1.1 → 1.1%. At 60 Hz the rule hardly ever acts on frames that fit. **This does not show that P-5 passes at 120 Hz; only the phone can.**
 
-**Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`.
+**Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`. **Corrected by D-143:** most of these waits are probably for an image that the display still shows, not for a slow GPU.
 
 ### D-143 A fourth image, so that the GPU need not wait for the display (patch 7)
 
 2027-01-01, wave 10, under D-139. Upstream issue: https://github.com/anomalyco/blood/issues/14387.
 
-**Found in the recordings of the phone.** With patches 1–5 or 1–6 at 120 Hz, 58 to 67% of the scrolled frames wait for more than 1.5 ms, mostly 4.5 to 7 ms, although free ones are done 4 to 5 ms after their vsync. S-6c recorded the GPU and each wait by itself and shows why:
+**The most likely cause, from the recordings of the phone.** With patches 1–5 or 1–6 at 120 Hz, 58 to 67% of the scrolled frames wait for more than 1.5 ms, mostly 4.5 to 7 ms, although free ones are done 4 to 5 ms after their vsync. S-6c recorded the GPU and each wait by itself:
 
-- `vkQueuePresentKHR` of this phone does not return before the GPU is done with the frame before. That holds in every way of S-6c, with 3 images and with 4.
-- With a light picture and 3 images (way i) the GPU begins 3.7 ms after it got the work and stands still for 4.3 ms before. It waits for the display to let go of the image. With 4 images (way l) it begins after 0.4 ms.
+- `vkQueuePresentKHR` of this phone hardly ever returns before the GPU is done with the frame before, with 3 images and with 4: in 0 to 5.5% of the frames of the ways with patch 2 or 4 images. The two clocks are matched by an estimate.
+- With a light picture and 3 images (way i) the GPU begins 3.7 ms after it got the work and stands still for 4.3 ms before. It waits for the display to let go of the image. With 4 images (way l, which also uses mailbox) it begins after 0.4 ms.
 
-So with 3 images a frame waits for the display by way of the GPU, and the next one starts late. In the logs of wave 9 one vsync without a new frame usually ends it.
+So with 3 images a frame waits for the display by way of the GPU, and the next one starts late. In the logs of wave 9 one vsync without a new frame usually ends it. Those logs have no GPU times, so that their waits are of this kind is inferred; `images`, `held` and `present_us` of the new probe test it.
 
 | Topic | Decision |
 | --- | --- |
