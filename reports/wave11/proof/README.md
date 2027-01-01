@@ -1,0 +1,14 @@
+# How wave 11 was checked
+
+| File | What |
+| --- | --- |
+| `analyze.py LOG...` | Late frames split into own work, behind the last frame and free late starts; timings of each; blood and host spikes; ready waits |
+| `logs.py`, `ahead.py`, `floor.py` | Fields of a saved scroll log, replay of start rules (`main`, `render`, `+1`, `+2`), and missed refreshes that nothing had to show for |
+| `costs.py LOG` | Per-frame costs fed to `view/run.sh ... Replay` |
+| `view/run.sh PKG MAIN ARGS...` | Runs the real `BloodView` of PKG on a JVM with instrumented Android stubs and virtual time (needs `android.jar`) |
+| `view/sim/Fling.java` | One synthetic fling through the view; checks frame cadence, events on the render thread and p5 |
+| `view/sim/Replay.java` | Replays the recorded phone scrolls with their costs through the real view |
+| `view/sim/Lifecycle.java` | Idle queues, a fling, hiding and showing, and detach; proves no frame or callback stays behind |
+| `bench/w11_bench.blood`, `stage.sh` | Host app bench of `session_1000`: per-tick times, window changes, node/primitive counts |
+
+The recorded logs used are in `reports/wave10/phone/`. The upshots are in `reports/wave11/logs/`.

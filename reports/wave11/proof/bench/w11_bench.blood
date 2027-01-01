@@ -1,0 +1,114 @@
+/// Wave 11 bench: what a scroll frame costs and when the D-138 window changes. Never in the product.
+namespace openhub.test.app
+
+extern service BenchClock {
+    fn ns() -> u64 = "openhub_bench_ns"
+    fn say(text: [u8]) = "openhub_bench_say"
+}
+
+bundle Timed = { ui.WindowHost, ui.AndroidViewHost, openhub.app.Bridge, openhub.port.clock.HostClock, BenchClock }
+
+priv fn say(s: str) needs { BenchClock } { BenchClock.say(s) }
+
+priv fn mid(mut v: Vec<u64>) -> u64 {
+    let a = v.clone()
+    a.sort()
+    if a.len() == 0 { 0u64 } else { a[a.len() / 2] }
+}
+priv fn pct(mut v: Vec<u64>, p: u64) -> u64 {
+    let a = v.clone()
+    a.sort()
+    if a.len() == 0 { 0u64 } else { a[std.num.min<u64>(a.len() - 1u64, (a.len() * p) / 100u64)] }
+}
+
+priv fn scroll_cost(mut p: Phone, name: str, frames: u64, by: f32) needs { Timed } {
+    let ticks: Vec<u64> = []
+    let redraw_t: Vec<u64> = []
+    let paint_t: Vec<u64> = []
+    let redraws: u64 = 0
+    let allocs: u64 = 0
+    let before_first = look(p, |s| s.model.talk.first) ?? 0u64
+    let before_end = look(p, |s| s.model.talk.end) ?? 0u64
+    for _ in 0u64..frames {
+        p.now += 1_000_000u64
+        send(mut p, ui.engine.EV_SCROLL, 0u32, 0i32, (by * DP).to_i32(), [])
+        p.now += FRAME_NS - 1_000_000u64
+        let a0 = std.perf.heap_allocs()
+        let t1 = BenchClock.ns()
+        let _ = openhub.app.event(p.handle, ui.engine.EV_TICK, 0u32, 0i32, 0i32, p.now, p.reduced, [])
+        let cost = BenchClock.ns() - t1
+        let first = look(p, |s| s.model.talk.first) ?? 0u64
+        let end = look(p, |s| s.model.talk.end) ?? 0u64
+        allocs += std.perf.heap_allocs() - a0
+        ticks.push(cost)
+        if first != before_first || end != before_end {
+            redraws += 1
+            redraw_t.push(cost)
+        } else {
+            paint_t.push(cost)
+        }
+        before_first = first
+        before_end = end
+    }
+    let counts = look(p, |s| {
+        let fb = s.surface.inner.shell.core.fb
+        "nodes ${s.surface.inner.window.slab.v.decl.len()} quads ${fb.quads.len()} runs ${fb.runs.len()} talk ${s.model.talk.first}..${s.model.talk.end}"
+    }) ?? ""
+    let tm = mid(mut ticks)
+    let tp = pct(mut ticks, 95)
+    let tx = pct(mut ticks, 100)
+    let rm = mid(mut redraw_t)
+    let rp = pct(mut redraw_t, 95)
+    let pm = mid(mut paint_t)
+    let pp = pct(mut paint_t, 95)
+    say("$name: frames $frames window-changes $redraws | tick us med ${tm / 1000} p95 ${tp / 1000} max ${tx / 1000} | paint med ${pm / 1000} p95 ${pp / 1000} | redraw med ${rm / 1000} p95 ${rp / 1000} | allocs $allocs | $counts")
+}
+
+test "wave11 bench" {
+    provide { Timed } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, -END)
+        tap(mut p, openhub.screen.fields.hub_row(0))
+        let _ = run(mut p, 600)
+        scroll_cost(mut p, "session up 10dp", 300, 10.0)
+        scroll_cost(mut p, "session up 20dp", 300, 20.0)
+        scroll_cost(mut p, "session up 40dp", 300, 40.0)
+        scroll_cost(mut p, "session up 60dp", 300, 60.0)
+        scroll_cost(mut p, "session down 120dp", 200, -120.0)
+        let _ = openhub.app.close(p.handle)
+    }
+}
+
+test "wave11 vis" {
+    provide { Timed } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, -END)
+        tap(mut p, openhub.screen.fields.hub_row(0))
+        let _ = run(mut p, 600)
+        for step in 0u64..30u64 {
+            p.now += 1_000_000u64
+            send(mut p, ui.engine.EV_SCROLL, 0u32, 0i32, (30.0 * DP).to_i32(), [])
+            p.now += FRAME_NS - 1_000_000u64
+            let _ = openhub.app.event(p.handle, ui.engine.EV_TICK, 0u32, 0i32, 0i32, p.now, p.reduced, [])
+            let info = look(p, |s| {
+                let fb = s.surface.inner.shell.core.fb
+                let w = s.surface.inner.window
+                let h = w.slab.v.vh
+                let vis: u64 = 0
+                let off: u64 = 0
+                for r in fb.runs {
+                    let rr = std.simd.f32x4.to_array(r.rect)
+                    let y = rr[1]
+                    let yh = y + rr[3]
+                    if yh >= 0.0 && y <= h { vis += 1 } else { off += 1 }
+                }
+                let rows = s.model.talk.end - s.model.talk.first
+                "step $step talk ${s.model.talk.first}..${s.model.talk.end} rows $rows nodes ${w.slab.v.decl.len()} runs ${fb.runs.len()} vis $vis off $off quads ${fb.quads.len()}"
+            }) ?? ""
+            if step % 5u64 == 0u64 || step == 29u64 { say(info) }
+        }
+        let _ = openhub.app.close(p.handle)
+    }
+}
