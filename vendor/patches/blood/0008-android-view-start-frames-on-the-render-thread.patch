@@ -1,6 +1,6 @@
 diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java
---- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:58:37.685197942 +0330
-+++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 15:58:37.689199942 +0330
+--- a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 16:39:09.444538554 +0330
++++ b/pkg/ui/android/java/org/bloodlang/ui/BloodView.java	2027-01-01 16:39:09.444538554 +0330
 @@ -63,7 +63,10 @@
      private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
      private static final int PRECISE = 1 << 22;
@@ -225,25 +225,25 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +        mainVsyncPosted = true;
 +        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.post(clock);
 +        else clock.postFrameCallback(mainFrameCallback);
-+    }
-+
+     }
+ 
+-    private void removeVsync() {
+-        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.remove(clock);
+-        else clock.removeFrameCallback(frame);
 +    private void removeRenderVsync() {
 +        if (renderClock == null) return;
 +        if (Build.VERSION.SDK_INT >= 33 && renderVsync != null) renderVsync.remove(renderClock);
 +        else renderClock.removeFrameCallback(renderFrameCallback);
      }
  
--    private void removeVsync() {
--        if (Build.VERSION.SDK_INT >= 33 && vsync != null) vsync.remove(clock);
--        else clock.removeFrameCallback(frame);
+-    private void armVsync() {
 +    private void removeMainVsync() {
 +        if (!mainVsyncPosted) return;
 +        mainVsyncPosted = false;
 +        if (Build.VERSION.SDK_INT >= 33 && mainVsync != null) mainVsync.remove(clock);
 +        else clock.removeFrameCallback(mainFrameCallback);
-     }
- 
--    private void armVsync() {
++    }
++
 +    private void armVsyncOnWorker(Handler owner) {
          if (!visible || !ready || scheduled || deferredNs != 0) return;
          scheduled = true;
@@ -258,9 +258,8 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            vsyncOnMain = false;
 +            postRenderVsync();
 +        }
-     }
- 
--    private void cancelWake() {
++    }
++
 +    private void removeVsyncOnWorker(Handler owner) {
 +        if (vsyncOnMain) {
 +            mainVsyncWanted = false;
@@ -269,8 +268,9 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            removeRenderVsync();
 +        }
 +        vsyncOnMain = false;
-+    }
-+
+     }
+ 
+-    private void cancelWake() {
 +    private void cancelWakeOnWorker(Handler owner) {
          if (wakeScheduledAtMs != 0L) {
 -            main.removeCallbacks(delayedWake);
@@ -409,11 +409,11 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +        Handler owner = worker;
 +        if (!visible || !ready || owner == null) return;
 +        long claimTo = frameRequests.get();
-+        flushMove();
++        flushMoves();
          long intervalNs = frameIntervalNs();
          long budgetMs = Math.min(IME_SYNC_WAIT_MS, Math.max(1L, intervalNs / 1_000_000L - 3L));
          long entryNs = System.nanoTime();
-@@ -2161,106 +2258,204 @@
+@@ -2161,106 +2258,212 @@
          synchronized (insetsLock) {
              targetSeq = insetsSeq;
          }
@@ -546,7 +546,9 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            scheduled = false;
 +        }
 +    }
-+
+ 
+-    private void onVsync(long ns, long deadlineNs) {
+-        scheduled = false;
 +    private void stopFrames() {
 +        stopFramesMain();
 +        Handler owner = worker;
@@ -554,9 +556,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +            if (worker == owner) stopWorkerFrames(owner);
 +        });
 +    }
- 
--    private void onVsync(long ns, long deadlineNs) {
--        scheduled = false;
++
 +    private final VsyncApi33 mainVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, true) : null;
 +    private final VsyncApi33 renderVsync = Build.VERSION.SDK_INT >= 33 ? new VsyncApi33(this, false) : null;
 +    private final Choreographer.FrameCallback mainFrameCallback = ns -> onMainImeVsync(ns, 0L);
@@ -636,6 +636,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +        }
 +        claimFrameRequest();
 +        if (moveWaiting) {
++            moveFlushPending = true;
 +            deferForMove(owner, ns);
 +            return;
 +        }
@@ -644,8 +645,15 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
 +
 +    private void deferForMove(Handler owner, long ns) {
 +        main.post(() -> {
++            moveFlushPending = false;
 +            if (worker != owner) return;
++            MotionEvent newer = nextMove;
++            nextMove = null;
 +            flushMove();
++            if (newer != null) {
++                latestMove = newer;
++                moveWaiting = true;
++            }
 +            owner.post(() -> {
 +                // This frame already claimed the vsync: a newer move waits for the next frame.
 +                if (worker == owner) finishClaimedFrame(owner, ns);
@@ -682,7 +690,7 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
      }
  
      private int tick(long ns, boolean[] live) {
-@@ -2271,124 +2466,103 @@
+@@ -2271,124 +2474,103 @@
          }
      }
  
@@ -897,27 +905,72 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
      }
  
      private VelocityTracker velocity;
-@@ -2411,6 +2585,7 @@
+@@ -2411,6 +2593,12 @@
              latestMove.recycle();
              latestMove = null;
          }
++        if (nextMove != null) {
++            nextMove.recycle();
++            nextMove = null;
++        }
++        moveFlushPending = false;
 +        moveWaiting = false;
          long ns = System.nanoTime();
          if (worker != null) worker.post(() -> cancelTouch(ns));
      }
-@@ -2579,6 +2754,7 @@
-     private MotionEvent latestMove;
+@@ -2576,15 +2764,29 @@
+ 
+     // Keep the samples for VelocityTracker, but deliver a single displacement
+     // to Blood per refresh. A terminal event must never pass a pending move.
+-    private MotionEvent latestMove;
++    private MotionEvent latestMove, nextMove;
++    // Set by the render thread when it asks main to flush a move for its frame:
++    // moves that arrive after that belong to the next frame, not that flush.
++    private volatile boolean moveFlushPending;
  
      private void flushMove() {
 +        moveWaiting = false;
          if (latestMove == null) return;
          MotionEvent move = latestMove;
          latestMove = null;
-@@ -2699,10 +2875,12 @@
+         postTouch(move, false);
+     }
+ 
++    private void flushMoves() {
++        flushMove();
++        if (nextMove != null) {
++            latestMove = nextMove;
++            nextMove = null;
++            moveWaiting = true;
++            flushMove();
++        }
++    }
++
+     private static final float SELECTION_HANDLE_REACH_DP = 24f;
+     private MotionEvent interceptDown;
+     private int interceptPointerId;
+@@ -2693,20 +2895,30 @@
+         if (!ready) return false;
+         noteTouch(e);
+         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
+-            if (latestMove != null && latestMove.getPointerId(0) == e.getPointerId(0)) {
++            MotionEvent target = moveFlushPending ? nextMove : latestMove;
++            if (target != null && target.getPointerId(0) == e.getPointerId(0)) {
+                 for (int i = 0; i < e.getHistorySize(); i++) {
+-                    latestMove.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
++                    target.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
                              e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
                  }
-                 latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
+-                latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
++                target.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
 +                moveWaiting = true;
++                return true;
++            }
++            if (moveFlushPending) {
++                flushMoves();
++                nextMove = MotionEvent.obtain(e);
++                moveWaiting = true;
++                requestFrame();
                  return true;
              }
              flushMove();
@@ -926,7 +979,12 @@ diff -ruN a/pkg/ui/android/java/org/bloodlang/ui/BloodView.java b/pkg/ui/android
              requestFrame();
              return true;
          }
-@@ -2832,7 +3010,7 @@
+-        flushMove();
++        flushMoves();
+         postTouch(MotionEvent.obtain(e), fromEditor);
+         requestFrame();
+         return true;
+@@ -2832,7 +3044,7 @@
                      } else {
                          horizontal.fling(vx, d);
                          vertical.fling(vy, d);

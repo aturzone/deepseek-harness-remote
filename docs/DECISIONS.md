@@ -1990,7 +1990,7 @@ Scored offline on the recorded frames of S-6c at 120 Hz, as if every right skip 
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; `session_1000`; logs saved):** at **60 Hz** patches 1+2 over 0.00% and patches 1–6 over 0.48% (one run each so far), both pause P-5 (missed 0%). At **120 Hz** patches 1+2: 52.65 / 57.75% over (?missed 26.48 / 26.30); patches 1–5: 8.81 / 8.96% over (missed 2.37 / 1.94); patches 1–6: 7.49 / 14.84% over (missed 1.89 / 2.81). So D-140/D-141 cut 120 Hz from ~52–58% to ~9%, a real gain, and patch 6's extra gain is small and confounded by heat/order; P-5 at 120 Hz **still fails** (gate ≤1%). Work median 3.7–5.3 ms, p95 8.5–10.8 ms; wait median 3.1–4.2 ms, p95 7.0 ms; GPU remains occasionally slower than 8.33 ms and the remaining tail is text/remaining long shader plus present queue. Details: `docs/acceptance/2027-01-01-wave9-qa.md`. **Corrected by D-143:** most of these waits are probably for an image that the display still shows, not for a slow GPU.
 
-**Wave 11 phone note (2027-01-01).** The first wave 11 `patches1-8` phone runs raised `missed_vsyncs` from the wave 10 patches 1–7 range of 31–43 to 75–76 at 120 Hz, and failed 60 Hz at 3.54% over with 29 missed (late 0) where patches 1–7 passed at 0.12–0.48%. Patch 6's `FrameBacklog.skip` was not the cause: in the saved logs it matched at most 0–2 of the 75 missed frames; the misses are mostly single omitted refreshes (2.0-period gaps) during the drags. The fix is in patch 8 (D-145); patch 6 is unchanged and its rule stays.
+**Wave 11 phone note (2027-01-01).** The first wave 11 `patches1-8` phone runs raised `missed_vsyncs` from the wave 10 patches 1–7 range of 31–43 to 75–76 at 120 Hz, and failed 60 Hz at 3.54% over with 29 missed (late 0) where patches 1–7 passed at 0.12–0.48%. Patch 6's `FrameBacklog.skip` was not the cause: in the saved logs it matched at most 0–2 of the 75 missed frames; the misses are mostly single omitted refreshes (2.0-period gaps) during the drags. The fix is in patch 8 (D-145); patch 6 is unchanged and its rule stays. A wave 11 probe with the skip rule disabled (`reports/wave11/measure/…-patches1-8-fix2-noskip.apk`) was built to compare on the phone; it is a diagnostic variant, not a change to the series.
 
 ### D-143 A fourth image, so that the GPU need not wait for the display (patch 7)
 
@@ -2080,6 +2080,33 @@ refreshes 0, 1, 4, 6 (`[3, 3, 4, 3]`); the synthetic fling is frame-for-frame id
 patch 8 (163 frames, `[0, 2, 163, 2]`); `Lifecycle` passes; the three recorded replays are unchanged (3.21 / 3.39 / 4.24%).
 The corrected probe (`reports/wave11/measure/…-patches1-8-fix.apk`) is ready for a phone run; the phone result and the P-5
 at 120 Hz verdict remain open.
+
+**Second correction after the fix probe's phone runs (2027-01-01).** The fix probe (`patches1-8-fix`, SHA-256
+`38aa23e8…`) still missed 85 refreshes at 120 Hz (adjacent patches 1–7 baseline: 35) and 26 at 60 Hz (baseline pass at
+0.12–0.48%). Its 120 Hz gap histogram was 71 gaps of 2 periods and 7 of 3; 63 of 85 missed refreshed were in the first
+second after a touch-down. At 60 Hz the first drag frames were at +21.8 ms (flags 2), +38.5 ms (flags 1), then +71.8,
++105.1, +138.5 ms — every second refresh while the finger moved, with 2–4 misses per fling. This was not the `FrameBacklog`
+rule either: only 3 of 78 missed gaps had a preceding frame with `done > 5/3` periods and `wait > 1/5` period, and 0 at
+60 Hz. The cause is the deferred move flush itself. The render thread claims the vsync, sees `moveWaiting`, sets the frame
+to be deferred, and posts `deferForMove` to main. A MOVE that arrives on main before that task runs merges into
+`latestMove` (same pointer), so the deferred `flushMove()` sends it into the current frame; it leaves no request for the
+next frame. At the end of `drawFrameOnWorker`, `wantsMore` is false but `activeInput` is true, so the next vsync is armed
+without `pending=true`; `onRenderVsync` then sees `consumeRequests()` has nothing new and returns at `if (!pending)`, dropping
+that refresh without re-arming. The next MOVE after the drop requests a frame for the following vsync, so every other
+refresh is drawn.
+
+The fix in patch 8 keeps a second move buffer: `onRenderVsync` sets `moveFlushPending` before posting the deferred flush;
+`queueTouch` sends MOVEs seen while it is set to `nextMove` (one request for the next frame) instead of merging them into
+`latestMove`; the deferred main task clears the flag, flushes only `latestMove` (the moves waiting at that vsync), then
+promotes `nextMove` to `latestMove` for the next frame. Non-MOVE events and insets flush both buffers in order via
+`flushMoves`. Moves about to be drawn keep `flushMove → handleTouch → tick` order; no move is lost or doubled.
+
+Proved on the JVM view harness: a drag with one MOVE per refresh and 1 ms main / 0.5 ms render wake costs now matches the
+old view at both rates: 60 Hz base 6 frames every refresh vs old patch 8 and first fix 4 frames `[0, 3, 4, 3]`, fixed 6
+frames `[0, 0, 6, 0]`; 120 Hz base 13 frames vs old/first fix 8 frames `[0, 6, 8, 6]`, fixed 13 frames `[0, 0, 13, 0]`,
+with the same page sequence; idle stays 0 frames after the drag. Fling, Lifecycle and the three replays (3.21 / 3.39 /
+4.24%) are unchanged. Corrected probes: `…-patches1-8-fix2.apk` (SHA-256 `5ee6669b…`) and, for the skip question,
+`…-patches1-8-fix2-noskip.apk` (`35a6eb0d…`, patch 6's `skip` returns false). The phone result of `fix2` remains open.
 
 ### D-146 A narrower trailing transcript window, and indexed row settling
 
