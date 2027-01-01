@@ -77,13 +77,15 @@ pub fn draw(
     // The choice stays in view above the composer. Only large text on a low screen has no room for it there.
     let wide = asks && openhub.ui.system.layout.is_wide(look, mut v)
     let deck = openhub.ui.system.layout.deck_open(look, mut v, wide)
+    let room = openhub.ui.system.layout.room(mut v, view.side, wide)
     if asks {
         // Inside the scrolling part, so that every answer can be reached however high the cards are.
         let needs = openhub.ui.system.layout.column_open(look, mut v, "needs")
-        request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words, lang)
+        request_cards(look, mut v, view, view.hub.approvals.entries.clone(), 0u64, words, lang, room)
         v.end(move needs)
     }
     let talk = v.open_col("talk", ui.Box { gap: openhub.ui.tokens.SPACE_16 })
+    session_cover(look, mut v, view, words, lang, room)
     openhub.screen.common.problem_notice(look, mut v, view.hub, view.source, words, Msg.DismissProblem)
     set_back(look, mut v, view, words)
     transcript(look, mut v, view, words, lang)
@@ -104,6 +106,47 @@ pub fn draw(
     if above { attached(look, mut v, view, files, words, lang) }
     held(look, mut v, view, words)
     composer(look, mut v, view, words)
+}
+
+/// The Session Cover Panel: a 76 dp painted Agent Orb for the real state, on paper or navy.
+priv fn session_cover(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, room: f32,
+) {
+    let live = view.source_state is .Live
+    let state = current(view)
+    let orb = openhub.ui.components.agent_orb.of_session(state.clone(), live)
+    let code: u8 = match orb {
+        .Quiet => 0u8
+        .Working => 1u8
+        .Needs => 2u8
+        .Done => 3u8
+        .Failed => 4u8
+    }
+    let word = if live && !(state is .Idle) {
+        openhub.screen.common.session_word(state.clone(), lang, words)
+    } else {
+        openhub.screen.common.source_word(view.source_state.clone(), view.source_name.clone(), view.now, lang, words)
+    }
+    let high = std.num.max<f32>(112.0, std.num.min<f32>(136.0, room * 0.36))
+    let cover_look = openhub.screen.comic_art.cover_look(look)
+    let style = v.style(openhub.ui.system.moving.entering(look, openhub.screen.comic_art.style_cover(look)))
+    let g = v.open_col("console", ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style })
+    v.canvas_static("art", ui.Size.new(room, high)) { mut c =>
+        openhub.screen.comic_art.paint_session_orb(mut c, room, high, look, look.rtl, code)
+    }
+    v.decorative()
+    let cap = v.open_col("caption", ui.Box {
+        gap: openhub.ui.tokens.SPACE_4
+        pad: ui.Insets { left: openhub.ui.tokens.SPACE_16, top: 0.0, right: openhub.ui.tokens.SPACE_16, bottom: openhub.ui.tokens.SPACE_12 }
+    })
+    let title = openhub.ui.look.text(cover_look, mut v, openhub.ui.typography.Style.Title, cover_look.colors.ink)
+    openhub.ui.bidi.text(mut v, "state", word.clone(), .Fill, .Hug, title)
+    let note = openhub.ui.look.text(cover_look, mut v, openhub.ui.typography.Style.Note, cover_look.colors.quiet)
+    openhub.ui.bidi.text(mut v, "note", view.source_name.clone(), .Fill, .Hug, note)
+    v.end(move cap)
+    v.end(move g)
+    let _ = words
 }
 
 /// What stands below the conversation is as wide as the conversation.
@@ -167,7 +210,6 @@ priv fn header(
         sample: if view.any_sample { words.sample_data.clone() } else { "" }
         sentence: true
         figure: .Some(figure)
-        orb: .Some(openhub.ui.components.agent_orb.of_session(state.clone(), live))
     })
     if has_details(view.hub.capabilities(view.source.clone())) || openhub.screen.handoff.has(view.hub, view.source, view.session) {
         openhub.ui.components.action.icon(
@@ -403,23 +445,35 @@ priv fn has_requests(view: View) -> bool {
 
 priv fn request_cards(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, entries: Vec<openhub.state.approval.Entry>, at: u64,
-    words: openhub.text.format.Words, lang: openhub.text.format.Language,
+    words: openhub.text.format.Words, lang: openhub.text.format.Language, card_room: f32,
 ) {
     if at >= entries.len() { return }
     let entry = entries[at].clone()
     if entry.source == view.source && entry.request.session == view.session {
-        let card = v.open_col_at("request", at, openhub.ui.components.notch_island.hero_shell(look, mut v))
-        let body = v.open_col("body", openhub.ui.components.notch_island.inside(false))
+        let outer = v.style(openhub.ui.system.moving.entering(look, openhub.screen.comic_art.style_request_frame(look)))
+        let card = v.open_col_at("request", at, ui.Box { max_w: openhub.ui.tokens.ISLAND_MAX_W, style: outer })
+        let body = v.open_col("body", ui.Box {
+            gap: openhub.ui.tokens.SPACE_12, style: v.style(openhub.screen.comic_art.style_request_body())
+        })
+        let ribbon_w = card_room - openhub.ui.tokens.SPACE_6 * 2.0 - openhub.ui.tokens.SPACE_16 * 2.0
+        if ribbon_w > 0.0 {
+            let ribbon_h = openhub.ui.tokens.SPACE_24
+            v.canvas_static("ribbon", ui.Size.new(ribbon_w, ribbon_h)) { mut c =>
+                openhub.screen.comic_art.paint_card_ribbon(mut c, ribbon_w, ribbon_h, look, look.rtl)
+            }
+            v.decorative()
+        }
+        let paper = openhub.screen.comic_art.card_look(look)
         v.scope("inner", |move m| Msg.Card { msg: m }, |mut cv| {
             openhub.screen.request_card.draw(
-                look, mut cv, view.hub.clone(), view.marks.clone(), view.lives.clone(),
+                paper, mut cv, view.hub.clone(), view.marks.clone(), view.lives.clone(),
                 entry.source.clone(), entry.request.id.clone(), words, lang,
             )
         })
         v.end(move body)
         v.end(move card)
     }
-    request_cards(look, mut v, view, entries, at + 1u64, words, lang)
+    request_cards(look, mut v, view, entries, at + 1u64, words, lang, card_room)
 }
 
 @derive(Copy, Eq)
