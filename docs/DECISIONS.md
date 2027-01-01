@@ -1899,6 +1899,8 @@ Triangle cards fail strict P-5 at both rates without patches and are still worse
 | Pins | `tools/toolchain.toml`: order, SHA-256, upstream issue URL and decision number of each patch, plus the hash of the patched tree. |
 | Build | Verify the clean tree, copy it to the staged build, apply with no fuzz, then verify the patched hash. `tools/build` must compile Blood and the Android C host, shaders and Java from the staged patched copy. `tools/check` and `tools/measure/build` use the same patched tree. |
 | Guard | Fail on an unlisted, missing, changed or reordered patch, a missing issue link, or any path outside `pkg/ui/android/host/` (or the paths the decision lists); each case has a self-test. |
+| Files | `0001-android-vulkan-short-shader-for-plain-fills.patch` and `0002-android-vulkan-do-not-wait-for-the-frame-before.patch`, byte for byte as offered upstream. The guard accepts only files that a decision record names, so a third patch needs its own record. Their part for `vulkan_android_test.c` is left out: upstream's tests are not vendored. |
+| State | Built on branch `team/blood-patches`. **Not for merging yet:** the two conditions above are open. The product with the patches has not run on a phone. |
 | Limits | No product code workaround may duplicate the patch; no vendored fork; upstream licence notices stay; a new patch needs a new decision. The upstream issue (D-137) is linked in #22. |
 
 ### D-137 Post the Blood upstream issue now

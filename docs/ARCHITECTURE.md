@@ -81,7 +81,7 @@ android/app/src/main/
 gateway/      openhubd (M5)
 fixtures/     bridge/, demo/, dsh/, opencode/, qr/, gateway/, golden/
 tools/        build, check, demo_data.py, replay_data.py, guard/, toolchain.toml, fake/, measure/
-vendor/       blood/, tinyasr/
+vendor/       blood/, tinyasr/, patches/ (only for the staged copy, D-136)
 assets/       fonts/, icons/
 ```
 

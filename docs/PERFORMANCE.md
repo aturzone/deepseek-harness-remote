@@ -92,7 +92,7 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 
 `tools/measure/` runs on the reference device through Agent Phone and writes to `reports/measure/`. It has tools for P-1, P-3, P-5, P-7, P-9 and P-13; the others come with the milestone that needs them.
 
-Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree. It records each frame that Blood's host hands to the display and writes numbers to the log once a second (one or more short lines, each below Android's 1024-byte log message limit). `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
+Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree, on top of the same patched Blood as in a product build (D-136). It records each frame that Blood's host hands to the display and writes numbers to the log once a second (one or more short lines, each below Android's 1024-byte log message limit). `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
 
 | Measure | Method |
 | --- | --- |

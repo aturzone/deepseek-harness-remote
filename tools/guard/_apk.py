@@ -7,7 +7,8 @@ Checks what really ships, vendored code included:
   - no JavaScript, HTML or WebAssembly entry, and exactly one dex file;
   - no android/webkit name in the dex;
   - no class outside ir.aturzone.openhub, except org.bloodlang.ui: the Android view of the pinned Blood,
-    compiled from vendor/blood;
+    compiled from the staged copy of vendor/blood;
+  - every shader that a listed patch adds to the staged Blood is in the native library (D-136);
   - permissions, exported components and version equal to the reviewed manifest and tools/toolchain.toml;
   - the Attention widget: its receiver, not exported, its class and its resources (D-131);
   - a file named *-release.apk holds no trace of the demo adapter (D-26). B3 must show that this check
@@ -23,9 +24,12 @@ import zipfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+from _vendor import added_shaders
+
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("Lir/aturzone/openhub/", "Lorg/bloodlang/ui/")
 WEB_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".html", ".htm", ".wasm")
+LIBRARY = "lib/arm64-v8a/libopenhub.so"
 WIDGET = "ir.aturzone.openhub.surface.WidgetHost"
 WIDGET_FILES = ("res/xml/widget_attention.xml", "res/layout/widget.xml", "res/layout/widget_hit.xml", "res/layout/widget_initial.xml")
 DEMO = (b"openhub.adapter.demo", b"openhub_adapter_demo", b"core/adapter/demo", b"fixtures/demo")
@@ -115,7 +119,7 @@ def read_manifest(data):
 # --- Inspection -------------------------------------------------------------------------------------
 
 
-def inspect(apk, release, version, permissions, exported):
+def inspect(apk, release, version, permissions, exported, shaders):
     """Every problem of one APK."""
     problems = []
     with zipfile.ZipFile(apk) as archive:
@@ -131,6 +135,9 @@ def inspect(apk, release, version, permissions, exported):
             if f"L{WIDGET.replace('.', '/')};" not in classes:
                 problems.append(f"D-131 {name} lacks {WIDGET}")
             problems += [f"I-13 {name} defines {c}" for c in classes if not c.startswith(PACKAGES)]
+        library = archive.read(LIBRARY) if LIBRARY in names else b""
+        problems += [f"D-136 {LIBRARY} lacks the shader of {path}, which a listed patch adds"
+                     for path, words in shaders.items() if not words or words not in library]
         if release:
             for name in names:
                 if "/demo/" in f"/{name}" or any(mark in archive.read(name) for mark in DEMO):
@@ -214,18 +221,18 @@ def self_test():
             ("service", {"name": "ir.aturzone.openhub.A", "exported": False}), ("receiver", {"name": WIDGET, "exported": False})]
     own = ["Lir/aturzone/openhub/HubActivity;", "Lorg/bloodlang/ui/BloodView;", f"L{WIDGET.replace('.', '/')};"]
 
-    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False, widget=WIDGET_FILES):
+    def run(label, wanted, classes=own, strings=(), elements=base, extra=None, release=False, utf8=False, widget=WIDGET_FILES, shaders=None):
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w") as out:
             out.writestr("AndroidManifest.xml", make_manifest(elements, utf8))
             out.writestr("classes.dex", make_dex(classes, strings))
             for name, data in {**dict.fromkeys(widget, b"0"), **(extra or {})}.items():
                 out.writestr(name, data)
-        problems = inspect(archive, release, "0.0.15", set(), {hub})
+        problems = inspect(archive, release, "0.0.15", set(), {hub}, shaders or {})
         good = any(wanted in p for p in problems) if wanted else not problems
         return [] if good else [f"{label}: wanted {wanted or 'no problem'}, got {problems}"]
 
-    demo = {"lib/arm64-v8a/libopenhub.so": b"..openhub.adapter.demo.."}
+    demo = {LIBRARY: b"..openhub.adapter.demo.."}
     return [
         *run("clean", None), *run("clean, UTF-8 pool", None, utf8=True), *run("demo in debug", None, extra=demo),
         *run("script", "web content", extra={"assets/a.js": b"0"}),
@@ -242,6 +249,9 @@ def self_test():
         *run("exported widget", "D-131", elements=[*base[:-1], ("receiver", {"name": WIDGET, "exported": True})]),
         *run("version", "versionName", elements=[("manifest", {"versionName": "0.1.0"}), *base[1:]]),
         *run("demo in release", "D-26", extra=demo, release=True),
+        *run("patched shader in the library", None, extra={LIBRARY: b"..\3\2\x23\7.."}, shaders={"a_spv.h": b"\3\2\x23\7"}),
+        *run("library without the patched shader", "D-136", extra={LIBRARY: b"...."}, shaders={"a_spv.h": b"\3\2\x23\7"}),
+        *run("patched shader and no library", "D-136", shaders={"a_spv.h": b"\3\2\x23\7"}),
     ]
 
 
@@ -256,9 +266,10 @@ if __name__ == "__main__":
     with open(ROOT / "tools/toolchain.toml", "rb") as pins:
         pinned = tomllib.load(pins)["app"]["version_name"]
     reviewed = reviewed_manifest()
+    patched = added_shaders(ROOT)
     failed = False
     for file in arguments:
-        issues = inspect(file, file.endswith("-release.apk"), pinned, *reviewed)
+        issues = inspect(file, file.endswith("-release.apk"), pinned, *reviewed, patched)
         print("\n".join(f"{file}: {issue}" for issue in issues) or f"{file}: ok")
         failed = failed or bool(issues)
     sys.exit(1 if failed else 0)
