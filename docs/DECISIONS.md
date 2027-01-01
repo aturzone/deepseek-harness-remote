@@ -2165,6 +2165,8 @@ unchanged; the three replays are 3.33 / 3.39 / 4.24% (the first +2 late frames f
 3.21% before; missed unchanged). New probe: `…-patches1-8-fix4.apk`, SHA-256
 `f616d44252c4e9e1fe4c566b48cf9fe0ef8853af806ecd1bba988feda3b86268`, 5,547,406 bytes. Its phone result remains open.
 
+
+**Dropped from main after five phone rounds (2027-01-01).** Even after the drag fixes, patch 8 did not hold up on the phone: `fix4` passed 60 Hz (0.24%, missed 0) but at 120 Hz made every run much worse (18.24–20.63% vs adjacent baseline 4.81–9.63%; work p95 11.2–14.0 ms vs 7.3–9.4, missed 71–170 vs 28–45) because its per-drag-frame main round trip and 1 ms retry wrecked the 120 Hz budget; `fix5` removed that round trip but the pending empty drag tick does not present on Android, so 60 Hz still missed 13 refreshes (1.92%) and 120 Hz was 11.36% against baseline 9.17%. Host replay predicted a gain, the phone did not confirm it. The D-145 patch 8 and its fixes were therefore removed from the series on main (`tools/toolchain.toml` now lists patches 1–7; `vendor/patches/blood/0008…` removed); D-146 stays because it is a product-side window/settling improvement with passing tests. 60 Hz keeps the wave 10 pass (p1–7 0.12–0.48%), 120 Hz stays open at ~4.8–10% with p1–7 + D-146. Patch 8 evidence/probes remain under `reports/wave11/` for reference.
 ### D-146 A narrower trailing transcript window, and indexed row settling
 
 2027-01-01, wave 11, under D-138 and D-139. **Host measurements only; not run on a phone. Pixels unchanged in the app tests.**
