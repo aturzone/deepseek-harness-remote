@@ -1928,6 +1928,17 @@ Corrections before posting: remove the "DRAFT, not posted" banner; section 3 mus
 
 **Phone P-5, 2027-01-01 (provisional: cable, 43.5 °C; fixed #183 probe; three runs each).** After D-138 vs before (wave 7): 60 Hz unpatched over 45.7–55.4 → 10.8–12.9%; 60 Hz + patches 1+2 over 20.5–27.3 → **0.00–0.36% (P-5 PASS at 60 Hz with patches, missed 0%)**; 120 Hz unpatched 99.8–100 → 69.8–71.9%; 120 Hz + patches 98.7–99.2 → **51.3–52.1% over / 26.0–26.3% missed**. At 120 Hz + patches the split shows 409–422 late starts and 409–417 `late_behind` of 412–425 late frames, own work only 1–3 frames; work median ~7.0 ms (<8.33 ms period) and wait ~8.1 ms; interval median 8.35 ms. So D-138 removes the product's own cost; 60 Hz now needs the patches; 120 Hz still fails because frames start behind the previous frame's present/display (`late_behind`), matching the upstream residual question. Formula/gate unchanged; patches branch stays unmerged until D-136 conditions. Details: `docs/acceptance/2027-01-01-wave8-qa.md`.
 
+### D-139 Owner: improve Blood and use it now
+
+2027-01-01, owner's direction: because we have Blood and can make changes to it, apply fixes during development and use the improved Blood; fix the issues encountered; performance and quality are important.
+
+| Topic | Decision |
+| --- | --- |
+| Timing | The 22 January wait of D-136 is lifted for bringing the tested staged patches into `main` and extending them. The product may use the improved Blood now. |
+| Form | Keep the D-136 staged-patch mechanism and I-14: `vendor/blood` stays the clean upstream pin, patches live in `vendor/patches/blood/`, are listed with order/hash/issue/decision in `tools/toolchain.toml`, are verified by guards, and are built into every build. New Blood fixes get a patch file and a decision record (D-140+); keep the upstream issue informed. |
+| Priorities | (1) Make 120 Hz P-5 pass without lowering gates/formulas: remaining late starts behind `present()`/display must be fixed in Blood's Android host/renderer (patch series), while keeping visuals identical. (2) Keep the 60 Hz P-5 pass with patches 1+2 and D-138 windowing. (3) Fix quality/performance issues found (e.g. widget thread contention, other long lists not windowed where safely testable). |
+| Evidence | Every Blood change keeps upstream tests (with sanitizers where available) and our checks green; phone results remain explicitly provisional/owner-accepted separately. |
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.
