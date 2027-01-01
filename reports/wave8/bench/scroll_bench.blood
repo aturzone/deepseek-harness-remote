@@ -1,0 +1,86 @@
+/// Bench of wave 8: what one scroll frame of the long session costs on the host. Never in the product.
+namespace openhub.test.app
+
+extern service BenchClock {
+    fn ns() -> u64 = "openhub_bench_ns"
+    fn say(text: [u8]) = "openhub_bench_say"
+}
+
+bundle Timed = { ui.WindowHost, ui.AndroidViewHost, openhub.app.Bridge, openhub.port.clock.HostClock, BenchClock }
+
+priv fn say(s: str) needs { BenchClock } { BenchClock.say(s) }
+
+priv fn open_long(mut p: Phone) needs { Host } {
+    let _ = run(mut p, SETTLED)
+    scrolled(mut p, -END)
+    tap(mut p, openhub.screen.fields.hub_row(0))
+    let _ = run(mut p, 600)
+}
+
+priv fn mid(mut v: Vec<u64>) -> u64 {
+    v.sort()
+    if v.len() == 0 { 0u64 } else { v[v.len() / 2] }
+}
+
+priv fn scroll_cost(mut p: Phone, name: str, frames: u64, by: f32) needs { Timed } {
+    let ticks: Vec<u64> = []
+    let scrolls: Vec<u64> = []
+    let drawn: Vec<u64> = []
+    let allocs: u64 = 0
+    let redraws: u64 = 0
+    for i in 0u64..frames {
+        p.now += 1_000_000u64
+        let t0 = BenchClock.ns()
+        send(mut p, ui.engine.EV_SCROLL, 0u32, 0i32, (by * DP).to_i32(), [])
+        scrolls.push(BenchClock.ns() - t0)
+        p.now += FRAME_NS - 1_000_000u64
+        let before = look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64
+        let a0 = std.perf.heap_allocs()
+        let t1 = BenchClock.ns()
+        let _ = openhub.app.event(p.handle, ui.engine.EV_TICK, 0u32, 0i32, 0i32, p.now, p.reduced, [])
+        let cost = BenchClock.ns() - t1
+        allocs += std.perf.heap_allocs() - a0
+        if (look(p, |s| s.surface.inner.window.slab.v.springs.draw) ?? 0u64) != before { redraws += 1; drawn.push(cost) } else { ticks.push(cost) }
+    }
+    let max: u64 = 0
+    for t in ticks { max = std.num.max<u64>(max, t) }
+    let counts = look(p, |s| {
+        let fb = s.surface.inner.shell.core.fb
+        "nodes ${s.surface.inner.window.slab.v.decl.len()} quads ${fb.quads.len()} tris ${fb.tris.len()} icons ${fb.icons.len()} runs ${fb.runs.len()} strokes ${fb.strokes.len()} images ${fb.images.len()} clips ${fb.clips.len()} y ${s.surface.inner.window.eph.scroll_of(ui.key("screen").child("route").child("scroll"))}"
+    }) ?? ""
+    say("$name: frames $frames redraws $redraws | paint-only tick median us ${mid(mut ticks) / 1000} max ${max / 1000} | redraw median us ${mid(mut drawn) / 1000} | scroll event median us ${mid(mut scrolls) / 1000} | allocs $allocs | $counts")
+}
+
+priv fn rebuilds(mut p: Phone, name: str) needs { Timed } {
+    let t: Vec<u64> = []
+    for _ in 0u64..10u64 {
+        change(p, |mut s| s.surface.inner.window.invalidate())
+        p.now += FRAME_NS
+        let t0 = BenchClock.ns()
+        let _ = openhub.app.event(p.handle, ui.engine.EV_TICK, 0u32, 0i32, 0i32, p.now, p.reduced, [])
+        t.push(BenchClock.ns() - t0)
+    }
+    say("$name: rebuild median us ${mid(mut t) / 1000}")
+}
+
+test "wave8 bench" {
+    provide { Timed } {
+        let p = phone(openhub.app.open([]), false)
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, -END)
+        tap(mut p, openhub.screen.fields.hub_row(0))
+        let worst: u64 = 0
+        let longest: u64 = 0
+        for _ in 0u64..600u64 {
+            p.now += FRAME_NS
+            let t0 = BenchClock.ns()
+            send(mut p, ui.engine.EV_TICK, 0u32, 0i32, 0i32, [])
+            let cost = BenchClock.ns() - t0
+            worst = std.num.max<u64>(worst, cost)
+        }
+        say("open: longest frame us ${worst / 1000}")
+        scroll_cost(mut p, "session up 20dp", 200, 20.0)
+        scroll_cost(mut p, "session up 60dp", 200, 60.0)
+        rebuilds(mut p, "session")
+    }
+}
