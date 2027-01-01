@@ -1,0 +1,238 @@
+/// INK & IRON paint helpers (direction-critique.md): filled planes, Gouraud hardware, visible print plates,
+/// halftone zones and bolts, drawn inside the one bounded canvas of a control. No allocation, no drift.
+namespace openhub.ui.components.machine_decor
+
+/// The visible edge of a control: navy ink on paper, a lifted steel-cream ink on the night, where inkline vanishes
+/// against an island.
+pub fn edge(look: openhub.ui.look.Look) -> u32 {
+    if look.colors.mode == openhub.ui.tokens.Mode.Dark {
+        openhub.ui.tokens.mix(look.colors.line, openhub.ui.tokens.PEARL_INK, 0.45)
+    } else {
+        look.colors.inkline
+    }
+}
+
+/// A hue-shifted shadow, never a mix to black.
+pub fn shade_of(rgb: u32, share: f32) -> u32 { openhub.ui.tokens.mix(rgb, openhub.ui.tokens.SHADE_PLUM, share) }
+
+/// A hue-shifted warm light.
+pub fn light_of(rgb: u32, share: f32) -> u32 { openhub.ui.tokens.mix(rgb, openhub.ui.tokens.GOLD_SPEC, share) }
+
+/// The cool bounce on the lower-right silhouette.
+pub fn rim_of(rgb: u32) -> u32 { openhub.ui.tokens.mix(rgb, openhub.ui.tokens.ELECTRIC_CYAN, 0.55) }
+
+pub fn ink(look: openhub.ui.look.Look, alpha: f32 = 1.0) -> ui.Color {
+    openhub.ui.look.paint(look.colors.inkline).with_alpha(alpha)
+}
+
+pub fn pen(rgb: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    openhub.ui.system.material.pen_of(rgb, width, alpha)
+}
+
+pub fn tri_plane(
+    mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32,
+    ka: ui.Color, kb: ui.Color, kc: ui.Color,
+) {
+    c.tri(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(cx, cy), ka, kb, kc, 0u32)
+}
+
+pub fn quad_plane(
+    mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32,
+    ka: ui.Color, kb: ui.Color, kc: ui.Color, kd: ui.Color,
+) {
+    tri_plane(mut c, ax, ay, bx, by, cx, cy, ka, kb, kc)
+    tri_plane(mut c, ax, ay, cx, cy, dx, dy, ka, kc, kd)
+}
+
+/// A directional five-value sphere / pearl / orb of `steps` Gouraud triangles (10-12 fit the hardware budget).
+pub fn sphere_fill(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, light: ui.Color, body: ui.Color, shade: ui.Color, steps: u64 = 12u64,
+) {
+    if r <= 0.0 || steps < 3u64 { return }
+    let turn = openhub.ui.shape.quarter_turn() * 4.0
+    let ix = cx - r * 0.18
+    let iy = cy - r * 0.2
+    let center = ui.Color.mix_srgb(body, light, 0.72)
+    let px = cx + r
+    let py = cy
+    let pk = rim_col(body, light, shade, -0.72)
+    for i in 1u64..steps + 1u64 {
+        let a = turn * i.to_f32() / steps.to_f32()
+        let nx = cx + std.f32.cos(a) * r
+        let ny = cy + std.f32.sin(a) * r
+        let facing = -(std.f32.cos(a) * 0.72 + std.f32.sin(a) * 0.72)
+        let nk = rim_col(body, light, shade, facing)
+        tri_plane(mut c, ix, iy, px, py, nx, ny, center, pk, nk)
+        px = nx
+        py = ny
+        pk = nk
+    }
+}
+
+priv fn rim_col(body: ui.Color, light: ui.Color, shade: ui.Color, facing: f32) -> ui.Color {
+    let f = ui.clamp01(facing)
+    if facing >= 0.0 { ui.Color.mix_srgb(body, light, f) } else { ui.Color.mix_srgb(body, shade, f) }
+}
+
+/// Bevel planes of a rounded block: a light strip on the top and shade strips on the bottom and right.
+/// Six triangles, kept inside the straight sections so they never leave the styled outline.
+pub fn bevel_planes(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, corner: f32, fill: u32, strength: f32 = 1.0,
+) {
+    let inset = 2.4
+    let band = 3.2
+    let r = std.num.max<f32>(std.num.min<f32>(corner, std.num.min<f32>(w, h) / 2.0), 0.0)
+    let x0 = x + std.num.min<f32>(r + 1.0, w * 0.5)
+    let x1 = x + w - std.num.min<f32>(r + 1.0, w * 0.5)
+    let y0 = y + std.num.min<f32>(r + 1.0, h * 0.5)
+    let y1 = y + h - std.num.min<f32>(r + 1.0, h * 0.5)
+    if x1 <= x0 || y1 <= y0 { return }
+    let lit_a = openhub.ui.look.paint(light_of(fill, 0.55 * strength)).with_alpha(0.95)
+    let lit_b = openhub.ui.look.paint(light_of(fill, 0.22 * strength)).with_alpha(0.9)
+    let dim_a = openhub.ui.look.paint(shade_of(fill, 0.28 * strength)).with_alpha(0.92)
+    let dim_b = openhub.ui.look.paint(shade_of(fill, 0.52 * strength)).with_alpha(0.95)
+    // top light strip
+    quad_plane(mut c, x0, y + inset, x1, y + inset, x1, y + inset + band, x0, y + inset + band, lit_a, lit_a, lit_b, lit_b)
+    // bottom shade strip
+    quad_plane(mut c, x0, y + h - inset - band, x1, y + h - inset - band, x1, y + h - inset, x0, y + h - inset, dim_a, dim_a, dim_b, dim_b)
+    // right shade strip
+    quad_plane(
+        mut c, x + w - inset - band * 0.7, y0, x + w - inset, y0, x + w - inset, y1, x + w - inset - band * 0.7, y1,
+        dim_a, dim_b, dim_b, dim_a,
+    )
+}
+
+/// A visible Ben-Day zone: 5 dp pitch with a countable dot, capped so it never overflows a canvas.
+pub fn halftone_zone(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, dot: f32, color: ui.Color, most: u64) {
+    if w <= 0.0 || h <= 0.0 || most == 0u64 { return }
+    let pitch = openhub.ui.tokens.HALFTONE_PITCH_HERO
+    let cols = (w / pitch).to_u64() + 1u64
+    let rows = (h / pitch).to_u64() + 1u64
+    let count: u64 = 0
+    for row in 0u64..rows {
+        for col in 0u64..cols {
+            if count >= most { return }
+            let dx = if row % 2u64 == 0u64 { 0.0 } else { pitch * 0.5 }
+            let px = x + dx + col.to_f32() * pitch
+            let py = y + row.to_f32() * pitch
+            if px <= x + w && py <= y + h {
+                openhub.ui.system.material.dot(mut c, px, py, dot, color)
+                count += 1u64
+            }
+        }
+    }
+}
+
+/// A brass rivet with its hard glint: ink, gold, spec.
+pub fn rivet(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, look: openhub.ui.look.Look) {
+    openhub.ui.system.material.dot(mut c, x, y, r, openhub.ui.look.paint(look.colors.inkline))
+    openhub.ui.system.material.dot(mut c, x, y, r * 0.72, openhub.ui.look.paint(openhub.ui.tokens.GOLD))
+    openhub.ui.system.material.dot(mut c, x - r * 0.24, y - r * 0.24, r * 0.26, openhub.ui.look.paint(openhub.ui.tokens.GOLD_SPEC))
+}
+
+/// A comic four-point star with an ink under-stroke and a hard cream core.
+pub fn star4(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, look: openhub.ui.look.Look, tone: u32, alpha: f32 = 1.0) {
+    let a = ui.clamp01(alpha)
+    if r <= 0.0 || a <= 0.0 { return }
+    let w = r * 0.34
+    let dark = ink(look, a)
+    let spec = openhub.ui.look.paint(openhub.ui.tokens.GOLD_SPEC).with_alpha(a)
+    let raw = openhub.ui.system.material.pen_of(tone, w, a)
+    let under = ui.canvas.StrokeStyle { width: w + 1.4, ink: dark, caps: ui.CAP_ROUND }
+    openhub.ui.system.material.segment(mut c, cx - r, cy, cx + r, cy, under)
+    openhub.ui.system.material.segment(mut c, cx, cy - r, cx, cy + r, under)
+    openhub.ui.system.material.segment(mut c, cx - r * 0.86, cy, cx + r * 0.86, cy, raw)
+    openhub.ui.system.material.segment(mut c, cx, cy - r * 0.86, cx, cy + r * 0.86, raw)
+    openhub.ui.system.material.dot(mut c, cx, cy, std.num.max<f32>(r * 0.15, 0.6), spec)
+}
+
+/// A fan of round-brush rays, one stroke each.
+pub fn rays(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r0: f32, r1: f32, count: u64, look: openhub.ui.look.Look, tone: u32, width: f32, alpha: f32) {
+    let _ = look
+    openhub.ui.system.material.burst(mut c, cx, cy, r0, r1, count, pen(tone, width, alpha))
+}
+
+/// A painted gear / ring: ink edge, body band, light arc, shade arc, then teeth.
+pub fn gear_ring(
+    mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, width: f32, teeth: u64, look: openhub.ui.look.Look, tone: u32,
+    lit: f32 = 1.0,
+) {
+    openhub.ui.system.material.ring(mut c, cx, cy, r, width + 1.8, openhub.ui.look.paint(look.colors.inkline))
+    openhub.ui.system.material.ring(mut c, cx, cy, r, width, openhub.ui.look.paint(tone))
+    let light = openhub.ui.tokens.mix(tone, openhub.ui.tokens.GOLD_SPEC, 0.6)
+    let shade = shade_of(tone, 0.45)
+    openhub.ui.system.material.arc(mut c, cx, cy, r, -2.7, -0.8, width * 0.45, openhub.ui.look.paint(light).with_alpha(0.9))
+    openhub.ui.system.material.arc(mut c, cx, cy, r, 0.2, 2.1, width * 0.45, openhub.ui.look.paint(shade).with_alpha(0.85))
+    if teeth > 0u64 {
+        let turn = openhub.ui.shape.quarter_turn() * 4.0
+        let step = turn / teeth.to_f32()
+        let tooth = openhub.ui.look.paint(tone)
+        if lit < 0.5 { return }
+        for i in 0u64..teeth {
+            let a = step * i.to_f32()
+            let ca = std.f32.cos(a)
+            let sa = std.f32.sin(a)
+            let r0 = r + width * 0.55
+            let r1 = r + width * 1.35
+            openhub.ui.system.material.segment(
+                mut c, cx + ca * r0, cy + sa * r0, cx + ca * r1, cy + sa * r1,
+                ui.canvas.StrokeStyle { width: width * 0.55, ink: tooth, caps: ui.CAP_ROUND },
+            )
+        }
+    }
+}
+
+/// Two misregistered plate edges: warm ink below-right, cool ink above-left. Four strokes.
+pub fn plate_edges(
+    mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, corner: f32, look: openhub.ui.look.Look, strength: f32 = 1.0,
+    warm: u32 = openhub.ui.tokens.INK_MAGENTA, cool: u32 = openhub.ui.tokens.ELECTRIC_CYAN,
+) {
+    if strength <= 0.0 { return }
+    let off = openhub.ui.tokens.PLATE_SLIP * strength
+    let r = std.num.max<f32>(std.num.min<f32>(corner, std.num.min<f32>(w, h) / 2.0), 0.0)
+    let _ = look
+    let wpen = pen(warm, 3.0, 0.95)
+    let cpen = pen(cool, 2.6, 0.9)
+    openhub.ui.system.material.segment(mut c, x + r, y + h + off, x + w - r, y + h + off, wpen)
+    openhub.ui.system.material.segment(mut c, x + w + off, y + r, x + w + off, y + h - r, wpen)
+    openhub.ui.system.material.segment(mut c, x + r, y - off, x + w - r, y - off, cpen)
+    openhub.ui.system.material.segment(mut c, x - off, y + r, x - off, y + h - r, cpen)
+}
+
+/// The hero signal medallion painted above its styled seat (6 tris, about 25 strokes): gears, burst, dots, bolts.
+pub fn medallion(
+    mut c: ui.canvas.Ctx, side: f32, corner: f32, look: openhub.ui.look.Look, fill: u32,
+    signal: openhub.ui.tokens.Signal, lit: f32,
+) {
+    let mid = side / 2.0
+    let strong = signal == openhub.ui.tokens.Signal.Needs || signal == openhub.ui.tokens.Signal.Failed
+    bevel_planes(mut c, 0.0, 0.0, side, side, corner, fill, 1.0)
+    if signal == openhub.ui.tokens.Signal.Quiet {
+        openhub.ui.system.material.round_rect(
+            mut c, 2.0, 2.0, side - 4.0, side - 4.0, corner - 1.0, pen(openhub.ui.tokens.mix(look.colors.quiet, look.colors.inkline, 0.4), 1.2, 0.55),
+        )
+        return
+    }
+    // visible misregistration on the medallion edges
+    let warm = if signal == openhub.ui.tokens.Signal.Failed { openhub.ui.tokens.STATUS_BAD } else { openhub.ui.tokens.INK_MAGENTA }
+    let cool = if signal == openhub.ui.tokens.Signal.Done { openhub.ui.tokens.STATUS_GOOD } else { openhub.ui.tokens.ELECTRIC_CYAN }
+    plate_edges(mut c, 1.0, 1.0, side - 2.0, side - 2.0, corner - 1.0, look, 0.72, warm, cool)
+    let ring_tone = if signal == openhub.ui.tokens.Signal.Done { openhub.ui.tokens.STATUS_GOOD } else if signal == openhub.ui.tokens.Signal.Failed { openhub.ui.tokens.STATUS_BAD } else { openhub.ui.tokens.GOLD }
+    let r = side * 0.29
+    gear_ring(mut c, mid, mid, r, side * 0.055, if signal == openhub.ui.tokens.Signal.Needs { 6u64 } else { 0u64 }, look, ring_tone, if strong { 1.0 } else { 0.7 })
+    if signal == openhub.ui.tokens.Signal.Needs {
+        rays(mut c, mid, mid, side * 0.38, side * (0.42 + 0.06 * lit), 5u64, look, openhub.ui.tokens.SIGNAL_BRIGHT, 1.8, 0.55 + 0.35 * lit)
+        let dot_rgb = if openhub.ui.tokens.luminance(fill) > 0.22 {
+            openhub.ui.tokens.mix(look.colors.inkline, openhub.ui.tokens.INK_MAGENTA, 0.35)
+        } else {
+            openhub.ui.tokens.mix(openhub.ui.tokens.PAPER_CREAM, openhub.ui.tokens.INK_MAGENTA, 0.25)
+        }
+        halftone_zone(mut c, side * 0.62, side * 0.62, side * 0.24, side * 0.24, openhub.ui.tokens.HALFTONE_DOT_SMALL, openhub.ui.look.paint(dot_rgb).with_alpha(0.6), 4u64)
+    } else if signal == openhub.ui.tokens.Signal.Done {
+        star4(mut c, side * 0.76, side * 0.24, side * 0.1, look, openhub.ui.tokens.BODY_LIME, 0.9)
+    }
+    // two brass rivets and one hard glint
+    rivet(mut c, side * 0.2, side * 0.8, side * 0.055, look)
+    rivet(mut c, side * 0.8, side * 0.8, side * 0.055, look)
+    openhub.ui.system.material.dot(mut c, side * 0.28, side * 0.24, side * 0.045, openhub.ui.look.paint(openhub.ui.tokens.GOLD_SPEC).with_alpha(0.85))
+}

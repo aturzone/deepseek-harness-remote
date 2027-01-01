@@ -3,6 +3,10 @@
 /// Without a message a button is disabled: it is an empty seat with a quiet word, TalkBack says so, and there is nothing
 /// it could send. When it gets its message, the ink of its tone fills it; when it loses it, the ink runs out. A reducer
 /// still refuses an action that is no longer allowed, because a tap can already be on its way (D-36).
+///
+/// INK & IRON: a chunky painted enamel pill or riveted docking tile. Five values: ink edge, body fill, hard light rim,
+/// shade plane on press and a painted specular (cap dome or hero tile canvas with Gouraud bevel, gear, halftone and
+/// misregistered plates). State springs at press, never delays the action.
 namespace openhub.ui.components.action
 
 /// `Accent` is the main action, `Raised` its counterpart, `Line` a further choice that should not compete with either.
@@ -18,30 +22,43 @@ pub fn ink(look: openhub.ui.look.Look, tone: Tone) -> u32 {
     }
 }
 
-/// The surface at `ready`: 0 is an empty seat, 1 the tone. The ground and the word on it take their colours from this one
-/// number, so the word can be read at every moment in between. Painted like an ink-edged enamel pill (D-151).
-priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, radius: f32) -> ui.Style {
+/// The fill of a tone at `ready`, or none for the bare outlines.
+priv fn fill_of(look: openhub.ui.look.Look, tone: Tone, ready: f32) -> Option<u32> {
     let c = look.colors
-    let fill: Option<u32> = match tone {
+    match tone {
         .Accent => .Some(openhub.ui.tokens.mix(c.well, c.accent, ready))
         .Raised => .Some(openhub.ui.tokens.mix(c.well, c.raised, ready))
         .Quiet => .Some(c.well)
         .Line | .Plain => .None
     }
+}
+
+/// The surface at `ready`: 0 is an empty seat, 1 the tone. The ground and the word on it take their colours from this one
+/// number, so the word can be read at every moment in between.
+priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, radius: f32) -> ui.Style {
+    let c = look.colors
+    let fill = fill_of(look, tone, ready)
     let bare = tone == Tone.Plain || tone == Tone.Quiet
     let edge = if bare {
         openhub.ui.system.surface.edge(look)
+    } else if ready >= 0.5 {
+        openhub.ui.components.machine_decor.edge(look)
     } else {
-        openhub.ui.tokens.mix(openhub.ui.system.surface.edge(look), c.inkline, ready)
+        openhub.ui.system.surface.edge(look)
     }
-    // A pressed outline fills. A filled one dims and deepens, because it has no stronger form left.
+    // A pressed outline fills. A filled one deepens with a hue-shifted shade, because it has no stronger form left.
     let pressed: Option<ui.Color> = if fill is .Some(color) {
-        .Some(openhub.ui.look.paint(openhub.ui.tokens.mix(color, c.inkline, 0.16)))
-    } else { .Some(openhub.ui.look.paint(c.raised)) }
+        .Some(openhub.ui.look.paint(openhub.ui.components.machine_decor.shade_of(color, 0.34)))
+    } else { .Some(openhub.ui.look.paint(mix_raised(look))) }
+    let heavy = tone == Tone.Accent && radius >= openhub.ui.tokens.RADIUS_TILE
     ui.Style {
+        direction: look.direction()
         bg: .Some(if fill is .Some(color) { openhub.ui.look.paint(color) } else { ui.Color.clear() })
         pressed_bg: pressed
-        border_w: if bare { 0.0 } else if ready >= 0.5 { openhub.ui.tokens.INK_W } else { openhub.ui.tokens.HAIRLINE }
+        pressed_border: .Some(openhub.ui.look.paint(c.inkline))
+        border_w: if bare { 0.0 } else if ready >= 0.5 {
+            if heavy { openhub.ui.tokens.INK_W_IRON } else { openhub.ui.tokens.INK_W_CTRL }
+        } else { openhub.ui.tokens.HAIRLINE }
         border: if bare { .None } else { .Some(openhub.ui.look.paint(edge)) }
         radius
         squircle: true
@@ -49,6 +66,8 @@ priv fn surface(look: openhub.ui.look.Look, tone: Tone, ready: f32, radius: f32)
         pressed_opacity: .Some(openhub.ui.tokens.PRESSED_OPACITY)
     }
 }
+
+priv fn mix_raised(look: openhub.ui.look.Look) -> u32 { look.colors.raised }
 
 priv fn word_ink(look: openhub.ui.look.Look, tone: Tone, ready: f32) -> u32 {
     openhub.ui.tokens.mix(look.colors.quiet, ink(look, tone), ready)
@@ -74,21 +93,133 @@ priv fn sized<Msg>(
     let word = openhub.ui.typography.Style.Label
     let enabled = msg is .Some(_)
     let ready = openhub.ui.system.moving.ready(look, mut v, "$key.ready", enabled)
+    let pop = openhub.ui.system.moving.follow(
+        look, mut v, "$key.pop", if enabled { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Impact,
+    )
+    let bare = tone == Tone.Plain || tone == Tone.Quiet
+    let fill = fill_of(look, tone, ready)
+    let radius = least / 2.0
+    let ground_style = surface(look, tone, ready, radius)
     let ground = v.style(ui.Style {
-        direction: look.direction()
-        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, openhub.ui.system.surface.pad_to(look, word, least))
-        ..surface(look, tone, ready, least / 2.0)
+        pad: ui.Insets.zero()
+        ..ground_style
     })
-    let g = v.open_col(key, ui.Box { w: wide, align: .Center, style: ground })
+    let g = v.open_stack(key, ui.Box { w: wide, style: ground })
     if move msg is .Some(m) { v.on_click(move m) }
     v.describe_label(label)
     if !enabled { v.describe(ui.DISABLED, "") }
+    if !bare {
+        // The leading cap hardware: a painted enamel/chrome dome (six Gouraud triangles) with its glint.
+        let cap = ui.Size.new(least, least)
+        v.canvas_static("cap", cap) { mut c =>
+            cap_paint(look, mut c, least, tone, fill, ready, pop)
+        }
+        v.decorative()
+        // Top light and bottom shade planes across the straight part of the capsule, inset from the ink edge.
+        let lip_h = radius * 0.12
+        let lip_pad = std.num.max<f32>(radius * 0.86, 0.0)
+        let bands = v.open_col("bevel", ui.Box {
+            h: .Fill
+            justify: .SpaceBetween
+            pad: ui.Insets { left: lip_pad, right: lip_pad, top: openhub.ui.tokens.SPACE_4, bottom: openhub.ui.tokens.SPACE_4 }
+        })
+        v.decorative()
+        let lit_color: u32 = match fill {
+            .Some(rgb) => openhub.ui.components.machine_decor.light_of(rgb, 0.55),
+            .None => openhub.ui.tokens.mix(look.colors.accent, openhub.ui.tokens.GOLD_SPEC, 0.35),
+        }
+        let tone_alpha = 0.35 + 0.5 * ui.clamp01(ready)
+        let top_style = v.style(ui.Style {
+            bg: .Some(openhub.ui.look.paint(lit_color).with_alpha(tone_alpha))
+            radius: lip_h / 2.0
+            squircle: true
+        })
+        v.rect("light", ui.Box { w: .Fill, h: .Fixed { pt: lip_h }, style: top_style })
+        v.decorative()
+        if fill is .Some(color) {
+            let lip_style = v.style(ui.Style {
+                bg: .Some(openhub.ui.look.paint(openhub.ui.components.machine_decor.shade_of(color, 0.4)))
+                radius: lip_h / 2.0
+                squircle: true
+            })
+            v.rect("lip", ui.Box { w: .Fill, h: .Fixed { pt: lip_h }, style: lip_style })
+            v.decorative()
+        } else {
+            v.spacer("lip", .Fill, .Fixed { pt: lip_h })
+            v.decorative()
+        }
+        v.end(move bands)
+    }
     let text = v.style(ui.Style {
-        color: .Some(openhub.ui.look.paint(word_ink(look, tone, ready))), font: look.font(word), text_align: .Some(.Center)
+        color: .Some(openhub.ui.look.paint(word_ink(look, tone, ready)))
+        font: look.font(word)
+        text_align: .Some(.Center)
+        pad: ui.Insets.xy(openhub.ui.tokens.SPACE_16, openhub.ui.system.surface.pad_to(look, word, least))
     })
     openhub.ui.bidi.text(mut v, "word", label, wide, .Hug, text)
-    v.decorative()
     v.end(move g)
+}
+
+priv fn cap_paint(
+    look: openhub.ui.look.Look, mut c: ui.canvas.Ctx, least: f32, tone: Tone, fill: Option<u32>, ready: f32, pop: f32,
+) {
+    let lit = ui.clamp01(ready)
+    let cx = least * 0.27
+    let cy = least * 0.5
+    let r0 = least * 0.095
+    if fill is .None {
+        // A bare line button carries one small inked rivet at its cap when ready.
+        if tone == Tone.Line && lit > 0.02 {
+            openhub.ui.system.material.dot(
+                mut c, cx, cy, r0 * 0.72, openhub.ui.look.paint(openhub.ui.components.machine_decor.edge(look)).with_alpha(lit),
+            )
+        }
+        return
+    }
+    let r = r0 * (0.82 + 0.18 * ui.clamp01(pop))
+    let rgb = fill ?? look.colors.well
+    let on = ui.clamp01(ready)
+    let tone_body = match tone {
+        .Accent => openhub.ui.tokens.mix(look.colors.accent, openhub.ui.tokens.GOLD_SPEC, 0.55)
+        .Raised => openhub.ui.tokens.CHROME
+        .Line => look.colors.accent
+        .Quiet | .Plain => look.colors.well
+    }
+    let tone_light = match tone {
+        .Accent => openhub.ui.tokens.GOLD_SPEC
+        .Raised => openhub.ui.tokens.CHROME_LIGHT
+        .Line => openhub.ui.tokens.GOLD_SPEC
+        .Quiet | .Plain => openhub.ui.tokens.PEARL_INK
+    }
+    let body = openhub.ui.tokens.mix(rgb, tone_body, on)
+    let light = openhub.ui.tokens.mix(openhub.ui.components.machine_decor.light_of(rgb, 0.5), tone_light, on)
+    let shade = openhub.ui.tokens.mix(
+        openhub.ui.components.machine_decor.shade_of(rgb, 0.35),
+        match tone {
+            .Accent => openhub.ui.tokens.GOLD_SHADE
+            .Raised => openhub.ui.tokens.CHROME_DARK
+            .Line => openhub.ui.tokens.GOLD_SHADE
+            .Quiet | .Plain => openhub.ui.components.machine_decor.shade_of(tone_body, 0.35)
+        },
+        on,
+    )
+    openhub.ui.system.material.dot(
+        mut c, cx, cy, r + openhub.ui.tokens.INK_W * 0.7,
+        openhub.ui.look.paint(openhub.ui.components.machine_decor.edge(look)),
+    )
+    openhub.ui.components.machine_decor.sphere_fill(
+        mut c, cx, cy, r, openhub.ui.look.paint(light), openhub.ui.look.paint(body), openhub.ui.look.paint(shade), 6u64,
+    )
+    if on > 0.1 {
+        openhub.ui.system.material.dot(
+            mut c, cx - r * 0.3, cy - r * 0.32, r * 0.22, openhub.ui.look.paint(openhub.ui.tokens.GOLD_SPEC),
+        )
+    }
+    if lit > 0.55 && tone == Tone.Accent {
+        // Two ink ticks of the launch when the button is live.
+        let x = cx + r + 2.0
+        openhub.ui.system.material.dot(mut c, x + 2.0, cy - r * 0.4, 1.1, openhub.ui.look.paint(openhub.ui.tokens.SIGNAL_BRIGHT))
+    }
 }
 
 /// A square button of `least`. `label` is not drawn; TalkBack reads it.
@@ -113,7 +244,11 @@ priv fn square<Msg>(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, key: str, label: str, icon: openhub.ui.icon.Icon, tone: Tone, least: f32,
     scale: f32, move msg: Option<Msg>,
 ) {
-    let ready = openhub.ui.system.moving.ready(look, mut v, "$key.ready", msg is .Some(_))
+    let enabled = msg is .Some(_)
+    let ready = openhub.ui.system.moving.ready(look, mut v, "$key.ready", enabled)
+    let pop = openhub.ui.system.moving.follow(
+        look, mut v, "$key.pop", if enabled { 1.0 } else { 0.0 }, openhub.ui.motion.Moment.Impact,
+    )
     let outer = v.style(ui.Style { scale })
     let side = ui.Sizing.Fixed { pt: least }
     let g = v.open_stack(key, ui.Box { w: side, h: side, style: outer })
@@ -127,29 +262,86 @@ priv fn square<Msg>(
         v.describe_label(label)
         v.describe(ui.DISABLED, "")
     }
-    // The docked hero tile and the accent squares are riveted: a hard inner rim and two brass bolts, static.
-    if tone == Tone.Accent && least >= openhub.ui.tokens.TARGET_DECISION {
-        let w = least
-        let rim = openhub.ui.tokens.mix(look.colors.accent, openhub.ui.tokens.PEARL_INK, 0.55)
+    // The docked tile and the raised keys are painted in one bounded canvas: bevel planes, gear or socket,
+    // rivets, misregistered plates and a countable halftone corner. Plain and Quiet stay flat.
+    if tone == Tone.Accent || tone == Tone.Raised || tone == Tone.Line {
+        let fill = fill_of(look, tone, ready)
         let lit = ui.clamp01(ready)
+        let w = least
         v.canvas_static("hardware", ui.Size.new(w, w)) { mut c =>
-            let inset = openhub.ui.tokens.BOLT * 2.0
-            let radius = round - inset * 0.5
-            openhub.ui.system.material.round_rect(
-                mut c, inset, inset, w - inset * 2.0, w - inset * 2.0, radius,
-                openhub.ui.system.material.pen_of(rim, openhub.ui.tokens.HAIRLINE, 0.5 * lit),
-            )
-            openhub.ui.system.material.bolt(mut c, inset + openhub.ui.tokens.BOLT, inset + openhub.ui.tokens.BOLT, look, openhub.ui.tokens.BOLT * 0.6)
-            openhub.ui.system.material.bolt(mut c, w - inset - openhub.ui.tokens.BOLT, w - inset - openhub.ui.tokens.BOLT, look, openhub.ui.tokens.BOLT * 0.6)
+            tile_paint(look, mut c, w, round, tone, fill, lit, pop, enabled)
         }
         v.decorative()
     }
     let middle = v.open_row("face", ui.Box { h: .Fill, align: .Center, justify: .Center })
     v.decorative()
     openhub.ui.icon.draw(
-        look, mut v, "icon", icon, openhub.ui.tokens.ICON_GRID, word_ink(look, tone, ready), tone == Tone.Accent,
+        look, mut v, "icon", icon, openhub.ui.tokens.ICON_GRID, word_ink(look, tone, ready),
+        tone == Tone.Accent || tone == Tone.Raised,
     )
     v.end(move middle)
     v.end(move g)
 }
 
+priv fn tile_paint(
+    look: openhub.ui.look.Look, mut c: ui.canvas.Ctx, w: f32, round: f32, tone: Tone, fill: Option<u32>, lit: f32,
+    pop: f32, enabled: bool,
+) {
+    let mid = w / 2.0
+    let inkc = openhub.ui.components.machine_decor.edge(look)
+    if !enabled || lit <= 0.02 {
+        // A calm empty seat: a shallow socket and two dim bolt holes, nothing loud.
+        let dim = openhub.ui.look.paint(inkc).with_alpha(0.32)
+        openhub.ui.system.material.ring(mut c, mid, mid, w * 0.2, 1.4, dim)
+        openhub.ui.system.material.dot(mut c, mid - w * 0.26, mid + w * 0.26, w * 0.045, dim)
+        openhub.ui.system.material.dot(mut c, mid + w * 0.26, mid + w * 0.26, w * 0.045, dim)
+        return
+    }
+    let rgb = fill ?? look.colors.well
+    let accent_tone = tone == Tone.Accent
+    let dark_fill = openhub.ui.tokens.luminance(rgb) < 0.22
+    let ghost_warm = if accent_tone { openhub.ui.tokens.INK_MAGENTA } else { openhub.ui.tokens.PLATE_WARM }
+    let ghost_cool = if accent_tone { openhub.ui.tokens.ELECTRIC_CYAN } else { openhub.ui.tokens.ELECTRIC_CYAN }
+    if fill is .Some(_) {
+        openhub.ui.components.machine_decor.plate_edges(mut c, 0.0, 0.0, w, w, round, look, 0.72 + 0.28 * ui.clamp01(pop), ghost_warm, ghost_cool)
+        openhub.ui.components.machine_decor.bevel_planes(mut c, 0.0, 0.0, w, w, round, rgb, 1.0)
+    }
+    if fill is .Some(_) {
+        let dot_rgb = if dark_fill { openhub.ui.tokens.PAPER_CREAM } else { openhub.ui.tokens.mix(look.colors.inkline, openhub.ui.tokens.PLATE_COOL, 0.4) }
+        openhub.ui.components.machine_decor.halftone_zone(
+            mut c, w * 0.14, w * 0.12, w * 0.32, w * 0.22, openhub.ui.tokens.HALFTONE_DOT_MID,
+            openhub.ui.look.paint(dot_rgb).with_alpha(0.65), 8u64,
+        )
+    }
+    // The Ring: a gear for the accent dock, a chrome collar for raised keys, a simple ink ring for lines.
+    let ring_tone = match tone {
+        .Accent => openhub.ui.tokens.GOLD
+        .Raised => openhub.ui.tokens.CHROME
+        .Line => openhub.ui.tokens.GOLD_LIGHT
+        .Quiet | .Plain => look.colors.raised
+    }
+    let teeth = if accent_tone && w >= openhub.ui.tokens.TARGET { 6u64 } else { 0u64 }
+    openhub.ui.components.machine_decor.gear_ring(
+        mut c, mid, mid, w * 0.28, w * 0.05, teeth, look, ring_tone, 0.65 + 0.35 * lit,
+    )
+    // Hard light arc on the upper left, cool rim on the lower right.
+    let rim_light = openhub.ui.tokens.mix(rgb, openhub.ui.tokens.GOLD_SPEC, 0.65)
+    openhub.ui.system.material.arc(
+        mut c, mid, mid, w * 0.36, -2.78, -1.25, w * 0.035, openhub.ui.look.paint(rim_light).with_alpha(0.85),
+    )
+    openhub.ui.system.material.arc(
+        mut c, mid, mid, w * 0.36, 0.25, 1.35, w * 0.03, openhub.ui.look.paint(openhub.ui.components.machine_decor.rim_of(rgb)).with_alpha(0.55),
+    )
+    // Two brass rivets, low on the tile, and a specular glint.
+    openhub.ui.components.machine_decor.rivet(mut c, w * 0.19, w * 0.81, w * 0.06, look)
+    openhub.ui.components.machine_decor.rivet(mut c, w * 0.81, w * 0.81, w * 0.06, look)
+    openhub.ui.system.material.dot(
+        mut c, w * 0.22, w * 0.22, w * 0.032, openhub.ui.look.paint(openhub.ui.tokens.GOLD_SPEC).with_alpha(0.9),
+    )
+    // The comic ignition: a four-point star at the upper trailing corner when the tile is live.
+    let star_r = openhub.ui.tokens.STAR_SMALL * (w / openhub.ui.tokens.TARGET_DECISION) * (0.74 + 0.26 * ui.clamp01(pop))
+    openhub.ui.components.machine_decor.star4(
+        mut c, w * 0.78, w * 0.22, star_r, look,
+        if accent_tone { openhub.ui.tokens.SIGNAL_BRIGHT } else { openhub.ui.tokens.ELECTRIC_CYAN }, 0.45 + 0.55 * lit,
+    )
+}

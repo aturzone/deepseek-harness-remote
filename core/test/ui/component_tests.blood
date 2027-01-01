@@ -1069,3 +1069,110 @@ test "Latin text of a source keeps its order in Persian, also when a digit comes
         v.end(move root)
     })
 }
+
+// --- INK & IRON canvas budgets: painted hardware never overflows its single bounded canvas
+
+test "the painted controls keep every canvas inside its stroke and triangle budget and drop nothing" {
+    let parts = [
+        Part.Chip, Part.Pair, Part.Field, Part.Toggle, Part.Approval, Part.Question, Part.Composer, Part.Sheet,
+        Part.Notice, Part.Confirm, Part.Live, Part.Dock, Part.Tile,
+    ]
+    for part in parts {
+        for l in looks() {
+            for turn in 0u64..5u64 {
+                let d = frame(Case { part, look: l, turn }).slab.v.decl
+                for rec in d.canvases {
+                    assert rec.dropped == 0
+                    assert rec.to.to_u64() - rec.from.to_u64() <= 80u64
+                    let tris: u64 = 0
+                    for t in d.tris { if t.node == rec.node { tris += 1 } }
+                    assert tris <= 24u64
+                }
+            }
+        }
+    }
+    // The hero tile and the send orb have tighter caps: 40 strokes / 12 triangles, and 56 / 20.
+    let tw = frame(Case { part: .Tile, look: usual() })
+    let tile = tw.slab.v.decl
+    let .Some(ti) = at(tw, ui.key("root").child("it").child("hardware")) else { assert false; return }
+    for rec in tile.canvases {
+        if rec.node.to_u64() == ti {
+            assert rec.dropped == 0 && rec.to.to_u64() - rec.from.to_u64() <= 40u64
+            let tris: u64 = 0
+            for t in tile.tris { if t.node == rec.node { tris += 1 } }
+            assert tris <= 12u64
+        }
+    }
+    let cw = frame(Case { part: .Composer, look: usual() })
+    let live = cw.slab.v.decl
+    let .Some(ri) = at(cw, ui.key("root").child("it").child("main").child("press").child("rocket")) else { assert false; return }
+    for rec in live.canvases {
+        if rec.node.to_u64() == ri {
+            assert rec.dropped == 0 && rec.to.to_u64() - rec.from.to_u64() <= 56u64
+            let tris: u64 = 0
+            for t in live.tris { if t.node == rec.node { tris += 1 } }
+            assert tris <= 20u64
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OrbCase {
+    look: openhub.ui.look.Look
+    state: openhub.ui.components.agent_orb.State
+    size: f32
+}
+
+priv fn draw_orb(c: OrbCase, mut v: ui.View<Msg>) {
+    let root = v.open_col("root", ui.Box { h: .Fill })
+    openhub.ui.components.agent_orb.draw(c.look, mut v, "orb", "", c.state, c.size)
+    v.end(move root)
+}
+
+priv fn step_orb(mut w: ui.Scene<Msg>, c: OrbCase, n: u64) -> ui.engine.FrameKind {
+    let shell = ui.FakeShell {}
+    let state = c
+    w.input_with(mut state, ui.Input.Tick { now_ns: FRAME_NS * n }, draw_orb, |mut _s, move _m, move cmds| { cmds })
+    w.step_with(c, mut shell, ui.OutlineText { line: 22.0 }, draw_orb)
+}
+
+test "the agent orb paints every state in one canvas inside its budget, never drifts, and pops once on change" {
+    let states = [
+        openhub.ui.components.agent_orb.State.Quiet,
+        openhub.ui.components.agent_orb.State.Working,
+        openhub.ui.components.agent_orb.State.Needs,
+        openhub.ui.components.agent_orb.State.Done,
+        openhub.ui.components.agent_orb.State.Failed,
+    ]
+    for l in looks() {
+        for state in states {
+            for size in [openhub.ui.tokens.ORB_HERO, openhub.ui.tokens.ORB, openhub.ui.tokens.FIGURE] {
+                let c = OrbCase { look: l, state, size }
+                let w = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+                let _ = step_orb(mut w, c, 1)
+                assert !w.slab.v.decl.drifting() && step_orb(mut w, c, 2) == ui.engine.FrameKind.Idle
+                let d = w.slab.v.decl
+                assert d.canvases.len() == 1u64
+                for rec in d.canvases {
+                    assert rec.dropped == 0 && rec.to.to_u64() - rec.from.to_u64() <= 80u64
+                    let tris: u64 = 0
+                    for t in d.tris { if t.node == rec.node { tris += 1 } }
+                    assert tris <= 24u64
+                }
+            }
+        }
+    }
+    let l = usual()
+    let first = OrbCase { look: l, state: .Quiet, size: openhub.ui.tokens.ORB_HERO }
+    let next = OrbCase { look: l, state: .Needs, size: openhub.ui.tokens.ORB_HERO }
+    let w = ui.Scene.open<Msg>(64, WIDTH, HEIGHT)
+    let _ = step_orb(mut w, first, 1)
+    w.invalidate()
+    let last: u64 = 0
+    let frames: u64 = 0
+    for n in 3u64..100u64 {
+        if step_orb(mut w, next, n) != ui.engine.FrameKind.Idle { last = n; frames += 1 }
+    }
+    if l.reduced { assert frames == 1 } else { assert frames > 1 }
+    assert last < 65 && !w.wants_frame_now() && !w.slab.v.decl.drifting()
+}
