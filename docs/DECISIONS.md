@@ -1909,6 +1909,23 @@ Triangle cards fail strict P-5 at both rates without patches and are still worse
 
 Corrections before posting: remove the "DRAFT, not posted" banner; section 3 must say patch 3 ran on the Adreno in S-6c (`cleared_pct` 100, GPU 7.66 → 6.25 ms) while D-127's triangle ground means it does not act in the product; state that way a has triangle ground and way d box ground so 59.35 → 0.50 is not patch-only, and c → d (10.84 → 0.50) isolates patch 2; add the open question about the residual strict `over%` 6.4–6.7% at 120 Hz and the 1.14% no-cards floor; define `over%`; attach the three patches and the 120 Hz CSV (via a gist if the tracker accepts no files); search upstream duplicates; check for private paths or names. Leave the `Editor.declare` suspicion out until confirmed. **Posted:** https://github.com/anomalyco/blood/issues/14387 (with gist https://gist.github.com/aturzone/30b482306db95164f4b7ffa1153e6538).
 
+### D-138 A long transcript lays out only the rows near the screen
+
+2027-01-01, wave 8, #22. Within D-05 and D-127: nothing looks different.
+
+**Found.** The transcript built every message. `session_1000` was a tree of 5,888 nodes with about 30 things on the screen. Blood walks the whole tree in every frame, also when only the scroll offset changes: 1,388 µs for each frame on the build host, against 57 µs with few nodes.
+
+| Topic | Decision |
+| --- | --- |
+| Rule | Rows further than `TALK_AHEAD` from the screen are left out. One gap of exactly their measured height stands for them, above and below |
+| Heights | Never guessed. A row is drawn until it was laid out once. Its height holds while its content, what is unfolded in it, the width, the text sizes and the language stay the same |
+| Always drawn | Running steps and images: their height can change by itself |
+| Not `v.list` | It needs the height of rows it has not seen, or moves the page when a guess was wrong; and the transcript shares its scroll area with the parts around it. AGENTS §5 asks for a virtual list with stable keys, and this is one |
+| Opening | The first frame of a session still lays out everything once, to measure it |
+| Probe | The measurement copy records start, Blood and hand-over for each frame. The formula and the gate of P-5 are unchanged |
+
+**Not shown yet.** All numbers are from the build host. How much P-5 gains on the phone is open, with and without the patches of D-136. TalkBack sees only the rows that are laid out; that it moves on smoothly past them needs the phone too.
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

@@ -74,7 +74,20 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 | Largest step | 21.7 dp | 9.6 dp |
 
 - Filled boxes are what the GPU of the reference phone is slow at (D-33, D-127). The ground is a triangle, and boxes together cover the display at most 1.25 times on any screen; a test counts them. Only the shade behind an open sheet comes on top of that.
-- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`.
+- Every list is virtual with stable keys. Expensive, unchanged subtrees use `col_rev` or `row_rev`. The transcript does it its own way (D-138): rows far off the screen are one gap of exactly their measured height. Other lists are not virtual yet.
+- A frame that only scrolls draws nothing anew, and still costs time for **every** node of the tree, on the screen or not. So the number of nodes is a budget: a transcript of 1,000 messages stays below 420, and a test counts them.
+
+Scrolling `session_1000`, build host, release build, with a stand-in for the GPU (D-138). Not measured on a phone:
+
+| | Before | After |
+| --- | --- | --- |
+| Nodes in the tree | 5,888 | 140 to 170 |
+| A frame that only scrolls, median | 1,388 µs | 57 µs |
+| A frame that exchanges rows (6 to 18 of 200) | none | about 350 µs |
+| The screen built anew | 69.4 ms | 0.35 ms |
+| Longest frame while opening | 74.2 ms | 10.4 ms |
+| Boxes, triangles, texts and lines drawn | 16, 241, 11, 50 | the same |
+
 - Markdown is parsed once per finished block and incrementally for the open one, off `hub-ui`.
 - Code colouring, if added, runs after the first paint and only for visible wells.
 - Images are decoded off `hub-ui` at display size, with a bounded cache.
@@ -93,6 +106,8 @@ Change of the colour mode in Settings, build host, release build (D-124). Not me
 `tools/measure/` runs on the reference device through Agent Phone and writes to `reports/measure/`. It has tools for P-1, P-3, P-5, P-7, P-9 and P-13; the others come with the milestone that needs them.
 
 Frames are counted by a probe that `tools/measure/build` puts into a copy of the tree. It records each frame that Blood's host hands to the display and writes numbers to the log once a second (one or more short lines, each below Android's 1024-byte log message limit). `debug`, `sample` and `release` hold no counter. The measured app is therefore the `sample` build plus the probe. Its P-3 ends when the frame is handed over; the panel shows it up to two refresh periods later. A dropped log line, a lost input or a change of the refresh rate gives "not measured", not a number.
+
+`tools/measure/frames scroll` also saves its log beside the report and says where the time of a frame went: how late it started, Blood's part (wall and CPU), the rest up to the hand-over, and for each late frame whether its own work, its late start or the frame before it was too long. `tools/measure/frames split LOG` reads a saved log again. This explains P-5 and never changes its number.
 
 | Measure | Method |
 | --- | --- |
