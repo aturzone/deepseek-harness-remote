@@ -7,6 +7,18 @@ harness and continue in order for all of them.
 
 ## Order
 
+Owner-approved first-release scope and implementation order (D-154, 2027-01-02) supersede the older
+order below. The first product release requires complete applicable support for **OpenCode, DeepSeek
+Harness, Codex, Pi and Claude Code**. Implementation and review sequence: **G00** baseline/architecture
+(passed), **G01** immediate lifecycle/selection correctness, **G02** persistent domain/migration,
+**G03** catalogs/capabilities/commands, **G04** gateway/OGP design proof, **G05** managed gateway and
+enrollment, **G06** persistent agent services/agent-first UI/OpenCode, **G07** DeepSeek Harness,
+**G08** Codex, **G09** Atlas continuity proof, **G10** native Pi RPC, **G11** Claude Code, **G12**
+five-harness integration acceptance, **G13** independent final audit. Every stage stops for independent
+review; the release requirement is distinct from implementation order. Preserve existing M0 obligations.
+
+The earlier rollout reference order was:
+
 1. **OpenCode** — direct adapter (O1–O4 built); completeness gaps closed (D-50 to D-52); owner acceptance
    on the phone is open.
 2. **DSH (DeepSeek Harness)** — direct adapter (D-49), completeness gaps closed (D-53 to D-62,
@@ -17,11 +29,12 @@ harness and continue in order for all of them.
 5. **Gemini CLI / Antigravity** — gateway/ACP.
 6. **Cursor, Cline, Kimi, Devin, GitHub Copilot, Mistral Vibe, Hermes** — gateway/ACP connectors
    one by one.
-7. **Grok CLI, OpenClaw, Pi** — gateway connectors.
+7. **Grok CLI, OpenClaw, Pi** — gateway connectors. Pi now has a mandatory native Pi RPC stage (G10)
+   and pi-web remains a separately labelled compatibility subset.
 8. **OpenBot / custom ACP / PTY** — gateway base and generic fallback.
 
-Order follows the harness matrix in `docs/ECOSYSTEM.md` and `docs/ROADMAP.md`; if a harness has no
-verified protocol path yet, the first step is its inventory and a live probe, not a screen.
+If a harness has no verified protocol path yet, the first step is its inventory and a live probe, not a
+screen. All existing definition-of-done criteria, invariants, phone checks and review stops still apply.
 
 When each one is expected: [CORE-TIMELINE](CORE-TIMELINE.md) §3.
 

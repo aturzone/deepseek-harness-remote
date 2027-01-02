@@ -1,11 +1,14 @@
 # Hub core: the machine owns harnesses, agents and sessions
 
-Status: **owner direction D-150, 2027-01-01. Implementation in progress on `team/hub-model`; issues stay open under `status/deep-review`.**
+Status: **owner direction D-150, 2027-01-01. G00 passed independent review and G01 is authorized under D-154/D-157; implementation in progress on the G01 review branch; #189–#193 stay open under `status/deep-review`.**
 Epic [#189](https://github.com/aturzone/openhub/issues/189). Child issues:
 [#190 HUB-MODEL](https://github.com/aturzone/openhub/issues/190) ·
 [#191 HUB-UI](https://github.com/aturzone/openhub/issues/191) ·
 [#192 HUB-MULTI](https://github.com/aturzone/openhub/issues/192) ·
 [#193 HUB-REMOTE](https://github.com/aturzone/openhub/issues/193).
+G01 child issues: #194 DSH execution settings, #195 session readiness, #196 selection/readback/default
+side effect, #197 remote stop/local forget, #198 verified gateway lifecycle, #199 creation correlation.
+G01 is limited to these six issues; G02+ remain separate review stops.
 
 **Deep-review hold (2027-01-01):** issues #189-#193 carry the `status/deep-review` label and must not be
 deleted or closed when any slice or phase lands. They stay open for a later complete, point-by-point review

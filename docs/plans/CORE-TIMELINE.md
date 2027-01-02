@@ -2,6 +2,16 @@
 
 Written on 2026-12-31 for version `0.0.15`. It covers everything that is left until the last milestone. It is a plan, not a promise: [ROADMAP.md](../ROADMAP.md) stays the only place that says what a milestone needs, and only the owner accepts one.
 
+**Owner-approved checkpoint direction (D-154, 2027-01-02).** G00 passed independent review on candidate
+`G00-R2`; the owner authorized G01 only. The first product release requires complete applicable support
+for OpenCode, DeepSeek Harness, Codex, Pi and Claude Code. The approved implementation/review sequence is
+G00→G13 as recorded in D-154 (G01 lifecycle/selection correctness; G02 persistent domain/migration;
+G03 catalogs/capabilities/command contracts; G04 gateway/OGP design proof; G05 managed gateway/enrollment;
+G06 agent services/UI/OpenCode; G07 DeepSeek Harness; G08 Codex; G09 Atlas continuity proof; G10 native Pi
+RPC; G11 Claude Code; G12 five-harness acceptance; G13 independent final audit). Each stage stops for
+independent review. This does not claim M0 passed and does not change the `0.0.1x` version rule; the
+existing milestone table below remains the reference for M0–M8 acceptance and obligations.
+
 ## 1. Overview
 
 "Expected" is what we plan with. "Early" and "late" show how unsure it is. Weeks count from Monday 2027-01-04, and a phase starts when the one before it is accepted.
