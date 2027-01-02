@@ -180,7 +180,13 @@ The first full core/UI/gateway slice is in `team/hub-model` (unreleased; issues 
   `<base>/<port>`; the phone signs in at the gate (normal Connect form), seals the `ra_session` cookie and refreshes
   it, injects the cookie only for that host on the gateway and all bindings under the hub, and never shows the path
   secret in the address. Verified through a gated path proxy on the phone and through the real HTTPS edge for the
-  gateway endpoint. Still **no relay, no built-in tunnel, no OGP Noise sealing** (D-152).
+  gateway endpoint (D-152).
+- **Remote through OpenTunnel:** `--opentunnel-profile` uses an external user-provisioned `opentunnel` CLI (never
+  bundled/downloaded), prepares routes for the gateway and all configured provider ports at startup, and adds
+  `pin` (leaf certificate SHA-256) and `pin_host` to pairing. The phone seals both in the gateway credential and
+  enforces the pin on every request under the tunnel hostname (gateway and harness routes); TLS still verifies the
+  hostname. Verified host-side on a real profile and through fake-CLI/Blood/Java tests; see D-153. Still **no
+  relay and no OGP Noise sealing**.
 - **Lifecycle:** `tools/install-gateway.sh` is published in `hub-gateway-0.1.0`; **Set up hub on this computer**
   starts a harness session that runs it and parses the pairing JSON between `<<<OPENHUB-PAIRING` markers, then
   attaches the gateway to the same hub. Hub detail has **Remove harness** (confirmed gateway stop + forget) and
@@ -196,9 +202,10 @@ The first full core/UI/gateway slice is in `team/hub-model` (unreleased; issues 
   both HTTP and WebSocket); remove harness stops the process; attach existing moves a direct OpenCode binding and
   its session; Hub detail, Settings and session screens checked upright and on their side, dark/light and
   English/Persian, large text; full tests/checks recorded in `docs/acceptance/2027-01-02-hub-qa.md`.
-- **Open:** OGP sealed channel/relay; non-Linux prebuilt gateway (the bootstrap script is Linux x86_64); physical
-  camera QR aim, full TalkBack speech pass and a dedicated performance measurement of the new screens; hub-level
-  agent alias/default editing (table exists, no editing UI yet); deep review (#189–#193 stay open).
+- **Open:** OGP sealed channel/relay (TLS certificate pinning covers the OpenTunnel operator-certificate gap but is
+  not OGP); non-Linux prebuilt gateway (the bootstrap script is Linux x86_64); physical camera QR aim, full
+  TalkBack speech pass and a dedicated performance measurement of the new screens; hub-level agent alias/default
+  editing (table exists, no editing UI yet); deep review (#189–#193 stay open).
 
 ## 3. Target architecture
 
