@@ -121,7 +121,8 @@ pub struct Model {
     /// A model choice that needs the user's additional confirmation of a harness-default side effect.
     priv model_confirm: str = ""
     priv start_default_ask: bool = false
-    priv start_default_ok: bool = false
+    /// Fingerprint of the exact new-session operation and form for which default consent was given (G01-F11).
+    priv start_consent: Option<str> = Option.None
     /// The name that was typed, while a model or an agent for it is chosen.
     priv start_name: str = ""
     /// A command took the files of the draft along. They leave it when the source has them: how many, and whose.
@@ -171,6 +172,8 @@ priv struct StartOp {
     client: str
     source: str
     kind: StartKind
+    /// Exact consumer/form context that initiated this operation (G01-F10).
+    context: str
 }
 
 /// What the phone is doing to set up a hub through a direct harness.
@@ -434,6 +437,8 @@ priv fn Model.enter(mut s: Model) {
     s.read = []
     s.was_busy = false
     s.starts = []
+    s.start_default_ask = false
+    s.start_consent = Option.None
     s.model_confirm = ""
     let typed = s.note.clone()
     s.note = ""
@@ -521,7 +526,79 @@ priv fn Model.forget_start(mut s: Model) {
     s.start_agent = ""
     s.start_allowed = openhub.model.session.Allowed.Usual
     s.start_default_ask = false
-    s.start_default_ok = false
+    s.start_consent = Option.None
+}
+
+/// A stable label for allowed, used only in local context/consent fingerprints.
+priv fn allowed_label(a: openhub.model.session.Allowed) -> str {
+    match a {
+        .Usual => "usual".clone()
+        .Asking => "asking".clone()
+        .Reading => "reading".clone()
+    }
+}
+
+/// The exact new-session form and source, so consent and navigation bind to this operation only.
+priv fn Model.start_fingerprint(s: Model) -> str {
+    "${s.start_source}\u{1f}${s.start_hub}\u{1f}${s.folder}\u{1f}${s.note.trim()}\u{1f}${s.start_model}\u{1f}${s.start_agent}\u{1f}${allowed_label(s.start_allowed)}"
+}
+
+priv fn Model.clear_start_ops(mut s: Model) {
+    s.starts.retain { op => op.kind != StartKind.New }
+    s.start_consent = Option.None
+}
+
+priv fn Model.start_context(s: Model, kind: StartKind) -> str {
+    match kind {
+        .New => "new\u{1f}${s.start_fingerprint()}"
+        .Bootstrap => {
+            let hub = match s.boot { .Some(b) => b.hub.clone(), .None => "" }
+            let source = match s.boot { .Some(b) => b.source.clone(), .None => "" }
+            "boot\u{1f}${source}\u{1f}${hub}"
+        }
+        .Fork => match s.app.route.current() {
+            .Rewind { source, session } => "fork\u{1f}${source}\u{1f}${session}\u{1f}${s.picked}\u{1f}${s.with_files}"
+            _ => "".clone()
+        }
+        .Beside => match s.app.route.current() {
+            .Related { source, session } => "beside\u{1f}${source}\u{1f}${session}\u{1f}${s.note.trim()}"
+            _ => "".clone()
+        }
+    }
+}
+
+priv fn Model.start_dispatched(s: Model, client: str, source: str) -> bool {
+    if s.app.hub.catalog.busy(source.clone()) { return true }
+    for made in s.app.hub.catalog.creations {
+        if made.source == source && made.client_id == client { return true }
+    }
+    false
+}
+
+priv fn Model.stale_start(s: Model, op: StartOp) -> bool {
+    if s.app.hub.catalog.problem is .Some(why) && why.source == op.source && !s.app.hub.catalog.sending(op.source.clone()) {
+        return true
+    }
+    match op.kind {
+        .New => {
+            if !(s.app.route.current() is .New { .. }) { return true }
+            op.context != s.start_context(StartKind.New)
+        }
+        .Bootstrap => {
+            if !(s.app.route.current() is .HubDetail { .. }) { return true }
+            op.context != s.start_context(StartKind.Bootstrap)
+        }
+        .Fork => {
+            let .Rewind { source, session } = s.app.route.current() else { return true }
+            let expected = "fork\u{1f}${source}\u{1f}${session}\u{1f}${s.picked}\u{1f}${s.with_files}"
+            source != op.source || op.context != expected
+        }
+        .Beside => {
+            let .Related { source, session } = s.app.route.current() else { return true }
+            let expected = "beside\u{1f}${source}\u{1f}${session}\u{1f}${s.note.trim()}"
+            source != op.source || op.context != expected
+        }
+    }
 }
 
 /// The files that went with a command leave the draft when it has worked. After a failure they are still there.
@@ -542,6 +619,15 @@ priv fn Model.suggest_folder(mut s: Model) {
 /// A session that was started from the screen in front of the user opens by itself when its exact operation
 /// result arrives. Wrong source, wrong client, a duplicate, or an operation whose screen was left never navigates.
 priv fn Model.arrive(mut s: Model) {
+    if s.starts.len() == 0 { return }
+    // Invalidate obsolete, failed, changed-context or abandoned operations before matching.
+    let live: Vec<StartOp> = []
+    for op in s.starts.clone() {
+        if s.stale_start(op.clone()) { continue }
+        if !s.start_dispatched(op.client.clone(), op.source.clone()) { continue }
+        live.push(op.clone())
+    }
+    s.starts = live
     if s.starts.len() == 0 { return }
     let at: Option<u64> = .None
     let found: Option<openhub.state.catalog.Created> = .None
@@ -809,8 +895,8 @@ priv fn Model.on_hub_detail(mut s: Model, msg: openhub.screen.hub_detail.Msg, mu
             s.remove_asked = ""
             if hub != "" {
                 if s.app.hub.sources.channel_of(hub.clone()) is .Some(channel)
-                    && s.app.hub.live(channel.id.clone())
                     && s.app.hub.access.allows_changes(channel.id.clone()) {
+                    // Offline confirmation is sent to state so it records a visible offline outcome.
                     s.act(channel.id.clone(), openhub.adapter.contract.Command.GatewayRemove { kind: kind.clone(), operation: "" })
                 }
             }
@@ -888,11 +974,14 @@ priv fn Model.start_bootstrap(mut s: Model, source: str, hub: str) {
     let dirs = openhub.screen.start.folders(s.app.hub, source.clone())
     let folder = if dirs.len() > 0 { dirs[0].id.clone() } else { "" }
     s.boot = .Some(Boot { source: source.clone(), hub: hub.clone() })
-    s.starts.push(StartOp { client: s.app.hub.compose.next_client_id(), source: source.clone(), kind: StartKind.Bootstrap })
-    let client = s.starts[s.starts.len() - 1].client.clone()
-    s.act(source, openhub.adapter.contract.Command.Create {
-        client_id: client, folder, title: s.words().hub_setup_session.clone(), model: "", agent: "", allowed: .Usual
+    let client = s.app.hub.compose.next_client_id()
+    s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.Bootstrap, context: s.start_context(StartKind.Bootstrap) })
+    s.act(source.clone(), openhub.adapter.contract.Command.Create {
+        client_id: client.clone(), folder, title: s.words().hub_setup_session.clone(), model: "", agent: "", allowed: .Usual
     })
+    if !s.start_dispatched(client.clone(), source) {
+        s.starts.retain { op => op.client != client }
+    }
     s.emit(openhub.port.system.haptic(false))
 }
 
@@ -1058,7 +1147,7 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         }
         .SetModel { id } => {
             if session == "" {
-                if s.start_model != id { s.start_default_ok = false }
+                if s.start_model != id { s.start_consent = Option.None; s.clear_start_ops() }
                 s.start_model = id.clone()
                 s.go(openhub.app.route.Msg.Back)
                 return
@@ -1077,7 +1166,8 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             s.app.revision += 1
             if session == "" {
                 s.start_model = id.clone()
-                s.start_default_ok = true
+                s.start_consent = Option.None
+                s.clear_start_ops()
                 s.go(openhub.app.route.Msg.Back)
                 return
             }
@@ -1090,16 +1180,18 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         }
         .ConfirmStartDefault => {
             s.start_default_ask = false
-            s.start_default_ok = true
+            s.start_consent = .Some(s.start_fingerprint())
             s.app.revision += 1
             s.start_session()
         }
         .CancelStartDefault => {
             s.start_default_ask = false
+            s.start_consent = Option.None
             s.app.revision += 1
         }
         .SetAgent { id } => {
             if session == "" {
+                if s.start_agent != id { s.start_consent = Option.None; s.clear_start_ops() }
                 s.start_agent = id.clone()
                 s.go(openhub.app.route.Msg.Back)
                 return
@@ -1121,6 +1213,7 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             }
             if picked != "" {
                 if s.start_source != picked { s.forget_start() }
+                s.clear_start_ops()
                 s.start_hub = hub.clone()
                 s.start_source = picked
                 s.suggest_folder()
@@ -1128,15 +1221,22 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         }
         .PickSource { source: other } => {
             if s.start_source != other { s.forget_start() }
+            s.clear_start_ops()
             s.start_source = other.clone()
             s.start_hub = s.app.hub.sources.hub_of(other.clone())
             s.suggest_folder()
         }
-        .PickFolder { folder } => s.folder = folder.clone()
-        .PickAllowed { allowed } => s.start_allowed = allowed
+        .PickFolder { folder } => {
+            if s.folder != folder { s.start_consent = Option.None; s.clear_start_ops() }
+            s.folder = folder.clone()
+        }
+        .PickAllowed { allowed } => {
+            if s.start_allowed != allowed { s.start_consent = Option.None; s.clear_start_ops() }
+            s.start_allowed = allowed
+        }
         .Start => {
             let caps = s.app.hub.capabilities(s.start_source.clone());
-            if caps.model_default_on_select && s.start_model != "" && !s.start_default_ok {
+            if caps.model_default_on_select && s.start_model != "" && s.start_consent != .Some(s.start_fingerprint()) {
                 s.start_default_ask = true
                 s.app.revision += 1
                 return;
@@ -1159,9 +1259,21 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
         .Copy => {
             if !s.app.hub.live(source) || s.app.hub.catalog.busy(source) || s.picked == "" { return }
             let client = s.app.hub.compose.next_client_id()
-            s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.Fork })
+            let context = s.start_context(StartKind.Fork)
+            if context == "" { return }
+            s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.Fork, context })
             let before: Option<str> = if s.picked == openhub.screen.rewind.ALL { .None } else { .Some(s.picked.clone()) }
-            s.carry_out(source, openhub.adapter.contract.Command.Fork { client_id: client, session, before })
+            s.carry_out(source.clone(), openhub.adapter.contract.Command.Fork { client_id: client.clone(), session, before })
+            if !s.start_dispatched(client.clone(), source) { s.starts.retain { op => op.client != client } }
+        }
+        .RecoverSession { session: target } => {
+            let chosen = if target != "" { target } else { session.clone() }
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.RecoverSession { source: source.clone(), session: chosen.clone() })
+            s.app.revision += 1
+        }
+        .DismissRecovery { client } => {
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.DismissRecovery { source: source.clone(), client: client.clone() })
+            s.app.revision += 1
         }
         .WithFiles { on } => s.with_files = on
         .UndoBack => s.carry_out(source, openhub.adapter.contract.Command.Unrevert(session.clone()))
@@ -1177,8 +1289,11 @@ priv fn Model.on_manage(mut s: Model, msg: openhub.screen.manage.Msg, mut cmds: 
             let text = s.note.trim().clone()
             if text == "" || !s.app.hub.live(source) || s.app.hub.catalog.busy(source) { return }
             let client = s.app.hub.compose.next_client_id()
-            s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.Beside })
-            s.carry_out(source, openhub.adapter.contract.Command.AskBeside { client_id: client, session, text })
+            let context = s.start_context(StartKind.Beside)
+            if context == "" { return }
+            s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.Beside, context })
+            s.carry_out(source.clone(), openhub.adapter.contract.Command.AskBeside { client_id: client.clone(), session, text })
+            if !s.start_dispatched(client.clone(), source) { s.starts.retain { op => op.client != client } }
         }
         .Compare { against } => {
             s.against = against
@@ -1516,14 +1631,21 @@ priv fn Model.start_session(mut s: Model) {
     let source = s.start_source.clone()
     if !s.app.hub.live(source.clone()) || s.app.hub.catalog.busy(source.clone()) { return }
     s.start_default_ask = false
-    let client = s.app.hub.compose.next_client_id()
-    s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.New })
+    let fingerprint = s.start_fingerprint()
     let caps = s.app.hub.capabilities(source.clone())
-    s.act(source, openhub.adapter.contract.Command.Create {
-        client_id: client, folder: s.folder.clone(), title: s.note.trim().clone()
+    // Consent is operation-scoped and consumed by this dispatch; a later retry must ask again.
+    let consent = s.start_consent == .Some(fingerprint)
+    s.start_consent = Option.None
+    let client = s.app.hub.compose.next_client_id()
+    s.starts.push(StartOp { client: client.clone(), source: source.clone(), kind: StartKind.New, context: s.start_context(StartKind.New) })
+    s.act(source.clone(), openhub.adapter.contract.Command.Create {
+        client_id: client.clone(), folder: s.folder.clone(), title: s.note.trim().clone()
         model: s.start_model.clone(), agent: s.start_agent.clone(), allowed: s.start_allowed
-        allow_default: caps.model_default_on_select && s.start_default_ok
+        allow_default: caps.model_default_on_select && s.start_model != "" && consent
     })
+    if !s.start_dispatched(client.clone(), source) {
+        s.starts.retain { op => op.client != client }
+    }
     s.emit(openhub.port.system.haptic(false))
 }
 
@@ -2580,6 +2702,7 @@ priv fn Model.editor_edit(mut s: Model, focus: ui.Id, ev: ui.engine.HostEvent, d
                 }
                 .Note => {
                     s.note = value
+                    if s.app.route.current() is .New { .. } { s.start_consent = Option.None; s.clear_start_ops() }
                     if s.app.route.current() is .Persona { source, session } {
                         s.edit_persona(source, session, openhub.state.persona.Edit.Name { text: s.note.clone() })
                     }

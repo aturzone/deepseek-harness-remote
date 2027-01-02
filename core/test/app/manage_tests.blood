@@ -427,7 +427,7 @@ test "a new session with a default-changing model needs an extra explicit confir
         tap(mut p, main.child("default_start_confirm").child("answers").child("second"))
         let _ = run(mut p, SETTLED)
         assert look(p, |s| s.model.start_default_ask) == .Some(false)
-        assert look(p, |s| s.model.start_default_ok) == .Some(true)
+        assert look(p, |s| s.model.start_consent is .None) == .Some(true)
         assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
         assert openhub.app.close(p.handle)
     }
@@ -453,6 +453,170 @@ test "a question asked beside a session opens only for its own operation result"
         tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "beside".clone() } })
         heard(mut p)
         assert now_at(p) is .Session { session, .. } && session == "beside"
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a failed creation cannot navigate later and a retry uses a fresh operation" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .New { source: "s1" })
+        let island = deck().child("main").child("name").child("island")
+        scrolled(mut p, END)
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        // A definitive failure invalidates the pending operation.
+        tell(p, .Acted { source: "s1", end: .Failed(openhub.model.failure.Failure.Protocol("failed")) })
+        heard(mut p)
+        assert look(p, |s| s.model.starts.len()) == .Some(0)
+        assert now_at(p) == (openhub.app.route.Screen.New { source: "s1".clone() })
+        // A late Created for the failed operation cannot navigate.
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "late".clone() } })
+        heard(mut p)
+        assert now_at(p) == (openhub.app.route.Screen.New { source: "s1".clone() })
+        // A retry allocates a new operation and only its own result navigates.
+        scrolled(mut p, END)
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        tell(p, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [
+            openhub.model.session.Session { id: "fresh", project: .None, title: "Fresh", state: .Idle, last_activity: .None }
+        ], removed: [] } })
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c2".clone(), session: "fresh".clone() } })
+        heard(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "fresh"
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "default consent is consumed by dispatch and a failed attempt must confirm again" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.start_with = true
+        caps.model_default_on_select = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        tell(p, .Fact { source: "s1", fact: .Choices {
+            session: "", models: [openhub.model.item.Choice { id: "one/fast".clone(), name: "Fast".clone(), group: "One".clone() }]
+            agents: [], model: .None, agent: .None, usual: "Deep"
+        } })
+        open_screen(mut p, .New { source: "s1" })
+        let main = deck().child("main")
+        tap(mut p, main.child("setup").child("island").child("model"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, main.child("island").child("row0"))
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("name").child("island")))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_default_ask) == .Some(true)
+        scrolled(mut p, END)
+        tap(mut p, main.child("default_start_confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        // The operation fails without creating a session. Consent does not carry to a retry.
+        tell(p, .Acted { source: "s1", end: .Failed(openhub.model.failure.Failure.Protocol("failed")) })
+        // A silent test source leaves screen read requests open; end those as well.
+        for _ in 0..8 {
+            if look(p, |s| !s.model.app.hub.catalog.busy("s1")) == .Some(true) { break }
+            tell(p, .Acted { source: "s1", end: .Done })
+        }
+        heard(mut p)
+        assert look(p, |s| s.model.start_consent is .None) == .Some(true)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(false)
+        assert look(p, |s| s.model.starts.len()) == .Some(0)
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("name").child("island")))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(false)
+        assert look(p, |s| s.model.start_default_ask) == .Some(true)
+        // Cancel leaves no reusable consent and no dispatch.
+        tap(mut p, main.child("default_start_confirm").child("answers").child("first"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_consent is .None && !s.model.start_default_ask) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a paused source can still be forgotten without reconnecting" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .Source { source: "s1".clone() })
+        let away = deck().child("main").child("away").child("island")
+        scrolled(mut p, END)
+        tap(mut p, away.child("disconnect"))
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, END)
+        tap(mut p, deck().child("main").child("away").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sources.entry("s1") is .Some(entry) && entry.disconnected) == .Some(true)
+        // While paused, reconnect and remove remain available; removal needs one confirmation.
+        scrolled(mut p, END)
+        let paused = deck().child("main").child("away").child("island")
+        tap(mut p, paused.child("remove"))
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, END)
+        tap(mut p, deck().child("main").child("away").child("island").child("confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sources.entry("s1") is .None) == .Some(true)
+        assert now_at(p) == openhub.app.route.Screen.Hub
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "an incomplete session offers recovery in its details screen" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.start_with = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        tell(p, .Fact { source: "s1", fact: .Recovery { records: [
+            openhub.model.recovery.Record {
+                source: "s1", client: "r1", session: "x", folder: "/work", model: "one/fast", agent: "plan", allowed: .Reading, stage: "partial"
+            }
+        ] } })
+        tell(p, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [
+            openhub.model.session.Session { id: "x", project: .None, title: "Rain", state: .Idle, last_activity: .None, readiness: "partial".clone() }
+        ], removed: [] } })
+        open_screen(mut p, .Details { source: "s1", session: "x".clone() })
+        let row = deck().child("main").child("setup").child("island").child("recover")
+        assert seen(p, row).pressable
+        tap(mut p, row)
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "changing the selected source invalidates a pending creation and its delayed result" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        tell(p, .AddSource { info: openhub.model.source.Source { id: "s2", name: "Laptop", adapter: "a", hub: "h:s1" }, capabilities: EVERY })
+        tell(p, .Fact { source: "s2", fact: .SourceState(.Live) })
+        tell(p, .Fact { source: "s2", fact: .IndexSnapshot { projects: [], sessions: [] } })
+        open_screen(mut p, .New { source: "s1".clone() })
+        let main = deck().child("main")
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("name").child("island")))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        scrolled(mut p, -END)
+        let another = main.child("from").child("island").child("row1")
+        assert seen(p, another).pressable
+        tap(mut p, another)
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_source.clone()) == .Some("s2".clone())
+        assert look(p, |s| s.model.starts.len()) == .Some(0)
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "late".clone() } })
+        heard(mut p)
+        assert now_at(p) is .New { .. }
+        assert look(p, |s| s.model.start_source.clone()) == .Some("s2".clone())
         assert openhub.app.close(p.handle)
     }
 }

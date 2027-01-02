@@ -562,31 +562,33 @@ test "a message that was taken back is in the composer once the source agreed" {
 
 test "the chosen model changes only with effective readback, and reading does not hide a failure" {
     let h = hub(all_caps())
-    let _ = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    let acts = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    let model_op = match acts[0].clone() { .SetModel { operation, .. } => operation, _ => "" }
     assert h.catalog.choices[0].model == .Some("one/deep#high")
     assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Requested
     let _ = fire(mut h, .Acted { source: "s1", end: .Done })
     // HTTP/command acceptance is not effective configuration.
     assert h.catalog.choices[0].model == .Some("one/deep#high")
     let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
-        session: "x", model: .Some("one/fast"), phase: .Accepted
+        session: "x", model: .Some("one/fast"), phase: .Accepted, operation: model_op.clone(), kind: "model"
     } } })
     assert h.catalog.choices[0].model == .Some("one/deep#high")
     let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
-        session: "x", model: .Some("one/fast"), phase: .Normalized
+        session: "x", model: .Some("one/fast"), phase: .Normalized, operation: model_op.clone(), kind: "model"
     } } })
     assert h.catalog.choices[0].model == .Some("one/deep#high")
-    assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Normalized
+    assert h.catalog.selection_of_kind("s1", "x", "model") is .Some(open) && open.phase == .Normalized
     let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
-        session: "x", model: .Some("one/fast"), phase: .Effective
+        session: "x", model: .Some("one/fast"), phase: .Effective, operation: model_op.clone(), kind: "model"
     } } })
     assert h.catalog.choices[0].model == .Some("one/fast")
     assert h.sessions.find_session("s1", "x") is .Some(_) && h.sessions.sessions[0].session.model == "one/fast"
 
-    let _ = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
-    let _ = fire(mut h, .Acted { source: "s1", end: .Unsupported })
+    let agent_acts = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
+    let agent_op = match agent_acts[0].clone() { .SetAgent { operation, .. } => operation, _ => "" }
+    let _ = fire(mut h, .Acted { source: "s1", end: .Unsupported, operation: agent_op.clone() })
     assert h.catalog.choices[0].agent == .Some("build") && h.catalog.problem is .Some(_)
-    assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Unavailable
+    assert h.catalog.selection_of_kind("s1", "x", "agent") is .Some(open) && open.phase == .Unavailable
     let _ = fire(mut h, .Act { source: "s1", command: .ReadUsage("x") })
     assert !h.catalog.busy("s1") && h.catalog.sending("s1")
     let _ = fire(mut h, .Acted { source: "s1", end: .Done })
@@ -776,7 +778,7 @@ test "source actions separate disconnect, detach, reconnect and explicit local f
     paused.hub.sources.entries[0].disconnected = true
     let w2 = shown(.Source, paused)
     assert sent(w2, away.child("reconnect")) is .Some(.ReconnectSource)
-    assert !has(w2, away.child("remove"))
+    assert sent(w2, away.child("remove")) is .Some(.Ask { what: .Remove })
 }
 
 test "details and models show truthful selection and readiness state" {
