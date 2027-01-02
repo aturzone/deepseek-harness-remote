@@ -85,9 +85,9 @@ priv enum Use {
     /// Effective configuration verification before a new session becomes ready.
     Ready { call: u64, client: str, session: str }
     /// A model or agent selection command whose normalized response matters (D-156).
-    Selection { call: u64, session: str, model: str, agent: str }
+    Selection { call: u64, session: str, model: str, agent: str, operation: str = "", generation: u64 = 0 }
     /// Safe projection readback after a selection; no caller waits for it.
-    ReadSelection { session: str, model: str, agent: str }
+    ReadSelection { session: str, model: str, agent: str, operation: str = "", generation: u64 = 0 }
     /// Safe catalog readback of the currently reported harness default; no caller waits for it.
     Default
     /// More about a thing than the list has.
@@ -344,11 +344,22 @@ priv struct Pending {
     agent: str = ""
     allowed: openhub.model.session.Allowed = openhub.model.session.Allowed.Usual
     session: str = ""
+    /// Explicit intent fingerprint so conflicting reuse of an operation id is detected.
+    intent: str = ""
     /// Normalized model id from the server's selectModel answer, when it gave one.
     normalized: str = ""
-    /// configuring, verifying, ready, partial, refused or unknown.
+    /// configuring, creating, verifying, partial, refused, unknown or recovery.
     stage: str = "configuring"
     last_end: Option<openhub.adapter.contract.End> = Option.None
+    /// Connection generation in which reconciliation was last attempted.
+    checked: u64 = 0
+}
+
+/// A bounded completed creation receipt, separate from in-flight work.
+priv struct Receipt {
+    client: str
+    session: str
+    intent: str = ""
 }
 
 pub struct State {
@@ -391,6 +402,10 @@ pub struct State {
     priv made: Vec<str> = []
     /// New sessions being configured or verified before they are ready (G01-D1/D2).
     priv pending: Vec<Pending> = []
+    /// Bounded completed creation receipts; never used to resurrect sessions (G01-F03).
+    priv receipts: Vec<Receipt> = []
+    /// Increments for each live connection so stale readback generations are attributable (G01-F04).
+    priv generation: u64 = 0
     /// The session that a copy was made from.
     priv copies: Map<str, str> = []
     /// Turns that this phone has stopped.
@@ -446,12 +461,24 @@ pub struct State {
 
 /// `setup` has no address while the source is being connected.
 pub fn open(source: str, setup: openhub.adapter.contract.Setup) -> State {
-    State { source: source.clone(), setup: openhub.adapter.contract.Setup {
-        name: setup.name.clone()
-        addresses: setup.addresses.clone()
-        credential: setup.credential.clone()
-        last_contact: setup.last_contact
-    } }
+    let records = setup.recovery.clone()
+    let st = State { source: source.clone(), setup: setup.clone() }
+    for rec in records {
+        if rec.done {
+            if st.receipts.len() < 16 {
+                st.receipts.push(Receipt { client: rec.client.clone(), session: rec.session.clone(), intent: rec.intent.clone() })
+            }
+        } else if st.pending.len() < 64 {
+            st.pending.push(Pending {
+                client: rec.client.clone(), call: 0, title: rec.title.clone(), folder: rec.folder.clone()
+                model: rec.model.clone(), agent: rec.agent.clone(), allowed: rec.allowed, session: rec.session.clone()
+                intent: if rec.intent.starts_with("fork") { rec.intent.clone() } else { create_intent(rec.title.clone(), rec.folder.clone(), rec.model.clone(), rec.agent.clone(), rec.allowed) },
+                normalized: rec.normalized.clone()
+                stage: if rec.stage == "" || rec.stage == "ready" { "recovery".clone() } else { rec.stage.clone() }
+            })
+        }
+    }
+    st
 }
 
 /// What one turn of the state machine produces.
@@ -745,7 +772,7 @@ priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mu
             s.finish(call, end.clone(), mut out)
         }
         .Folder { call, client, .. } => {
-            s.drop_pending(client.clone())
+            s.drop_pending(client.clone(), mut out)
             s.forget(client)
             s.finish(call, end.clone(), mut out)
         }
@@ -753,6 +780,7 @@ priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mu
             if s.pending_at(client.clone()) is .Some(at) {
                 s.pending[at].stage = "unknown"
                 s.pending[at].last_end = .Some(end.clone())
+                s.tell_recovery(mut out)
             }
             s.finish(call, end.clone(), mut out)
         }
@@ -760,28 +788,33 @@ priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mu
             if s.pending_at(client.clone()) is .Some(at) {
                 s.pending[at].stage = "unknown"
                 s.pending[at].last_end = .Some(end.clone())
+                s.tell_recovery(mut out)
             }
             s.touch(session, mut out)
             s.finish(call, end.clone(), mut out)
         }
-        .Selection { call, session, model, agent } => {
+        .Selection { call, session, model, agent, operation, generation } => {
             let report = openhub.model.selection.Report {
                 session: session.clone()
                 model: if model == "" { .None } else { .Some(model.clone()) }
                 agent: if agent == "" { .None } else { .Some(agent.clone()) }
                 phase: openhub.model.selection.Phase.Unknown
+                operation: operation.clone(), kind: if model == "" { "agent".clone() } else { "model".clone() }, generation: .Some(generation)
+                requested: if model == "" { agent.clone() } else { model.clone() }
                 default_scope: if model == "" { "" } else { "harness_default".clone() }
                 note: "lost".clone()
             }
             s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
             s.finish(call, end.clone(), mut out)
         }
-        .ReadSelection { session, model, agent } => {
+        .ReadSelection { session, model, agent, operation, generation } => {
             let report = openhub.model.selection.Report {
                 session: session.clone()
                 model: if model == "" { .None } else { .Some(model.clone()) }
                 agent: if agent == "" { .None } else { .Some(agent.clone()) }
                 phase: openhub.model.selection.Phase.Unknown
+                operation: operation.clone(), kind: if model == "" { "agent".clone() } else { "model".clone() }, generation: .Some(generation)
+                requested: if model == "" { agent.clone() } else { model.clone() }
                 default_scope: if model == "" { "" } else { "harness_default".clone() }
                 note: "lost".clone()
             }
@@ -981,7 +1014,7 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
             let folder = ""
             if good && openhub.adapter.dsh.read.child(std.json.Cursor.new(value), "workspace") is .Some(w) { folder = openhub.adapter.dsh.read.text(w, "workspaceId") }
             if folder == "" {
-                s.drop_pending(client.clone())
+                s.drop_pending(client.clone(), mut out)
                 s.forget(client)
                 s.finish(call, if good { failed(openhub.model.failure.Failure.Protocol("workspace")) } else { end }, mut out)
                 return
@@ -991,8 +1024,11 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
         .Create { call, client, title, folder, copy_of, left } => {
             let session = if good { openhub.adapter.dsh.read.text(std.json.Cursor.new(value), "sessionId") } else { "" }
             if session == "" {
-                s.drop_pending(client.clone())
-                s.forget(client)
+                if s.pending_at(client.clone()) is .Some(at) {
+                    s.pending[at].stage = "unknown"
+                    s.pending[at].last_end = .Some(if good { failed(openhub.model.failure.Failure.Protocol("session")) } else { end.clone() })
+                    s.tell_recovery(mut out)
+                }
                 s.finish(call, if good { failed(openhub.model.failure.Failure.Protocol("session")) } else { end }, mut out)
                 return
             }
@@ -1010,7 +1046,6 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
                 if copy_of != "" { s.list_soon(out.now) }
             }
             s.pending_created(client.clone(), call, session.clone(), mut out)
-            s.touch(session, mut out)
             s.begin(call, client, session, left, mut out)
         }
         .Begin { call, client, session, left, method } => {
@@ -1021,16 +1056,20 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
             }
             if method == "session/selectModel" {
                 let selected = openhub.adapter.dsh.read.selection_model(value)
-                if selected != "" {
-                    if s.pending_at(client.clone()) is .Some(at) {
-                        let requested = s.pending[at].model.clone()
-                        s.pending[at].normalized = selected.clone()
-                        s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
-                            session: session.clone(), model: .Some(selected.clone()), agent: .None
-                            phase: if selected == requested { openhub.model.selection.Phase.Accepted } else { openhub.model.selection.Phase.Normalized }
-                            default_scope: "harness_default"
-                        } }, mut out)
-                    }
+                if s.pending_at(client.clone()) is .Some(at) {
+                    let requested = s.pending[at].model.clone()
+                    let base_ok = selected != "" && openhub.adapter.dsh.read.model_base(selected.clone()) == openhub.adapter.dsh.read.model_base(requested.clone())
+                    if base_ok { s.pending[at].normalized = selected.clone() }
+                    s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                        session: session.clone(), model: if selected == "" { .None } else { .Some(selected.clone()) }, agent: .None
+                        phase: if !base_ok { openhub.model.selection.Phase.Unknown } else if selected == requested { openhub.model.selection.Phase.Accepted } else { openhub.model.selection.Phase.Normalized }
+                        operation: "create:$client", kind: "model", generation: .Some(s.generation)
+                        requested: requested.clone(), accepted: selected.clone(), normalized: if base_ok && selected != requested { selected.clone() } else { "" }
+                        observed: selected.clone()
+                        default_scope: "harness_default"
+                        note: if selected == "" { "ack".clone() } else if !base_ok { "substitution".clone() } else { "" }
+                    } }, mut out)
+                    if base_ok || selected != "" { s.tell_recovery(mut out) }
                 }
             }
             s.begin(call, client, session, left, mut out)
@@ -1038,40 +1077,73 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
         .Ready { call, client, session } => {
             s.ready_answer(call, client, session, good, value, end, mut out)
         }
-        .Selection { call, session, model, agent } => {
+        .Selection { call, session, model, agent, operation, generation } => {
+            let kind = if model == "" { "agent".clone() } else { "model".clone() }
+            let requested = if model == "" { agent.clone() } else { model.clone() }
             if !good {
                 let report = openhub.model.selection.Report {
                     session: session.clone()
                     model: if model == "" { .None } else { .Some(model.clone()) }
                     agent: if agent == "" { .None } else { .Some(agent.clone()) }
                     phase: if end is .Failed(.Refused { .. }) { openhub.model.selection.Phase.Refused } else { openhub.model.selection.Phase.Unknown }
+                    operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
                     default_scope: if model == "" { "" } else { "harness_default".clone() }
                 }
                 s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
                 s.finish(call, end, mut out)
                 return
             }
-            let chosen = if model != "" { openhub.adapter.dsh.read.selection_model(value) } else { openhub.adapter.dsh.read.text(std.json.Cursor.new(value), "agentPreset") }
-            let fallback = if model != "" { model } else { agent }
-            if chosen == "" { chosen = fallback.clone() }
+            let chosen = if model != "" {
+                openhub.adapter.dsh.read.selection_model(value)
+            } else {
+                openhub.adapter.dsh.read.text(std.json.Cursor.new(value), "agentPreset")
+            }
+            // Missing acknowledgement or an unintended provider/model substitution is not silently accepted.
+            let substituted = model != "" && chosen != "" && openhub.adapter.dsh.read.model_base(chosen.clone()) != openhub.adapter.dsh.read.model_base(model.clone())
+            if chosen == "" || substituted {
+                let report = openhub.model.selection.Report {
+                    session: session.clone()
+                    model: if model == "" { .None } else { .Some(model.clone()) }
+                    agent: if agent == "" { .None } else { .Some(agent.clone()) }
+                    phase: openhub.model.selection.Phase.Unknown
+                    operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
+                    accepted: chosen.clone()
+                    observed: chosen.clone()
+                    default_scope: if model == "" { "" } else { "harness_default".clone() }
+                    note: if substituted { "substitution".clone() } else { "ack".clone() }
+                }
+                s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
+                s.finish(call, failed(openhub.model.failure.Failure.Protocol("selection")), mut out)
+                return
+            }
+            let phase = if chosen == requested { openhub.model.selection.Phase.Accepted } else { openhub.model.selection.Phase.Normalized }
             s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
                 session: session.clone()
                 model: if model == "" { .None } else { .Some(chosen.clone()) }
                 agent: if agent == "" { .None } else { .Some(chosen.clone()) }
-                phase: if chosen == fallback { openhub.model.selection.Phase.Accepted } else { openhub.model.selection.Phase.Normalized }
-                default_scope: if model == "" { "" } else { "harness_default" }
+                phase
+                operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
+                accepted: chosen.clone(), normalized: if chosen != requested { chosen.clone() } else { "" }
+                default_scope: if model == "" { "" } else { "harness_default".clone() }
             } }, mut out)
-            s.post(Use.ReadSelection { session: session.clone(), model: chosen.clone(), agent: agent.clone() }, "session/projections", request(session.clone(), ""), mut out)
+            // Read back only the selection kind that changed; agent-only never touches model/default facts.
+            s.post(Use.ReadSelection {
+                session: session.clone(), model: if model == "" { "" } else { chosen.clone() },
+                agent: if agent == "" { "" } else { chosen.clone() }, operation, generation
+            }, "session/projections", request(session.clone(), ""), mut out)
             if model != "" { s.post(Use.Default, "models/catalog", "{}", mut out) }
             s.finish(call, openhub.adapter.contract.End.Done, mut out)
         }
-        .ReadSelection { session, model, agent } => {
+        .ReadSelection { session, model, agent, operation, generation } => {
+            let kind = if model == "" { "agent".clone() } else { "model".clone() }
+            let requested = if model == "" { agent.clone() } else { model.clone() }
             if !good {
                 let report = openhub.model.selection.Report {
                     session: session.clone()
                     model: if model == "" { .None } else { .Some(model.clone()) }
                     agent: if agent == "" { .None } else { .Some(agent.clone()) }
                     phase: openhub.model.selection.Phase.Unknown
+                    operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
                     default_scope: if model == "" { "" } else { "harness_default".clone() }
                     note: "readback".clone()
                 }
@@ -1083,18 +1155,26 @@ priv fn State.answered(mut s: State, move use: Use, status: u32, headers: Vec<op
             if s.info_at(session.clone()) is .Some(i) { openhub.adapter.dsh.read.facts(std.json.Cursor.new(value), mut s.infos[i]) }
             s.touch(session.clone(), mut out)
             if model != "" {
+                let effective = info.model.clone()
                 s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
-                    session: session.clone(), model: if info.model == "" { .Some(model.clone()) } else { .Some(info.model.clone()) }
-                    phase: if info.model == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+                    session: session.clone()
+                    model: if effective == "" { .None } else { .Some(effective.clone()) }
+                    phase: if effective == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+                    operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
+                    effective: effective.clone(), observed: effective.clone()
                     default_scope: "harness_default"
-                    note: if info.model == "" { "readback" } else { "" }
+                    note: if effective == "" { "readback".clone() } else { "" }
                 } }, mut out)
             }
             if agent != "" {
+                let effective = info.preset.clone()
                 s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
-                    session: session.clone(), agent: if info.preset == "" { .Some(agent.clone()) } else { .Some(info.preset.clone()) }
-                    phase: if info.preset == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
-                    note: if info.preset == "" { "readback" } else { "" }
+                    session: session.clone()
+                    agent: if effective == "" { .None } else { .Some(effective.clone()) }
+                    phase: if effective == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+                    operation: operation.clone(), kind: kind.clone(), generation: .Some(generation), requested: requested.clone()
+                    effective: effective.clone(), observed: effective.clone()
+                    note: if effective == "" { "readback".clone() } else { "" }
                 } }, mut out)
             }
         }
@@ -1598,19 +1678,32 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
                 s.post(Use.Plain(call), "session/cancel", request(session, ""), mut out)
             }
         }
-        .Create { client_id, folder, title, model, agent, allowed, allow_default } => {
+        .Create { client_id, folder, title, model, agent, allowed, allow_default, operation } => {
             let _ = allow_default
             if allowed == openhub.model.session.Allowed.Asking || (model != "" && openhub.adapter.dsh.read.model_fields(model) == "") {
                 s.finish(call, openhub.adapter.contract.End.Unsupported, mut out)
                 return
             }
-            if s.create_duplicate(call, client_id.clone(), mut out) { return }
+            let intent = create_intent(title.clone(), folder.clone(), model.clone(), agent.clone(), allowed)
+            let recover = operation == "recover"
+            if s.create_duplicate(call, client_id.clone(), intent.clone(), recover, mut out) { return }
+            if !recover {
+                // A different UI client id may not silently repeat an unresolved creation intent.
+                let blocked = false
+                for p in s.pending {
+                    if p.session == "" && (p.stage == "unknown" || p.stage == "recovery") && p.intent == intent { blocked = true; break }
+                }
+                if blocked {
+                    s.finish(call, failed(openhub.model.failure.Failure.Protocol("recovery-required")), mut out)
+                    return
+                }
+            }
             if s.claimed(call, client_id.clone(), mut out) { return }
             s.pending.push(Pending {
                 client: client_id.clone(), call, title: title.clone(), folder: folder.clone()
-                model: model.clone(), agent: agent.clone(), allowed
-                stage: if model != "" || agent != "" || allowed == openhub.model.session.Allowed.Reading { "configuring" } else { "ready" }
+                model: model.clone(), agent: agent.clone(), allowed, intent: intent.clone(), stage: "configuring"
             })
+            s.tell_recovery(mut out)
             for each in s.places {
                 if each.id == folder || each.path == folder {
                     s.create_with(call, client_id, each.id, title, mut out)
@@ -1618,12 +1711,18 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
                 }
             }
             if folder == "" {
-                s.drop_pending(client_id.clone())
+                s.drop_pending(client_id.clone(), mut out)
                 s.forget(client_id)
                 s.finish(call, missing, mut out)
                 return
             }
             s.post(Use.Folder { call, client: client_id, title }, "workspace/create", "{\"request\":{\"path\":${openhub.adapter.dsh.api.quote(folder)}}}", mut out)
+        }
+        .DismissRecovery { client } => {
+            s.drop_pending(client.clone(), mut out)
+            s.receipts.retain { r => r.client != client }
+            s.tell_recovery(mut out)
+            s.finish(call, openhub.adapter.contract.End.Done, mut out)
         }
         .Rename { session, title } => {
             if s.info_at(session) is .Some(i) { s.infos[i].title = title.clone() }
@@ -1661,21 +1760,25 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
                 s.post(Use.Plain(call), "session/resumeQueue", request(session, ""), mut out)
             }
         }
-        .SetModel { session, model, allow_default } => {
+        .SetModel { session, model, allow_default, operation } => {
             let _ = allow_default
             let fields = openhub.adapter.dsh.read.model_fields(model)
             if fields == "" {
                 s.finish(call, missing, mut out)
                 return
             }
+            let op = if operation == "" { "call:$call" } else { operation }
             if s.parent_of(session) != "" {
-                s.post(Use.Selection { call, session: session.clone(), model: model.clone(), agent: "" }, "subagents/selectModelByUser", "{\"request\":{\"childSessionId\":${openhub.adapter.dsh.api.quote(session)},$fields}}", mut out)
+                s.post(Use.Selection { call, session: session.clone(), model: model.clone(), agent: "", operation: op, generation: s.generation }, "subagents/selectModelByUser", "{\"request\":{\"childSessionId\":${openhub.adapter.dsh.api.quote(session)},$fields}}", mut out)
             } else {
-                s.post(Use.Selection { call, session: session.clone(), model: model.clone(), agent: "" }, "session/selectModel", request(session, ",$fields"), mut out)
+                s.post(Use.Selection { call, session: session.clone(), model: model.clone(), agent: "", operation: op, generation: s.generation }, "session/selectModel", request(session, ",$fields"), mut out)
             }
         }
-        .SetAgent { session, agent } => s.post(Use.Selection { call, session: session.clone(), model: "", agent: agent.clone() }, "agentPresets/select",
-            "{\"agentId\":${openhub.adapter.dsh.api.quote(session)},\"agentPreset\":${openhub.adapter.dsh.api.quote(agent)}}", mut out)
+        .SetAgent { session, agent, operation } => {
+            let op = if operation == "" { "call:$call" } else { operation }
+            s.post(Use.Selection { call, session: session.clone(), model: "", agent: agent.clone(), operation: op, generation: s.generation }, "agentPresets/select",
+                "{\"agentId\":${openhub.adapter.dsh.api.quote(session)},\"agentPreset\":${openhub.adapter.dsh.api.quote(agent)}}", mut out)
+        }
         .RunCommand { session, name, text } => {
             let line = if text.trim() == "" { "/$name" } else { "/$name $text" }
             s.execute(call, session, line, mut out)
@@ -1750,10 +1853,12 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
                 }
                 more = ",\"atSeq\":${at - 1}"
             }
-            if s.create_duplicate(call, client_id.clone(), mut out) { return }
+            let intent = "fork\u{1f}${session}\u{1f}${before ?? ""}"
+            if s.create_duplicate(call, client_id.clone(), intent.clone(), false, mut out) { return }
             if s.claimed(call, client_id.clone(), mut out) { return }
             let folder = s.homes.get(session) ?? ""
-            s.pending.push(Pending { client: client_id.clone(), call, title: "", folder: folder.clone(), stage: "configuring" })
+            s.pending.push(Pending { client: client_id.clone(), call, title: "", folder: folder.clone(), intent, stage: "configuring" })
+            s.tell_recovery(mut out)
             s.post(Use.Create { call, client: client_id, title: "", folder, copy_of: session.clone(), left: [] }, "session/fork", request(session, more), mut out)
         }
         .ReadJobs(session) => {
@@ -2254,6 +2359,18 @@ priv fn State.claimed(mut s: State, call: u64, client: str, mut out: Out) -> boo
     false
 }
 
+priv fn create_intent(title: str, folder: str, model: str, agent: str, allowed: openhub.model.session.Allowed) -> str {
+    "${title}\u{1f}${folder}\u{1f}${model}\u{1f}${agent}\u{1f}${allowed_key(allowed)}"
+}
+
+priv fn allowed_key(a: openhub.model.session.Allowed) -> str {
+    match a {
+        .Usual => "usual".clone()
+        .Asking => "asking".clone()
+        .Reading => "reading".clone()
+    }
+}
+
 priv fn State.pending_at(s: State, client: str) -> Option<u64> {
     for i in 0..s.pending.len() {
         if s.pending[i].client == client { return .Some(i) }
@@ -2271,7 +2388,7 @@ priv fn State.pending_of(s: State, session: str) -> Option<u64> {
 priv fn State.readiness_of(s: State, session: str) -> str {
     let .Some(i) = s.pending_of(session) else { return "" }
     match s.pending[i].stage {
-        "configuring" => "configuring"
+        "configuring" | "creating" => "configuring"
         "verifying" => "verifying"
         "partial" => "partial"
         "refused" => "refused"
@@ -2281,31 +2398,80 @@ priv fn State.readiness_of(s: State, session: str) -> str {
     }
 }
 
-priv fn State.drop_pending(mut s: State, client: str) {
-    s.pending.retain { p => p.client != client }
+/// Broadcast the bounded recovery/receipt records to the runner, which persists them in `meta`.
+priv fn State.tell_recovery(s: State, mut out: Out) {
+    if !s.setup.track_recovery { return }
+    let records: Vec<openhub.model.recovery.Record> = []
+    for each in s.pending {
+        if records.len() < 64 {
+        records.push(openhub.model.recovery.Record {
+            source: s.source.clone(), client: each.client.clone(), session: each.session.clone()
+            title: each.title.clone(), folder: each.folder.clone(), model: each.model.clone(), agent: each.agent.clone()
+            allowed: each.allowed, normalized: each.normalized.clone(), intent: each.intent.clone(), stage: each.stage.clone()
+        })
+        }
+    }
+    for each in s.receipts {
+        records.push(openhub.model.recovery.Record {
+            source: s.source.clone(), client: each.client.clone(), session: each.session.clone(), intent: each.intent.clone()
+            stage: "ready".clone(), done: true
+        })
+    }
+    s.tell(openhub.adapter.contract.Fact.Recovery { records: openhub.model.recovery.bounded(records) }, mut out)
 }
 
-/// A repeated creation asks about the same operation; it never sends a second session/create.
-priv fn State.create_duplicate(mut s: State, call: u64, client: str, mut out: Out) -> bool {
-    let .Some(at) = s.pending_at(client.clone()) else { return false }
+priv fn State.drop_pending(mut s: State, client: str, mut out: Out) {
+    let before = s.pending.len()
+    s.pending.retain { p => p.client != client }
+    if s.pending.len() != before { s.tell_recovery(mut out) }
+}
+
+priv fn State.find_receipt(s: State, client: str) -> Option<u64> {
+    for i in 0..s.receipts.len() {
+        if s.receipts[i].client == client { return .Some(i) }
+    }
+    .None
+}
+
+/// A repeated creation asks about the same operation; it never sends a second create call.
+priv fn State.create_duplicate(mut s: State, call: u64, client: str, intent: str, recover: bool, mut out: Out) -> bool {
+    let .Some(at) = s.pending_at(client.clone()) else {
+        match s.find_receipt(client.clone()) {
+            .Some(r) => {
+                if s.receipts[r].intent != intent {
+                    s.finish(call, failed(openhub.model.failure.Failure.Protocol("operation-conflict")), mut out)
+                    return true
+                }
+                s.tell(openhub.adapter.contract.Fact.Created { client_id: client.clone(), session: s.receipts[r].session.clone() }, mut out)
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+                return true
+            }
+            .None => return false
+        }
+    }
+    if s.pending[at].intent != intent {
+        s.finish(call, failed(openhub.model.failure.Failure.Protocol("operation-conflict")), mut out)
+        return true
+    }
     let stage = s.pending[at].stage.clone()
     let session = s.pending[at].session.clone()
-    if stage == "ready" {
+    if stage == "ready" && session != "" {
         s.tell(openhub.adapter.contract.Fact.Created { client_id: client.clone(), session }, mut out)
         s.finish(call, openhub.adapter.contract.End.Done, mut out)
         return true
     }
-    if stage == "refused" || stage == "partial" {
+    if (stage == "refused" || stage == "partial") && !recover {
         let said = match s.pending[at].last_end.clone() {
             .Some(value) => value
-            .None => failed(openhub.model.failure.Failure.Refused { words: "not ready".clone() })
+            .None => failed(openhub.model.failure.Failure.Protocol("settings"))
         }
         s.finish(call, said, mut out)
         return true
     }
-    if session != "" && stage != "configuring" {
+    if session != "" && (stage != "configuring" && stage != "creating" || recover) {
         s.pending[at].call = call
         s.pending[at].stage = "verifying"
+        s.tell_recovery(mut out)
         s.touch(session.clone(), mut out)
         s.post(Use.Ready { call, client: client.clone(), session: session.clone() }, "session/projections", request(session.clone(), ""), mut out)
         return true
@@ -2315,10 +2481,10 @@ priv fn State.create_duplicate(mut s: State, call: u64, client: str, mut out: Ou
 }
 
 priv fn State.pending_created(mut s: State, client: str, call: u64, session: str, mut out: Out) {
-    let _ = out
     let .Some(at) = s.pending_at(client.clone()) else { return }
     s.pending[at].session = session.clone()
     s.pending[at].call = call
+    s.tell_recovery(mut out)
 }
 
 priv fn State.pending_fail(mut s: State, client: str, session: str, end: openhub.adapter.contract.End, mut out: Out) {
@@ -2326,7 +2492,26 @@ priv fn State.pending_fail(mut s: State, client: str, session: str, end: openhub
     let refused = end is .Failed(.Refused { .. })
     s.pending[at].stage = if refused { "refused" } else { "partial" }
     s.pending[at].last_end = .Some(end.clone())
+    s.tell_recovery(mut out)
     s.touch(session, mut out)
+}
+
+/// A verified session moves out of unresolved pending work into a bounded completed receipt.
+priv fn State.complete_pending(mut s: State, client: str, session: str, mut out: Out) {
+    let .Some(at) = s.pending_at(client.clone()) else { return }
+    let intent = s.pending[at].intent.clone()
+    if s.find_receipt(client.clone()) is .Some(i) {
+        s.receipts[i].session = session.clone()
+        s.receipts[i].intent = intent.clone()
+    } else {
+        if s.receipts.len() >= 16 {
+            let gone = s.receipts.remove(0) catch { NotFound {} => Receipt { client: "", session: "" } }
+            let _ = gone
+        }
+        s.receipts.push(Receipt { client: client.clone(), session: session.clone(), intent })
+    }
+    let _ = s.pending.remove(at) catch { NotFound {} => Pending { client: "", call: 0, title: "", folder: "", intent: "" } }
+    s.tell_recovery(mut out)
 }
 
 priv fn State.selection_ready(mut s: State, client: str, session: str, info: openhub.adapter.dsh.read.Info, mut out: Out) {
@@ -2340,19 +2525,24 @@ priv fn State.selection_ready(mut s: State, client: str, session: str, info: ope
     }
     s.pending[at].stage = "ready"
     s.pending[at].last_end = .None
+    s.touch(session.clone(), mut out)
     if model != "" {
         s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
             session: session.clone(), model: .Some(info.model.clone()), phase: openhub.model.selection.Phase.Effective
+            operation: "create:$client", kind: "model", generation: .Some(s.generation)
+            requested: model.clone(), accepted: model.clone(), normalized: model.clone(), effective: info.model.clone(), observed: info.model.clone()
             default_scope: "harness_default"
         } }, mut out)
     }
     if agent != "" {
         s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
             session: session.clone(), agent: .Some(info.preset.clone()), phase: openhub.model.selection.Phase.Effective
+            operation: "create:$client", kind: "agent", generation: .Some(s.generation)
+            requested: agent.clone(), accepted: agent.clone(), normalized: agent.clone(), effective: info.preset.clone(), observed: info.preset.clone()
         } }, mut out)
     }
     if model != "" { s.post(Use.Default, "models/catalog", "{}", mut out) }
-    s.touch(session.clone(), mut out)
+    s.complete_pending(client.clone(), session.clone(), mut out)
     s.tell(openhub.adapter.contract.Fact.Created { client_id: client.clone(), session: session.clone() }, mut out)
 }
 
@@ -2361,6 +2551,7 @@ priv fn State.ready_answer(mut s: State, call: u64, client: str, session: str, g
         if s.pending_at(client.clone()) is .Some(at) {
             s.pending[at].stage = if failure is .Failed(.Refused { .. }) { "refused" } else { "unknown" }
             s.pending[at].last_end = .Some(failure.clone())
+            s.tell_recovery(mut out)
         }
         s.touch(session, mut out)
         s.finish(call, failure.clone(), mut out)
@@ -2374,10 +2565,12 @@ priv fn State.ready_answer(mut s: State, call: u64, client: str, session: str, g
     }
     let model_need = s.pending[at].model.clone()
     let model_norm = s.pending[at].normalized.clone()
-    let expected_model = if model_norm != "" { model_norm } else { model_need.clone() }
+    let expected_model = if model_norm != "" { model_norm.clone() } else { model_need.clone() }
     let agent_need = s.pending[at].agent.clone()
     let allowed = s.pending[at].allowed
-    let ok = (model_need == "" || (info.model != "" && info.model == expected_model))
+    let model_base_ok = model_need == "" || (model_norm == "" || openhub.adapter.dsh.read.model_base(model_norm.clone()) == openhub.adapter.dsh.read.model_base(model_need.clone()))
+    let ok = model_base_ok
+        && (model_need == "" || (info.model != "" && info.model == expected_model))
         && (agent_need == "" || (info.preset != "" && info.preset == agent_need))
         && (allowed != openhub.model.session.Allowed.Reading || info.rights == READING)
     if ok {
@@ -2390,24 +2583,33 @@ priv fn State.ready_answer(mut s: State, call: u64, client: str, session: str, g
         s.infos[i].preset = info.preset.clone()
         s.infos[i].rights = info.rights.clone()
     }
+    let op = "create:$client"
     s.pending[at].stage = "partial"
     s.pending[at].last_end = .Some(failed(openhub.model.failure.Failure.Protocol("settings")))
+    s.tell_recovery(mut out)
     s.touch(session.clone(), mut out)
     if model_need != "" {
         s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
             session: session.clone()
-            model: if info.model == "" { .Some(expected_model) } else { .Some(info.model.clone()) }
+            model: if info.model == "" { .None } else { .Some(info.model.clone()) }
             phase: if info.model == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+            operation: op.clone(), kind: "model", generation: .Some(s.generation)
+            requested: model_need.clone()
+            accepted: if model_norm != "" { model_norm.clone() } else { model_need.clone() }
+            normalized: model_norm.clone(), effective: info.model.clone(), observed: info.model.clone()
             default_scope: "harness_default"
-            note: "mismatch"
+            note: if !model_base_ok { "substitution".clone() } else { "mismatch".clone() }
         } }, mut out)
     }
     if agent_need != "" {
         s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
             session: session.clone()
-            agent: if info.preset == "" { .Some(agent_need) } else { .Some(info.preset.clone()) }
+            agent: if info.preset == "" { .None } else { .Some(info.preset.clone()) }
             phase: if info.preset == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
-            note: "mismatch"
+            operation: op, kind: "agent", generation: .Some(s.generation)
+            requested: agent_need.clone(), accepted: agent_need.clone()
+            effective: info.preset.clone(), observed: info.preset.clone()
+            note: "mismatch".clone()
         } }, mut out)
     }
     s.finish(call, failed(openhub.model.failure.Failure.Protocol("settings")), mut out)
@@ -2444,19 +2646,22 @@ priv fn State.begin(mut s: State, call: u64, client: str, session: str, move lef
             .None => false
         }
         if needs {
-            if s.pending_at(client.clone()) is .Some(at) { s.pending[at].stage = "verifying" }
+            if s.pending_at(client.clone()) is .Some(at) { s.pending[at].stage = "verifying"; }
+            s.tell_recovery(mut out)
             s.touch(session.clone(), mut out)
             s.post(Use.Ready { call, client: client.clone(), session: session.clone() }, "session/projections", request(session.clone(), ""), mut out)
             return
         }
         if s.pending_at(client.clone()) is .Some(at) { s.pending[at].stage = "ready" }
         s.touch(session.clone(), mut out)
+        s.complete_pending(client.clone(), session.clone(), mut out)
         s.tell(openhub.adapter.contract.Fact.Created { client_id: client.clone(), session: session.clone() }, mut out)
         s.finish(call, openhub.adapter.contract.End.Done, mut out)
         return
     }
     let next = left.remove(0) catch { NotFound {} => return }
-    if s.pending_at(client.clone()) is .Some(at) { s.pending[at].stage = "configuring" }
+    if s.pending_at(client.clone()) is .Some(at) { s.pending[at].stage = "configuring"; }
+    s.tell_recovery(mut out)
     s.touch(session.clone(), mut out)
     s.post(Use.Begin { call, client: client.clone(), session: session.clone(), left, method: next.method.clone() }, next.method, request(session, next.args), mut out)
 }
@@ -3084,6 +3289,53 @@ priv fn State.joined(mut s: State, mut out: Out) {
     let _ = s.listen(Flow.Events, "$$events", "{}", mut out)
 }
 
+/// Reconcile persisted incomplete sessions against authoritative native state after reconnect/restart.
+priv fn State.reconcile_pending(mut s: State, mut out: Out) {
+    if s.phase != Phase.Live { return }
+    for i in 0..s.pending.len() {
+        let session = s.pending[i].session.clone()
+        let client = s.pending[i].client.clone()
+        let stage = s.pending[i].stage.clone()
+        if session == "" {
+            if stage != "unknown" && stage != "recovery" && stage != "partial" && stage != "refused" {
+                s.pending[i].stage = "recovery"
+                s.tell_recovery(mut out)
+            }
+            continue
+        }
+        let found = false
+        if s.info_at(session.clone()) is .Some(at) {
+            found = !s.archived.contains(session.clone())
+        }
+        if !found {
+            if stage != "recovery" && stage != "refused" && s.pending[i].checked < s.generation {
+                s.pending[i].stage = "recovery"
+                s.pending[i].checked = s.generation
+                s.tell_recovery(mut out)
+            }
+            continue
+        }
+        if s.pending[i].checked >= s.generation { continue }
+        if stage == "refused" { continue }
+        // Do not disturb an active command; only reconcile an unresolved record.
+        let busy = false
+        for o in s.open {
+            match o.use.clone() {
+                .Begin { client: owner, .. } | .Ready { client: owner, .. } => if owner == client { busy = true }
+                _ => ()
+            }
+        }
+        if busy { continue }
+        s.pending[i].checked = s.generation
+        s.pending[i].call = 0
+        s.pending[i].stage = "verifying"
+        s.tell_recovery(mut out)
+        s.touch(session.clone(), mut out)
+        s.post(Use.Ready { call: 0, client: client.clone(), session: session.clone() }, "session/projections", request(session.clone(), ""), mut out)
+    }
+    s.tell_recovery(mut out)
+}
+
 priv fn State.listed(mut s: State, value: str, mut out: Out) {
     let old_infos = s.infos.clone()
     let infos: Vec<openhub.adapter.dsh.read.Info> = []
@@ -3094,18 +3346,12 @@ priv fn State.listed(mut s: State, value: str, mut out: Out) {
         if openhub.adapter.dsh.read.flag(c, "running") { running.push(info.id.clone()) }
         infos.push(info)
     }
-    let kept: Vec<openhub.adapter.dsh.read.Info> = []
-    for each in s.pending {
-        if each.session == "" { continue }
-        let found = false
-        for info in infos { if info.id == each.session { found = true } }
-        if found { continue }
-        for info in old_infos { if info.id == each.session { kept.push(info.clone()) } }
-    }
-    for info in kept { infos.push(info.clone()) }
+    let _ = old_infos
+    // Missing, removed or archived sessions are never resurrected from pending recovery data.
     s.infos = infos
     s.running = running
     if s.phase == Phase.Live {
+        s.reconcile_pending(mut out)
         s.tell_index(mut out)
         s.read_inputs(mut out)
         return
@@ -3122,6 +3368,7 @@ priv fn State.maybe_live(mut s: State, mut out: Out) {
     // Nobody repeats a late question. The session says whether it is still open.
     s.asks.retain { a => a.seen || a.late }
     s.phase = Phase.Live
+    s.generation += 1
     s.retry_wait = 0
     s.tried = 0
     if s.at > 0 {
@@ -3130,6 +3377,7 @@ priv fn State.maybe_live(mut s: State, mut out: Out) {
         s.at = 0
     }
     s.setup.last_contact = .Some(out.now)
+    s.reconcile_pending(mut out)
     let index = s.snapshot()
     s.tell(index, mut out)
     s.tell(s.requests(), mut out)
@@ -3827,6 +4075,11 @@ priv fn State.forget(mut s: State, client: str) { s.sent.retain { each => each.c
 priv fn State.prompt(
     mut s: State, call: u64, client: str, session: str, text: str, steer: bool, files: Vec<openhub.model.file.Upload>, mut out: Out,
 ) {
+    // The adapter never sends work for a session whose mandatory configuration is unresolved.
+    if s.readiness_of(session.clone()) != "" {
+        s.finish(call, failed(openhub.model.failure.Failure.Protocol("readiness")), mut out)
+        return
+    }
     // The same prompt again: it was accepted or is on its way.
     if s.sent_id(client) is .Some(_) {
         s.finish(call, openhub.adapter.contract.End.Done, mut out)

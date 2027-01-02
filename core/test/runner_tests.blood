@@ -465,17 +465,23 @@ test "disconnect and detach keep credentials and history until explicit forget" 
         assert !p.app.hub.live("s7")
         if detached { assert entry.detached } else { assert entry.disconnected }
         let _ = entry
-        assert p.next(openhub.port.frame.DB_TX) is .None && p.next(openhub.port.frame.VAULT_FORGET) is .None
+        let saved = p.next(openhub.port.frame.DB_TX)
+        if saved is .Some(meta) { assert has(meta.payload, "sources.suspensions") }
+        assert p.next(openhub.port.frame.VAULT_FORGET) is .None
         assert p.next(openhub.port.frame.NET_HTTP) is .None
         let _ = p.hub(openhub.state.hub.Msg.ReconnectSource { source: "s7" })
         let .Some(reconnected) = p.source("s7") else { assert false; return }
         assert reconnected.state is .Connecting
         let _ = reconnected
+        let cleared = p.next(openhub.port.frame.DB_TX)
+        if cleared is .Some(meta) { assert has(meta.payload, "sources.suspensions") }
         let .Some(open) = p.next(openhub.port.frame.VAULT_OPEN) else { assert false; return }
         let bytes: Vec<u8> = []
         bytes.push_bytes(WORD)
         p.done(open.id, bytes)
-        assert p.next(openhub.port.frame.DB_TX) is .None && p.next(openhub.port.frame.VAULT_FORGET) is .None
+        let resumed = p.next(openhub.port.frame.DB_TX)
+        if resumed is .Some(meta) { assert has(meta.payload, "sources.suspensions") }
+        assert p.next(openhub.port.frame.VAULT_FORGET) is .None
         let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else { assert false; return }
         assert target(sent).starts_with("GET $HOME/api/info")
     }
@@ -1346,4 +1352,189 @@ test "an OpenTunnel hub pins the certificate on every request under its tunnel h
     let asked = target(sent)
     assert asked == "GET $oc_url/api/info"
     assert has(sent.payload, pin) && has(sent.payload, "Authorization")
+}
+
+// --- G01-R2: suspension persistence, vault callback order and recovery
+
+priv fn boot_with_meta(meta: Vec<openhub.port.db.Value>) -> Phone {
+    let p = Phone {
+        app: openhub.app.headless.start(), runner: openhub.app.runner.start()
+        now: openhub.app.runner.Clock { wall: 1800000000000, mono: 1000 }, sent: []
+    }
+    openhub.app.runner.begin(mut p.runner, mut p.app, 77)
+    let id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(1, [int(1)]))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(1, [int(openhub.store.schema.VERSION.to_i64())]))
+    id = p.id_of(openhub.port.frame.DB_QUERY)
+    p.done(id, rows(2, meta))
+    p
+}
+
+test "harness credential before gateway and multiple sealed bindings all start after gateway opens" {
+    let p = booting()
+    let gateway_caps = openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+    let open_caps = openhub.adapter.opencode.about.capabilities()
+    let gw_url = "http://10.0.0.2:47800"
+    let oc1 = "http://10.0.0.2:47811"
+    let oc2 = "http://10.0.0.2:47812"
+    p.give(Saved {
+        hubs: [text("h:gw:test01"), text("Studio"), int(0)]
+        sources: [
+            text("s1800000000000"), text("h:gw:test01"), text("gateway"), text("Studio"), text("gateway"), openhub.port.db.Value.Blob(openhub.model.capability.encode(gateway_caps)), int(0), int(1799999000000), int(1),
+            text("s1800000000001"), text("h:gw:test01"), text("opencode"), text("One"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(open_caps)), int(0), int(1799999000000), int(1),
+            text("s1800000000002"), text("h:gw:test01"), text("opencode"), text("Two"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(open_caps)), int(0), int(1799999000000), int(1)
+        ]
+        addresses: [text("s1800000000000"), text(gw_url), text("s1800000000001"), text(oc1), text("s1800000000002"), text(oc2)]
+        credentials: [text("s1800000000000"), openhub.port.db.Value.Blob([1u8]), text("s1800000000001"), openhub.port.db.Value.Blob([2u8]), text("s1800000000002"), openhub.port.db.Value.Blob([3u8])]
+    })
+    let opened = p.next(openhub.port.frame.VAULT_OPEN)
+    let opened2 = p.next(openhub.port.frame.VAULT_OPEN)
+    let opened3 = p.next(openhub.port.frame.VAULT_OPEN)
+    let .Some(a) = opened else { assert false; return }
+    let .Some(b) = opened2 else { assert false; return }
+    let .Some(c) = opened3 else { assert false; return }
+    let token: Vec<u8> = []
+    token.push_bytes("TEST-ONLY-gateway-token-1234567890")
+    let pass: Vec<u8> = []
+    pass.push_bytes("TEST-ONLY-opencode-pass")
+    // Identify the gateway and harness vault callbacks; complete harness credentials first.
+    let gw: Option<Sent> = .None
+    let h1: Option<Sent> = .None
+    let h2: Option<Sent> = .None
+    for frame in [a.clone(), b.clone(), c.clone()] {
+        if has(frame.payload, "sources.credential.s1800000000000") { gw = .Some(frame.clone()) }
+        else if has(frame.payload, "sources.credential.s1800000000001") { h1 = .Some(frame.clone()) }
+        else if has(frame.payload, "sources.credential.s1800000000002") { h2 = .Some(frame.clone()) }
+    }
+    let .Some(gateway_open) = gw else { assert false; return }
+    let .Some(one_open) = h1 else { assert false; return }
+    let .Some(two_open) = h2 else { assert false; return }
+    p.done(one_open.id, pass.clone())
+    p.done(two_open.id, pass.clone())
+    // No harness opens before the gateway it waits for.
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+    p.done(gateway_open.id, token)
+    p.answer("GET $gw_url/v1/hub", 200, "{\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}")
+    p.collect()
+    let one = false
+    let two = false
+    for sent in p.sent {
+        if sent.op != openhub.port.frame.NET_HTTP { continue }
+        let url = target(sent.clone())
+        if url.contains("47811") && url.contains("/api/info") { one = true }
+        if url.contains("47812") && url.contains("/api/info") { two = true }
+    }
+    assert one && two
+}
+
+test "a credentialless binding starts and reconnects without a vault open" {
+    let p = booting()
+    p.give(Saved {
+        sources: [text("s7"), text("h:s7"), text("opencode"), text("Studio"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(openhub.adapter.opencode.about.capabilities())), int(0), int(1799999000000), int(0)]
+        addresses: [text("s7"), text(HOME)]
+        credentials: []
+    })
+    assert p.next(openhub.port.frame.VAULT_OPEN) is .None
+    p.reach_live()
+    assert p.source("s7") is .Some(entry) && entry.state is .Live
+    let _ = p.hub(openhub.state.hub.Msg.DisconnectSource { source: "s7", detached: false })
+    while p.next(openhub.port.frame.DB_TX) is .Some(saved) { p.done(saved.id, []) }
+    let _ = p.hub(openhub.state.hub.Msg.ReconnectSource { source: "s7" })
+    while p.next(openhub.port.frame.DB_TX) is .Some(saved) { p.done(saved.id, []) }
+    assert p.next(openhub.port.frame.VAULT_OPEN) is .None
+    assert p.next(openhub.port.frame.NET_HTTP) is .Some(_)
+}
+
+test "disconnect while unseal is pending ignores the late callback and does not reopen" {
+    let p = known()
+    let open = p.next(openhub.port.frame.VAULT_OPEN)
+    let .Some(opened) = open else { assert false; return }
+    let _ = p.hub(openhub.state.hub.Msg.DisconnectSource { source: "s7", detached: false })
+    while p.next(openhub.port.frame.DB_TX) is .Some(saved) { p.done(saved.id, []) }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(WORD)
+    p.done(opened.id, bytes)
+    assert p.next(openhub.port.frame.NET_HTTP) is .None
+    assert p.source("s7") is .Some(entry) && entry.disconnected
+    let _ = p.hub(openhub.state.hub.Msg.ReconnectSource { source: "s7" })
+    while p.next(openhub.port.frame.DB_TX) is .Some(saved) { p.done(saved.id, []) }
+    let reopened = p.next(openhub.port.frame.VAULT_OPEN)
+    assert reopened is .Some(_)
+    if reopened is .Some(fresh) {
+        p.done(fresh.id, bytes)
+        assert p.next(openhub.port.frame.NET_HTTP) is .Some(_)
+    }
+}
+
+test "deliberate disconnect and detach survive application restart without reconnecting" {
+    for detached in [false, true] {
+        let list = "[{\"source\":\"s7\",\"detached\":${detached}}]"
+        let p = boot_with_meta([text(openhub.store.queries.META_SUSPENSIONS), text(list)])
+        p.give(Saved {
+            sources: [text("s7"), text("h:s7"), text("opencode"), text("Studio"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(openhub.adapter.opencode.about.capabilities())), int(0), int(1799999000000), int(0)]
+            addresses: [text("s7"), text(HOME)]
+            credentials: [text("s7"), openhub.port.db.Value.Blob([1u8, 2u8])]
+        })
+        let entry = p.source("s7")
+        assert entry is .Some(one) && (if detached { one.detached && !one.disconnected } else { one.disconnected && !one.detached })
+        assert p.next(openhub.port.frame.VAULT_OPEN) is .None
+        assert p.next(openhub.port.frame.NET_HTTP) is .None
+        // Forget works directly while paused.
+        let _ = p.hub(openhub.state.hub.Msg.RemoveSource { source: "s7" })
+        assert p.next(openhub.port.frame.VAULT_FORGET) is .Some(_)
+        assert p.next(openhub.port.frame.DB_TX) is .Some(gone) && has(gone.payload, "DELETE FROM sources")
+    }
+}
+
+test "disconnect during model selection and gateway stop leaves honest terminal state and no busy source" {
+    let p = live()
+    let _ = p.hub(openhub.state.hub.Msg.Act { source: "s7", command: .SetModel { session: "ses_a", model: "p/m2" } })
+    assert p.app.hub.catalog.busy("s7") && p.app.hub.catalog.selection_pending("s7", "ses_a")
+    let _ = p.hub(openhub.state.hub.Msg.DisconnectSource { source: "s7", detached: false })
+    assert !p.app.hub.catalog.busy("s7") && !p.app.hub.catalog.selection_pending("s7", "ses_a")
+    assert p.app.hub.catalog.selection_of("s7", "ses_a") is .Some(sel) && sel.phase == .Unknown
+    // In-flight gateway lifecycle work becomes unknown, not stopped or permanently pending.
+    let caps = openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry { id: "gw", name: "Gateway", adapter: "gateway", state: .Live, capabilities: caps })
+    let _ = openhub.state.hub.on(mut h, .AllowChanges { source: "gw", on: true }, 1, 1)
+    let _ = openhub.state.hub.on(mut h, .Act { source: "gw", command: .GatewayRemove { kind: "k".clone() } }, 2, 2)
+    assert h.gateway.operation_of("gw", "k") is .Some(op) && op.phase == .Pending
+    let _ = openhub.state.hub.on(mut h, .DisconnectSource { source: "gw", detached: false }, 3, 3)
+    assert h.gateway.operation_of("gw", "k") is .Some(op) && op.phase == .Unknown && op.detail == "local-disconnect"
+}
+
+test "a recovery fact is persisted through meta and active recovery records block readiness" {
+    let p = fresh()
+    let records: Vec<openhub.model.recovery.Record> = [
+        openhub.model.recovery.Record {
+            source: "s9", client: "r1", session: "n1", folder: "/w", model: "p/m", agent: "plan", allowed: .Reading, stage: "partial"
+        }
+    ]
+    let _ = p.hub(openhub.state.hub.Msg.Fact { source: "s9", fact: .Recovery { records: records.clone() } })
+    let saved = p.next(openhub.port.frame.DB_TX)
+    assert saved is .Some(tx) && has(tx.payload, "sessions.recovery")
+    assert p.app.hub.recoveries.len() == 1
+    assert !p.app.hub.work_ready("s9", "n1")
+}
+
+test "live capability facts update the saved binding before consequential model selection" {
+    let p = known()
+    let open = p.id_of(openhub.port.frame.VAULT_OPEN)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(WORD)
+    p.done(open, bytes)
+    p.reach_live()
+    assert p.source("s7") is .Some(entry) && entry.state is .Live && entry.capabilities_fresh
+    p.collect()
+    let updated = false
+    for sent in p.sent {
+        if sent.op == openhub.port.frame.DB_TX && has(sent.payload, "UPDATE sources SET capabilities") { updated = true }
+    }
+    assert updated
+    // A stale capability flag blocks consequential selection until a live fact refreshes it.
+    p.app.hub.sources.entries[0].capabilities_fresh = false
+    let _ = p.hub(openhub.state.hub.Msg.Act { source: "s7", command: .SetModel { session: "ses_a", model: "p/m2", allow_default: true } })
+    assert p.app.hub.catalog.selection_of("s7", "ses_a") is .None
 }

@@ -809,3 +809,58 @@ test "an RFC 3339 time becomes Unix milliseconds" {
     assert openhub.adapter.pi.read.time_ms("2027-01-01T03:30:00+03:30") == 1798761600000
     assert openhub.adapter.pi.read.time_ms("") == 0 && openhub.adapter.pi.read.time_ms("not a time") == 0
 }
+
+// --- G01-R2: fresh readback generations
+
+priv const INDEX_OLD: str = "{\"epoch\":\"ep1\",\"filterEnabled\":false,\"projects\":[{\"path\":\"/home/user/work\",\"enabled\":true}],\"seq\":1,\"sessions\":[{\"id\":\"sess-one.jsonl\",\"sessionUUID\":\"11111111-2222-4333-8444-555555555555\",\"project\":\"/home/user/work\",\"name\":\"Project tour\",\"lastActivity\":\"2027-01-01T00:00:04.000Z\",\"messageCount\":4,\"model\":\"old-1\",\"modelProvider\":\"mock\"}]}"
+priv const INDEX_NEW: str = "{\"epoch\":\"ep1\",\"filterEnabled\":false,\"projects\":[{\"path\":\"/home/user/work\",\"enabled\":true}],\"seq\":2,\"sessions\":[{\"id\":\"sess-one.jsonl\",\"sessionUUID\":\"11111111-2222-4333-8444-555555555555\",\"project\":\"/home/user/work\",\"name\":\"Project tour\",\"lastActivity\":\"2027-01-01T00:00:04.000Z\",\"messageCount\":4,\"model\":\"new-1\",\"modelProvider\":\"mock\"}]}"
+
+test "a pre-existing index request cannot settle a later model selection" {
+    let r = recorded()
+    r.live()
+    // Start an index refresh that belongs to before the mutation.
+    r.emit("GET /events?id=__all__", "session-index", "{\"type\":\"upsert\",\"epoch\":\"ep1\",\"seq\":1,\"session\":{\"id\":\"sess-one.jsonl\",\"project\":\"/home/user/work\",\"name\":\"Project tour\",\"lastActivity\":\"2027-01-01T00:00:04.000Z\",\"messageCount\":4}}")
+    assert r.asks("GET /api/session-index")
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "sess-one.jsonl", model: "mock/new-1", operation: "opP".clone() })
+    r.answer("POST /api/set-model?id=sess-one.jsonl", 200, "{\"ok\":true}")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let accepted = false
+    let effective = false
+    for e in r.events {
+        if e.fact is .Selection { report } && report.operation == "opP" {
+            if report.phase == .Accepted { accepted = true }
+            if report.phase == .Effective { effective = true }
+        }
+    }
+    assert accepted && !effective
+    // The old in-flight index arrives: it must not settle the post-mutation selection.
+    r.answer("GET /api/session-index", 200, INDEX_OLD.clone())
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opP" && report.phase == .Effective { assert false } }
+    // A fresh index request was scheduled and settles it.
+    assert r.asks("GET /api/session-index")
+    r.answer("GET /api/session-index", 200, INDEX_NEW.clone())
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opP" && report.phase == .Effective && report.model == .Some("mock/new-1".clone()) { effective = true } }
+    assert effective
+}
+
+test "malformed and disconnected readbacks resolve a pending model selection" {
+    let r = recorded()
+    r.live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "sess-one.jsonl", model: "mock/new-1", operation: "opBad".clone() })
+    r.answer("POST /api/set-model?id=sess-one.jsonl", 200, "{\"ok\":true}")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    r.answer("GET /api/session-index", 200, "{}")
+    let unknown = false
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opBad" && report.phase == .Unknown { unknown = true } }
+    assert unknown
+    let lost = recorded()
+    lost.live()
+    let c2 = lost.send(openhub.adapter.contract.Command.SetModel { session: "sess-one.jsonl", model: "mock/new-1", operation: "opLost".clone() })
+    lost.answer("POST /api/set-model?id=sess-one.jsonl", 200, "{\"ok\":true}")
+    lost.ended(c2, openhub.adapter.contract.End.Done)
+    assert lost.asks("GET /api/session-index")
+    lost.fail("GET /api/session-index", openhub.model.wire.Why.Unreachable)
+    let unknown_lost = false
+    for e in lost.events { if e.fact is .Selection { report } && report.operation == "opLost" && report.phase == .Unknown { unknown_lost = true } }
+    assert unknown_lost
+}

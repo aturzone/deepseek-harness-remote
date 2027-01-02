@@ -56,6 +56,17 @@ pub struct SelectionState {
     pub model: Option<str> = Option.None
     pub agent: Option<str> = Option.None
     pub phase: openhub.model.selection.Phase = openhub.model.selection.Phase.Requested
+    pub operation: str = ""
+    /// model or agent, so the two outcomes stay independently attributable (G01-F04).
+    pub kind: str = ""
+    /// Adapter connection generation of the evidence.
+    pub generation: u64 = 0
+    /// Requested, accepted, normalized, effective and observed configuration kept apart.
+    pub requested: str = ""
+    pub accepted: str = ""
+    pub normalized: str = ""
+    pub effective: str = ""
+    pub observed: str = ""
     pub default_scope: str = ""
     pub default_persisted: Option<bool> = Option.None
     pub note: str = ""
@@ -120,13 +131,16 @@ pub struct State {
 
 pub enum Msg {
     /// The user requested a selection; it is pending until authoritative facts arrive.
-    Request { source: str, session: str, model: Option<str>, agent: Option<str>, default_scope: str }
+    Request {
+        source: str, session: str, model: Option<str>, agent: Option<str>, default_scope: str
+        operation: str = "", kind: str = "", generation: u64 = 0
+    }
     /// A command is on its way.
     Sending { source: str, reads: bool, after: After }
     /// The connection is gone, and with it the ends that were awaited.
     Lost { source: str }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
-    Ended { source: str, end: openhub.adapter.contract.End }
+    Ended { source: str, end: openhub.adapter.contract.End, operation: str = "" }
     Dismiss
     RemoveSource { source: str }
 }
@@ -235,11 +249,22 @@ pub fn State.choices_of(s: State, source: str, session: str) -> Option<Choices> 
     .None
 }
 
+/// The most recently updated selection of a session (model or agent).
 pub fn State.selection_of(s: State, source: str, session: str) -> Option<SelectionState> {
+    let out: Option<SelectionState> = .None
     for each in s.selections {
-        if each.source == source && each.session == session { return .Some(each.clone()) }
+        if each.source == source && each.session == session { out = .Some(each.clone()) }
     }
-    .None
+    out
+}
+
+/// One independent selection kind of a session.
+pub fn State.selection_of_kind(s: State, source: str, session: str, kind: str) -> Option<SelectionState> {
+    let out: Option<SelectionState> = .None
+    for each in s.selections {
+        if each.source == source && each.session == session && each.kind == kind { out = .Some(each.clone()) }
+    }
+    out
 }
 
 pub fn State.default_of(s: State, source: str) -> Option<DefaultState> {
@@ -251,22 +276,176 @@ pub fn State.default_of(s: State, source: str) -> Option<DefaultState> {
 
 /// Whether a selection is unfinished, so a second change should wait or be read back.
 pub fn State.selection_pending(s: State, source: str, session: str) -> bool {
-    match s.selection_of(source, session) {
-        .Some(one) => one.phase == .Requested || one.phase == .Pending || one.phase == .Accepted || one.phase == .Normalized,
-        .None => false,
-    }
-}
-
-priv fn put_selection(mut s: State, next: SelectionState) -> bool {
-    for i in 0..s.selections.len() {
-        if s.selections[i].source == next.source && s.selections[i].session == next.session {
-            if s.selections[i] == next { return false }
-            s.selections[i] = next.clone()
+    for one in s.selections {
+        if one.source == source && one.session == session
+            && (one.phase == .Requested || one.phase == .Pending || one.phase == .Accepted || one.phase == .Normalized) {
             return true
         }
     }
+    false
+}
+
+priv fn put_selection(mut s: State, next: SelectionState) -> bool {
+    let changed = false
+    let at: Option<u64> = .None
+    for i in 0..s.selections.len() {
+        if s.selections[i].source == next.source && s.selections[i].session == next.session && s.selections[i].kind == next.kind {
+            if s.selections[i] == next { return false }
+            changed = true
+            at = .Some(i)
+        }
+    }
+    if at is .Some(i) {
+        let gone = s.selections.remove(i) catch { NotFound {} => SelectionState { source: "", session: "" } }
+        let _ = gone
+    }
+    // Keep the updated record newest in its session.
     s.selections.push(next.clone())
     true
+}
+
+priv fn phase_rank(p: openhub.model.selection.Phase) -> u64 {
+    match p {
+        .Requested => 0
+        .Pending => 1
+        .Accepted => 2
+        .Normalized => 3
+        .Effective => 4
+        .Refused => 5
+        .Unavailable => 6
+        .Unknown => 7
+    }
+}
+
+priv fn report_kind(report: openhub.model.selection.Report) -> str {
+    if report.kind != "" { return report.kind.clone() }
+    if report.model is .Some(_) && report.agent is .None { return "model".clone() }
+    if report.agent is .Some(_) && report.model is .None { return "agent".clone() }
+    if report.model is .Some(_) { return "model".clone() }
+    if report.agent is .Some(_) { return "agent".clone() }
+    "model".clone()
+}
+
+priv fn kind_value(kind: str, value: Option<str>) -> str {
+    if kind == "agent" {
+        if value is .Some(v) { return v.clone() }
+        ""
+    } else {
+        if value is .Some(v) { return v.clone() }
+        ""
+    }
+}
+
+priv fn report_evidence(report: openhub.model.selection.Report, kind: str) -> str {
+    if kind == "agent" {
+        if report.effective != "" { return report.effective.clone() }
+        if report.normalized != "" { return report.normalized.clone() }
+        if report.accepted != "" { return report.accepted.clone() }
+        if report.requested != "" { return report.requested.clone() }
+        if report.agent is .Some(v) { return v.clone() }
+        ""
+    } else {
+        if report.effective != "" { return report.effective.clone() }
+        if report.normalized != "" { return report.normalized.clone() }
+        if report.accepted != "" { return report.accepted.clone() }
+        if report.requested != "" { return report.requested.clone() }
+        if report.model is .Some(v) { return v.clone() }
+        ""
+    }
+}
+
+priv fn apply_selection_fact(mut s: State, source: str, report: openhub.model.selection.Report) -> bool {
+    let kind = report_kind(report.clone())
+    let session = report.session.clone()
+    let current = s.selection_of_kind(source.clone(), session.clone(), kind.clone())
+    if report.operation == "" {
+        // Legacy operationless reports may not overwrite an attributed operation.
+        if current is .Some(old) && old.operation != "" { return false }
+    } else if current is .Some(old) {
+        if old.operation != "" && old.operation != report.operation { return false }
+        if old.operation == "" && openhub.model.selection.Phase.final(old.phase) { return false }
+    }
+    let report_gen = report.generation ?? 0u64
+    if current is .Some(old) {
+        if report_gen != 0 && old.generation != 0 && report_gen < old.generation { return false }
+        // The first final result is authoritative; late/duplicate terminal reports cannot replace it.
+        if openhub.model.selection.Phase.final(old.phase) { return false }
+        // Non-final evidence cannot regress (for example Accepted after Normalized).
+        if !openhub.model.selection.Phase.final(report.phase)
+            && phase_rank(report.phase) < phase_rank(old.phase) {
+            return false
+        }
+    }
+    let old_model: Option<str> = if current is .Some(o) { o.model.clone() } else { Option.None }
+    let old_agent: Option<str> = if current is .Some(o) { o.agent.clone() } else { Option.None }
+    let evidence = report_evidence(report.clone(), kind.clone())
+    let model = old_model
+    let agent = old_agent
+    if report.model is .Some(v) { model = .Some(v.clone()) }
+    if report.agent is .Some(v) { agent = .Some(v.clone()) }
+    if kind == "agent" && report.phase == .Effective && evidence != "" { agent = .Some(evidence.clone()) }
+    if kind == "model" && report.phase == .Effective && evidence != "" { model = .Some(evidence.clone()) }
+    let next = SelectionState {
+        source: source.clone(), session: session.clone(), model, agent
+        phase: report.phase
+        operation: if report.operation != "" { report.operation.clone() } else if current is .Some(o) { o.operation.clone() } else { "" }
+        kind: kind.clone()
+        generation: if report_gen != 0 { report_gen } else if current is .Some(o) { o.generation } else { 0 }
+        requested: if report.requested != "" { report.requested.clone() } else if current is .Some(o) { o.requested.clone() } else { "" }
+        accepted: if report.accepted != "" { report.accepted.clone() } else if current is .Some(o) { o.accepted.clone() } else { "" }
+        normalized: if report.normalized != "" { report.normalized.clone() } else if current is .Some(o) { o.normalized.clone() } else { "" }
+        effective: if report.effective != "" { report.effective.clone() } else if current is .Some(o) { o.effective.clone() } else { if report.phase == .Effective { evidence.clone() } else { "" } }
+        observed: if report.observed != "" { report.observed.clone() } else if report.phase == .Effective && evidence != "" { evidence.clone() } else if current is .Some(o) { o.observed.clone() } else { "" }
+        default_scope: if report.default_scope != "" { report.default_scope.clone() } else if current is .Some(o) { o.default_scope.clone() } else { "" }
+        default_persisted: if report.default_persisted is .Some(_) { report.default_persisted } else if current is .Some(o) { o.default_persisted } else { Option.None }
+        note: report.note.clone()
+    }
+    let changed = put_selection(mut s, next)
+    if report.phase == .Effective {
+        for c in 0..s.choices.len() {
+            if s.choices[c].source != source || s.choices[c].session != session { continue }
+            if kind == "model" && report.model is .Some(_) && s.choices[c].model != report.model {
+                s.choices[c].model = report.model.clone()
+            }
+            if kind == "agent" && report.agent is .Some(_) && s.choices[c].agent != report.agent {
+                s.choices[c].agent = report.agent.clone()
+            }
+        }
+    }
+    changed
+}
+
+priv fn apply_chosen(mut s: State, source: str, session: str, kind: str, value: str) -> bool {
+    let changed = false
+    for c in 0..s.choices.len() {
+        if s.choices[c].source != source || s.choices[c].session != session { continue }
+        if kind == "model" && s.choices[c].model != .Some(value.clone()) {
+            s.choices[c].model = .Some(value.clone()); changed = true
+        }
+        if kind == "agent" && s.choices[c].agent != .Some(value.clone()) {
+            s.choices[c].agent = .Some(value.clone()); changed = true
+        }
+    }
+    let old = s.selection_of_kind(source.clone(), session.clone(), kind.clone())
+    let next = SelectionState {
+        source: source.clone(), session: session.clone()
+        model: if kind == "model" && value != "" { .Some(value.clone()) } else if kind == "agent" && old is .Some(o) { o.model.clone() } else { .None }
+        agent: if kind == "agent" && value != "" { .Some(value.clone()) } else if kind == "model" && old is .Some(o) { o.agent.clone() } else { .None }
+        phase: openhub.model.selection.Phase.Effective
+        operation: if old is .Some(o) { o.operation.clone() } else { "" }
+        kind: kind.clone()
+        generation: if old is .Some(o) { o.generation } else { 0 }
+        requested: if old is .Some(o) { o.requested.clone() } else { "" }
+        accepted: if old is .Some(o) { o.accepted.clone() } else { "" }
+        normalized: if old is .Some(o) { o.normalized.clone() } else { "" }
+        effective: value.clone()
+        observed: value.clone()
+        default_scope: if old is .Some(o) { o.default_scope.clone() } else { "" }
+        default_persisted: if old is .Some(o) { o.default_persisted } else { Option.None }
+        note: if old is .Some(o) && o.operation != "" { "native".clone() } else { "" }
+    }
+    if put_selection(mut s, next) { changed = true }
+    changed
 }
 
 pub fn State.items_of(s: State, source: str) -> Vec<openhub.model.item.Item> {
@@ -297,10 +476,17 @@ pub fn State.spent_of(s: State, source: str, session: str) -> Option<openhub.mod
 /// Returns whether anything visible changed.
 pub fn on(mut s: State, move msg: Msg) -> bool {
     match msg {
-        .Request { source, session, model, agent, default_scope } => {
+        .Request { source, session, model, agent, default_scope, operation, kind, generation } => {
+            let k = if kind != "" { kind.clone() } else if model is .Some(_) && agent is .None { "model".clone() } else if agent is .Some(_) && model is .None { "agent".clone() } else if model is .Some(_) { "model".clone() } else { "agent".clone() }
+            let requested = if k == "agent" {
+                if agent is .Some(v) { v.clone() } else { "" }
+            } else {
+                if model is .Some(v) { v.clone() } else { "" }
+            }
             let next = SelectionState {
                 source: source.clone(), session: session.clone(), model, agent,
-                phase: openhub.model.selection.Phase.Requested, default_scope,
+                phase: openhub.model.selection.Phase.Requested
+                operation, kind: k, generation, requested, default_scope,
                 default_persisted: Option.None,
             }
             put_selection(mut s, next)
@@ -321,7 +507,17 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
         .Lost { source } => {
             let was = s.busy(source)
             s.sent.retain { e => e.source != source }
-            was
+            // An unfinished selection loses its connection; it is honestly unknown, not still accepted.
+            let changed = false
+            for i in 0..s.selections.len() {
+                if s.selections[i].source != source { continue }
+                if s.selections[i].phase == .Requested || s.selections[i].phase == .Pending || s.selections[i].phase == .Accepted || s.selections[i].phase == .Normalized {
+                    s.selections[i].phase = openhub.model.selection.Phase.Unknown
+                    s.selections[i].note = "lost".clone()
+                    changed = true
+                }
+            }
+            was || changed
         }
         .Fact { source, fact } => match fact {
             .Choices { session, models, agents, model, agent, usual, allowed } => {
@@ -333,49 +529,11 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             }
             .Chosen { session, model, agent } => {
                 let changed = false
-                for c in 0..s.choices.len() {
-                    if s.choices[c].source != source || s.choices[c].session != session { continue }
-                    if model is .Some(_) && s.choices[c].model != model { s.choices[c].model = model.clone(); changed = true }
-                    if agent is .Some(_) && s.choices[c].agent != agent { s.choices[c].agent = agent.clone(); changed = true }
-                }
-                // A native effective-selection event is authoritative. Keep the report at Effective.
-                let old = s.selection_of(source.clone(), session.clone())
-                let next = SelectionState {
-                    source: source.clone(), session: session.clone()
-                    model: if model is .Some(_) { model.clone() } else if old is .Some(o) { o.model.clone() } else { .None }
-                    agent: if agent is .Some(_) { agent.clone() } else if old is .Some(o) { o.agent.clone() } else { .None }
-                    phase: openhub.model.selection.Phase.Effective
-                    default_scope: if old is .Some(o) { o.default_scope.clone() } else { "" }
-                    default_persisted: if old is .Some(o) { o.default_persisted } else { Option.None }
-                    note: ""
-                }
-                if put_selection(mut s, next) { changed = true }
+                if model is .Some(value) && apply_chosen(mut s, source.clone(), session.clone(), "model".clone(), value) { changed = true }
+                if agent is .Some(value) && apply_chosen(mut s, source.clone(), session.clone(), "agent".clone(), value) { changed = true }
                 changed
             }
-            .Selection { report } => {
-                let old = s.selection_of(source.clone(), report.session.clone())
-                if old is .Some(previous) && openhub.model.selection.Phase.final(previous.phase) && !openhub.model.selection.Phase.final(report.phase) {
-                    return false
-                }
-                let next = SelectionState {
-                    source: source.clone(), session: report.session.clone()
-                    model: if report.model is .Some(_) { report.model.clone() } else if old is .Some(o) { o.model.clone() } else { .None }
-                    agent: if report.agent is .Some(_) { report.agent.clone() } else if old is .Some(o) { o.agent.clone() } else { .None }
-                    phase: report.phase
-                    default_scope: if report.default_scope != "" { report.default_scope.clone() } else if old is .Some(o) { o.default_scope.clone() } else { "" }
-                    default_persisted: if report.default_persisted is .Some(_) { report.default_persisted } else if old is .Some(o) { o.default_persisted } else { Option.None }
-                    note: report.note.clone()
-                }
-                let changed = put_selection(mut s, next)
-                if report.phase == .Effective {
-                    for c in 0..s.choices.len() {
-                        if s.choices[c].source != source || s.choices[c].session != report.session { continue }
-                        if report.model is .Some(_) && s.choices[c].model != report.model { s.choices[c].model = report.model.clone(); changed = true }
-                        if report.agent is .Some(_) && s.choices[c].agent != report.agent { s.choices[c].agent = report.agent.clone(); changed = true }
-                    }
-                }
-                changed
-            }
+            .Selection { report } => apply_selection_fact(mut s, source.clone(), report),
             .ModelDefault { report } => {
                 let changed = false
                 for i in 0..s.defaults.len() {
@@ -426,16 +584,16 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             }
             _ => false
         }
-        .Ended { source, end } => {
+        .Ended { source, end, operation } => {
             let was = s.busy(source)
             let bad = false
-            // A refused or uncertain selection must not look accepted or effective.
-            if !(end is .Done) {
+            // Only the selection operation that this end belongs to may be resolved by it.
+            if !(end is .Done) && operation != "" {
                 for i in 0..s.selections.len() {
-                    if s.selections[i].source != source { continue }
+                    if s.selections[i].source != source || s.selections[i].operation != operation { continue }
                     if s.selections[i].phase == .Requested || s.selections[i].phase == .Pending || s.selections[i].phase == .Accepted || s.selections[i].phase == .Normalized {
                         s.selections[i].phase = if end is .Failed(.Refused { .. }) { openhub.model.selection.Phase.Refused } else if end is .Unsupported || end is .Unavailable { openhub.model.selection.Phase.Unavailable } else { openhub.model.selection.Phase.Unknown }
-                        s.selections[i].note = "unknown"
+                        s.selections[i].note = "unknown".clone()
                     }
                 }
             }

@@ -23,6 +23,8 @@ pub enum Stage {
     Sure
     /// The new session is on its way.
     Creating
+    /// The native session exists but mandatory configuration is not verified yet.
+    Waiting
     Sending
     Sent
     /// It has certainly not arrived.
@@ -39,6 +41,8 @@ pub enum Reach {
     Away
     /// It works, and takes nothing while it does.
     Busy
+    /// Mandatory configuration is not verified yet.
+    NotReady
     Never
 }
 
@@ -49,6 +53,8 @@ pub struct Around {
     /// Those that are chosen, and the one that the message is about.
     pub pieces: Vec<openhub.model.handoff.Piece>
     pub reach: Reach
+    /// The target session exists and its mandatory configuration is ready.
+    pub ready: bool = false
     /// The app is in front.
     pub open: bool
 }
@@ -106,6 +112,8 @@ pub enum Msg {
     /// The screen is left. What is on its way goes on, and how it ends stays to be read.
     Close
     Created { source: str, client: str, session: str }
+    /// Readiness has become authoritative for a waiting new session.
+    Resume
     Ended { client: str, end: openhub.adapter.contract.End }
     /// A source cannot be heard any more.
     Lost { source: str }
@@ -131,7 +139,7 @@ pub fn Target.source(t: Target) -> str {
 
 pub fn State.is_about(s: State, source: str, session: str) -> bool { s.stage != Stage.Closed && s.source == source && s.session == session }
 
-pub fn State.in_flight(s: State) -> bool { s.stage == Stage.Creating || s.stage == Stage.Sending }
+pub fn State.in_flight(s: State) -> bool { s.stage == Stage.Creating || s.stage == Stage.Waiting || s.stage == Stage.Sending }
 
 /// Whether leaving would lose something that was written or chosen.
 pub fn State.has_draft(s: State) -> bool {
@@ -255,6 +263,7 @@ pub fn shelf(
 /// Whether a session can be given a text now. The session it comes from never can.
 pub fn reach(
     sources: openhub.state.source.State, sessions: openhub.state.session.State, target: Target, from: (str, str), made: str,
+    ready: bool = false,
 ) -> Reach {
     let source = target.source()
     let .Some(entry) = sources.entry(source) else { return .Never }
@@ -266,8 +275,13 @@ pub fn reach(
         }
         .Session { session, .. } => {
             let known = sessions.find_session(source, session)
-            if (source.clone(), session.clone()) == from || (known is .None && session != made) { return .Never }
+            if (source.clone(), session.clone()) == from { return .Never }
             if !sources.is_live(source) { return .Away }
+            if !ready {
+                if known is .None && session != made { return .Never }
+                return .NotReady
+            }
+            if known is .None { return .NotReady }
             let works = sessions.running(source, session)
             // The index knows of sessions that are not open here.
             if sessions.transcript(source, session) is .None && known is .Some(i) {
@@ -355,6 +369,11 @@ pub fn on(
                 return true
             }
             let .Some(target) = s.target.clone() else { return false }
+            // No first work before mandatory configuration is verified through every dispatch route.
+            match target {
+                .Session { .. } => if !around.ready { return false }
+                .New { .. } => ()
+            }
             s.trouble = .None
             match target {
                 .Session { source, session } => s.send(source, session, s.mode, mut compose, mut asks, mut changes, now)
@@ -376,6 +395,7 @@ pub fn on(
         }
         .Created { source, client, session } => {
             if !s.owns(client) || s.asked != source { return false }
+            if s.stage == Stage.Waiting { return false }
             s.asked = ""
             // Only while the page still speaks of this command. After that the user has seen, and may have chosen, another
             // place for the text, and it goes nowhere else.
@@ -384,7 +404,8 @@ pub fn on(
                 s.target = .Some(Target.Session { source: source.clone(), session: session.clone() })
             }
             if s.stage == Stage.Creating {
-                s.send(source, session, .Send, mut compose, mut asks, mut changes, now)
+                // Wait for the hub's authoritative readiness check; the hub resumes immediately if ready.
+                s.stage = Stage.Waiting
                 return true
             }
             // It comes after the connection was lost. Nothing is sent later, so the session is there without the text.
@@ -394,7 +415,38 @@ pub fn on(
             }, mut changes)
             true
         }
+        .Resume => {
+            if s.stage != Stage.Waiting { return false }
+            let .Some(.Session { source, session }) = s.target.clone() else { return false }
+            if !around.ready { return false }
+            s.trouble = .None
+            s.send(source, session, .Send, mut compose, mut asks, mut changes, now)
+            true
+        }
         .Ended { client, end } => {
+            // The creation command's completion is not the end of the handoff prompt.
+            if s.stage == Stage.Waiting && s.owns(client) {
+                if end is .Done { return false }
+                // The session exists, but the incomplete create failed: refuse honestly, never send later.
+                s.stage = Stage.Refused
+                s.trouble = .Some(end)
+                let target_pair: Option<(str, str)> = match s.target.clone() {
+                    .Some(.Session { source: to_source, session: to_session }) => .Some((to_source, to_session))
+                    _ => Option.None
+                }
+                if s.made != "" {
+                    if target_pair is .Some((to_source, to_session)) {
+                        let from_source = s.source.clone()
+                        let from_session = s.session.clone()
+                        s.put(openhub.model.handoff.Link {
+                            from_source, from_session, to_source: to_source.clone(), to_session: to_session.clone()
+                            client: client.clone(), at: now, outcome: .Empty
+                        }, mut changes)
+                    }
+                }
+                return true
+            }
+            if s.stage == Stage.Waiting { return false }
             if !s.owns(client) { return false }
             let creating = s.target is .Some(.New { .. })
             if !s.in_flight() && s.stage != Stage.Unknown { return s.settle(client, end, mut changes) }
