@@ -171,23 +171,34 @@ The first full core/UI/gateway slice is in `team/hub-model` (unreleased; issues 
   saves hubs/bindings, sessions carry agent/model where reported (OpenCode and DSH agent/model, Pi model);
   `hub_name` never renamed by binding saves; orphan hubs cleaned on forget. Recorded OpenCode/DSH/Pi fixtures were
   updated for the new attributed session JSON and the extra `IndexDelta` when opening a session fills agent/model.
-- **Gateway (#193, local scope):** `gateway/` Blood program `openhubd` (pairing, provider discovery/start via
-  OpenCode password, pi-web bearer token, DSH token URL → cookie, stop/remove, HTTP `/v1/*` with bearer auth and
-  browser-header refusal); `core/adapter/gateway/` with pairing JSON parser, probe/keep, `GatewayCatalog`,
-  `GatewayAdd`, `GatewayRemove`, `Need.Attach`; `tools/build-gateway` builds `dist/openhubd` and joins provider
-  descriptors from `core/adapter/*/host-provider.json`. The channel is private-address HTTP with a random token:
-  **no tunnel, no relay, no OGP Noise sealing yet** (D-152).
+- **Gateway (#193):** `gateway/` Blood program `openhubd` (pairing, provider discovery/start via OpenCode password,
+  pi-web bearer token, DSH token URL → cookie, stop/remove including pid-file fallback after a gateway restart,
+  HTTP `/v1/*` with bearer auth and browser-header refusal); `core/adapter/gateway/` with pairing JSON parser,
+  probe/sign-in/keep, `GatewayCatalog`, `GatewayAdd`, `GatewayRemove`, `Need.Attach`; `tools/build-gateway` builds
+  `dist/openhubd` and joins provider descriptors from `core/adapter/*/host-provider.json`.
+- **Remote through a user-run tunnel:** `--public-base` gives the onboarding URL and every harness address as
+  `<base>/<port>`; the phone signs in at the gate (normal Connect form), seals the `ra_session` cookie and refreshes
+  it, injects the cookie only for that host on the gateway and all bindings under the hub, and never shows the path
+  secret in the address. Verified through a gated path proxy on the phone and through the real HTTPS edge for the
+  gateway endpoint. Still **no relay, no built-in tunnel, no OGP Noise sealing** (D-152).
+- **Lifecycle:** `tools/install-gateway.sh` is published in `hub-gateway-0.1.0`; **Set up hub on this computer**
+  starts a harness session that runs it and parses the pairing JSON between `<<<OPENHUB-PAIRING` markers, then
+  attaches the gateway to the same hub. Hub detail has **Remove harness** (confirmed gateway stop + forget) and
+  **Attach an existing harness** (confirmed move of a live direct binding; sessions follow; empty old hub removed).
+  Attached credentials wait for their vault open before the adapter starts, and a re-paired gateway moves its
+  binding and cached session hub.
 - **UI (#191):** Hub screen shows Hubs (aggregate state, harness count) and hub-filtered session list with
   `Hub · Harness · Agent` attribution; Hub detail shows harnesses, agents and gateway management; Add harness has
   explicit consent and allow-changes gate; New session chooses Hub → Harness → Agent (hub collapsed when only one);
   Settings groups Hubs & harnesses; session header shows Hub · Harness · Agent; copy uses hub-first wording.
-- **Phone QA:** release APK on Xiaomi 2209116AG; pairing JSON pasted into Connect (camera aim not tested), gateway
-  token never shown in address; allowed changes; started DeepSeek Harness and OpenCode through the real `openhubd`
-  and saw both Connected under `Atur Studio` with aggregated DSH agents. Light/Persian/long-session checks still to
-  run for the final note.
-- **Open:** harness-run bootstrap that sets up `openhubd` from the first direct harness on the computer; OGP
-  sealed channel/tunnel; attach-existing-endpoint UI with identity confirmation; hub-level agent alias/default editing;
-  stop/remove harness control surfaced in hub detail; full test/check run and final phone QA record.
+- **Phone QA:** release APK on Xiaomi 2209116AG; gateway pairing by pasted JSON and by code detected from a setup
+  session; edge sign-in form; DSH and OpenCode under one hub through a gated path proxy (with cookie injection on
+  both HTTP and WebSocket); remove harness stops the process; attach existing moves a direct OpenCode binding and
+  its session; Hub detail, Settings and session screens checked upright and on their side, dark/light and
+  English/Persian, large text; full tests/checks recorded in `docs/acceptance/2027-01-02-hub-qa.md`.
+- **Open:** OGP sealed channel/relay; non-Linux prebuilt gateway (the bootstrap script is Linux x86_64); physical
+  camera QR aim, full TalkBack speech pass and a dedicated performance measurement of the new screens; hub-level
+  agent alias/default editing (table exists, no editing UI yet); deep review (#189–#193 stay open).
 
 ## 3. Target architecture
 

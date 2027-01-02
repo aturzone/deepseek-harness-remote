@@ -1189,3 +1189,97 @@ test "a pressed place is taken when it is one, and refused otherwise" {
     p.reply(openhub.port.frame.WIDGET_OPEN, 0, [255u8, 1u8])
     assert p.runner.opened is .None && p.runner.rejected == before + 1
 }
+
+test "a harness attached by a gateway seals its credential, opens with it and follows a moved hub" {
+    let p = fresh()
+    let url = "http://10.0.0.2:47800"
+    let code = "{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"url\":\"$url\",\"token\":\"TEST-ONLY-gateway-token-1234567890\"}"
+    let hub_body = "{\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}"
+    p.connect(openhub.state.connect.Msg.Read { source: "connect", text: code.clone(), address: url.clone() })
+    p.answer("GET $url/v1/hub", 200, hub_body)
+    let .Some(seal) = p.next(openhub.port.frame.VAULT_SEAL) else {
+        assert url == ""
+        return
+    }
+    assert has(seal.payload, "sources.credential.s1800000000000")
+    p.done(seal.id, [1u8])
+    let .Some(save) = p.next(openhub.port.frame.DB_TX) else {
+        assert url == ""
+        return
+    }
+    assert has(save.payload, "INSERT OR IGNORE INTO sources") && has(save.payload, "h:gw:test01")
+    p.done(save.id, [])
+    while p.next(openhub.port.frame.DB_TX) is .Some(more) { p.done(more.id, []) }
+    p.connect(openhub.state.connect.Msg.Reset)
+    // The kept gateway starts its watch when it is saved.
+    p.answer("GET $url/v1/hub", 200, hub_body)
+    let gw = "s1800000000000"
+    assert p.app.hub.sources.entry(gw.clone()) is .Some(e) && e.state is .Live
+    let _ = p.hub(openhub.state.hub.Msg.AllowChanges { source: gw.clone(), on: true })
+    let add = "{\"ok\":true,\"kind\":\"opencode\",\"name\":\"OpenCode\",\"adapter\":\"opencode\",\"address\":\"http://10.0.0.2:47811\",\"credential\":\"TEST-ONLY-opencode-pass\"}"
+    let _ = p.hub(openhub.state.hub.Msg.Act {
+        source: gw.clone(), command: openhub.adapter.contract.Command.GatewayAdd { kind: "opencode".clone() }
+    })
+    p.answer("POST $url/v1/harnesses/add", 200, add)
+    let .Some(attached) = p.next(openhub.port.frame.VAULT_SEAL) else {
+        assert url == ""
+        return
+    }
+    std.test.assert_eq_str("attached pass", if has(attached.payload, "TEST-ONLY-opencode-pass") { "yes" } else { "no" }, "yes")
+    std.test.assert_eq_str("attached place", if has(attached.payload, "sources.credential.s1800000000000a") { "yes" } else { "no" }, "yes")
+    p.done(attached.id, [7u8])
+    let saved = false
+    let ins = false
+    while p.next(openhub.port.frame.DB_TX) is .Some(stored) {
+        if has(stored.payload, "UPDATE sources SET credential") { saved = true }
+        if has(stored.payload, "INSERT OR IGNORE INTO sources") { ins = true }
+        p.done(stored.id, [])
+    }
+    std.test.assert_eq_str("credential update", if saved { "yes" } else { "no" }, "yes")
+    std.test.assert_eq_str("binding insert", if ins { "yes" } else { "no" }, "yes")
+    let entry = p.app.hub.sources.entry("s1800000000000a")
+    std.test.assert_eq_str("entry adapter", match entry { .Some(e) => e.adapter.clone(), .None => "" }, "opencode")
+    std.test.assert_eq_str("source known", if p.source("s1800000000000a").is_some() { "yes" } else { "no" }, "yes")
+    // The moved binding keeps its credential and takes the new hub.
+    let _ = p.hub(openhub.state.hub.Msg.MoveBinding {
+        source: "s1800000000000a".clone(), hub: "h:other".clone(), hub_name: "Other".clone()
+    })
+    std.test.assert_eq_str("moved hub", p.app.hub.sources.hub_of("s1800000000000a"), "h:other")
+}
+
+test "a kept harness under a gateway opens its credential and sends it to the tunnel" {
+    let p = booting()
+    let gateway_caps = openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+    let open_caps = openhub.adapter.opencode.about.capabilities()
+    let gw_url = "http://10.0.0.2:47800"
+    let oc_url = "http://10.0.0.2:47811"
+    p.give(Saved {
+        hubs: [text("h:gw:test01"), text("Studio"), int(0)]
+        sources: [
+            text("s1800000000000"), text("h:gw:test01"), text("gateway"), text("Studio"), text("gateway"), openhub.port.db.Value.Blob(openhub.model.capability.encode(gateway_caps)), int(0), int(1799999000000), int(1),
+            text("s1800000000001"), text("h:gw:test01"), text("opencode"), text("OpenCode"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(open_caps)), int(0), int(1799999000000), int(1)
+        ]
+        addresses: [text("s1800000000000"), text(gw_url), text("s1800000000001"), text(oc_url)]
+        credentials: [text("s1800000000000"), openhub.port.db.Value.Blob([1u8, 2u8]), text("s1800000000001"), openhub.port.db.Value.Blob([3u8, 4u8])]
+    })
+    let opened = p.next(openhub.port.frame.VAULT_OPEN)
+    let opened2 = p.next(openhub.port.frame.VAULT_OPEN)
+    assert opened is .Some(_) && opened2 is .Some(_)
+    let .Some(a) = opened else { assert false; return }
+    let .Some(b) = opened2 else { assert false; return }
+    let token: Vec<u8> = []
+    token.push_bytes("TEST-ONLY-gateway-token-1234567890")
+    let pass: Vec<u8> = []
+    pass.push_bytes("TEST-ONLY-opencode-pass")
+    if has(a.payload, "s1800000000000") { p.done(a.id, token); p.done(b.id, pass) } else { p.done(a.id, pass); p.done(b.id, token) }
+    // The gateway is open first; the harness then asks with its password.
+    p.answer("GET $gw_url/v1/hub", 200, "{\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}")
+    let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else {
+        std.test.assert_eq_str("got request", "no", "yes")
+        return
+    }
+    let asked = target(sent)
+    std.test.assert_eq_str("asked", asked, "GET $oc_url/api/info")
+    std.test.assert_eq_str("auth header", if has(sent.payload, "Authorization") { "yes" } else { "no" }, "yes")
+    std.test.assert_eq_str("basic", if has(sent.payload, "Basic") { "yes" } else { "no" }, "yes")
+}

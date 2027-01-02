@@ -210,3 +210,98 @@ test "harness bindings group under one hub and agents aggregate without merging 
     }, 6, 6)
     assert hub.sources.hub_state("h:studio") == openhub.model.source.State.Live
 }
+
+
+test "a remote gateway signs in at the tunnel edge and keeps its cookie and sign-in sealed" {
+    let remote = "http://10.0.0.2:47820/studio-secret/p/47800"
+    let code = "{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:gw:remote1\",\"name\":\"Remote Studio\",\"url\":\"$remote\",\"token\":\"${token()}\"}"
+    let login_page = "<!doctype html><title>Sign in</title><form method=\"post\" action=\"/__login\"><input name=\"password\" type=\"password\"></form>"
+    let hub = "{\"v\":1,\"hub\":\"h:gw:remote1\",\"name\":\"Remote Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}"
+    let st = openhub.adapter.gateway.open("c1", openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let probe = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.Probe(code), 100)
+    let pid = match probe.needs[0] { .Start { id, request } => {
+        assert request.url == "$remote/v1/hub" && header(request.headers, "Authorization") == "Bearer ${token()}"
+        id
+    }, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, head(200), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, chunk(login_page), 102)
+    let asked = openhub.adapter.contract.Adapter.receive(mut st, pid, openhub.model.wire.Event.Done, 103)
+    assert ended(asked.events, 1) == .Some(openhub.adapter.contract.End.Done)
+    let form = false
+    for e in asked.events {
+        if e.fact is .SignIn(s) && s is .Form { fields } {
+            assert fields.len() == 2 && fields[0].id == "user" && fields[0].kind == .User
+                && fields[1].id == "secret" && fields[1].kind == .Secret
+            form = true
+        }
+    }
+    assert form
+    let values: Vec<openhub.adapter.contract.FieldValue> = [
+        openhub.adapter.contract.FieldValue { id: "user".clone(), value: "atur".clone() },
+        openhub.adapter.contract.FieldValue { id: "secret".clone(), value: "a b&c".clone() },
+    ]
+    let sign = openhub.adapter.contract.Adapter.run(mut st, 2, openhub.adapter.contract.Command.SignIn(
+        openhub.adapter.contract.SignInAnswer.Fields { values }
+    ), 110)
+    let lid = match sign.needs[0] { .Start { id, request } => {
+        assert request.method == "POST" && request.url == "http://10.0.0.2:47820/__login"
+        let body = std.text.from_utf8_slice(request.body) catch { _ => "" }
+        assert body == "username=atur&password=a%20b%26c&next=%2Fstudio-secret%2Fp%2F47800"
+        id
+    }, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, lid, openhub.model.wire.Event.Head { status: 302, headers: [
+        openhub.model.wire.Header { name: "set-cookie".clone(), value: "ra_session=TEST-ONLY-cookie; Path=/; HttpOnly".clone() }
+    ] }, 111)
+    let logged = openhub.adapter.contract.Adapter.receive(mut st, lid, openhub.model.wire.Event.Done, 112)
+    let vid = match logged.needs[0] { .Start { id, request } => {
+        assert request.url == "$remote/v1/hub"
+        assert header(request.headers, "Authorization") == "Bearer ${token()}"
+        assert header(request.headers, "Cookie") == "ra_session=TEST-ONLY-cookie"
+        id
+    }, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, vid, head(200), 113)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, vid, chunk(hub), 114)
+    let done = openhub.adapter.contract.Adapter.receive(mut st, vid, openhub.model.wire.Event.Done, 115)
+    assert ended(done.events.clone(), 2) == .Some(openhub.adapter.contract.End.Done)
+    let kept = false
+    for need in done.needs {
+        if need is .Keep(setup) {
+            assert setup.edge == "ra_session=TEST-ONLY-cookie"
+            assert setup.hub == "h:gw:remote1" && setup.hub_name == "Remote Studio" && setup.addresses == [remote.clone()]
+            let cred = openhub.adapter.gateway.api.parse_credential(setup.credential)
+            assert cred.token == token() && cred.user == "atur" && cred.pass == "a b&c"
+            kept = true
+        }
+    }
+    assert kept
+    let form_again = false
+    for e in done.events { if e.fact is .SignIn(s) && s is .Done { form_again = true } }
+    assert form_again
+}
+
+test "a remote gateway that refuses the tunnel sign-in keeps the form" {
+    let remote = "http://10.0.0.2:47820/studio-secret/p/47800"
+    let code = "{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:gw:remote1\",\"name\":\"Remote Studio\",\"url\":\"$remote\",\"token\":\"${token()}\"}"
+    let st = openhub.adapter.gateway.open("c1", openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let probe = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.Probe(code), 100)
+    let pid = match probe.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, head(200), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, chunk("<form action=\"/__login\"></form>"), 102)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, openhub.model.wire.Event.Done, 103)
+    let values: Vec<openhub.adapter.contract.FieldValue> = [
+        openhub.adapter.contract.FieldValue { id: "user".clone(), value: "atur".clone() },
+        openhub.adapter.contract.FieldValue { id: "secret".clone(), value: "wrong".clone() },
+    ]
+    let sign = openhub.adapter.contract.Adapter.run(mut st, 2, openhub.adapter.contract.Command.SignIn(
+        openhub.adapter.contract.SignInAnswer.Fields { values }
+    ), 110)
+    let lid = match sign.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, lid, head(401), 111)
+    let refused = openhub.adapter.contract.Adapter.receive(mut st, lid, openhub.model.wire.Event.Done, 112)
+    assert ended(refused.events.clone(), 2) == .Some(openhub.adapter.contract.End.Failed(
+        openhub.model.failure.Failure.GatewaySignIn { supported: true }
+    ))
+    let form = false
+    for e in refused.events { if e.fact is .SignIn(s) && s is .Form { .. } { form = true } }
+    assert form
+}

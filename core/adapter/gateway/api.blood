@@ -10,6 +10,121 @@ pub fn get(door: Door, path: str) -> openhub.model.wire.Request {
     request(door, "GET", path, "")
 }
 
+/// A GET that also carries the sign-in cookie of a user-run tunnel in front of the gateway.
+pub fn get_with(door: Door, path: str, cookie: str) -> openhub.model.wire.Request {
+    let r = request(door, "GET", path, "")
+    if cookie != "" { add_header(mut r, "Cookie", cookie) }
+    r
+}
+
+/// The form sign-in of the private tunnel edge (`/__login`). The answer sets the session cookie.
+pub fn login(origin: str, user: str, pass: str, next: str) -> openhub.model.wire.Request {
+    let headers: Vec<openhub.model.wire.Header> = []
+    headers.push(openhub.model.wire.Header { name: "Accept", value: "text/html,application/xhtml+xml" })
+    headers.push(openhub.model.wire.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" })
+    let bytes: Vec<u8> = []
+    bytes.push_bytes("username=${form(user)}&password=${form(pass)}&next=${form(next)}")
+    openhub.model.wire.Request {
+        method: "POST".clone(), url: "${origin}/__login", headers, body: bytes, silence: 15000
+    }
+}
+
+priv fn add_header(mut r: openhub.model.wire.Request, name: str, value: str) {
+    let headers: Vec<openhub.model.wire.Header> = []
+    for h in r.headers { headers.push(h.clone()) }
+    headers.push(openhub.model.wire.Header { name: name.clone(), value: value.clone() })
+    r.headers = headers
+}
+
+/// The cookie `name=value` of the first Set-Cookie header that sets `name`.
+pub fn cookie(headers: Vec<openhub.model.wire.Header>, name: str) -> str {
+    for header in headers {
+        if header.name != "set-cookie" { continue }
+        let text = header.value.clone()
+        let end = std.text.find(text.clone(), ";") catch { _ => text.len() }
+        let pair = text[0..end].clone()
+        if pair.starts_with("${name}=") { return pair }
+    }
+    ""
+}
+
+pub fn origin_of(url: str) -> str {
+    let at = (std.text.find(url.clone(), "://") catch { _ => return "" }) + 3
+    let rest = url[at..url.len()].clone()
+    let slash = std.text.find(rest.clone(), "/") catch { _ => return url.clone() }
+    url[0..at + slash].clone()
+}
+
+/// The path and query of a URL, starting with `/`.
+pub fn path_of(url: str) -> str {
+    let at = (std.text.find(url.clone(), "://") catch { _ => return "/" }) + 3
+    let rest = url[at..url.len()].clone()
+    let slash = std.text.find(rest.clone(), "/") catch { _ => return "/".clone() }
+    rest[slash..rest.len()].clone()
+}
+
+/// Percent-encoded form field. Everything but `A-Za-z0-9-._~` is escaped.
+pub fn form(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain { out.push(text[i..i + 1].clone()) } else {
+            out.push("%")
+            out.push(digits[(c >> 4).to_u64()..((c >> 4).to_u64() + 1u64)].clone())
+            out.push(digits[(c & 15u8).to_u64()..((c & 15u8).to_u64() + 1u64)].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+/// The credential of a remote gateway, sealed like any source credential: the gateway token and the
+/// tunnel sign-in that renews its cookie. A local gateway keeps its plain token.
+pub fn credential(token: str, user: str, pass: str) -> str {
+    if user == "" { return token.clone() }
+    "{\"openhub\":\"gateway\",\"token\":${quote(token)},\"user\":${quote(user)},\"pass\":${quote(pass)}}"
+}
+
+pub struct Cred {
+    pub token: str
+    pub user: str = ""
+    pub pass: str = ""
+}
+
+pub fn parse_credential(text: str) -> Cred {
+    let clean = text.trim().clone()
+    if !clean.starts_with("{") { return Cred { token: clean.clone() } }
+    let c = std.json.Cursor.new(clean)
+    try {
+        let _ = c.raw()?
+        Cred {
+            token: c.str_or("token", "")?.clone()
+            user: c.str_or("user", "")?.clone()
+            pass: c.str_or("pass", "")?.clone()
+        }
+    } catch { std.json.Bad { .. } => Cred { token: "" } }
+}
+
+pub fn is_json(body: str) -> bool {
+    body.trim().starts_with("{")
+}
+
+pub fn is_hub_json(body: str) -> bool {
+    if !body.trim().starts_with("{") { return false }
+    let c = std.json.Cursor.new(body)
+    try { c.str_or("hub", "")? != "" } catch { std.json.Bad { .. } => false }
+}
+
+/// Whether the answer is the edge sign-in page rather than the gateway.
+pub fn is_sign_in(body: str) -> bool {
+    if body.contains("__login") || body.contains("type=\"password\"") { return true }
+    std.text.ascii_lower_str(body).contains("sign in")
+}
+
 pub fn post(door: Door, path: str, body: str) -> openhub.model.wire.Request {
     request(door, "POST", path, body)
 }

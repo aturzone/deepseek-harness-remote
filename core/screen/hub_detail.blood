@@ -8,6 +8,15 @@ pub enum Msg {
     AddHarness
     Connect
     DismissProblem
+    AskRemove { source: str, kind: str }
+    CancelRemove
+    ConfirmRemove { source: str, kind: str }
+    AskAttach { source: str }
+    CancelAttach
+    ConfirmAttach { source: str }
+    AskSetup { source: str }
+    CancelSetup
+    ConfirmSetup { source: str }
 }
 
 pub struct View {
@@ -20,6 +29,9 @@ pub struct View {
     pub offers: Vec<openhub.model.hub.HarnessOffer> = Vec.new()
     pub busy: bool = false
     pub now: i64 = 0
+    pub remove_asked: str = ""
+    pub attach_asked: str = ""
+    pub setup_asked: str = ""
 }
 
 pub fn draw(
@@ -42,6 +54,7 @@ pub fn draw(
     openhub.screen.common.problem_notice(look, mut v, view.hub, view.gateway_source.clone(), words, Msg.DismissProblem)
     about(look, mut v, view, words, lang, opened)
     harnesses(look, mut v, view, words, lang, opened)
+    others(look, mut v, view, words, lang, opened)
     agents(look, mut v, view, words, opened)
     v.end(move main)
     v.end(move deck)
@@ -99,7 +112,57 @@ priv fn harnesses(
             look, mut v, "row$i", said, .Some(Msg.OpenSource { source: item.id.clone() }),
             view.marks.find(item.id.clone()), openhub.screen.common.source_mark(state), "",
         )
+        if item.manage == openhub.model.hub.Manage.Gateway && view.gateway_source != "" && view.changes {
+            if view.remove_asked == item.id {
+                openhub.ui.components.row.rule(look, mut v, "rule_remove$i")
+                let ask = openhub.text.format.fill(words.hub_remove_ask, "{harness}", item.name.clone())
+                let ask = openhub.text.format.fill(ask, "{hub}", view.hub.sources.hub_name(view.hub_id.clone()))
+                let confirm = openhub.ui.components.confirm.Words {
+                    ask, cancel: words.action_cancel.clone(), go: words.hub_remove_go.clone()
+                }
+                openhub.ui.components.confirm.draw(
+                    look, mut v, "remove_confirm$i", confirm, Msg.CancelRemove,
+                    .Some(Msg.ConfirmRemove { source: item.id.clone(), kind: item.kind.clone() }),
+                )
+            } else {
+                openhub.ui.components.row.rule(look, mut v, "rule_remove$i")
+                let remove = openhub.ui.components.item_row.Words {
+                    title: words.hub_remove_harness.clone(), note: item.name.clone()
+                }
+                openhub.ui.components.item_row.draw(
+                    look, mut v, "remove$i", remove, .Icon { icon: .Close }, .Open,
+                    .Some(Msg.AskRemove { source: item.id.clone(), kind: item.kind.clone() }),
+                )
+            }
+        }
         i += 1
+    }
+    // Without a gateway, a live direct harness that can start sessions can be asked to set up the hub on its computer.
+    if view.gateway_source == "" {
+        let j: u64 = 0
+        for item in list {
+            j += 1
+            if item.state != openhub.model.source.State.Live || !item.capabilities.create { continue }
+            if view.setup_asked == item.id {
+                openhub.ui.components.row.rule(look, mut v, "rule_setup$j")
+                let ask = openhub.text.format.fill(words.hub_setup_ask, "{harness}", item.name.clone())
+                let confirm = openhub.ui.components.confirm.Words {
+                    ask, cancel: words.action_cancel.clone(), go: words.hub_setup_go.clone()
+                }
+                openhub.ui.components.confirm.draw(
+                    look, mut v, "setup_confirm$j", confirm, Msg.CancelSetup,
+                    .Some(Msg.ConfirmSetup { source: item.id.clone() }),
+                )
+            } else {
+                openhub.ui.components.row.rule(look, mut v, "rule_setup$j")
+                let note = openhub.text.format.fill(words.hub_setup_note, "{harness}", item.name.clone())
+                let said = openhub.ui.components.item_row.Words { title: words.hub_setup_title.clone(), note }
+                openhub.ui.components.item_row.draw(
+                    look, mut v, "setup$j", said, .Icon { icon: .Shield }, .Open,
+                    .Some(Msg.AskSetup { source: item.id.clone() }),
+                )
+            }
+        }
     }
     // The management connection comes after the harnesses, and the Add action is part of it.
     if view.gateway_source != "" {
@@ -146,12 +209,64 @@ priv fn harnesses(
     v.end(move section)
 }
 
+/// Direct harnesses of other hubs on this phone that can be attached to this hub after confirmation.
+priv fn others(
+    look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
+    lang: openhub.text.format.Language, opened: f32,
+) {
+    let list: Vec<openhub.state.source.Entry> = []
+    for entry in view.hub.sources.entries {
+        if view.hub.sources.hub_of(entry.id.clone()) == view.hub_id { continue }
+        if openhub.model.hub.is_channel(entry.adapter.clone()) { continue }
+        if entry.state != openhub.model.source.State.Live { continue }
+        list.push(entry.clone())
+    }
+    if list.len() == 0 { return }
+    let section = openhub.ui.system.layout.section_open(look, mut v, "others", words.hub_attach_title, opened, 2)
+    let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
+    let i: u64 = 0
+    for item in list {
+        if i > 0 { openhub.ui.components.row.rule(look, mut v, "rule$i") }
+        let from = view.hub.sources.hub_name(view.hub.sources.hub_of(item.id.clone()))
+        let label = match view.marks.find(item.id.clone()) {
+            .Some(m) => if m.kind_name != "" { m.kind_name.clone() } else { m.name.clone() }
+            .None => item.name.clone()
+        }
+        let state = openhub.screen.common.source_word(item.state.clone(), from.clone(), view.now, lang, words)
+        let note = if item.name != label {
+            let filled = openhub.text.format.fill(words.hub_attach_note, "{harness}", item.name.clone())
+            openhub.text.format.fill(filled, "{state}", state)
+        } else { state }
+        let said = openhub.ui.components.item_row.Words { title: label.clone(), note }
+        openhub.ui.components.item_row.draw(
+            look, mut v, "row$i", said, .Icon { icon: .Device }, .Open,
+            .Some(Msg.AskAttach { source: item.id.clone() }),
+        )
+        if view.attach_asked == item.id {
+            openhub.ui.components.row.rule(look, mut v, "rule_attach$i")
+            let ask = openhub.text.format.fill(words.hub_attach_ask, "{harness}", label.clone())
+            let ask = openhub.text.format.fill(ask, "{from}", from)
+            let ask = openhub.text.format.fill(ask, "{hub}", view.hub.sources.hub_name(view.hub_id.clone()))
+            let confirm = openhub.ui.components.confirm.Words {
+                ask, cancel: words.action_cancel.clone(), go: words.hub_attach_go.clone()
+            }
+            openhub.ui.components.confirm.draw(
+                look, mut v, "attach_confirm$i", confirm, Msg.CancelAttach,
+                .Some(Msg.ConfirmAttach { source: item.id.clone() }),
+            )
+        }
+        i += 1
+    }
+    v.end(move panel)
+    v.end(move section)
+}
+
 priv fn agents(
     look: openhub.ui.look.Look, mut v: ui.View<Msg>, view: View, words: openhub.text.format.Words,
     opened: f32,
 ) {
     let list = view.hub.agents_of(view.hub_id.clone())
-    let section = openhub.ui.system.layout.section_open(look, mut v, "agents", words.hub_agents, opened, 2)
+    let section = openhub.ui.system.layout.section_open(look, mut v, "agents", words.hub_agents, opened, 3)
     let panel = openhub.ui.system.layout.panel_open(look, mut v, "island")
     if list.len() == 0 {
         let said = openhub.ui.components.item_row.Words { title: words.hub_no_agents.clone() }

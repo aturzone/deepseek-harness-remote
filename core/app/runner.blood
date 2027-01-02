@@ -131,6 +131,14 @@ priv struct Kept {
     stored: bool = false
     /// Its requests are in the database, so an empty list has to be saved too.
     has_requests: bool = false
+    /// The tunnel edge cookie of the hub, when this is its gateway binding.
+    edge: str = ""
+    /// Its adapter has been opened.
+    started: bool = false
+    /// Its sealed credential is being opened; nothing may start it before the answer.
+    credential_pending: bool = false
+    /// The hub it left when a new pairing moved this binding; its old hub row is cleaned when it is saved.
+    previous_hub: str = ""
 }
 
 priv struct Place {
@@ -175,6 +183,9 @@ pub struct Runner {
     pub made: Vec<Made> = []
     /// The place of a widget that the user has pressed, until the screens go there.
     pub opened: Option<openhub.model.place.Place> = Option.None
+    /// A hub the next paired gateway is attached to (set before Connect is opened from that hub).
+    pub attach_hub: str = ""
+    pub attach_hub_name: str = ""
     priv drawn: Option<Drawn> = Option.None
     /// `hub.revision` when it was saved or compared last.
     priv looked: u64 = 0
@@ -329,11 +340,19 @@ priv fn Runner.take_in(mut r: Runner, mut app: openhub.app.headless.App, bytes: 
             }
         }
         .Unseal(source) => {
+            if r.kept_at(source) is .Some(k) { r.kept[k].credential_pending = false }
             if end is .Done(payload) && r.kept_at(source) is .Some(k) {
-                r.kept[k].credential = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+                let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+                let (credential, edge) = unsealed(text)
+                r.kept[k].credential = credential
+                r.kept[k].edge = edge
             }
             // Without it the server refuses, and the source then asks for a sign-in.
-            r.start(mut app, source, now)
+            r.start(mut app, source.clone(), now)
+            if r.kept_at(source) is .Some(k) && r.kept[k].capabilities.hub_manage == .Some(true) {
+                let hub = r.kept[k].hub.clone()
+                r.resume_hub(mut app, hub, now)
+            }
         }
         .ReadTranscript { source, session } => r.read_transcript(source, session, end)
         .OpenTranscript { source, session, saved } => {
@@ -495,8 +514,13 @@ priv fn Runner.system(mut r: Runner, mut app: openhub.app.headless.App, message:
 pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: openhub.state.hub.Msg, now: Clock) -> bool {
     match msg {
         // Whoever leaves the screen does not want the source any more.
-        .Connect { msg: inner } => if inner is .Reset { r.close(CONNECTING) }
+        .Connect { msg: inner } => if inner is .Reset {
+            r.close(CONNECTING)
+            r.attach_hub = ""
+            r.attach_hub_name = ""
+        }
         .RemoveSource { source } => r.forget(source)
+        .MoveBinding { source, hub, hub_name } => r.move_binding(source.clone(), hub.clone(), hub_name.clone())
         // Afterwards the state does not have it any more.
         .CloseSession { source, session } => r.save_transcript(app, source, session, now)
         .ComposeSet { source, session, .. } | .ComposeRestore { source, session, .. } | .Send { source, session }
@@ -740,6 +764,7 @@ priv fn Runner.take_reply(mut r: Runner, mut app: openhub.app.headless.App, sour
             .Start { id, request } => {
                 let job = Job.Net { source: source.clone(), id }
                 let op = if request.socket { openhub.port.frame.NET_SOCKET } else { openhub.port.frame.NET_HTTP }
+                let request = r.with_edge(source.clone(), request)
                 if !r.send(op, openhub.port.net.request(request_of(request)), job) { unsent.push(id) }
             }
             .Send { id, text, bytes } => r.tell_socket(source, id, text, bytes)
@@ -1050,16 +1075,33 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
     }
     let hub = if setup.hub != "" { setup.hub.clone() } else if old_hub != "" { old_hub.clone() } else { openhub.model.hub.id_for(id.clone()) }
     let hub_name = if setup.hub_name != "" { setup.hub_name.clone() } else { old_hub_name }
+    // A gateway paired from a hub that already exists joins that hub, not a new one.
+    if from == CONNECTING && r.attach_hub != "" && capabilities.hub_manage == .Some(true) {
+        hub = r.attach_hub.clone()
+        if r.attach_hub_name != "" { hub_name = r.attach_hub_name.clone() }
+        r.attach_hub = ""
+        r.attach_hub_name = ""
+    }
     let kind = if setup.kind != "" { setup.kind.clone() } else if old_kind != "" { old_kind.clone() } else { adapter.clone() }
     let manage = if setup.manage == openhub.model.hub.Manage.Gateway || old_manage == 1 { 1i64 } else { 0i64 }
     r.kept.push(Kept {
         id: id.clone(), name: name.clone(), adapter: adapter.clone(), addresses: setup.addresses.clone(), capabilities
-        hub, hub_name, kind, manage, contact: setup.last_contact, credential: setup.credential.clone(), stored, has_requests
+        hub: hub.clone(), hub_name: hub_name.clone(), kind, manage, contact: setup.last_contact
+        credential: setup.credential.clone(), stored, has_requests
+        edge: setup.edge.clone()
     })
+    if known && hub != old_hub {
+        let k = r.kept.len() - 1
+        r.kept[k].previous_hub = old_hub.clone()
+        // The state knows this binding under its old hub; move it, so no restart is needed.
+        openhub.app.runner.Runner.apply(mut r, mut app, openhub.app.headless.Msg.Hub {
+            msg: openhub.state.hub.Msg.MoveBinding { source: id.clone(), hub: hub.clone(), hub_name: hub_name.clone() }
+        }, now)
+    }
     if setup.credential == "" {
         r.save_source(id, [])
     } else {
-        let payload = openhub.port.vault.call(id, place_of(id), setup.credential)
+        let payload = openhub.port.vault.call(id, place_of(id), sealed(setup.credential.clone(), setup.edge.clone()))
         if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.Seal(id.clone())) { r.save_failed = true }
     }
     r.start(mut app, id, now)
@@ -1121,14 +1163,104 @@ priv fn Runner.attach(mut r: Runner, mut app: openhub.app.headless.App, from: st
 /// A sealed value opens only for the same table, column and row.
 priv fn place_of(source: str) -> str { "sources.credential.$source" }
 
+/// Whether a binding waits for the gateway of its hub to open first, so the hub's tunnel cookie is known.
+priv fn Runner.waits_edge(r: Runner, source: str) -> bool {
+    let .Some(k) = r.kept_at(source) else { return false }
+    let hub = r.kept[k].hub.clone()
+    if hub == "" { return false }
+    for each in r.kept {
+        if each.hub != hub || each.id == source { continue }
+        if each.capabilities.hub_manage == .Some(true) && (each.sealed.len() > 0 || each.credential_pending || !each.started) { return true }
+    }
+    false
+}
+
+/// Sends every binding of a hub that waited for its gateway to open.
+priv fn Runner.resume_hub(mut r: Runner, mut app: openhub.app.headless.App, hub: str, now: Clock) {
+    let ids: Vec<str> = []
+    for each in r.kept {
+        if each.hub == hub && !each.started && !each.credential_pending && each.sealed.len() == 0 { ids.push(each.id.clone()) }
+    }
+    for id in ids { r.start(mut app, id, now) }
+}
+
+/// The host of the gateway address of a hub.
+priv fn Runner.hub_edge_host(r: Runner, hub: str) -> str {
+    for each in r.kept {
+        if each.hub == hub && each.capabilities.hub_manage == .Some(true) && each.addresses.len() > 0 { return url_host(each.addresses[0].clone()) }
+    }
+    ""
+}
+
+/// The tunnel edge cookie of a hub, from its gateway binding.
+priv fn Runner.hub_edge(r: Runner, hub: str) -> str {
+    for each in r.kept {
+        if each.hub == hub && each.capabilities.hub_manage == .Some(true) && each.edge != "" { return each.edge.clone() }
+    }
+    ""
+}
+
+/// The host of a URL, without scheme or port, for matching the gateway's tunnel origin.
+priv fn url_host(url: str) -> str {
+    let at = (std.text.find(url.clone(), "://") catch { _ => return "" }) + 3
+    let rest = url[at..url.len()].clone()
+    let end = std.text.find(rest.clone(), "/") catch { _ => rest.len() }
+    let authority = rest[0..end].clone()
+    let colon = std.text.find(authority.clone(), ":") catch { _ => return authority.clone() }
+    authority[0..colon].clone()
+}
+
+/// Adds the hub's tunnel cookie to requests that go to the same host as the hub's gateway.
+priv fn Runner.with_edge(r: Runner, source: str, request: openhub.model.wire.Request) -> openhub.model.wire.Request {
+    let .Some(k) = r.kept_at(source) else { return request.clone() }
+    let hub = r.kept[k].hub.clone()
+    let edge = r.hub_edge(hub.clone())
+    if edge == "" { return request.clone() }
+    let site = r.hub_edge_host(hub)
+    if site == "" || url_host(request.url.clone()) != site { return request.clone() }
+    let headers: Vec<openhub.model.wire.Header> = []
+    let had = false
+    for h in request.headers {
+        if std.text.ascii_lower_str(h.name.clone()) == "cookie" {
+            headers.push(openhub.model.wire.Header { name: h.name.clone(), value: "${h.value}; ${edge}" })
+            had = true
+        } else { headers.push(h.clone()) }
+    }
+    if !had { headers.push(openhub.model.wire.Header { name: "cookie".clone(), value: edge }) }
+    openhub.model.wire.Request {
+        method: request.method.clone(), url: request.url.clone(), headers, body: request.body.clone()
+        events: request.events, socket: request.socket, silence: request.silence
+    }
+}
+
+/// A sealed value with an edge cookie carries it before the credential, so one vault entry holds both.
+priv fn sealed(credential: str, edge: str) -> str {
+    if edge == "" { return credential.clone() }
+    "OHEDGE1:${edge.len()}:${edge}${credential}"
+}
+
+priv fn unsealed(text: str) -> (str, str) {
+    if !text.starts_with("OHEDGE1:") { return (text.clone(), "") }
+    let rest = text[8..text.len()].clone()
+    let colon = std.text.find(rest.clone(), ":") catch { _ => return (text.clone(), "") }
+    let size = std.text.parse_u64(rest[0..colon].clone()) catch { _ => return (text.clone(), "") }
+    let start = colon + 1
+    if start + size > rest.len() { return (text.clone(), "") }
+    (rest[start + size..rest.len()].clone(), rest[start..start + size].clone())
+}
+
 /// Opens the adapter of a kept source and gives it what waited.
 priv fn Runner.start(mut r: Runner, mut app: openhub.app.headless.App, source: str, now: Clock) {
     let .Some(k) = r.kept_at(source) else { return }
+    if r.kept[k].started || r.kept[k].credential_pending { return }
+    if r.waits_edge(source.clone()) { return }
+    r.kept[k].started = true
     let setup = openhub.adapter.contract.Setup {
         name: r.kept[k].name.clone(), addresses: r.kept[k].addresses.clone(), credential: r.kept[k].credential.clone()
         last_contact: r.kept[k].contact, hub: r.kept[k].hub.clone(), hub_name: r.kept[k].hub_name.clone()
         kind: r.kept[k].kind.clone()
         manage: if r.kept[k].manage == 1 { openhub.model.hub.Manage.Gateway } else { openhub.model.hub.Manage.Direct }
+        edge: r.kept[k].edge.clone()
     }
     r.kept[k].credential = ""
     let .Some(runtime) = openhub.adapter.registry.open(r.kept[k].adapter, source, setup) else { return }
@@ -1157,9 +1289,30 @@ priv fn Runner.save_source(mut r: Runner, source: str, sealed: Vec<u8>) {
         adapter: r.kept[k].adapter.clone(), capabilities: openhub.model.capability.encode(r.kept[k].capabilities),
         alert_mode: 0, last_contact: r.kept[k].contact, manage: r.kept[k].manage
     }) { statements.push(each.clone()) }
+    statements.push(openhub.store.queries.move_sessions_hub(source.clone(), hub.clone()))
+    if r.kept[k].previous_hub != "" && r.kept[k].previous_hub != hub {
+        statements.push(openhub.store.queries.remove_orphan_hub(r.kept[k].previous_hub.clone()))
+        r.kept[k].previous_hub = ""
+    }
     for each in openhub.store.queries.put_addresses(source, r.kept[k].addresses) { statements.push(each.clone()) }
     statements.push(openhub.store.queries.write_credential(source, sealed))
     r.store(statements, Job.Keep(source.clone()))
+}
+
+/// Moves one binding to another hub after explicit confirmation; its sessions follow it.
+priv fn Runner.move_binding(mut r: Runner, source: str, hub: str, hub_name: str) {
+    let .Some(k) = r.kept_at(source) else { return }
+    let old = r.kept[k].hub.clone()
+    if old == hub { return }
+    r.kept[k].hub = hub.clone()
+    r.kept[k].hub_name = hub_name.clone()
+    let name = if hub_name != "" { hub_name } else { r.kept[k].name.clone() }
+    let statements: Vec<openhub.port.db.Statement> = []
+    statements.push(openhub.store.queries.insert_hub(openhub.store.queries.HubRow { id: hub.clone(), name, sample: false }))
+    statements.push(openhub.store.queries.set_binding_hub(source.clone(), hub.clone()))
+    statements.push(openhub.store.queries.move_sessions_hub(source.clone(), hub.clone()))
+    if old != "" { statements.push(openhub.store.queries.remove_orphan_hub(old.clone())) }
+    r.store(statements, Job.Cache)
 }
 
 /// Its key goes too, so that no copy of the row can be opened again.
@@ -1186,19 +1339,19 @@ priv fn project_row(source: str, project: openhub.model.project.Project) -> open
     }
 }
 
-priv fn session_row(source: str, session: openhub.model.session.Session) -> openhub.store.queries.SessionRow {
+priv fn session_row(source: str, hub: str, session: openhub.model.session.Session) -> openhub.store.queries.SessionRow {
     openhub.store.queries.SessionRow {
         source: source.clone(), id: session.id.clone(), project: session.project.clone(), title: session.title.clone()
         state: session.state.number(), unread: session.unread, last_activity: session.last_activity
         folder: session.folder.clone(), parent: session.parent.clone(), copy_of: session.copy_of.clone()
-        hub: if session.hub != "" { session.hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
+        hub: if session.hub != "" { session.hub.clone() } else if hub != "" { hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
         binding: if session.binding != "" { session.binding.clone() } else { source.clone() }
         agent: session.agent.clone(), model: session.model.clone()
     }
 }
 
 priv fn index_statements(
-    source: str, projects: Vec<openhub.model.project.Project>, sessions: Vec<openhub.model.session.Session>, fresh: bool,
+    source: str, hub: str, projects: Vec<openhub.model.project.Project>, sessions: Vec<openhub.model.session.Session>, fresh: bool,
 ) -> Vec<openhub.port.db.Statement> {
     let out: Vec<openhub.port.db.Statement> = []
     if fresh {
@@ -1211,7 +1364,7 @@ priv fn index_statements(
         out.push(both[1].clone())
     }
     for session in sessions {
-        let both = openhub.store.queries.put_session(session_row(source, session))
+        let both = openhub.store.queries.put_session(session_row(source, hub.clone(), session))
         if !fresh { out.push(both[0].clone()) }
         out.push(both[1].clone())
     }
@@ -1224,11 +1377,15 @@ priv fn Runner.remember(mut r: Runner, source: str, fact: openhub.adapter.contra
     let .Some(k) = r.kept_at(source) else { return }
     match fact {
         .IndexSnapshot { projects, sessions } => {
-            if r.kept[k].stored { r.store(index_statements(source, projects, sessions, true), Job.Cache) }
+            if r.kept[k].stored {
+                let hub = if r.kept[k].hub != "" { r.kept[k].hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
+                r.store(index_statements(source, hub, projects, sessions, true), Job.Cache)
+            }
         }
         .IndexDelta { projects, sessions, removed } => {
             if !r.kept[k].stored { return }
-            let statements = index_statements(source, projects, sessions, false)
+            let hub = if r.kept[k].hub != "" { r.kept[k].hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
+            let statements = index_statements(source, hub, projects, sessions, false)
             for id in removed {
                 statements.push(openhub.store.queries.remove_session(source, id))
                 statements.push(openhub.store.queries.remove_transcript(source, id))
@@ -1477,7 +1634,11 @@ priv fn Runner.save_index(mut r: Runner, app: openhub.app.headless.App, source: 
     for each in app.hub.sessions.sessions {
         if each.source == source { sessions.push(each.session.clone()) }
     }
-    r.store(index_statements(source, projects, sessions, true), Job.Cache)
+    let hub = match r.kept_at(source) {
+        .Some(k) => if r.kept[k].hub != "" { r.kept[k].hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
+        .None => openhub.model.hub.id_for(source.clone())
+    }
+    r.store(index_statements(source, hub, projects, sessions, true), Job.Cache)
 }
 
 // --- Reading what was kept
@@ -1609,8 +1770,10 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
             let _ = r.dispatch(mut app, openhub.state.hub.Msg.Fact { source: id.clone(), fact: state }, now)
         }
         let sealed = std.mem.take(mut r.kept[k].sealed)
-        if sealed.len() > 0 && r.send(openhub.port.frame.VAULT_OPEN, openhub.port.vault.call(id, place_of(id), sealed), Job.Unseal(id.clone())) {
-            continue
+        if sealed.len() > 0 {
+            r.kept[k].credential_pending = true
+            if r.send(openhub.port.frame.VAULT_OPEN, openhub.port.vault.call(id, place_of(id), sealed), Job.Unseal(id.clone())) { continue }
+            r.kept[k].credential_pending = false
         }
         r.start(mut app, id, now)
     }

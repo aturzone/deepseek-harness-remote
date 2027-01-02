@@ -150,6 +150,21 @@ pub struct Model {
     priv starting: Option<Option<openhub.state.catalog.Created>> = Option.None
     /// The session that is being archived or deleted.
     priv leaving: Option<(str, str)> = Option.None
+    /// Hub detail confirmations.
+    priv remove_asked: str = ""
+    priv attach_asked: str = ""
+    priv setup_asked: str = ""
+    /// A harness-run hub setup waiting for its session, prompt and pairing code.
+    priv boot: Option<Boot> = Option.None
+}
+
+/// What the phone is doing to set up a hub through a direct harness.
+priv struct Boot {
+    pub source: str
+    pub hub: str
+    pub session: str = ""
+    pub prompted: bool = false
+    pub paired: bool = false
 }
 
 impl ui.App<Msg> for Model {
@@ -376,6 +391,7 @@ priv fn Model.follow(mut s: Model) {
     s.leave()
     s.hand_over()
     s.enter()
+    s.advance_boot()
     s.read_screen()
 }
 
@@ -407,6 +423,9 @@ priv fn Model.enter(mut s: Model) {
     s.note = ""
     s.picked = ""
     s.harness_asked = ""
+    s.remove_asked = ""
+    s.attach_asked = ""
+    s.setup_asked = ""
     s.with_files = true
     s.paint = openhub.screen.persona.Paint {}
     s.against = openhub.model.change.Against.Commit
@@ -509,6 +528,21 @@ priv fn Model.arrive(mut s: Model) {
     if s.app.hub.catalog.created == before { return }
     let .Some(made) = s.app.hub.catalog.created.clone() else { return }
     let screen = openhub.app.route.Screen.Session { source: made.source.clone(), session: made.session.clone() }
+    let booting = match s.boot {
+        .Some(boot) => boot.session == "" && boot.source == made.source
+        .None => false
+    }
+    if booting && s.app.route.current() is .HubDetail { .. } {
+        s.go(openhub.app.route.Msg.Replace { screen: screen.clone() })
+        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.OpenSession {
+            source: made.source.clone(), session: made.session.clone()
+        })
+        let now = match s.boot.clone() { .Some(old) => Boot { source: old.source, hub: old.hub, session: made.session.clone(), prompted: old.prompted, paired: old.paired }, .None => Boot { source: "", hub: "" } }
+        s.boot = .Some(now)
+        s.starting = .None
+        s.app.revision += 1
+        return
+    }
     match s.app.route.current() {
         .New { .. } | .Rewind { .. } => s.go(openhub.app.route.Msg.Replace { screen })
         // The list of such questions is one step back.
@@ -698,18 +732,192 @@ priv fn Model.read_hub(mut s: Model, hub: str) {
 }
 
 priv fn Model.on_hub_detail(mut s: Model, msg: openhub.screen.hub_detail.Msg, mut cmds: ui.Cmds<Msg>) {
+    let hub = match s.app.route.current() { .HubDetail { hub } => hub.clone(), _ => "" }
     match msg {
         .Back => { let _ = s.dispatch_route(openhub.app.route.Msg.Back, mut cmds) }
         .OpenSource { source } => {
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Source { source: source.clone() } }, mut cmds)
         }
         .AddHarness => {
-            let hub = match s.app.route.current() { .HubDetail { hub } => hub.clone(), _ => return }
+            if hub == "" { return }
             let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.AddHarness { hub } }, mut cmds)
         }
-        .Connect => { let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds) }
+        .Connect => {
+            if hub == "" { return }
+            // A gateway paired from this hub joins it instead of becoming a second hub.
+            s.runner.attach_hub = hub.clone()
+            s.runner.attach_hub_name = s.app.hub.sources.hub_name(hub)
+            let _ = s.dispatch_route(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect }, mut cmds)
+        }
         .DismissProblem => s.dispatch_hub(openhub.state.hub.Msg.DismissProblem, mut cmds)
+        .AskRemove { source, kind } => {
+            let _ = kind
+            s.remove_asked = source.clone()
+            s.attach_asked = ""
+            s.setup_asked = ""
+            s.app.revision += 1
+        }
+        .CancelRemove => {
+            s.remove_asked = ""
+            s.app.revision += 1
+        }
+        .ConfirmRemove { source, kind } => {
+            if hub != "" {
+                if s.app.hub.sources.channel_of(hub.clone()) is .Some(channel)
+                    && s.app.hub.live(channel.id.clone())
+                    && s.app.hub.access.allows_changes(channel.id.clone()) {
+                    s.act(channel.id.clone(), openhub.adapter.contract.Command.GatewayRemove { kind: kind.clone() })
+                }
+            }
+            s.remove_asked = ""
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.RemoveSource { source: source.clone() })
+            s.app.revision += 1
+            s.emit(openhub.port.system.haptic(true))
+        }
+        .AskAttach { source } => {
+            s.attach_asked = source.clone()
+            s.remove_asked = ""
+            s.setup_asked = ""
+            s.app.revision += 1
+        }
+        .CancelAttach => {
+            s.attach_asked = ""
+            s.app.revision += 1
+        }
+        .ConfirmAttach { source } => {
+            if hub == "" { return }
+            let name = s.app.hub.sources.hub_name(hub.clone())
+            s.attach_asked = ""
+            let _ = s.apply_hub_quiet(openhub.state.hub.Msg.MoveBinding { source: source.clone(), hub: hub.clone(), hub_name: name })
+            s.app.revision += 1
+            s.emit(openhub.port.system.haptic(true))
+        }
+        .AskSetup { source } => {
+            s.setup_asked = source.clone()
+            s.remove_asked = ""
+            s.attach_asked = ""
+            s.app.revision += 1
+        }
+        .CancelSetup => {
+            s.setup_asked = ""
+            s.app.revision += 1
+        }
+        .ConfirmSetup { source } => {
+            if hub == "" { return }
+            s.setup_asked = ""
+            s.start_bootstrap(source.clone(), hub.clone())
+        }
     }
+}
+
+// --- Setting up a hub through a direct harness
+
+priv const SETUP_URL: str = "https://github.com/aturzone/openhub/releases/download/hub-gateway-0.1.0/install-gateway.sh"
+
+priv fn shell_quote(text: str) -> str {
+    let out = "'"
+    for i in 0..text.len() {
+        if text.byte(i) == '\'' { out.push("'\\''") } else { out.push(text[i..i + 1].clone()) }
+    }
+    out.push("'")
+    out
+}
+
+/// The port-gateway base of a link that already comes through a user-run path tunnel, or empty.
+priv fn tunnel_base(address: str) -> str {
+    if !address.starts_with("https://") { return "" }
+    let at = (std.text.find(address.clone(), "://") catch { _ => return "" }) + 3
+    let rest = address[at..address.len()].clone()
+    let slash = std.text.find(rest.clone(), "/") catch { _ => return "" }
+    let host = rest[0..slash].clone()
+    if host == "" || host.contains("@") { return "" }
+    let path = rest[slash..rest.len()].clone()
+    if path.len() < 3 || path.byte(0) != '/' { return "" }
+    let second = std.text.find(path[1..path.len()].clone(), "/") catch { _ => return "" }
+    let secret = path[1..1 + second].clone()
+    if secret == "" { return "" }
+    "https://${host}/${secret}/p"
+}
+
+priv fn Model.start_bootstrap(mut s: Model, source: str, hub: str) {
+    if !s.app.hub.live(source.clone()) || !s.app.hub.capabilities(source.clone()).create { return }
+    if s.app.hub.catalog.busy(source.clone()) { return }
+    let dirs = openhub.screen.start.folders(s.app.hub, source.clone())
+    let folder = if dirs.len() > 0 { dirs[0].id.clone() } else { "" }
+    s.boot = .Some(Boot { source: source.clone(), hub: hub.clone() })
+    s.starting = .Some(s.app.hub.catalog.created.clone())
+    s.act(source, openhub.adapter.contract.Command.Create {
+        client_id: "", folder, title: s.words().hub_setup_session.clone(), model: "", agent: "", allowed: .Usual
+    })
+    s.emit(openhub.port.system.haptic(false))
+}
+
+/// The pairing JSON that the setup session returned between its markers, when it has.
+priv fn Model.boot_pairing(s: Model, source: str, session: str) -> str {
+    let .Some(t) = s.app.hub.sessions.transcript(source, session) else { return "" }
+    for block in t.blocks {
+        let text = match block.body {
+            .Text { markdown } => markdown.clone()
+            .Code { text, .. } => text.clone()
+            .Notice { text, .. } => text.clone()
+            _ => "".clone()
+        }
+        let start = std.text.find(text.clone(), "<<<OPENHUB-PAIRING") catch { _ => continue }
+        let after = start + 18
+        if after >= text.len() { continue }
+        let rest = text[after..text.len()].clone()
+        let close = std.text.find(rest.clone(), "OPENHUB-PAIRING>>>") catch { _ => continue }
+        let body = rest[0..close].clone()
+        let open = std.text.find(body.clone(), "{") catch { _ => continue }
+        let end = std.text.find(body[open..body.len()].clone(), "}") catch { _ => continue }
+        let code = body[open..open + end + 1].trim().clone()
+        if openhub.adapter.gateway.reach.parse(code.clone()) is .Some(_) { return code }
+    }
+    ""
+}
+
+/// Once the setup session exists, sends the command and watches its answer for the pairing code.
+priv fn Model.advance_boot(mut s: Model) {
+    let .Some(boot) = s.boot.clone() else { return }
+    if boot.session == "" { return }
+    if !boot.prompted {
+        s.boot = .Some(Boot {
+            source: boot.source.clone(), hub: boot.hub.clone(), session: boot.session.clone()
+            prompted: true, paired: boot.paired
+        })
+        let address = s.runner.address_of(boot.source.clone())
+        let base = tunnel_base(address)
+        let name = s.app.hub.sources.hub_name(boot.hub.clone())
+        let command = if base != "" {
+            "curl -fsSL ${SETUP_URL} | OPENHUB_NAME=${shell_quote(name)} OPENHUB_PUBLIC_BASE=${shell_quote(base.clone())} sh"
+        } else {
+            "curl -fsSL ${SETUP_URL} | OPENHUB_NAME=${shell_quote(name)} sh"
+        }
+        let prompt = openhub.text.format.fill(s.words().hub_setup_prompt, "{command}", command)
+        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.ComposeSet {
+            source: boot.source.clone(), session: boot.session.clone(), text: prompt
+        })
+        let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Send {
+            source: boot.source.clone(), session: boot.session.clone()
+        })
+        s.app.revision += 1
+        return
+    }
+    if boot.paired { return }
+    let code = s.boot_pairing(boot.source.clone(), boot.session.clone())
+    if code == "" { return }
+    let .Some(pair) = openhub.adapter.gateway.reach.parse(code.clone()) else { return }
+    s.boot = .None
+    s.runner.attach_hub = boot.hub.clone()
+    s.runner.attach_hub_name = s.app.hub.sources.hub_name(boot.hub.clone())
+    s.go(openhub.app.route.Msg.Open { screen: openhub.app.route.Screen.Connect })
+    let _ = s.apply_hub_quiet(openhub.state.hub.Msg.Connect {
+        msg: openhub.state.connect.Msg.Read {
+            source: openhub.app.runner.CONNECTING.clone(), text: code, address: pair.url.clone()
+        }
+    })
+    s.app.revision += 1
+    s.emit(openhub.port.system.haptic(true))
 }
 
 priv fn Model.on_add_harness(mut s: Model, msg: openhub.screen.add_harness.Msg, mut cmds: ui.Cmds<Msg>) {
@@ -3091,6 +3299,9 @@ priv fn draw_hub_detail_route(mut sv: ui.View<openhub.screen.hub_detail.Msg>, s:
         offers: s.app.hub.gateway.offers(hub.clone())
         busy: gateway_source != "" && s.app.hub.catalog.busy(gateway_source)
         now: s.wall_ms
+        remove_asked: s.remove_asked.clone()
+        attach_asked: s.attach_asked.clone()
+        setup_asked: s.setup_asked.clone()
     }
     openhub.screen.hub_detail.draw(look, mut sv, view, words, lang)
 }

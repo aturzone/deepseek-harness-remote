@@ -29,12 +29,15 @@ pub struct Added {
     pub adapter: str = ""
     pub port: u16 = 0
     pub credential: str = ""
+    pub address: str = ""
 }
 
 pub struct Hub {
     pub home: str
     pub bind: str
     pub base_port: u16
+    /// When set, harness addresses are `${public_base}/<port>` through a user-run port gateway.
+    pub public_base: str = ""
     pub runs: Vec<Run> = []
 }
 
@@ -46,9 +49,11 @@ pub fn Hub.find(s: Hub, kind: str) -> Option<u64> {
 pub fn Hub.offers(s: Hub, providers: Vec<openhub.gateway.providers.Provider>) -> Vec<Offer> needs { std.sys.Host } {
     let out: Vec<Offer> = []
     for p in providers {
-        let run = match s.find(p.kind.clone()) { .Some(i) => s.runs[i].port > 0, .None => false }
+        let in_runs = match s.find(p.kind.clone()) { .Some(i) => s.runs[i].port > 0, .None => false }
         let port = match s.find(p.kind.clone()) { .Some(i) => s.runs[i].port, .None => 0 }
-        let detail = if run { "running on port ${port}" } else if openhub.gateway.harness.installed(p.clone()) { "installed" } else { "not found" }
+        let orphan = !in_runs && live_pid(s.home.clone(), p.kind.clone(), openhub.gateway.providers.program_of(p.clone())) > 0
+        let run = in_runs || orphan
+        let detail = if in_runs { "running on port ${port}" } else if orphan { "running" } else if openhub.gateway.harness.installed(p.clone()) { "installed" } else { "not found" }
         out.push(Offer {
             kind: p.kind.clone(), name: p.name.clone(), installed: openhub.gateway.harness.installed(p), running: run, detail
         })
@@ -68,8 +73,12 @@ pub fn installed(p: openhub.gateway.providers.Provider) -> bool needs { std.sys.
     }
 }
 
-/// Add a harness, or return the one that already runs. `host` is the gateway address the phone used;
-/// it becomes the address the phone will call the harness on.
+/// The address the phone reaches a harness on: its public tunnel base, or the host the phone used for the gateway.
+priv fn phone_address(s: Hub, port: u16, host: str) -> str {
+    if s.public_base != "" { "${s.public_base}/${port}" } else { "http://${host}:${port}" }
+}
+
+/// Add a harness, or return the one that already runs. `request_host` is the host the phone used for the gateway.
 pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, kind: str, request_host: str) -> Added needs { std.sys.Host } {
     let .Some(p) = openhub.gateway.providers.find(providers.clone(), kind.clone()) else {
         return Added { error: "unknown harness kind" }
@@ -77,20 +86,28 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
     if s.find(kind.clone()) is .Some(i) {
         let r = s.runs[i]
         return Added {
-            ok: true, kind: r.kind.clone(), name: r.name.clone(), adapter: r.adapter.clone(), port: r.port, credential: r.credential.clone()
+            ok: true, kind: r.kind.clone(), name: r.name.clone(), adapter: r.adapter.clone(), port: r.port
+            credential: r.credential.clone(), address: phone_address(s, r.port, request_host)
         }
     }
     let index = index_of(providers, kind.clone())
     let port_num = s.base_port.to_u64() + 10u64 + index
     if port_num > 65535u64 { return Added { error: "no port left for a harness" } }
     let port = port_num.to_u16()
+    // A harness left from an earlier gateway process would hold the port without being tracked here.
+    let orphan = live_pid(s.home.clone(), kind.clone(), openhub.gateway.providers.program_of(p.clone()))
+    if orphan > 0 {
+        stop_pid(orphan)
+        forget_pid(s.home.clone(), kind.clone())
+    }
     let folder = "${s.home}/harness/${kind}"
     std.sys.Fs.make_dir_all(folder.clone()) catch { _ => return Added { error: "cannot make the harness directory" } }
     let secret = openhub.gateway.state.random_bytes(32)
     let credential_seed = openhub.gateway.text.hex(secret)
     let log = "${s.home}/harness/${kind}.log"
+    let address = phone_address(s, port, request_host)
     let out = Added {
-        kind: p.kind.clone(), name: p.name.clone(), adapter: p.adapter.clone(), port
+        kind: p.kind.clone(), name: p.name.clone(), adapter: p.adapter.clone(), port, address: address.clone()
     }
     s.runs.push(Run {
         kind: p.kind.clone(), name: p.name.clone(), adapter: p.adapter.clone(), mode: p.mode.clone(),
@@ -102,7 +119,7 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
         s.runs.retain { r => r.kind != kind }
         return Added { error: "the harness did not start; check ${log}" }
     }
-    let ready = wait_ready(p.clone(), s.bind.clone(), port, folder.clone(), credential_seed.clone(), log.clone(), mut s.runs, at)
+    let ready = wait_ready(p.clone(), s.bind.clone(), port, folder.clone(), credential_seed.clone(), log.clone(), address.clone(), mut s.runs, at)
     if ready is .None {
         stop_pid(s.runs[at].pid)
         s.runs.retain { r => r.kind != kind }
@@ -110,7 +127,8 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
     }
     let .Some(r) = ready else { return Added { error: "the harness did not become ready" } }
     Added {
-        ok: true, kind: r.kind.clone(), name: r.name.clone(), adapter: r.adapter.clone(), port: r.port, credential: r.credential.clone()
+        ok: true, kind: r.kind.clone(), name: r.name.clone(), adapter: r.adapter.clone(), port: r.port
+        credential: r.credential.clone(), address: address.clone()
     }
 }
 
@@ -165,7 +183,7 @@ priv fn replace(template: str, host: str, port: u16, folder: str, secret: str) -
 
 priv fn wait_ready(
     p: openhub.gateway.providers.Provider, host: str, port: u16, folder: str, secret: str, log: str,
-    mut runs: Vec<Run>, at: u64,
+    address: str, mut runs: Vec<Run>, at: u64,
 ) -> Option<Run> needs { std.sys.Host } {
     let tries: u64 = 0
     while tries < 80 {
@@ -183,7 +201,7 @@ priv fn wait_ready(
                         .Some(r) => {
                             let cookie = cookie_of(r)
                             if cookie != "" {
-                                runs[at].credential = "http://${host}:${port}\t${cookie}"
+                                runs[at].credential = "${address}\t${cookie}"
                                 return .Some(runs[at].clone())
                             }
                         }
@@ -251,12 +269,47 @@ priv fn password_from_log(body: str) -> str {
 }
 
 /// Stop one harness by kind. True when it was running and is now stopped.
-pub fn Hub.remove(mut s: Hub, kind: str) -> bool needs { std.sys.Host } {
-    let .Some(i) = s.find(kind) else { return false }
-    let run = s.runs[i].clone()
-    stop_pid(run.pid)
-    s.runs.retain { r => r.kind != run.kind }
+pub fn Hub.remove(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, kind: str) -> bool needs { std.sys.Host } {
+    let .Some(p) = openhub.gateway.providers.find(providers, kind.clone()) else { return false }
+    if s.find(kind.clone()) is .Some(i) {
+        let run = s.runs[i].clone()
+        stop_pid(run.pid)
+        forget_pid(s.home.clone(), kind.clone())
+        s.runs.retain { r => r.kind != run.kind }
+        return true
+    }
+    // A harness started before this gateway process: its pid file still names it.
+    let pid = live_pid(s.home.clone(), kind.clone(), openhub.gateway.providers.program_of(p))
+    if pid == 0 { return false }
+    stop_pid(pid)
+    forget_pid(s.home.clone(), kind)
     true
+}
+
+/// The pid of a still-running harness from its pid file, or 0 when it is not that program.
+priv fn live_pid(home: str, kind: str, program: str) -> u32 needs { std.sys.Fs } {
+    let pid = pid_file(home, kind)
+    if pid == 0 { return 0 }
+    let base = program.split("/")[program.split("/").len() - 1]
+    let cmd = std.sys.Fs.read_text("/proc/${pid}/cmdline") catch { _ => "" }
+    if cmd == "" || !cmd.contains(base) { return 0 }
+    pid
+}
+
+priv fn pid_file(home: str, kind: str) -> u32 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${home}/harness/${kind}/pid") catch { _ => "" }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { if value > 0 { break } else { continue } }
+        value = value * 10u64 + (c - '0').to_u64()
+        if value > 4294967295u64 { return 0 }
+    }
+    value.to_u32()
+}
+
+priv fn forget_pid(home: str, kind: str) needs { std.sys.Host } {
+    std.sys.write_text("${home}/harness/${kind}/pid", "0\n") catch { _ => () }
 }
 
 priv fn stop_pid(pid: u32) needs { std.sys.Host } {
