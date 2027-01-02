@@ -10,7 +10,9 @@ import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -73,7 +75,8 @@ final class Wire implements Closeable {
         }
     }
 
-    void connect(NetPolicy.Target target, int silence, Names names, SSLSocketFactory tls) throws IOException {
+    void connect(NetPolicy.Target target, int silence, Names names, SSLSocketFactory tls, String pin)
+            throws IOException {
         IOException last = null;
         for (InetAddress address : NetPolicy.allowed(names.find(target.host), target.secure)) {
             Socket next = new Socket(Proxy.NO_PROXY);
@@ -82,7 +85,7 @@ final class Wire implements Closeable {
                 next.connect(new InetSocketAddress(address, target.port), CONNECT_MS);
                 next.setTcpNoDelay(true);
                 next.setSoTimeout(silence);
-                if (target.secure) secure(next, target, tls);
+                if (target.secure) secure(next, target, tls, pin);
                 in = new BufferedInputStream(socket.getInputStream(), 16_384);
                 return;
             } catch (Untrusted e) {
@@ -96,7 +99,8 @@ final class Wire implements Closeable {
         throw last;
     }
 
-    private void secure(Socket plain, NetPolicy.Target target, SSLSocketFactory tls) throws IOException {
+    private void secure(Socket plain, NetPolicy.Target target, SSLSocketFactory tls, String pin)
+            throws IOException {
         SSLSocket next = (SSLSocket) tls.createSocket(plain, target.host, target.port, true);
         hold(next);
         SSLParameters rules = next.getSSLParameters();
@@ -113,6 +117,24 @@ final class Wire implements Closeable {
             }
             throw new Broken();
         }
+        if (!pin.isEmpty()) {
+            try {
+                java.security.cert.Certificate[] chain = next.getSession().getPeerCertificates();
+                if (chain.length == 0 || !(chain[0] instanceof X509Certificate)) throw new Untrusted();
+                byte[] digest = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                if (!hex(digest).equals(pin)) throw new Untrusted();
+            } catch (Untrusted e) {
+                throw e;
+            } catch (Exception e) {
+                throw new Untrusted();
+            }
+        }
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) out.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+        return out.toString();
     }
 
     void send(NetPolicy.Target target, NetCodec.Request request, List<NetCodec.Header> own) throws IOException {

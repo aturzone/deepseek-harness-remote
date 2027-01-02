@@ -19,6 +19,10 @@ pub struct Run {
     pub port: u16
     pub pid: u32
     pub credential: str
+    /// The phone-facing address (tunnel route URL or direct/port-gateway).
+    pub address: str = ""
+    /// OpenTunnel route name when the address comes from a route.
+    pub route: str = ""
 }
 
 pub struct Added {
@@ -32,13 +36,32 @@ pub struct Added {
     pub address: str = ""
 }
 
+pub struct TunnelRoute {
+    pub port: u16
+    pub name: str
+    pub url: str
+}
+
 pub struct Hub {
     pub home: str
     pub bind: str
     pub base_port: u16
     /// When set, harness addresses are `${public_base}/<port>` through a user-run port gateway.
     pub public_base: str = ""
+    /// When set, the external `opentunnel` CLI gives each harness a route through its profile.
+    pub opentunnel_profile: str = ""
+    pub opentunnel_bin: str = "opentunnel"
+    pub opentunnel_data: str = ""
+    /// Routes prepared for the gateway and each configured harness port at startup. They never
+    /// change while the gateway serves: an OpenTunnel route edit reconnects the tunnel and would
+    /// drop a request that is being answered.
+    pub tunnel_routes: Vec<TunnelRoute> = []
     pub runs: Vec<Run> = []
+}
+
+pub fn Hub.tunnel_for(s: Hub, port: u16) -> Option<TunnelRoute> {
+    for each in s.tunnel_routes { if each.port == port { return .Some(each.clone()) } }
+    .None
 }
 
 pub fn Hub.find(s: Hub, kind: str) -> Option<u64> {
@@ -78,6 +101,12 @@ priv fn phone_address(s: Hub, port: u16, host: str) -> str {
     if s.public_base != "" { "${s.public_base}/${port}" } else { "http://${host}:${port}" }
 }
 
+priv fn tunnel_of(s: Hub) -> openhub.gateway.tunnel.Tunnel {
+    openhub.gateway.tunnel.Tunnel {
+        profile: s.opentunnel_profile.clone(), bin: s.opentunnel_bin.clone(), data_home: s.opentunnel_data.clone()
+    }
+}
+
 /// Add a harness, or return the one that already runs. `request_host` is the host the phone used for the gateway.
 pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, kind: str, request_host: str) -> Added needs { std.sys.Host } {
     let .Some(p) = openhub.gateway.providers.find(providers.clone(), kind.clone()) else {
@@ -85,9 +114,10 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
     }
     if s.find(kind.clone()) is .Some(i) {
         let r = s.runs[i]
+        let existing = if r.address != "" { r.address.clone() } else { phone_address(s, r.port, request_host) }
         return Added {
             ok: true, kind: r.kind.clone(), name: r.name.clone(), adapter: r.adapter.clone(), port: r.port
-            credential: r.credential.clone(), address: phone_address(s, r.port, request_host)
+            credential: r.credential.clone(), address: existing
         }
     }
     let index = index_of(providers, kind.clone())
@@ -105,13 +135,18 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
     let secret = openhub.gateway.state.random_bytes(32)
     let credential_seed = openhub.gateway.text.hex(secret)
     let log = "${s.home}/harness/${kind}.log"
-    let address = phone_address(s, port, request_host)
+    let address = if s.opentunnel_profile != "" {
+        match s.tunnel_for(port) { .Some(r) => r.url.clone(), .None => "" }
+    } else { phone_address(s, port, request_host) }
+    if s.opentunnel_profile != "" && address == "" {
+        return Added { error: "opentunnel route is missing for port ${port}; restart the gateway" }
+    }
     let out = Added {
         kind: p.kind.clone(), name: p.name.clone(), adapter: p.adapter.clone(), port, address: address.clone()
     }
     s.runs.push(Run {
         kind: p.kind.clone(), name: p.name.clone(), adapter: p.adapter.clone(), mode: p.mode.clone(),
-        port, pid: 0, credential: credential_seed.clone()
+        port, pid: 0, credential: credential_seed.clone(), address: address.clone()
     })
     let at = s.runs.len() - 1
     let started = start(p.clone(), s.bind.clone(), port, folder.clone(), credential_seed.clone(), log.clone())
@@ -119,6 +154,8 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
         s.runs.retain { r => r.kind != kind }
         return Added { error: "the harness did not start; check ${log}" }
     }
+    let spawned = pid_file(s.home.clone(), kind.clone())
+    if spawned > 0 { s.runs[at].pid = spawned }
     let ready = wait_ready(p.clone(), s.bind.clone(), port, folder.clone(), credential_seed.clone(), log.clone(), address.clone(), mut s.runs, at)
     if ready is .None {
         stop_pid(s.runs[at].pid)
@@ -282,7 +319,7 @@ pub fn Hub.remove(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>
     let pid = live_pid(s.home.clone(), kind.clone(), openhub.gateway.providers.program_of(p))
     if pid == 0 { return false }
     stop_pid(pid)
-    forget_pid(s.home.clone(), kind)
+    forget_pid(s.home.clone(), kind.clone())
     true
 }
 

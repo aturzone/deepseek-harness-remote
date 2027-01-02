@@ -68,7 +68,7 @@ final class WebSocket {
         byte[] nonce = new byte[16];
         random.nextBytes(nonce);
         String key = Base64.getEncoder().encodeToString(nonce);
-        wire.connect(target, what.silence, names, tls);
+        wire.connect(target, what.silence, names, tls, what.pin);
         List<NetCodec.Header> own = new ArrayList<>();
         own.add(new NetCodec.Header("Connection", "Upgrade"));
         own.add(new NetCodec.Header("Upgrade", "websocket"));

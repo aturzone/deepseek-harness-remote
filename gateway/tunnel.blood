@@ -1,0 +1,151 @@
+/// The optional OpenTunnel path for a hub (D-113): the gateway runs the external `opentunnel`
+/// program as a child, asks it for a route to a local port, and reads the certificate it issues
+/// so the phone can pin it. Nothing is bundled or downloaded here; the user installs the program
+/// and turns the path on with `--opentunnel-profile`.
+namespace openhub.gateway.tunnel
+
+pub struct Tunnel {
+    pub profile: str
+    pub bin: str = "opentunnel"
+    /// Override for XDG_DATA_HOME in tests; empty uses the environment.
+    pub data_home: str = ""
+}
+
+pub struct Added {
+    pub ok: bool
+    pub name: str = ""
+    pub url: str = ""
+    pub error: str = ""
+}
+
+pub struct Pinned {
+    pub ok: bool
+    pub pin: str = ""
+    pub error: str = ""
+}
+
+priv fn command(t: Tunnel) -> std.sys.Command {
+    let cmd = std.sys.command(t.bin.clone())
+    std.sys.arg(mut cmd, "--profile")
+    std.sys.arg(mut cmd, t.profile.clone())
+    cmd
+}
+
+/// Adds (or finds) the route to `127.0.0.1:<port>` and returns its URL and route name.
+pub fn route_add(t: Tunnel, port: u16) -> Added needs { std.sys.Host } {
+    let cmd = command(t.clone())
+    std.sys.arg(mut cmd, "route")
+    std.sys.arg(mut cmd, "add")
+    std.sys.arg(mut cmd, "127.0.0.1:${port}")
+    let out = std.sys.Process.run_status(cmd) catch { _ => return Added { ok: false, error: "cannot run ${t.bin}" } }
+    let code = match out.status { .Code { code } => code, _ => 255u8 }
+    if code != 0 {
+        let why = out.stderr.trim().clone()
+        return Added { ok: false, error: if why != "" { why } else { "opentunnel route add failed" } }
+    }
+    let url = ""
+    let name = ""
+    let text = out.stdout.clone()
+    for line in text.lines() {
+        let trimmed = line.trim().clone()
+        if trimmed.starts_with("https://") { url = trimmed }
+        else {
+            let at: u64 = 0
+            if trimmed.starts_with("Added route ") { at = 12 }
+            else if trimmed.starts_with("Updated route ") { at = 14 }
+            else if trimmed.starts_with("Route ") { at = 6 }
+            if at > 0 && at < trimmed.len() {
+                let rest = trimmed[at..trimmed.len()].clone()
+                let end = std.text.find(rest.clone(), " ") catch { _ => rest.len() }
+                let got = rest[0..end].clone()
+                if got != "" { name = got }
+            }
+        }
+    }
+    if url == "" || name == "" { return Added { ok: false, error: "opentunnel gave no route URL" } }
+    Added { ok: true, name, url }
+}
+
+pub fn route_remove(t: Tunnel, name: str) -> bool needs { std.sys.Host } {
+    if name == "" { return false }
+    let cmd = command(t)
+    std.sys.arg(mut cmd, "route")
+    std.sys.arg(mut cmd, "remove")
+    std.sys.arg(mut cmd, name)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    out.status is .Code { code: 0 }
+}
+
+/// The route name of a port from the profile's current route list, or empty.
+pub fn route_for_port(t: Tunnel, port: u16) -> str needs { std.sys.Host } {
+    let status = command(t.clone())
+    std.sys.arg(mut status, "status")
+    let out = std.sys.Process.run_status(status) catch { _ => return "" }
+    let hostname = ""
+    for line in out.stdout.lines() {
+        let trimmed = line.trim().clone()
+        if trimmed.starts_with("Hostname:") { hostname = trimmed[9..trimmed.len()].trim().clone() }
+    }
+    let list = command(t)
+    std.sys.arg(mut list, "route")
+    std.sys.arg(mut list, "list")
+    let out2 = std.sys.Process.run_status(list) catch { _ => return "" }
+    let target = "127.0.0.1:${port}"
+    for line in out2.stdout.lines() {
+        let trimmed = line.trim().clone()
+        if !trimmed.contains(target) { continue }
+        let end = std.text.find(trimmed.clone(), " ") catch { _ => continue }
+        let public = trimmed[0..end].clone()
+        if public == hostname { return "@".clone() }
+        let dot = std.text.find(public.clone(), ".") catch { _ => return "" }
+        if dot == 0 { return "" }
+        return public[0..dot].clone()
+    }
+    ""
+}
+
+/// SHA-256 (lower-case hex) of the leaf certificate OpenTunnel keeps for this profile.
+pub fn certificate_pin(t: Tunnel) -> Pinned needs { std.sys.Host, std.sys.Env } {
+    let base = if t.data_home != "" { t.data_home.clone() } else {
+        match std.sys.Env.var("XDG_DATA_HOME") {
+            .Some(v) => if v != "" { v } else { default_data() }
+            .None => default_data()
+        }
+    }
+    let path = "${base}/opentunnel/${t.profile}/certificate.pem"
+    let text = std.sys.Fs.read_text(path) catch { _ => return Pinned { ok: false, error: "cannot read certificate.pem" } }
+    let body = pem_body(text)
+    if body == "" { return Pinned { ok: false, error: "no certificate in certificate.pem" } }
+    let der = std.enc.base64_decode_vec(body, std.enc.Base64.Standard) catch { std.Malformed { .. } => return Pinned { ok: false, error: "bad certificate encoding" } }
+    let digest = std.crypto.sha256(der)
+    Pinned { ok: true, pin: openhub.gateway.text.hex(digest) }
+}
+
+priv fn default_data() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/.local/share",
+        .None => ".local/share",
+    }
+}
+
+pub fn url_host(url: str) -> str {
+    let at = (std.text.find(url.clone(), "://") catch { _ => return "" }) + 3
+    let rest = url[at..url.len()].clone()
+    let end = std.text.find(rest.clone(), "/") catch { _ => rest.len() }
+    rest[0..end].clone()
+}
+
+priv fn pem_body(text: str) -> str {
+    let marker = "-----BEGIN CERTIFICATE-----"
+    let start = (std.text.find(text.clone(), marker) catch { _ => return "" }) + 27
+    if start >= text.len() { return "" }
+    let rest = text[start..text.len()].clone()
+    let end = std.text.find(rest.clone(), "-----END CERTIFICATE-----") catch { _ => return "" }
+    let inside = rest[0..end].clone()
+    let out = ""
+    for i in 0..inside.len() {
+        let c = inside.byte(i)
+        if c != '\n' && c != '\r' && c != ' ' && c != '\t' { out.push_byte(c) }
+    }
+    out
+}

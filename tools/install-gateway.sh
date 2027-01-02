@@ -9,6 +9,16 @@ HOME_DIR="${OPENHUB_GATEWAY_HOME:-$HOME/.local/share/openhub-gateway}"
 PORT="${OPENHUB_PORT:-47800}"
 NAME="${OPENHUB_NAME:-$(hostname 2>/dev/null || echo OpenHub-computer)}"
 PB="${OPENHUB_PUBLIC_BASE:-}"
+OT="${OPENHUB_OPENTUNNEL_PROFILE:-}"
+OT_BIN="${OPENHUB_OPENTUNNEL_BIN:-}"
+if [ -n "$PB" ] && [ -n "$OT" ]; then
+  echo "openhubd setup: set OPENHUB_PUBLIC_BASE or OPENHUB_OPENTUNNEL_PROFILE, not both" >&2
+  exit 1
+fi
+if [ -n "$OT" ] && ! printf '%s' "$OT" | grep -Eq '^[a-z0-9-]+$'; then
+  echo "openhubd setup: OPENHUB_OPENTUNNEL_PROFILE must contain lowercase letters, numbers and hyphens" >&2
+  exit 1
+fi
 OS="$(uname -s 2>/dev/null || echo unknown)"
 ARCH="$(uname -m 2>/dev/null || echo unknown)"
 case "$OS:$ARCH" in
@@ -35,6 +45,8 @@ fi
 if [ "$RUNNING" = 0 ]; then
   if [ -n "$PB" ]; then
     nohup "$BIN" serve --bind 127.0.0.1 --port "$PORT" --name "$NAME" --providers "$PROVIDERS" --home "$HOME_DIR" --public-base "$PB" >"$HOME_DIR/gateway.log" 2>&1 &
+  elif [ -n "$OT" ]; then
+    nohup "$BIN" serve --bind 127.0.0.1 --port "$PORT" --name "$NAME" --providers "$PROVIDERS" --home "$HOME_DIR" --opentunnel-profile "$OT" ${OT_BIN:+--opentunnel-bin "$OT_BIN"} >"$HOME_DIR/gateway.log" 2>&1 &
   else
     nohup "$BIN" serve --bind 0.0.0.0 --port "$PORT" --name "$NAME" --providers "$PROVIDERS" --home "$HOME_DIR" >"$HOME_DIR/gateway.log" 2>&1 &
   fi
@@ -54,6 +66,8 @@ if ! kill -0 "$(cat "$HOME_DIR/gateway.pid")" 2>/dev/null; then
 fi
 if [ -n "$PB" ]; then
   "$BIN" pairing --bind 127.0.0.1 --port "$PORT" --name "$NAME" --home "$HOME_DIR" --public-base "$PB"
+elif [ -n "$OT" ]; then
+  "$BIN" pairing --bind 127.0.0.1 --port "$PORT" --name "$NAME" --home "$HOME_DIR" --opentunnel-profile "$OT" ${OT_BIN:+--opentunnel-bin "$OT_BIN"}
 else
   LAN="$(hostname -I 2>/dev/null | awk '{print $1}')"
   [ -n "$LAN" ] || LAN=127.0.0.1

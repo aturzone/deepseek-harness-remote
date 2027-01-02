@@ -37,6 +37,8 @@ public final class NetCodec {
         public String url;
         public final List<Header> headers = new ArrayList<>();
         public byte[] body;
+        /** SHA-256 (lower-case hex) of the leaf certificate to require, or empty. */
+        public String pin = "";
     }
 
     /** One server-sent event. */
@@ -73,6 +75,10 @@ public final class NetCodec {
             if (count > MAX_HEADERS) throw new IllegalArgumentException("headers");
             for (int i = 0; i < count; i++) request.headers.add(header(text(in), text(in)));
             request.body = bytes(in);
+            request.pin = text(in);
+            if (!request.pin.isEmpty() && !request.pin.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("pin");
+            }
             if (in.hasRemaining()) throw new IllegalArgumentException("rest");
             return request;
         } catch (BufferUnderflowException e) {

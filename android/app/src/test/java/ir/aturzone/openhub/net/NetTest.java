@@ -65,6 +65,7 @@ public final class NetTest {
                 equal("accept", request.headers.get(0).name);
                 equal("x", request.headers.get(0).value);
                 equal("7b7d", hex(request.body));
+                equal("", request.pin);
             });
             else if (words[1].equals("net_head")) test("net head", () -> equal(bytes,
                     hex(NetCodec.head(401, List.of(new NetCodec.Header("a", "é"), new NetCodec.Header("b", ""))))));
@@ -102,6 +103,16 @@ public final class NetTest {
         out.write(0);
         for (String each : headers) text(out, each.getBytes(StandardCharsets.UTF_8));
         text(out, body);
+        text(out, new byte[0]);
+        return out.toByteArray();
+    }
+
+    private static byte[] pinned(int answer, int silence, String method, String url, String pin, String... headers) {
+        byte[] plain = request(answer, silence, method, url, new byte[0], headers);
+        byte[] tail = pin.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(plain, 0, plain.length - 4);
+        text(out, tail);
         return out.toByteArray();
     }
 
@@ -281,6 +292,11 @@ public final class NetTest {
 
         String get(String url) throws InterruptedException {
             send(Ops.NET_HTTP, 1, request(0, 5000, "GET", url));
+            return all();
+        }
+
+        String get(String url, String pin) throws InterruptedException {
+            send(Ops.NET_HTTP, 1, pinned(0, 5000, "GET", url, pin));
             return all();
         }
     }
@@ -555,6 +571,12 @@ public final class NetTest {
                 secure(own, friend.getSocketFactory(), "wrong.test")));
         test("a certificate that the system does not trust", () -> equal(" fail " + Failures.CERTIFICATE,
                 secure(own, null, "right.test")));
+        String pin = hex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(store.getCertificate("a").getEncoded()));
+        test("a pinned certificate that matches", () -> equal("200 ok done",
+                secure(own, friend.getSocketFactory(), "right.test", pin)));
+        test("a pinned certificate that does not match", () -> equal(" fail " + Failures.CERTIFICATE,
+                secure(own, friend.getSocketFactory(), "right.test", "0".repeat(64))));
         test("a server without TLS", () -> {
             try (Server server = new Server(ServerSocketFactory.getDefault(), socket -> {
                 say(socket, "HTTP/1.1 400 Bad\r\n\r\n");
@@ -566,13 +588,17 @@ public final class NetTest {
     }
 
     private static String secure(SSLContext own, SSLSocketFactory trusted, String name) throws Exception {
+        return secure(own, trusted, name, "");
+    }
+
+    private static String secure(SSLContext own, SSLSocketFactory trusted, String name, String pin) throws Exception {
         LinkedBlockingQueue<String> seen = new LinkedBlockingQueue<>();
         try (Server server = new Server(own.getServerSocketFactory(), socket -> {
             seen.add(head(socket.getInputStream()));
             say(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         })) {
             Http http = new Http(host -> new InetAddress[] {InetAddress.getByName("127.0.0.1")}, trusted);
-            String result = new Client(http).get("https://" + name + ":" + server.socket.getLocalPort() + "/");
+            String result = new Client(http).get("https://" + name + ":" + server.socket.getLocalPort() + "/", pin);
             // Nothing of a request may reach a server that was not accepted.
             if (result.contains("fail")) check(seen.isEmpty() || seen.poll().isEmpty());
             return result;

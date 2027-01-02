@@ -133,6 +133,9 @@ priv struct Kept {
     has_requests: bool = false
     /// The tunnel edge cookie of the hub, when this is its gateway binding.
     edge: str = ""
+    /// The TLS certificate pin and the tunnel hostname it covers.
+    pin: str = ""
+    pin_host: str = ""
     /// Its adapter has been opened.
     started: bool = false
     /// Its sealed credential is being opened; nothing may start it before the answer.
@@ -343,9 +346,11 @@ priv fn Runner.take_in(mut r: Runner, mut app: openhub.app.headless.App, bytes: 
             if r.kept_at(source) is .Some(k) { r.kept[k].credential_pending = false }
             if end is .Done(payload) && r.kept_at(source) is .Some(k) {
                 let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
-                let (credential, edge) = unsealed(text)
+                let (credential, edge, pin, pin_host) = unsealed(text)
                 r.kept[k].credential = credential
                 r.kept[k].edge = edge
+                r.kept[k].pin = pin
+                r.kept[k].pin_host = pin_host
             }
             // Without it the server refuses, and the source then asks for a sign-in.
             r.start(mut app, source.clone(), now)
@@ -932,7 +937,7 @@ priv fn request_of(request: openhub.model.wire.Request) -> openhub.port.net.Requ
     for header in request.headers { headers.push(openhub.port.net.Header { name: header.name.clone(), value: header.value.clone() }) }
     openhub.port.net.Request {
         method: request.method.clone(), url: request.url.clone(), headers, body: request.body.clone()
-        events: request.events, silence: request.silence
+        events: request.events, silence: request.silence, pin: request.pin.clone()
     }
 }
 
@@ -1088,7 +1093,7 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
         id: id.clone(), name: name.clone(), adapter: adapter.clone(), addresses: setup.addresses.clone(), capabilities
         hub: hub.clone(), hub_name: hub_name.clone(), kind, manage, contact: setup.last_contact
         credential: setup.credential.clone(), stored, has_requests
-        edge: setup.edge.clone()
+        edge: setup.edge.clone(), pin: setup.pin.clone(), pin_host: setup.pin_host.clone()
     })
     if known && hub != old_hub {
         let k = r.kept.len() - 1
@@ -1101,7 +1106,7 @@ priv fn Runner.keep(mut r: Runner, mut app: openhub.app.headless.App, from: str,
     if setup.credential == "" {
         r.save_source(id, [])
     } else {
-        let payload = openhub.port.vault.call(id, place_of(id), sealed(setup.credential.clone(), setup.edge.clone()))
+        let payload = openhub.port.vault.call(id, place_of(id), sealed(setup.credential.clone(), setup.edge.clone(), setup.pin.clone(), setup.pin_host.clone()))
         if !r.send(openhub.port.frame.VAULT_SEAL, payload, Job.Seal(id.clone())) { r.save_failed = true }
     }
     r.start(mut app, id, now)
@@ -1210,43 +1215,92 @@ priv fn url_host(url: str) -> str {
     authority[0..colon].clone()
 }
 
-/// Adds the hub's tunnel cookie to requests that go to the same host as the hub's gateway.
+/// The tunnel certificate pin of a hub, from its gateway binding.
+priv fn Runner.hub_pin(r: Runner, hub: str) -> (str, str) {
+    for each in r.kept {
+        if each.hub == hub && each.capabilities.hub_manage == .Some(true) && each.pin != "" {
+            return (each.pin.clone(), each.pin_host.clone())
+        }
+    }
+    ("", "")
+}
+
+/// Whether a host is covered by a tunnel hostname: the same name or one of its subdomains.
+priv fn under_host(host: str, base: str) -> bool {
+    if base == "" { return false }
+    host == base || host.ends_with(".${base}")
+}
+
+/// Adds the hub's tunnel cookie and certificate pin to requests that go to the tunnel host.
 priv fn Runner.with_edge(r: Runner, source: str, request: openhub.model.wire.Request) -> openhub.model.wire.Request {
     let .Some(k) = r.kept_at(source) else { return request.clone() }
     let hub = r.kept[k].hub.clone()
     let edge = r.hub_edge(hub.clone())
-    if edge == "" { return request.clone() }
-    let site = r.hub_edge_host(hub)
-    if site == "" || url_host(request.url.clone()) != site { return request.clone() }
+    let site = r.hub_edge_host(hub.clone())
+    let (pin, pin_host) = r.hub_pin(hub)
+    let host = url_host(request.url.clone())
+    let use_edge = edge != "" && site != "" && host == site
+    let pin_here = pin != "" && host != "" && (if pin_host != "" { under_host(host.clone(), pin_host.clone()) } else { host == site })
+    if !use_edge && !pin_here { return request.clone() }
     let headers: Vec<openhub.model.wire.Header> = []
-    let had = false
-    for h in request.headers {
-        if std.text.ascii_lower_str(h.name.clone()) == "cookie" {
-            headers.push(openhub.model.wire.Header { name: h.name.clone(), value: "${h.value}; ${edge}" })
-            had = true
-        } else { headers.push(h.clone()) }
+    if use_edge {
+        let had = false
+        for h in request.headers {
+            if std.text.ascii_lower_str(h.name.clone()) == "cookie" {
+                headers.push(openhub.model.wire.Header { name: h.name.clone(), value: "${h.value}; ${edge}" })
+                had = true
+            } else { headers.push(h.clone()) }
+        }
+        if !had { headers.push(openhub.model.wire.Header { name: "cookie".clone(), value: edge }) }
+    } else {
+        for h in request.headers { headers.push(h.clone()) }
     }
-    if !had { headers.push(openhub.model.wire.Header { name: "cookie".clone(), value: edge }) }
     openhub.model.wire.Request {
         method: request.method.clone(), url: request.url.clone(), headers, body: request.body.clone()
         events: request.events, socket: request.socket, silence: request.silence
+        pin: if pin_here { pin } else { request.pin.clone() }
     }
 }
 
-/// A sealed value with an edge cookie carries it before the credential, so one vault entry holds both.
-priv fn sealed(credential: str, edge: str) -> str {
-    if edge == "" { return credential.clone() }
-    "OHEDGE1:${edge.len()}:${edge}${credential}"
+/// A sealed value may carry the tunnel edge cookie, certificate pin and tunnel hostname before the
+/// credential, so one vault entry holds all of them.
+priv fn sealed(credential: str, edge: str, pin: str, pin_host: str) -> str {
+    if edge == "" && pin == "" { return credential.clone() }
+    "OHEDGE2:${edge.len()}:${edge}${pin.len()}:${pin}${pin_host.len()}:${pin_host}${credential}"
 }
 
-priv fn unsealed(text: str) -> (str, str) {
-    if !text.starts_with("OHEDGE1:") { return (text.clone(), "") }
-    let rest = text[8..text.len()].clone()
-    let colon = std.text.find(rest.clone(), ":") catch { _ => return (text.clone(), "") }
-    let size = std.text.parse_u64(rest[0..colon].clone()) catch { _ => return (text.clone(), "") }
-    let start = colon + 1
-    if start + size > rest.len() { return (text.clone(), "") }
-    (rest[start + size..rest.len()].clone(), rest[start..start + size].clone())
+priv fn unsealed(text: str) -> (str, str, str, str) {
+    if text.starts_with("OHEDGE2:") {
+        let rest = text[8..text.len()].clone()
+        let c1 = std.text.find(rest.clone(), ":") catch { _ => return (text.clone(), "", "", "") }
+        let n1 = std.text.parse_u64(rest[0..c1].clone()) catch { _ => return (text.clone(), "", "", "") }
+        let a1 = c1 + 1
+        if a1 + n1 > rest.len() { return (text.clone(), "", "", "") }
+        let edge = rest[a1..a1 + n1].clone()
+        let r2 = rest[a1 + n1..rest.len()].clone()
+        let c2 = std.text.find(r2.clone(), ":") catch { _ => return (text.clone(), "", "", "") }
+        let n2 = std.text.parse_u64(r2[0..c2].clone()) catch { _ => return (text.clone(), "", "", "") }
+        let a2 = c2 + 1
+        if a2 + n2 > r2.len() { return (text.clone(), "", "", "") }
+        let pin = r2[a2..a2 + n2].clone()
+        let r3 = r2[a2 + n2..r2.len()].clone()
+        let c3 = std.text.find(r3.clone(), ":") catch { _ => return (text.clone(), "", "", "") }
+        let n3 = std.text.parse_u64(r3[0..c3].clone()) catch { _ => return (text.clone(), "", "", "") }
+        let a3 = c3 + 1
+        if a3 + n3 > r3.len() { return (text.clone(), "", "", "") }
+        let pin_host = r3[a3..a3 + n3].clone()
+        let credential = r3[a3 + n3..r3.len()].clone()
+        return (credential, edge, pin, pin_host)
+    }
+    if text.starts_with("OHEDGE1:") {
+        let rest = text[8..text.len()].clone()
+        let colon = std.text.find(rest.clone(), ":") catch { _ => return (text.clone(), "", "", "") }
+        let size = std.text.parse_u64(rest[0..colon].clone()) catch { _ => return (text.clone(), "", "", "") }
+        let start = colon + 1
+        if start + size > rest.len() { return (text.clone(), "", "", "") }
+        return (rest[start + size..rest.len()].clone(), rest[start..start + size].clone(), "", "")
+    }
+    (text.clone(), "", "", "")
 }
 
 /// Opens the adapter of a kept source and gives it what waited.
@@ -1260,7 +1314,7 @@ priv fn Runner.start(mut r: Runner, mut app: openhub.app.headless.App, source: s
         last_contact: r.kept[k].contact, hub: r.kept[k].hub.clone(), hub_name: r.kept[k].hub_name.clone()
         kind: r.kept[k].kind.clone()
         manage: if r.kept[k].manage == 1 { openhub.model.hub.Manage.Gateway } else { openhub.model.hub.Manage.Direct }
-        edge: r.kept[k].edge.clone()
+        edge: r.kept[k].edge.clone(), pin: r.kept[k].pin.clone(), pin_host: r.kept[k].pin_host.clone()
     }
     r.kept[k].credential = ""
     let .Some(runtime) = openhub.adapter.registry.open(r.kept[k].adapter, source, setup) else { return }

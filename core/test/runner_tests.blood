@@ -1283,3 +1283,41 @@ test "a kept harness under a gateway opens its credential and sends it to the tu
     std.test.assert_eq_str("auth header", if has(sent.payload, "Authorization") { "yes" } else { "no" }, "yes")
     std.test.assert_eq_str("basic", if has(sent.payload, "Basic") { "yes" } else { "no" }, "yes")
 }
+
+test "an OpenTunnel hub pins the certificate on every request under its tunnel hostname" {
+    let p = booting()
+    let gateway_caps = openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+    let open_caps = openhub.adapter.opencode.about.capabilities()
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let pin_host = "oaqwkt2vmfil.opentunnel.xyz"
+    let gw_url = "https://bf876ea15f04cbf7.oaqwkt2vmfil.opentunnel.xyz"
+    let oc_url = "https://0d0e0f0a0b0c0d0e.oaqwkt2vmfil.opentunnel.xyz"
+    let token = "TEST-ONLY-gateway-token-1234567890"
+    let envelope = "OHEDGE2:0:${pin.len()}:${pin}${pin_host.len()}:${pin_host}${token}"
+    p.give(Saved {
+        hubs: [text("h:gw:tunnel"), text("Studio"), int(0)]
+        sources: [
+            text("s1800000000000"), text("h:gw:tunnel"), text("gateway"), text("Studio"), text("gateway"), openhub.port.db.Value.Blob(openhub.model.capability.encode(gateway_caps)), int(0), int(1799999000000), int(1),
+            text("s1800000000001"), text("h:gw:tunnel"), text("opencode"), text("OpenCode"), text("opencode"), openhub.port.db.Value.Blob(openhub.model.capability.encode(open_caps)), int(0), int(1799999000000), int(1)
+        ]
+        addresses: [text("s1800000000000"), text(gw_url), text("s1800000000001"), text(oc_url)]
+        credentials: [text("s1800000000000"), openhub.port.db.Value.Blob([1u8]), text("s1800000000001"), openhub.port.db.Value.Blob([2u8])]
+    })
+    let opened = p.next(openhub.port.frame.VAULT_OPEN)
+    let opened2 = p.next(openhub.port.frame.VAULT_OPEN)
+    let .Some(a) = opened else { assert false; return }
+    let .Some(b) = opened2 else { assert false; return }
+    let env_bytes: Vec<u8> = []
+    env_bytes.push_bytes(envelope)
+    let pass: Vec<u8> = []
+    pass.push_bytes("TEST-ONLY-opencode-pass")
+    if has(a.payload, "s1800000000000") { p.done(a.id, env_bytes); p.done(b.id, pass) } else { p.done(a.id, pass); p.done(b.id, env_bytes) }
+    p.answer("GET $gw_url/v1/hub", 200, "{\"v\":1,\"hub\":\"h:gw:tunnel\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}")
+    let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else {
+        assert pin == ""
+        return
+    }
+    let asked = target(sent)
+    assert asked == "GET $oc_url/api/info"
+    assert has(sent.payload, pin) && has(sent.payload, "Authorization")
+}

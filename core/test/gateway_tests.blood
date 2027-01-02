@@ -305,3 +305,29 @@ test "a remote gateway that refuses the tunnel sign-in keeps the form" {
     for e in refused.events { if e.fact is .SignIn(s) && s is .Form { .. } { form = true } }
     assert form
 }
+
+test "an OpenTunnel pairing code carries its certificate pin and tunnel hostname" {
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let url = "https://bf876ea15f04cbf7.oaqwkt2vmfil.opentunnel.xyz"
+    let code = "{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"url\":\"$url\",\"token\":\"${token()}\",\"pin\":\"$pin\",\"pin_host\":\"oaqwkt2vmfil.opentunnel.xyz\"}"
+    let .Some(pair) = openhub.adapter.gateway.reach.parse(code) else { assert false; return }
+    assert pair.url == url && pair.pin == pin && pair.pin_host == "oaqwkt2vmfil.opentunnel.xyz"
+    // A pin must be a whole SHA-256 and a tunnel hostname must look like a host.
+    assert openhub.adapter.gateway.reach.parse("{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:x\",\"name\":\"X\",\"url\":\"$url\",\"token\":\"${token()}\",\"pin\":\"short\",\"pin_host\":\"x.test\"}").is_none()
+    assert openhub.adapter.gateway.reach.parse("{\"openhub\":\"gateway\",\"v\":1,\"hub\":\"h:x\",\"name\":\"X\",\"url\":\"$url\",\"token\":\"${token()}\",\"pin\":\"$pin\",\"pin_host\":\"not a host\"}").is_none()
+    // Pairing keeps both in the setup (the runner seals them).
+    let st = openhub.adapter.gateway.open("c1", openhub.adapter.contract.Setup { name: "", addresses: [], credential: "" })
+    let probe = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.Probe(code), 100)
+    let pid = match probe.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, head(200), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, pid, chunk("{\"v\":1,\"hub\":\"h:gw:test01\",\"name\":\"Studio\",\"version\":\"0.1.0\",\"harnesses\":[]}"), 102)
+    let done = openhub.adapter.contract.Adapter.receive(mut st, pid, openhub.model.wire.Event.Done, 103)
+    let kept = false
+    for need in done.needs {
+        if need is .Keep(setup) {
+            assert setup.pin == pin && setup.pin_host == "oaqwkt2vmfil.opentunnel.xyz" && setup.edge == ""
+            kept = true
+        }
+    }
+    assert kept
+}

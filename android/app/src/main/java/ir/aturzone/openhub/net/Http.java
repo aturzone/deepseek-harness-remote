@@ -122,7 +122,7 @@ public final class Http implements Router.Worker {
     private void exchange(NetCodec.Request what, Wire wire, Window window, Requests.Request request)
             throws IOException, Sse.TooLarge {
         NetPolicy.Target target = NetPolicy.parse(what.url, "http", "https");
-        wire.connect(target, what.silence, names, factory(what));
+        wire.connect(target, what.silence, names, factory(what), what.pin);
         List<NetCodec.Header> own = new ArrayList<>();
         own.add(new NetCodec.Header("Connection", "close"));
         wire.send(target, what, own);

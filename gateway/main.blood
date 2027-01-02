@@ -35,6 +35,12 @@ priv struct Flags {
     /// Public base of a user-run tunnel that reaches local ports at `<base>/<port>` (for example the
     /// port gateway of a private remote-access edge). Empty keeps direct loopback/LAN addresses.
     public_base: str = ""
+    /// Optional OpenTunnel profile. When set, the external `opentunnel` CLI provides the public
+    /// route for the gateway and every harness, and its certificate is pinned by the phone.
+    opentunnel_profile: str = ""
+    opentunnel_bin: str = "opentunnel"
+    /// Test/deployment override for XDG_DATA_HOME where OpenTunnel keeps its certificate.
+    opentunnel_data: str = ""
 }
 
 priv fn flags(args: Vec<str>) -> Flags needs { std.sys.Env } {
@@ -52,6 +58,9 @@ priv fn flags(args: Vec<str>) -> Flags needs { std.sys.Env } {
         else if key == "--providers" { f.providers = value.clone() }
         else if key == "--home" { f.home = value.clone() }
         else if key == "--public-base" { f.public_base = value.clone() }
+        else if key == "--opentunnel-profile" { f.opentunnel_profile = value.clone() }
+        else if key == "--opentunnel-bin" { f.opentunnel_bin = value.clone() }
+        else if key == "--opentunnel-data" { f.opentunnel_data = value.clone() }
         i += 2
     }
     while f.public_base.ends_with("/") { f.public_base = f.public_base[0..f.public_base.len() - 1].clone() }
@@ -72,14 +81,46 @@ priv fn default_home() -> str needs { std.sys.Env } {
     }
 }
 
+priv struct Edge {
+    pub ok: bool = true
+    pub url: str = ""
+    pub pin: str = ""
+    pub pin_host: str = ""
+    pub error: str = ""
+}
+
+/// Ensures the optional OpenTunnel route for the gateway and returns the URL and certificate pin.
+priv fn tunnel_setup(f: Flags) -> Edge needs { std.sys.Host } {
+    if f.opentunnel_profile == "" { return Edge {} }
+    let tun = openhub.gateway.tunnel.Tunnel {
+        profile: f.opentunnel_profile.clone(), bin: f.opentunnel_bin.clone(), data_home: f.opentunnel_data.clone()
+    }
+    let route = openhub.gateway.tunnel.route_add(tun.clone(), f.port)
+    if !route.ok { return Edge { ok: false, error: route.error } }
+    let cert = openhub.gateway.tunnel.certificate_pin(tun)
+    if !cert.ok { return Edge { ok: false, error: cert.error } }
+    let host = openhub.gateway.tunnel.url_host(route.url.clone())
+    let pin_host = if host.starts_with("${route.name}.") { host[route.name.len() + 1..host.len()].clone() } else { host }
+    Edge { ok: true, url: route.url, pin: cert.pin, pin_host }
+}
+
 priv fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "serve".clone() }
     let f = flags(args)
+    if f.opentunnel_profile != "" && f.public_base != "" {
+        say_err("openhubd: use either --public-base or --opentunnel-profile, not both")
+        return 2u8
+    }
     std.sys.Fs.make_dir_all(f.home.clone())?
     let own = openhub.gateway.state.load(f.home.clone(), f.name.clone())?
     if command == "pairing" {
-        let line = openhub.gateway.state.pairing(own, f.bind.clone(), f.port, f.public_base.clone())
+        let edge = tunnel_setup(f.clone())
+        if !edge.ok {
+            say_err("openhubd: opentunnel: ${edge.error}")
+            return 1u8
+        }
+        let line = openhub.gateway.state.pairing(own, f.bind.clone(), f.port, f.public_base.clone(), edge.url.clone(), edge.pin.clone(), edge.pin_host.clone())
         std.sys.Stdio.write_out(std.bytes.of_str("${line}
 ").view_of())?
         return 0u8
@@ -96,15 +137,46 @@ priv fn run() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malforme
         return 0u8
     }
     if command != "serve" {
-        say_err("usage: openhubd serve|pairing|forget [--bind IP] [--port N] [--name NAME] [--providers FILE] [--home DIR] [--public-base URL]")
+        say_err("usage: openhubd serve|pairing|forget [--bind IP] [--port N] [--name NAME] [--providers FILE] [--home DIR] [--public-base URL | --opentunnel-profile NAME [--opentunnel-bin PATH] [--opentunnel-data DIR]]")
         return 2u8
+    }
+    let edge = tunnel_setup(f.clone())
+    if !edge.ok {
+        say_err("openhubd: opentunnel: ${edge.error}")
+        return 1u8
     }
     let providers = openhub.gateway.providers.load(f.providers.clone())?
     let hub = openhub.gateway.harness.Hub {
         home: f.home.clone(), bind: f.bind.clone(), base_port: f.port, public_base: f.public_base.clone()
+        opentunnel_profile: f.opentunnel_profile.clone(), opentunnel_bin: f.opentunnel_bin.clone(), opentunnel_data: f.opentunnel_data.clone()
     }
-    std.sys.Stdio.write_out(std.bytes.of_str("openhubd ${VERSION}: hub ${own.hub} '${own.name}' on http://${f.bind}:${f.port}
+    if f.opentunnel_profile != "" {
+        let tun = openhub.gateway.tunnel.Tunnel {
+            profile: f.opentunnel_profile.clone(), bin: f.opentunnel_bin.clone(), data_home: f.opentunnel_data.clone()
+        }
+        let index: u64 = 0
+        for p in providers {
+            let port_num = f.port.to_u64() + 10u64 + index
+            if port_num <= 65535u64 {
+                let added = openhub.gateway.tunnel.route_add(tun.clone(), port_num.to_u16())
+                if !added.ok {
+                    say_err("openhubd: opentunnel route for ${p.kind}: ${added.error}")
+                    return 1u8
+                }
+                hub.tunnel_routes.push(openhub.gateway.harness.TunnelRoute {
+                    port: port_num.to_u16(), name: added.name, url: added.url
+                })
+            }
+            index += 1
+        }
+    }
+    if f.opentunnel_profile != "" {
+        std.sys.Stdio.write_out(std.bytes.of_str("openhubd ${VERSION}: hub ${own.hub} '${own.name}' on opentunnel profile ${f.opentunnel_profile}
 ").view_of()) catch { _ => () }
+    } else {
+        std.sys.Stdio.write_out(std.bytes.of_str("openhubd ${VERSION}: hub ${own.hub} '${own.name}' on http://${f.bind}:${f.port}
+").view_of()) catch { _ => () }
+    }
     std.sys.Stdio.write_out(std.bytes.of_str("pairing code: run 'openhubd pairing' on this computer and scan it on the phone
 ").view_of()) catch { _ => () }
     let addr = std.sys.SocketAddr.parse("${f.bind}:${f.port}") catch {
