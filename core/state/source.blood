@@ -28,6 +28,10 @@ pub struct Entry {
     /// The harness kind; the adapter id when it was not set.
     pub kind: str = ""
     pub manage: openhub.model.hub.Manage = openhub.model.hub.Manage.Direct
+    /// Locally paused connection after explicit disconnect (D-155).
+    pub disconnected: bool = false
+    /// Detached from management while preserving local history and the external process.
+    pub detached: bool = false
 }
 
 @derive(Eq)
@@ -42,6 +46,9 @@ pub enum Msg {
     Remove { source: str }
     /// An explicit, confirmed attach of an existing binding to another hub.
     Move { source: str, hub: str, hub_name: str }
+    /// Disconnect locally, optionally detaching an externally owned instance. Nothing is deleted.
+    Disconnect { source: str, detached: bool }
+    Reconnect { source: str }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
 }
 
@@ -54,7 +61,12 @@ pub fn State.find(s: State, id: str) -> Option<u64> {
 
 pub fn State.is_live(s: State, id: str) -> bool {
     let .Some(i) = s.find(id) else { return false }
-    s.entries[i].state == openhub.model.source.State.Live
+    s.entries[i].state == openhub.model.source.State.Live && !s.entries[i].disconnected && !s.entries[i].detached
+}
+
+pub fn State.is_paused(s: State, id: str) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.entries[i].disconnected || s.entries[i].detached
 }
 
 pub fn State.sample_active(s: State) -> bool {
@@ -207,10 +219,28 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
             }
             true
         }
+        .Disconnect { source, detached } => {
+            let .Some(i) = s.find(source) else { return false }
+            if s.entries[i].disconnected == !detached && s.entries[i].detached == detached { return false }
+            s.entries[i].disconnected = !detached
+            s.entries[i].detached = detached
+            if s.entries[i].state == openhub.model.source.State.Live { s.entries[i].state = openhub.model.source.State.Idle }
+            true
+        }
+        .Reconnect { source } => {
+            let .Some(i) = s.find(source) else { return false }
+            if !s.entries[i].disconnected && !s.entries[i].detached { return false }
+            s.entries[i].disconnected = false
+            s.entries[i].detached = false
+            s.entries[i].state = openhub.model.source.State.Connecting
+            s.entries[i].last_failure = Option.None
+            true
+        }
         .Fact { source, fact } => {
             let .Some(i) = s.find(source) else { return false }
             match fact {
                 .SourceState { state } => {
+                    if s.entries[i].disconnected || s.entries[i].detached { return false }
                     if s.entries[i].state == state { return false }
                     if state is .Live { s.entries[i].last_contact = .Some(now) }
                     if state is .Stale { since } { s.entries[i].last_contact = .Some(since) }

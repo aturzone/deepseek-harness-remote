@@ -333,7 +333,10 @@ priv fn Runner.take_in(mut r: Runner, mut app: openhub.app.headless.App, bytes: 
         }
         .Seal(source) => {
             match end {
-                .Done(payload) => r.save_source(source, payload)
+                .Done(payload) => {
+                    if r.kept_at(source.clone()) is .Some(k) { r.kept[k].sealed = payload.clone() }
+                    r.save_source(source, payload)
+                }
                 .Fail(_) => {
                     // The source works until the app closes; afterwards it asks for the sign-in again.
                     r.save_failed = true
@@ -525,6 +528,12 @@ pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: op
             r.attach_hub_name = ""
         }
         .RemoveSource { source } => r.forget(source)
+        .DisconnectSource { source, detached } => {
+            let _ = detached
+            r.close(source.clone())
+            if r.kept_at(source.clone()) is .Some(k) { r.kept[k].started = false }
+        }
+        .ReconnectSource { source } => r.reconnect_source(mut app, source.clone(), now)
         .MoveBinding { source, hub, hub_name } => r.move_binding(source.clone(), hub.clone(), hub_name.clone())
         // Afterwards the state does not have it any more.
         .CloseSession { source, session } => r.save_transcript(app, source, session, now)
@@ -549,7 +558,12 @@ pub fn Runner.dispatch(mut r: Runner, mut app: openhub.app.headless.App, msg: op
         _ => ()
     }
     let before = app.hub.revision
+    let gateway_before = app.hub.gateway.clone()
     r.apply(mut app, openhub.app.headless.Msg.Hub { msg: msg.clone() }, now)
+    if app.hub.gateway != gateway_before {
+        let encoded = openhub.port.db.Value.Text { value: app.hub.gateway.encoded() }
+        r.store([openhub.store.queries.write_meta(openhub.store.queries.META_GATEWAY, encoded)], Job.Cache)
+    }
     r.hold_camera(app)
     // What the user has removed is not left on the home screen.
     if msg is .RemoveSource { .. } { r.show_surface(app, false, now) }
@@ -930,6 +944,21 @@ priv fn Runner.close(mut r: Runner, source: str) {
     r.running.retain { x => x.source != source }
 }
 
+/// Opens a locally paused binding again, using its sealed credential and keeping all local history.
+priv fn Runner.reconnect_source(mut r: Runner, mut app: openhub.app.headless.App, source: str, now: Clock) {
+    if r.at(source.clone()) is .Some(_) { return }
+    let .Some(k) = r.kept_at(source.clone()) else { return }
+    if r.kept[k].credential_pending { return }
+    r.kept[k].started = false
+    let sealed = r.kept[k].sealed.clone()
+    if sealed.len() > 0 {
+        r.kept[k].credential_pending = true
+        if r.send(openhub.port.frame.VAULT_OPEN, openhub.port.vault.call(source.clone(), place_of(source.clone()), sealed), Job.Unseal(source.clone())) { return }
+        r.kept[k].credential_pending = false
+    }
+    if r.kept[k].credential != "" { r.start(mut app, source, now) }
+}
+
 // --- The network
 
 priv fn request_of(request: openhub.model.wire.Request) -> openhub.port.net.Request {
@@ -1175,7 +1204,7 @@ priv fn Runner.waits_edge(r: Runner, source: str) -> bool {
     if hub == "" { return false }
     for each in r.kept {
         if each.hub != hub || each.id == source { continue }
-        if each.capabilities.hub_manage == .Some(true) && (each.sealed.len() > 0 || each.credential_pending || !each.started) { return true }
+        if each.capabilities.hub_manage == .Some(true) && (each.credential_pending || !each.started) { return true }
     }
     false
 }
@@ -1433,19 +1462,35 @@ priv fn Runner.remember(mut r: Runner, source: str, fact: openhub.adapter.contra
         .IndexSnapshot { projects, sessions } => {
             if r.kept[k].stored {
                 let hub = if r.kept[k].hub != "" { r.kept[k].hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
-                r.store(index_statements(source, hub, projects, sessions, true), Job.Cache)
+                let ready = openhub.model.session.ready_only(sessions)
+                r.store(index_statements(source, hub, projects, ready, true), Job.Cache)
             }
         }
         .IndexDelta { projects, sessions, removed } => {
             if !r.kept[k].stored { return }
             let hub = if r.kept[k].hub != "" { r.kept[k].hub.clone() } else { openhub.model.hub.id_for(source.clone()) }
-            let statements = index_statements(source, hub, projects, sessions, false)
+            let ready = openhub.model.session.ready_only(sessions)
+            let statements = index_statements(source, hub, projects, ready, false)
             for id in removed {
                 statements.push(openhub.store.queries.remove_session(source, id))
                 statements.push(openhub.store.queries.remove_transcript(source, id))
                 statements.push(openhub.store.queries.remove_draft(source, id))
             }
             r.store(statements, Job.Cache)
+        }
+        .Chosen { session, model, agent } => {
+            if !r.kept[k].stored { return }
+            let statements: Vec<openhub.port.db.Statement> = []
+            if model is .Some(value) { statements.push(openhub.store.queries.set_session_model(source.clone(), session.clone(), .Some(value.clone()))) }
+            if agent is .Some(value) { statements.push(openhub.store.queries.set_session_agent(source.clone(), session.clone(), .Some(value.clone()))) }
+            if statements.len() > 0 { r.store(statements, Job.Cache) }
+        }
+        .Selection { report } => {
+            if !r.kept[k].stored || report.phase != .Effective { return }
+            let statements: Vec<openhub.port.db.Statement> = []
+            if report.model is .Some(value) { statements.push(openhub.store.queries.set_session_model(source.clone(), report.session.clone(), .Some(value.clone()))) }
+            if report.agent is .Some(value) { statements.push(openhub.store.queries.set_session_agent(source.clone(), report.session.clone(), .Some(value.clone()))) }
+            if statements.len() > 0 { r.store(statements, Job.Cache) }
         }
         .SourceState(state) => {
             let at: Option<i64> = match state {
@@ -1823,7 +1868,7 @@ priv fn Runner.show_kept(mut r: Runner, mut app: openhub.app.headless.App, now: 
             let state = openhub.adapter.contract.Fact.SourceState(openhub.model.source.State.Stale(since))
             let _ = r.dispatch(mut app, openhub.state.hub.Msg.Fact { source: id.clone(), fact: state }, now)
         }
-        let sealed = std.mem.take(mut r.kept[k].sealed)
+        let sealed = r.kept[k].sealed.clone()
         if sealed.len() > 0 {
             r.kept[k].credential_pending = true
             if r.send(openhub.port.frame.VAULT_OPEN, openhub.port.vault.call(id, place_of(id), sealed), Job.Unseal(id.clone())) { continue }

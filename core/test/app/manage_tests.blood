@@ -267,3 +267,192 @@ test "a typed command that gives an agent other rights runs with the second pres
         assert openhub.app.close(p.handle)
     }
 }
+
+test "the second confirmation for a harness default can be refused without a mutation" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.models = true
+        caps.model_default_on_select = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        tell(p, .Fact { source: "s1", fact: .Choices {
+            session: "x"
+            models: [
+                openhub.model.item.Choice { id: "one/old".clone(), name: "Old".clone(), group: "One".clone() },
+                openhub.model.item.Choice { id: "one/fast".clone(), name: "Fast".clone(), group: "One".clone() }
+            ]
+            agents: [], model: .Some("one/old".clone()), agent: .None, usual: ""
+        } })
+        open_screen(mut p, .Models { source: "s1", session: "x" })
+        let main = deck().child("main")
+        // The chosen row is first and cannot be chosen again; row1 is the other model.
+        tap(mut p, main.child("island").child("row1"))
+        let _ = run(mut p, SETTLED)
+        assert shown(p, main.child("default_confirm"))
+        assert look(p, |s| s.model.app.hub.catalog.selection_of("s1", "x") is .None) == .Some(true)
+        tap(mut p, main.child("default_confirm").child("answers").child("first"))
+        let _ = run(mut p, SETTLED)
+        assert !shown(p, main.child("default_confirm"))
+        assert look(p, |s| s.model.app.hub.catalog.selection_of("s1", "x") is .None) == .Some(true)
+        assert look(p, |s| s.model.app.hub.catalog.choices_of("s1", "x") is .Some(c) && c.model == .Some("one/old".clone())) == .Some(true)
+        tap(mut p, main.child("island").child("row1"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, main.child("default_confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.selection_of("s1", "x") is .Some(sel) && sel.phase == .Requested && sel.model == .Some("one/fast".clone()) && sel.default_scope == "harness_default".clone()) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a wrong client or a delayed result after leaving never navigates" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .New { source: "s1" })
+        let island = deck().child("main").child("name").child("island")
+        scrolled(mut p, END)
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        // Wrong source and wrong client are ignored; the operation remains pending.
+        tell(p, .Fact { source: "other", fact: .Created { client_id: "c1".clone(), session: "wrong".clone() } })
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c99".clone(), session: "wrong".clone() } })
+        heard(mut p)
+        assert now_at(p) == (openhub.app.route.Screen.New { source: "s1".clone() })
+        // Leaving cancels the pending navigation; its late result must not open anything.
+        open_screen(mut p, .Hub)
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "late".clone() } })
+        tell(p, .Acted { source: "s1", end: .Done })
+        heard(mut p)
+        assert now_at(p) == openhub.app.route.Screen.Hub
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a matching creation opens its session once and duplicate results are harmless" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        open_screen(mut p, .New { source: "s1" })
+        let island = deck().child("main").child("name").child("island")
+        scrolled(mut p, END)
+        tap(mut p, docked(island))
+        let _ = run(mut p, SETTLED)
+        let made = openhub.model.session.Session { id: "fresh", project: .None, title: "Fresh", state: .Idle, last_activity: .None }
+        tell(p, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [made], removed: [] } })
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "fresh".clone() } })
+        tell(p, .Acted { source: "s1", end: .Done })
+        heard(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "fresh"
+        // A duplicate result cannot jump somewhere else.
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "fresh".clone() } })
+        heard(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "fresh"
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "stopping a managed harness verifies remotely and keeps the local binding" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        change(p, |mut s| {
+            let hub = s.model.app.hub.sources.hub_of("s1")
+            s.model.app.hub.sources.entries.push(openhub.state.source.Entry {
+                id: "gw".clone(), name: "Studio gateway".clone(), adapter: "gateway".clone(), hub: hub.clone(), kind: "gateway".clone()
+                manage: openhub.model.hub.Manage.Gateway, state: .Live, capabilities: openhub.model.capability.Capabilities { hub_manage: .Some(true) }
+            })
+            s.model.app.hub.sources.entries.push(openhub.state.source.Entry {
+                id: "h1".clone(), name: "One".clone(), adapter: "one".clone(), hub: hub.clone(), kind: "one".clone()
+                manage: openhub.model.hub.Manage.Gateway, state: .Live, capabilities: openhub.model.capability.Capabilities { create: true }
+            })
+            s.model.app.hub.gateway.catalogs.push(openhub.state.gateway.Catalog {
+                source: "gw".clone(), hub: hub.clone(), offers: [
+                    openhub.model.hub.HarnessOffer { kind: "one".clone(), name: "One".clone(), installed: true, running: true, detail: "running".clone() }
+                ]
+            })
+            let _ = s.model.app.hub.access.set_changes("gw".clone(), true)
+            s.model.app.revision += 1
+        })
+        open_screen(mut p, .HubDetail { hub: "h:s1" })
+        let main = deck().child("main")
+        scrolled(mut p, END)
+        tap(mut p, main.child("harnesses").child("island").child("list").child("remove1"))
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, END)
+        tap(mut p, main.child("harnesses").child("island").child("list").child("remove_confirm1").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.sources.entry("h1".clone()) is .Some(_)) == .Some(true)
+        assert look(p, |s| s.model.app.hub.gateway.operation_of("gw".clone(), "one".clone()) is .Some(op) && op.phase == .Pending) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a new session with a default-changing model needs an extra explicit confirmation" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.start_with = true
+        caps.model_default_on_select = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        tell(p, .Fact { source: "s1", fact: .Choices {
+            session: "", models: [openhub.model.item.Choice { id: "one/fast".clone(), name: "Fast".clone(), group: "One".clone() }]
+            agents: [], model: .None, agent: .None, usual: "Deep"
+        } })
+        open_screen(mut p, .New { source: "s1" })
+        let main = deck().child("main")
+        tap(mut p, main.child("setup").child("island").child("model"))
+        let _ = run(mut p, SETTLED)
+        tap(mut p, main.child("island").child("row0"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_model.clone()) == .Some("one/fast".clone())
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("name").child("island")))
+        let _ = run(mut p, SETTLED)
+        // First press only asks: no session creation has been dispatched.
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(false)
+        assert look(p, |s| s.model.start_default_ask) == .Some(true)
+        assert shown(p, main.child("default_start_confirm"))
+        tap(mut p, main.child("default_start_confirm").child("answers").child("first"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_default_ask) == .Some(false)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(false)
+        // Second run with consent carries the default side effect in the command.
+        scrolled(mut p, END)
+        tap(mut p, docked(main.child("name").child("island")))
+        let _ = run(mut p, SETTLED)
+        scrolled(mut p, END)
+        tap(mut p, main.child("default_start_confirm").child("answers").child("second"))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.start_default_ask) == .Some(false)
+        assert look(p, |s| s.model.start_default_ok) == .Some(true)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        assert openhub.app.close(p.handle)
+    }
+}
+
+test "a question asked beside a session opens only for its own operation result" {
+    provide { Host } {
+        let p = phone(openhub.app.open([]), false)
+        silent(p)
+        let caps = EVERY
+        caps.beside = true
+        tell(p, .Fact { source: "s1", fact: .CapabilityChanged(caps) })
+        tell(p, .Fact { source: "s1", fact: .Sessions { filter: .Beside { session: "x".clone() }, sessions: [], more: false, next: .None } })
+        open_screen(mut p, .Related { source: "s1", session: "x" })
+        let main = deck().child("main")
+        write(mut p, openhub.screen.fields.beside_text(), "Why?")
+        tap(mut p, docked(main.child("ask").child("island")))
+        let _ = run(mut p, SETTLED)
+        assert look(p, |s| s.model.app.hub.catalog.busy("s1")) == .Some(true)
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "other".clone(), session: "wrong".clone() } })
+        heard(mut p)
+        assert now_at(p) == (openhub.app.route.Screen.Related { source: "s1".clone(), session: "x".clone() })
+        tell(p, .Fact { source: "s1", fact: .Created { client_id: "c1".clone(), session: "beside".clone() } })
+        heard(mut p)
+        assert now_at(p) is .Session { session, .. } && session == "beside"
+        assert openhub.app.close(p.handle)
+    }
+}

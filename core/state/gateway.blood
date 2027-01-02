@@ -1,5 +1,5 @@
-/// What a hub gateway reported it can run or already runs (D-150, #193). The list belongs to the gateway
-/// binding of one hub; a hub with no gateway has no list and offers no add action.
+/// What a hub gateway reported it can run or already runs (D-150, #193), and the verified lifecycle
+/// outcomes of operations sent to it (G01-D5). The list belongs to the gateway binding of one hub.
 namespace openhub.state.gateway
 
 @derive(Eq)
@@ -9,13 +9,26 @@ pub struct Catalog {
     pub offers: Vec<openhub.model.hub.HarnessOffer> = []
 }
 
+@derive(Eq, std.Json)
+pub struct Operation {
+    pub source: str
+    pub hub: str
+    pub kind: str
+    pub operation: str
+    pub phase: openhub.model.lifecycle.Phase = openhub.model.lifecycle.Phase.Pending
+    pub detail: str = ""
+}
+
 @derive(Eq)
 pub struct State {
     pub catalogs: Vec<Catalog> = []
+    pub operations: Vec<Operation> = []
 }
 
 pub enum Msg {
     Offers { source: str, hub: str, offers: Vec<openhub.model.hub.HarnessOffer> }
+    Start { source: str, hub: str, kind: str, operation: str }
+    Report { source: str, report: openhub.model.lifecycle.Report }
 }
 
 /// The offers of a hub, or an empty list when no gateway answered for it.
@@ -37,6 +50,21 @@ pub fn State.source_of(s: State, hub: str) -> str {
     ""
 }
 
+pub fn State.operation_of(s: State, source: str, kind: str) -> Option<Operation> {
+    let out: Option<Operation> = .None
+    for each in s.operations {
+        if each.source == source && each.kind == kind { out = .Some(each.clone()) }
+    }
+    out
+}
+
+pub fn State.operation(s: State, source: str, operation: str) -> Option<Operation> {
+    for each in s.operations {
+        if each.source == source && each.operation == operation { return .Some(each.clone()) }
+    }
+    .None
+}
+
 /// Returns whether anything visible changed.
 pub fn on(mut s: State, move msg: Msg) -> bool {
     match msg {
@@ -50,12 +78,60 @@ pub fn on(mut s: State, move msg: Msg) -> bool {
             s.catalogs.push(Catalog { source, hub, offers })
             true
         }
+        .Start { source, hub, kind, operation } => {
+            for each in s.operations {
+                if each.source == source && each.operation == operation {
+                    return each.phase == .Pending && each.kind == kind && each.hub == hub
+                }
+            }
+            if s.operations.len() >= 32 {
+                let gone = Operation { source: "", hub: "", kind: "", operation: "" }
+                let _ = s.operations.remove(0) catch { NotFound {} => gone }
+            }
+            s.operations.push(Operation { source, hub, kind, operation, phase: .Pending })
+            true
+        }
+        .Report { source, report } => {
+            let at: Option<u64> = .None
+            for i in 0..s.operations.len() {
+                if s.operations[i].source != source { continue }
+                if report.operation != "" && s.operations[i].operation == report.operation { at = .Some(i); break }
+                if report.operation == "" && s.operations[i].kind == report.kind && at is .None { at = .Some(i) }
+            }
+            let .Some(i) = at else { return false }
+            if s.operations[i].phase == report.phase && s.operations[i].detail == report.detail { return false }
+            s.operations[i].phase = report.phase
+            s.operations[i].detail = report.detail.clone()
+            if report.phase == .Stopped {
+                for c in 0..s.catalogs.len() {
+                    if s.catalogs[c].source != source { continue }
+                    for o in 0..s.catalogs[c].offers.len() {
+                        if s.catalogs[c].offers[o].kind == report.kind {
+                            s.catalogs[c].offers[o].running = false
+                            s.catalogs[c].offers[o].detail = "stopped".clone()
+                        }
+                    }
+                }
+            }
+            true
+        }
     }
 }
 
-/// Forget the catalog of a binding that left.
+pub fn State.encoded(s: State) -> str { std.json.encode(s.operations) }
+
+pub fn restore_operations(value: str) -> Vec<Operation> {
+    let list = std.json.decode<Vec<Operation>>(value) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<Operation> = []
+    let start: u64 = if list.len() > 32 { list.len() - 32 } else { 0 }
+    for i in start..list.len() { out.push(list[i].clone()) }
+    out
+}
+
+/// Forget the catalog and operations of a binding that left.
 pub fn State.forget(mut s: State, source: str) -> bool {
-    let before = s.catalogs.len()
+    let before = s.catalogs.len() + s.operations.len()
     s.catalogs.retain { c => c.source != source }
-    s.catalogs.len() != before
+    s.operations.retain { o => o.source != source }
+    s.catalogs.len() + s.operations.len() != before
 }

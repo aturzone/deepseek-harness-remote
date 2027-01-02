@@ -18,6 +18,8 @@ pub struct Run {
     pub mode: str
     pub port: u16
     pub pid: u32
+    /// `/proc/<pid>/stat` start time of the process this gateway spawned, for ownership.
+    pub started: u64 = 0
     pub credential: str
     /// The phone-facing address (tunnel route URL or direct/port-gateway).
     pub address: str = ""
@@ -34,6 +36,14 @@ pub struct Added {
     pub port: u16 = 0
     pub credential: str = ""
     pub address: str = ""
+}
+
+/// The verified outcome of a stop request. `stopped` is returned only after the owned process is gone.
+pub struct Removal {
+    pub kind: str
+    pub status: str = "unknown"
+    pub detail: str = ""
+    pub pid: u32 = 0
 }
 
 pub struct TunnelRoute {
@@ -74,7 +84,7 @@ pub fn Hub.offers(s: Hub, providers: Vec<openhub.gateway.providers.Provider>) ->
     for p in providers {
         let in_runs = match s.find(p.kind.clone()) { .Some(i) => s.runs[i].port > 0, .None => false }
         let port = match s.find(p.kind.clone()) { .Some(i) => s.runs[i].port, .None => 0 }
-        let orphan = !in_runs && live_pid(s.home.clone(), p.kind.clone(), openhub.gateway.providers.program_of(p.clone())) > 0
+        let orphan = !in_runs && live_pid(s.home.clone(), p.kind.clone()) > 0
         let run = in_runs || orphan
         let detail = if in_runs { "running on port ${port}" } else if orphan { "running" } else if openhub.gateway.harness.installed(p.clone()) { "installed" } else { "not found" }
         out.push(Offer {
@@ -125,7 +135,7 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
     if port_num > 65535u64 { return Added { error: "no port left for a harness" } }
     let port = port_num.to_u16()
     // A harness left from an earlier gateway process would hold the port without being tracked here.
-    let orphan = live_pid(s.home.clone(), kind.clone(), openhub.gateway.providers.program_of(p.clone()))
+    let orphan = live_pid(s.home.clone(), kind.clone())
     if orphan > 0 {
         stop_pid(orphan)
         forget_pid(s.home.clone(), kind.clone())
@@ -154,8 +164,11 @@ pub fn Hub.add(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, k
         s.runs.retain { r => r.kind != kind }
         return Added { error: "the harness did not start; check ${log}" }
     }
-    let spawned = pid_file(s.home.clone(), kind.clone())
-    if spawned > 0 { s.runs[at].pid = spawned }
+    let (spawned, started) = pid_meta(s.home.clone(), kind.clone())
+    if spawned > 0 {
+        s.runs[at].pid = spawned
+        s.runs[at].started = started
+    }
     let ready = wait_ready(p.clone(), s.bind.clone(), port, folder.clone(), credential_seed.clone(), log.clone(), address.clone(), mut s.runs, at)
     if ready is .None {
         stop_pid(s.runs[at].pid)
@@ -200,7 +213,8 @@ priv fn start(p: openhub.gateway.providers.Provider, bind: str, port: u16, folde
     let result = child.detach()
     match result {
         .Ok(_) => {
-            std.sys.write_text("${folder}/pid", "${pid}\n") catch { _ => () }
+            let started = proc_start(pid)
+            std.sys.write_text("${folder}/pid", "${pid} ${started}\n") catch { _ => () }
             true
         }
         .Err(std.sys.IoDetachError { child, .. }) => {
@@ -305,36 +319,86 @@ priv fn password_from_log(body: str) -> str {
     ""
 }
 
-/// Stop one harness by kind. True when it was running and is now stopped.
-pub fn Hub.remove(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, kind: str) -> bool needs { std.sys.Host } {
-    let .Some(p) = openhub.gateway.providers.find(providers, kind.clone()) else { return false }
-    if s.find(kind.clone()) is .Some(i) {
-        let run = s.runs[i].clone()
-        stop_pid(run.pid)
-        forget_pid(s.home.clone(), kind.clone())
-        s.runs.retain { r => r.kind != run.kind }
-        return true
+/// Stop one harness by kind and return a verified outcome. Never removes recovery metadata until the
+/// owned process is proven gone. An unrelated or reused process is refused and left untouched.
+pub fn Hub.remove(mut s: Hub, providers: Vec<openhub.gateway.providers.Provider>, kind: str) -> Removal needs { std.sys.Host } {
+    let .Some(p) = openhub.gateway.providers.find(providers, kind.clone()) else {
+        return Removal { kind: kind.clone(), status: "unavailable", detail: "unknown harness kind" }
     }
-    // A harness started before this gateway process: its pid file still names it.
-    let pid = live_pid(s.home.clone(), kind.clone(), openhub.gateway.providers.program_of(p))
-    if pid == 0 { return false }
-    stop_pid(pid)
-    forget_pid(s.home.clone(), kind.clone())
-    true
+    let _ = p
+    let tracked = s.find(kind.clone())
+    let (file_pid, file_start) = pid_meta(s.home.clone(), kind.clone())
+    let pid = match tracked {
+        .Some(i) => s.runs[i].pid
+        .None => file_pid
+    }
+    let expected = match tracked {
+        .Some(i) => s.runs[i].started
+        .None => file_start
+    }
+    if pid == 0 {
+        return Removal { kind: kind.clone(), status: "unavailable", detail: "no running harness" }
+    }
+    let (start, state) = proc_now(pid)
+    let gone = start == 0 || state == "Z" || state == "X"
+    if gone {
+        if tracked is .Some(_) {
+            // A process this gateway started is already gone: nothing is left running.
+            forget_run(mut s, s.home.clone(), kind.clone())
+            return Removal { kind: kind.clone(), status: "stopped", detail: "already exited", pid }
+        }
+        return Removal { kind: kind.clone(), status: "unavailable", detail: "process is not running", pid }
+    }
+    if expected == 0 || start != expected {
+        return Removal { kind: kind.clone(), status: "refused", detail: "process identity is stale or unrelated", pid }
+    }
+    let signaled = try {
+        std.sys.Process.kill(pid.to_u64(), 15)?
+        true
+    } catch { _ => false }
+    if !signaled {
+        let (after, after_state) = proc_now(pid)
+        if after == 0 || after_state == "Z" || after_state == "X" || after != expected {
+            forget_run(mut s, s.home.clone(), kind.clone())
+            return Removal { kind: kind.clone(), status: "stopped", detail: "already exited", pid }
+        }
+        return Removal { kind: kind.clone(), status: "refused", detail: "termination signal was refused", pid }
+    }
+    let tries: u64 = 0
+    while tries < 20 {
+        tries += 1
+        std.time.sleep(std.time.millis(50))
+        let (now, now_state) = proc_now(pid)
+        if now == 0 || now_state == "Z" || now_state == "X" {
+            forget_run(mut s, s.home.clone(), kind.clone())
+            return Removal { kind: kind.clone(), status: "stopped", detail: "", pid }
+        }
+        if now != expected {
+            // The original process exited and the PID was reused; never signal the new process.
+            forget_run(mut s, s.home.clone(), kind.clone())
+            return Removal { kind: kind.clone(), status: "stopped", detail: "", pid }
+        }
+    }
+    Removal { kind: kind.clone(), status: "failed", detail: "process still running after stop request", pid }
 }
 
-/// The pid of a still-running harness from its pid file, or 0 when it is not that program.
-priv fn live_pid(home: str, kind: str, program: str) -> u32 needs { std.sys.Fs } {
-    let pid = pid_file(home, kind)
-    if pid == 0 { return 0 }
-    let base = program.split("/")[program.split("/").len() - 1]
-    let cmd = std.sys.Fs.read_text("/proc/${pid}/cmdline") catch { _ => "" }
-    if cmd == "" || !cmd.contains(base) { return 0 }
-    pid
+priv fn forget_run(mut s: Hub, home: str, kind: str) needs { std.sys.Host } {
+    s.runs.retain { r => r.kind != kind }
+    forget_pid(home, kind)
 }
 
-priv fn pid_file(home: str, kind: str) -> u32 needs { std.sys.Fs } {
+/// PID and process start time from the pid file. A legacy file has start 0 and is not trusted for ownership.
+priv fn pid_meta(home: str, kind: str) -> (u32, u64) needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text("${home}/harness/${kind}/pid") catch { _ => "" }
+    let words = text.split(" ")
+    if words.len() == 0 { return (0u32, 0u64) }
+    let pid = parse_u32(words[0])
+    if words.len() < 2 { return (pid, 0u64) }
+    let started = std.text.parse_u64(words[1].trim()) catch { _ => 0u64 }
+    (pid, started)
+}
+
+priv fn parse_u32(text: str) -> u32 {
     let value: u64 = 0
     for i in 0..text.len() {
         let c = text.byte(i)
@@ -343,6 +407,38 @@ priv fn pid_file(home: str, kind: str) -> u32 needs { std.sys.Fs } {
         if value > 4294967295u64 { return 0 }
     }
     value.to_u32()
+}
+
+priv fn pid_file(home: str, kind: str) -> u32 needs { std.sys.Fs } {
+    pid_meta(home, kind).0
+}
+
+/// The process start time and state from `/proc/<pid>/stat`, or 0 when it is gone.
+priv fn proc_now(pid: u32) -> (u64, str) needs { std.sys.Fs } {
+    if pid == 0 { return (0u64, "") }
+    let raw = std.sys.Fs.read_text("/proc/${pid}/stat") catch { _ => "" }
+    if raw == "" { return (0u64, "") }
+    let close = std.text.rfind(raw.clone(), ")") catch { NotFound {} => return (0u64, "") }
+    if close + 1 >= raw.len() { return (0u64, "") }
+    let rest = raw[close + 1..raw.len()].trim().clone()
+    let fields = rest.split(" ")
+    if fields.len() <= 19 { return (0u64, "") }
+    let state = fields[0].clone()
+    let started = std.text.parse_u64(fields[19].trim()) catch { _ => 0u64 }
+    (started, state)
+}
+
+priv fn proc_start(pid: u32) -> u64 needs { std.sys.Fs } {
+    proc_now(pid).0
+}
+
+/// The pid of a still-running harness from its pid file, or 0 when it is not that owned process.
+priv fn live_pid(home: str, kind: str) -> u32 needs { std.sys.Fs } {
+    let (pid, expected) = pid_meta(home, kind)
+    if pid == 0 || expected == 0 { return 0 }
+    let (start, state) = proc_now(pid)
+    if start == 0 || start != expected || state == "Z" || state == "X" { return 0 }
+    pid
 }
 
 priv fn forget_pid(home: str, kind: str) needs { std.sys.Host } {

@@ -455,6 +455,32 @@ test "removing a source closes, deletes and destroys its key" {
     assert p.source("s7") is .None && p.next(openhub.port.frame.NET_HTTP) is .None
 }
 
+test "disconnect and detach keep credentials and history until explicit forget" {
+    for detached in [false, true] {
+        let p = live()
+        p.collect()
+        p.sent = []
+        let _ = p.hub(openhub.state.hub.Msg.DisconnectSource { source: "s7", detached })
+        let .Some(entry) = p.source("s7") else { assert false; return }
+        assert !p.app.hub.live("s7")
+        if detached { assert entry.detached } else { assert entry.disconnected }
+        let _ = entry
+        assert p.next(openhub.port.frame.DB_TX) is .None && p.next(openhub.port.frame.VAULT_FORGET) is .None
+        assert p.next(openhub.port.frame.NET_HTTP) is .None
+        let _ = p.hub(openhub.state.hub.Msg.ReconnectSource { source: "s7" })
+        let .Some(reconnected) = p.source("s7") else { assert false; return }
+        assert reconnected.state is .Connecting
+        let _ = reconnected
+        let .Some(open) = p.next(openhub.port.frame.VAULT_OPEN) else { assert false; return }
+        let bytes: Vec<u8> = []
+        bytes.push_bytes(WORD)
+        p.done(open.id, bytes)
+        assert p.next(openhub.port.frame.DB_TX) is .None && p.next(openhub.port.frame.VAULT_FORGET) is .None
+        let .Some(sent) = p.next(openhub.port.frame.NET_HTTP) else { assert false; return }
+        assert target(sent).starts_with("GET $HOME/api/info")
+    }
+}
+
 test "a look is saved on this phone and the source hears nothing of it" {
     let p = live()
     p.collect()

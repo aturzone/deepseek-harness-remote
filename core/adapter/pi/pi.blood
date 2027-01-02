@@ -92,6 +92,11 @@ priv struct Sent {
     client: str
 }
 
+priv struct PendingChoice {
+    session: str
+    model: str
+}
+
 priv struct QueuedPos {
     session: str
     client: str
@@ -124,6 +129,8 @@ pub struct State {
     priv index_dirty: bool = false
     priv index_ready: bool = false
     priv stream_ready: bool = false
+    /// Accepted model changes that await the next index readback (D-156).
+    priv selections: Vec<PendingChoice> = []
 }
 
 /// `setup` has no address while the source is being connected.
@@ -329,6 +336,16 @@ priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mu
             }
         }
         .QueueGet { session } => if s.talk_at(session) is .Some(t) { s.talks[t].queue_loading = false; s.talks[t].queue_dirty = false }
+        .SetModel { call, session, model } => {
+            let phase = if end is .Failed(.Refused { .. }) { openhub.model.selection.Phase.Refused }
+                else if end is .Unavailable || end is .Unsupported { openhub.model.selection.Phase.Unavailable }
+                else { openhub.model.selection.Phase.Unknown }
+            let report = openhub.model.selection.Report {
+                session: session.clone(), model: .Some(model.clone()), phase
+            }
+            s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
+            s.finish(call, end.clone(), mut out)
+        }
         other => s.finish(call_of(other), end.clone(), mut out)
     }
 }
@@ -361,6 +378,13 @@ priv fn State.broke(mut s: State, move use: Use, why: openhub.model.wire.Why, mu
         }
         .Create { call, client, .. } => {
             s.forget(client)
+            s.finish(call, failed(failure), mut out)
+        }
+        .SetModel { call, session, model } => {
+            let report = openhub.model.selection.Report {
+                session: session.clone(), model: .Some(model.clone()), phase: openhub.model.selection.Phase.Unknown
+            }
+            s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
             s.finish(call, failed(failure), mut out)
         }
         other => s.finish(call_of(other), failed(failure), mut out),
@@ -546,8 +570,12 @@ priv fn State.answered(
             s.finish(call, openhub.adapter.contract.End.Done, mut out)
         }
         .SetModel { call, session, model } => {
-            s.change_model(session, model, mut out)
+            s.selections.push(PendingChoice { session: session.clone(), model: model.clone() })
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: session.clone(), model: .Some(model.clone()), phase: openhub.model.selection.Phase.Accepted
+            } }, mut out)
             s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            s.request_index(mut out)
         }
         _ => ()
     }
@@ -885,6 +913,7 @@ priv fn State.index_body(mut s: State, body: str, mut out: Out) {
     s.projects = index.projects
     s.index_loading = false
     s.index_ready = true
+    s.settle_selections(mut out)
     s.tell(s.snapshot_fact(), mut out)
     if s.phase == Phase.Joining {
         s.maybe_live(mut out)
@@ -897,6 +926,7 @@ priv fn State.index_body(mut s: State, body: str, mut out: Out) {
 
 priv fn State.index_failed(mut s: State, end: openhub.adapter.contract.End, mut out: Out) {
     s.index_loading = false
+    s.fail_selections(mut out)
     if s.phase == Phase.Live {
         let calls = std.mem.take(mut s.index_calls)
         for call in calls { s.finish(call, end.clone(), mut out) }
@@ -923,6 +953,27 @@ priv fn State.set_title(mut s: State, session: str, title: str, mut out: Out) {
     let _ = old
     s.infos[i].title = title.clone()
     s.tell(openhub.adapter.contract.Fact.IndexDelta { projects: [], sessions: [s.session_of(s.infos[i].clone())], removed: [] }, mut out)
+}
+
+priv fn State.settle_selections(mut s: State, mut out: Out) {
+    for each in s.selections {
+        let actual = ""
+        for info in s.infos { if info.id == each.session { actual = info.model.clone() } }
+        s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+            session: each.session.clone(), model: if actual == "" { .Some(each.model.clone()) } else { .Some(actual.clone()) }
+            phase: if actual == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+        } }, mut out)
+    }
+    s.selections = []
+}
+
+priv fn State.fail_selections(mut s: State, mut out: Out) {
+    for each in s.selections {
+        s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+            session: each.session.clone(), model: .Some(each.model.clone()), phase: openhub.model.selection.Phase.Unknown
+        } }, mut out)
+    }
+    s.selections = []
 }
 
 priv fn State.change_model(mut s: State, session: str, model: str, mut out: Out) {
@@ -1313,7 +1364,8 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
         .ReadChoices(session) => {
             s.get(Use.Models { call, session }, "/api/models", mut out)
         }
-        .SetModel { session, model } => {
+        .SetModel { session, model, allow_default } => {
+            let _ = allow_default
             let slash = std.text.find(model, "/") catch { NotFound {} => model.len() }
             let provider = if slash < model.len() { model[0..slash].clone() } else { "" }
             let id = if slash < model.len() { model[slash + 1..model.len()].clone() } else { model.clone() }
