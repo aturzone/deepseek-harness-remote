@@ -291,7 +291,7 @@ priv fn since(line: str) -> str {
     if line.contains("\"RequestOpened\"") && line.len() > 4 {
         line = "${line[0..line.len() - 4]},\"can_wait\":false,\"late\":false${line[line.len() - 4..line.len()]}"
     }
-    line = line.replace("\"limits\":true}", "\"limits\":true,\"run_items\":true,\"export\":true,\"deny_reasons\":true,\"accounts\":true,\"edit_items\":true,\"edit_files\":true,\"edit_worktrees\":true,\"edit_instructions\":true,\"edit_automations\":true,\"edit_rules\":true,\"serve\":true,\"start_with\":true,\"mentions\":true,\"statistics\":true,\"edit_results\":true,\"environment\":true,\"edit_project\":true,\"import_sessions\":true,\"web_search\":true,\"edit_settings\":true,\"resize\":${line.contains("\"terminals\":true")},\"make_pictures\":true,\"save_files\":true,\"pass_on\":true,\"detach\":true,\"updates\":true,\"send_later\":true,\"rights\":false,\"goals\":false,\"devices\":false,\"pins\":false,\"keep_open\":false,\"retry\":false,\"settings\":false,\"installs\":false,\"folders\":false,\"probes\":false,\"job_output\":false,\"addresses\":false}")
+    line = line.replace("\"limits\":true}", "\"limits\":true,\"run_items\":true,\"export\":true,\"deny_reasons\":true,\"accounts\":true,\"edit_items\":true,\"edit_files\":true,\"edit_worktrees\":true,\"edit_instructions\":true,\"edit_automations\":true,\"edit_rules\":true,\"serve\":true,\"start_with\":true,\"mentions\":true,\"statistics\":true,\"edit_results\":true,\"environment\":true,\"edit_project\":true,\"import_sessions\":true,\"web_search\":true,\"edit_settings\":true,\"resize\":${line.contains("\"terminals\":true")},\"make_pictures\":true,\"save_files\":true,\"pass_on\":true,\"detach\":true,\"updates\":true,\"send_later\":true,\"rights\":false,\"goals\":false,\"devices\":false,\"pins\":false,\"keep_open\":false,\"retry\":false,\"settings\":false,\"installs\":false,\"folders\":false,\"probes\":false,\"job_output\":false,\"addresses\":false,\"model_default_on_select\":false}")
     if !line.contains("\"pinned\"") {
         line = line.replace("\"folder\":\"/home/user/work\"}", "\"folder\":\"/home/user/work\",\"pinned\":false}")
             .replace("\"}],\"more\"", "\",\"pinned\":false}],\"more\"")
@@ -1324,4 +1324,106 @@ test "when another device was faster with another answer, this phone does not cl
     assert r.closed_by("per_1") == .Some(openhub.model.request.ClosedBy.AnotherClient)
     r.answer("POST /api/session/ses_a/permission/per_1/reply", 404, "{}")
     r.ended(call, openhub.adapter.contract.End.Unavailable)
+}
+
+test "a model change is accepted before readback and only readback makes it effective" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m2" })
+    assert r.at("POST /api/session/ses_a/model").body == "{\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}}"
+    r.answer("POST /api/session/ses_a/model", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let accepted = false
+    let effective = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "ses_a" {
+            if report.phase == .Accepted && report.model == .Some("p/m2") { accepted = true }
+            if report.phase == .Effective { effective = true }
+        }
+    }
+    assert accepted && !effective && r.session("ses_a").model == ""
+    assert r.asks("GET /api/session/ses_a")
+    r.answer("GET /api/session/ses_a", 200, "{\"data\":${row("ses_a", ",\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}")}}")
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "ses_a" && report.phase == .Effective && report.model == .Some("p/m2") { effective = true }
+    }
+    assert effective && r.session("ses_a").model == "p/m2"
+}
+
+test "a refused model change never becomes effective" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m2" })
+    r.answer("POST /api/session/ses_a/model", 404, "{\"_tag\":\"NotFoundError\"}")
+    r.ended(call, openhub.adapter.contract.End.Unavailable)
+    let effective = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.phase == .Effective { effective = true }
+    }
+    assert !effective && r.session("ses_a").model == ""
+}
+
+// --- G01-R2: selection correlation and readback races
+
+test "a pre-existing readback does not settle a newer selection and native events settle only their kind" {
+    let r = live()
+    // A read for an unknown session is already in flight before the selection.
+    r.say("session.created", "{\"sessionID\":\"other\"}")
+    // The adapter asks for the unknown session's details.
+    assert r.asks("GET /api/session/other")
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m2", operation: "opA".clone() })
+    r.answer("POST /api/session/ses_a/model", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    assert r.asks("GET /api/session/ses_a")
+    // The old readback for another session cannot settle the selection.
+    r.answer("GET /api/session/other", 200, "{\"data\":${row("other", "")}}")
+    let early = false
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opA" && report.phase == .Effective { early = true } }
+    assert !early
+    // An agent event while the model selection is pending leaves the model pending.
+    r.say("session.agent.selected", "{\"sessionID\":\"ses_a\",\"agent\":\"plan\"}")
+    let model_effective = false
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opA" && report.phase == .Effective { model_effective = true } }
+    assert !model_effective
+    r.answer("GET /api/session/ses_a", 200, "{\"data\":${row("ses_a", ",\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}")}}")
+    let effective = false
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opA" && report.phase == .Effective && report.model == .Some("p/m2".clone()) { effective = true } }
+    assert effective
+}
+
+test "a native model event before HTTP acknowledgement is authoritative and a late acknowledgement is harmless" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m2", operation: "opB".clone() })
+    r.say("session.model.selected", "{\"sessionID\":\"ses_a\",\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}}")
+    r.answer("POST /api/session/ses_a/model", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let effective = false
+    let accepted = false
+    for e in r.events {
+        if e.fact is .Selection { report } && report.operation == "opB" {
+            if report.phase == .Effective && report.model == .Some("p/m2".clone()) { effective = true }
+            if report.phase == .Accepted { accepted = true }
+        }
+    }
+    assert effective && !accepted && !r.asks("GET /api/session/ses_a")
+}
+
+test "fork metadata readback resolves a selection and malformed readback resolves unknown" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m2", operation: "opF".clone() })
+    r.answer("POST /api/session/ses_a/model", 204, "")
+    r.ended(call, openhub.adapter.contract.End.Done)
+    r.answer("GET /api/session/ses_a", 200, "{\"data\":${row("ses_a", ",\"fork\":{\"sessionID\":\"main1\"},\"model\":{\"id\":\"m2\",\"providerID\":\"p\"}")}}")
+    assert r.asks("GET /api/experimental/session/ses_a/side/metadata")
+    r.answer("GET /api/experimental/session/ses_a/side/metadata", 200, "{\"data\":{\"mainSessionID\":\"main1\"}}")
+    let effective = false
+    for e in r.events { if e.fact is .Selection { report } && report.operation == "opF" && report.phase == .Effective { effective = true } }
+    assert effective
+    // A malformed readback resolves the operation honestly as unknown instead of staying accepted.
+    let m = live()
+    let c2 = m.send(openhub.adapter.contract.Command.SetModel { session: "ses_a", model: "p/m3", operation: "opM".clone() })
+    m.answer("POST /api/session/ses_a/model", 204, "")
+    m.ended(c2, openhub.adapter.contract.End.Done)
+    m.answer("GET /api/session/ses_a", 200, "{}")
+    let unknown = false
+    for e in m.events { if e.fact is .Selection { report } && report.operation == "opM" && report.phase == .Unknown { unknown = true } }
+    assert unknown
 }

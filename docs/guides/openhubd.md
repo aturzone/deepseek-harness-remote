@@ -162,10 +162,13 @@ phones then have to pair again.
    gateway starts it, the phone seals the harness credential, and the new harness appears under
    the same hub as its own binding with its real adapter.
 4. Repeat for a second harness or kind. New sessions then choose **Hub → Harness → Agent**.
-5. A harness added through the gateway has **Remove harness** on its row (after the normal
-   confirmation). The gateway stops it on the computer and the phone forgets the binding; the
-   sessions kept on the phone stay as history. If the gateway process was restarted and no longer
-   knows a harness it started earlier, it finds the pid file under its home and stops that process.
+5. A harness added through the gateway has **Stop harness** on its row (after the normal
+   confirmation). The gateway verifies that the owned process ended and reports pending, stopped,
+   failed, refused, offline, unavailable or unknown truthfully. Stopping never forgets the phone
+   binding, sign-in or history: **Forget on this phone** is a separate confirmation under Source.
+   If the gateway process was restarted and no longer knows a harness it started earlier, it checks
+   the pid file and process start identity before signalling; a stale or unrelated process is left
+   running and refused.
 6. A live direct harness under another hub on this phone can be attached to this hub from
    **Attach an existing harness**, after a confirmation naming the harness and both hubs. Its
    sessions and sealed credential follow the binding and the old hub disappears when it is empty.
@@ -185,7 +188,7 @@ All `/v1/*` routes require `Authorization: Bearer <token>` and refuse browser `O
 | `GET /v1/hub` | Hub id/name/version and the harness list with `installed` / `running` / `detail` |
 | `GET /v1/harnesses` | The same harness offers |
 | `POST /v1/harnesses/add` `{"kind":"…"}` | Start (or return) a harness and return its adapter id, address and credential for one binding |
-| `POST /v1/harnesses/remove` `{"kind":"…"}` | Stop that harness process on the computer; the phone binding is removed separately |
+| `POST /v1/harnesses/remove` `{"kind":"…","operation":"…"}` | Stop the owned harness process within a bounded wait and return `{ok, status, operation, kind, detail, pid}`. `status` is `stopped` only after verified exit; `failed`, `refused` or `unavailable` is reported otherwise. The phone binding is never removed by this route. |
 
 The response to `add` carries the harness credential to the phone over this private channel.
 The credential is sealed in the phone vault like every other source credential (I-9) and is
@@ -200,6 +203,18 @@ never written into a screen, snapshot, log or fixture.
 - The harness-run bootstrap asks the harness's agent to run the install command; the phone does not
   transport the binary itself, and there is no non-Linux prebuilt gateway in the 0.1.0 release.
   Providers must already be installed for the hub user (`dsh`, `opencode`, `pi-web`).
-- A gateway restart now recognises still-running harness processes from their pid files for
-  offers/remove, but it cannot recover a lost harness credential; adding that kind again restarts it.
+- A gateway restart recognises still-running harness processes from their pid files only when the
+  recorded process start time still matches. Stale or unrelated processes are not
+  signalled. It cannot recover a lost harness credential; adding that kind again restarts it.
+- Old gateway replies without `status` are treated as unverified/unknown, never as stopped.
 - Hub-level agent aliases/defaults and the sealed OGP transport remain open under #192/#193.
+
+
+## Verified lifecycle outcomes (G01-R2)
+
+`POST /v1/harnesses/remove` echoes the exact `operation` and `kind` and reports a verified
+status. A stop is `stopped` only after the gateway has observed the owned process gone using its
+`/proc/<pid>/stat` start identity; missing/unreadable/malformed observations are unknown and retain
+recovery metadata. Replacement (`add`) refuses to start while an earlier process has an unresolved
+termination outcome, and metadata-write failure does not leave an unowned child. Existing persisted
+operations are restored as honest `unknown` recovery evidence rather than repeated automatically.

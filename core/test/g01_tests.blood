@@ -1,0 +1,218 @@
+/// G01 bounded regression coverage: readiness, truthful selection, lifecycle outcomes and source semantics.
+namespace openhub.test.g01
+
+priv fn fire(mut h: openhub.state.hub.State, move msg: openhub.state.hub.Msg) -> Vec<openhub.adapter.contract.Command> {
+    let out: Vec<openhub.adapter.contract.Command> = []
+    for each in openhub.state.hub.on(mut h, move msg, 10, 10) {
+        if each is .Ask { ask } { out.push(ask.command.clone()) }
+    }
+    out
+}
+
+priv fn hub(caps: openhub.model.capability.Capabilities) -> openhub.state.hub.State {
+    let h = openhub.state.hub.State {}
+    h.sources.entries.push(openhub.state.source.Entry { id: "s1", name: "Studio", adapter: "a", state: .Live, capabilities: caps })
+    h
+}
+
+priv fn with_session(session: openhub.model.session.Session) -> openhub.state.hub.State {
+    let h = hub(openhub.model.capability.Capabilities { create: true, models: true, agents: true })
+    h.sessions.sessions.push(openhub.state.session.SessionEntry { source: "s1", session: session.clone() })
+    h.catalog.choices.push(openhub.state.catalog.Choices {
+        source: "s1", session: "x"
+        models: [openhub.model.item.Choice { id: "one/fast".clone(), name: "Fast".clone(), group: "One".clone() }]
+        agents: [openhub.model.item.Choice { id: "plan".clone(), name: "Plan".clone(), group: "".clone() }]
+        model: .Some("one/old".clone()), agent: .Some("build".clone())
+    })
+    h
+}
+
+test "an incomplete session cannot receive its first prompt until readiness is verified" {
+    let h = with_session(openhub.model.session.Session {
+        id: "x", project: .None, title: "New", state: .Idle, last_activity: .None, readiness: "configuring"
+    })
+    let _ = fire(mut h, .ComposeSet { source: "s1", session: "x", text: "Hello" })
+    let tries = fire(mut h, .Send { source: "s1", session: "x" })
+    assert tries.len() == 0
+    let direct = fire(mut h, .Act { source: "s1", command: .Prompt {
+        client_id: "c1", session: "x", text: "Hello", mode: .Send, files: []
+    } })
+    assert direct.len() == 0
+    // The session row changes to ready only through an authoritative index fact.
+    let _ = fire(mut h, .Fact { source: "s1", fact: .IndexDelta { projects: [], sessions: [
+        openhub.model.session.Session { id: "x", project: .None, title: "New", state: .Idle, last_activity: .None }
+    ], removed: [] } })
+    let sent = fire(mut h, .Send { source: "s1", session: "x" })
+    assert sent.len() == 1 && sent[0] is .Prompt { session, .. } && session == "x"
+}
+
+test "selection states stay distinct until effective readback and stale phases cannot regress" {
+    let h = with_session(openhub.model.session.Session {
+        id: "x", project: .None, title: "New", state: .Idle, last_activity: .None, model: "one/old", agent: "build"
+    })
+    let acts = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    assert acts.len() == 1
+    let model_op = match acts[0] { .SetModel { operation, .. } => operation, _ => "".clone() }
+    assert model_op != ""
+    let requested = h.catalog.selection_of("s1", "x") ?? openhub.state.catalog.SelectionState { source: "", session: "" }
+    assert requested.phase == .Requested && requested.model == .Some("one/fast")
+    assert h.catalog.choices[0].model == .Some("one/old")
+    let _ = fire(mut h, .Acted { source: "s1", end: .Done })
+    assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Requested
+    assert h.catalog.choices[0].model == .Some("one/old") && h.sessions.sessions[0].session.model == "one/old"
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/fast"), phase: .Accepted, operation: model_op.clone(), kind: "model".clone(), requested: "one/fast".clone(), accepted: "one/fast".clone()
+    } } })
+    assert h.catalog.choices[0].model == .Some("one/old")
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/Fast"), phase: .Normalized, operation: model_op.clone(), kind: "model".clone(), requested: "one/fast".clone(), accepted: "one/Fast".clone(), normalized: "one/Fast".clone()
+    } } })
+    let normalized = h.catalog.selection_of("s1", "x") ?? openhub.state.catalog.SelectionState { source: "", session: "" }
+    assert normalized.phase == .Normalized && normalized.model == .Some("one/Fast")
+    assert h.catalog.choices[0].model == .Some("one/old")
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/Fast"), phase: .Effective, operation: model_op.clone(), kind: "model".clone(), requested: "one/fast".clone(), accepted: "one/Fast".clone(), normalized: "one/Fast".clone(), effective: "one/Fast".clone(), observed: "one/Fast".clone()
+    } } })
+    assert h.catalog.choices[0].model == .Some("one/Fast")
+    assert h.sessions.sessions[0].session.model == "one/Fast"
+    // A delayed acceptance for the same request is older than the effective readback.
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/fast"), phase: .Accepted, operation: model_op.clone(), kind: "model".clone(), requested: "one/fast".clone(), accepted: "one/fast".clone()
+    } } })
+    assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Effective && open.model == .Some("one/Fast")
+    assert h.catalog.choices[0].model == .Some("one/Fast")
+
+    // Agent refusal is recorded and leaves the effective choice unchanged.
+    let agent_act = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
+    let agent_op = match agent_act[0] { .SetAgent { operation, .. } => operation, _ => "".clone() }
+    let _ = fire(mut h, .Acted { source: "s1", end: .Failed(.Refused { words: "no".clone() }), operation: agent_op.clone() })
+    assert h.catalog.choices[0].agent == .Some("build")
+    assert h.catalog.selection_of_kind("s1", "x", "agent") is .Some(open) && open.phase == .Refused
+    assert h.catalog.selection_of_kind("s1", "x", "model") is .Some(open) && open.phase == .Effective
+}
+
+test "a model that may change a harness default needs the additional confirmation before dispatch" {
+    let caps = openhub.model.capability.Capabilities {
+        create: true, models: true, agents: true, start_with: true, model_default_on_select: true
+    }
+    let h = hub(caps)
+    assert h.capabilities("s1").model_default_on_select
+    // No session selected yet, but the hub still holds the consent gate.
+    let no = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    assert no.len() == 0
+    let create_no = fire(mut h, .Act { source: "s1", command: .Create {
+        client_id: "c1", folder: "/w", title: "", model: "one/fast"
+    } })
+    assert create_no.len() == 0
+    let ok = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast", allow_default: true } })
+    assert ok.len() == 1 && ok[0] is .SetModel { allow_default, .. } && allow_default
+    let create_ok = fire(mut h, .Act { source: "s1", command: .Create {
+        client_id: "c1", folder: "/w", title: "", model: "one/fast", allow_default: true
+    } })
+    assert create_ok.len() == 1 && create_ok[0] is .Create { allow_default, .. } && allow_default
+    // Catalog readback says what the harness reports; durable persistence remains unknown.
+    let _ = fire(mut h, .Fact { source: "s1", fact: .ModelDefault { report: openhub.model.selection.DefaultReport {
+        model: "one/fast".clone()
+    } } })
+    assert h.catalog.default_of("s1") is .Some(open) && open.model == "one/fast" && open.persisted is .None
+}
+
+test "gateway removal has an operation identity and only a verified outcome marks it stopped" {
+    let h = hub(openhub.model.capability.Capabilities { hub_manage: .Some(true) })
+    let _ = fire(mut h, .AllowChanges { source: "s1", on: true })
+    let _ = fire(mut h, .Gateway { msg: .Offers { source: "s1", hub: "h:s", offers: [
+        openhub.model.hub.HarnessOffer { kind: "k".clone(), name: "K".clone(), installed: true, running: true, detail: "running".clone() }
+    ] } })
+    let asks = fire(mut h, .Act { source: "s1", command: .GatewayRemove { kind: "k".clone() } })
+    assert asks.len() == 1
+    let op = match asks[0].clone() { .GatewayRemove { operation, .. } => operation, _ => "".clone() }
+    assert op != ""
+    assert h.gateway.operation_of("s1", "k") is .Some(open) && open.operation == op && open.phase == .Pending
+    // Missing, mismatched, wrong-kind or unrelated outcomes never settle the operation.
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: "".clone(), kind: "k".clone(), phase: .Stopped, detail: "".clone(), hub: "h:s1".clone()
+    } } })
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: "other".clone(), kind: "k".clone(), phase: .Stopped, detail: "".clone(), hub: "h:s1".clone()
+    } } })
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: op.clone(), kind: "wrong".clone(), phase: .Stopped, detail: "".clone(), hub: "h:s1".clone()
+    } } })
+    assert h.gateway.operation_of("s1", "k") is .Some(open) && open.phase == .Pending
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: op.clone(), kind: "k".clone(), phase: .Accepted, detail: "".clone(), hub: "h:s1".clone()
+    } } })
+    assert h.gateway.operation_of("s1", "k") is .Some(open) && open.phase == .Accepted
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: op.clone(), kind: "k".clone(), phase: .Stopped, detail: "".clone(), hub: "h:s1".clone()
+    } } })
+    assert h.gateway.operation_of("s1", "k") is .Some(open) && open.phase == .Stopped
+    assert !h.gateway.offers("h:s")[0].running
+    // A duplicate or conflicting late terminal report cannot replace the verified result.
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Lifecycle { report: openhub.model.lifecycle.Report {
+        operation: op.clone(), kind: "k".clone(), phase: .Failed, detail: "late".clone(), hub: "h:s1".clone()
+    } } })
+    assert h.gateway.operation_of("s1", "k") is .Some(open) && open.phase == .Stopped
+}
+
+test "disconnect and detach preserve the binding and history, while only forget removes it" {
+    let h = hub(openhub.model.capability.Capabilities { create: true })
+    h.sessions.sessions.push(openhub.state.session.SessionEntry {
+        source: "s1", session: openhub.model.session.Session { id: "x", project: .None, title: "Keep", state: .Idle, last_activity: .Some(5) }
+    })
+    let _ = fire(mut h, .DisconnectSource { source: "s1", detached: false })
+    assert h.sources.entry("s1") is .Some(entry) && entry.disconnected && !h.live("s1")
+    assert h.sessions.find_session("s1", "x") is .Some(_)
+    let _ = fire(mut h, .DisconnectSource { source: "s1", detached: true })
+    assert h.sources.entry("s1") is .Some(entry) && entry.detached && !h.live("s1")
+    let resumed = fire(mut h, .ReconnectSource { source: "s1" })
+    assert resumed.len() >= 1 && h.sources.entry("s1") is .Some(entry) && !entry.disconnected && !entry.detached
+    assert h.sessions.find_session("s1", "x") is .Some(_)
+    let _ = fire(mut h, .RemoveSource { source: "s1" })
+    assert h.sources.entry("s1") is .None && h.sessions.find_session("s1", "x") is .None
+}
+
+test "a source paused locally ignores late adapter events until it is reconnected" {
+    let h = hub(openhub.model.capability.Capabilities { create: true })
+    let _ = fire(mut h, .DisconnectSource { source: "s1", detached: false })
+    let _ = fire(mut h, .Fact { source: "s1", fact: .SourceState(.Live) })
+    assert !h.live("s1")
+    let _ = fire(mut h, .ReconnectSource { source: "s1" })
+    assert h.sources.entry("s1") is .Some(entry) && entry.state == .Connecting
+    let _ = fire(mut h, .Fact { source: "s1", fact: .SourceState(.Live) })
+    assert h.live("s1")
+}
+
+test "pending and unknown lifecycle recovery metadata round trips through ordinary meta" {
+    let s = openhub.state.gateway.State {}
+    let ops: Vec<openhub.state.gateway.Operation> = [
+        openhub.state.gateway.Operation {
+            source: "s1".clone(), hub: "h".clone(), kind: "one".clone(), operation: "op1".clone()
+            phase: .Pending, detail: "".clone()
+        },
+        openhub.state.gateway.Operation {
+            source: "s1".clone(), hub: "h".clone(), kind: "two".clone(), operation: "op2".clone()
+            phase: .Unknown, detail: "lost".clone()
+        }
+    ]
+    let text = openhub.state.gateway.State { operations: ops.clone() }.encoded()
+    let back = openhub.state.gateway.restore_operations(text)
+    assert back.len() == 2 && back[0].operation == "op1" && back[0].phase == .Unknown && back[0].detail == "recovery-required"
+    assert back[1].operation == "op2" && back[1].phase == .Unknown
+    assert openhub.state.gateway.restore_operations("not json").len() == 0
+    assert s.encoded() == "[]"
+    let h = hub(openhub.model.capability.Capabilities {})
+    assert h.restore_gateway(back)
+    assert h.gateway.operation("s1", "op1") is .Some(open) && open.phase == .Unknown && open.detail == "recovery-required"
+    assert h.gateway.operation("s1", "op2") is .Some(open) && open.phase == .Unknown
+}
+
+test "only ready sessions are eligible for the cached index" {
+    let all: Vec<openhub.model.session.Session> = [
+        openhub.model.session.Session { id: "ready", project: .None, title: "Ready", state: .Idle, last_activity: .None },
+        openhub.model.session.Session { id: "pending", project: .None, title: "Pending", state: .Idle, last_activity: .None, readiness: "configuring".clone() },
+        openhub.model.session.Session { id: "partial", project: .None, title: "Partial", state: .Failed, last_activity: .None, readiness: "partial".clone() }
+    ]
+    let cached = openhub.model.session.ready_only(all)
+    assert cached.len() == 1 && cached[0].id == "ready"
+}

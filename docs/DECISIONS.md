@@ -2236,6 +2236,59 @@ milestone gate; D-93's "no product gateway code before M5" is lifted only for th
 | Pairing and pin | The pairing JSON adds `pin` (lower-case SHA-256 of the leaf certificate DER from `<data>/opentunnel/<profile>/certificate.pem`) and `pin_host` (the tunnel hostname suffix from the gateway route URL). The parser accepts both only together and validates the hex digest and host syntax. The phone keeps both in the sealed gateway credential (`OHEDGE2` vault envelope, backward compatible with `OHEDGE1`) and injects the pin on every request whose host is `pin_host` or a subdomain of it, covering the gateway and all harness routes; the `ra_session` edge cookie remains scoped separately to the gateway host. TLS still checks the hostname; the Java `Wire` socket then checks the SHA-256 of the established leaf certificate and fails with `CERTIFICATE` before sending request bytes when it differs. |
 | Evidence and limits | Host-side evidence: real provisioned profile and real `openhubd` — pairing carried the https URL, pin and `pin_host`; the pin matched `openssl` SHA-256 of the certificate; `GET /v1/hub` over the public route returned 200; harness add returned a public `https://<route>.<tunnel-host>` address, a request reached the local harness, and remove stopped the local port. Fake-CLI tests covered route add/remove/errors; Java host tests covered pin match/mismatch; Blood tests covered pairing validation, sealed `OHEDGE2` and pin injection under the tunnel suffix. A real phone over the public tunnel was not run because the test phone Wi-Fi has no internet egress. The OGP Noise sealed channel of D-113 is still not implemented: certificate pinning closes the operator-certificate gap for TLS but is not a replacement for OGP end-to-end sealing. |
 
+### D-154 G01 authorized: first-release five-harness scope and G00–G13 stage order
+
+2027-01-02. Owner approval after independent G00 review passed candidate
+`openhub-g00-472723960458ffb7d04630e5738836a074a7182c-clean-G00-R2` and authorized G01. This records
+ENG-01 and the architectural direction accepted in G00-R2.
+
+| Topic | Decision |
+| --- | --- |
+| Scope and direction | The first product release requires complete applicable support for **OpenCode, DeepSeek Harness, Codex, Pi and Claude Code**. A Hub is a physical computer/server; OpenHub Agent identity belongs persistently to the Hub, independent of native harness preset. Harness, native preset, provider, model, execution and conversation are distinct concepts; agent identity, character and history survive execution-configuration changes. |
+| Delivery and review order | Owner-approved order: G00 baseline/architecture (PASSED), G01 immediate lifecycle and selection correctness, G02 persistent domain and migration, G03 catalogs/capabilities/command contracts, G04 gateway/OGP design proof, G05 managed gateway and enrollment, G06 persistent agent services/agent-first UI/OpenCode, G07 DeepSeek Harness, G08 Codex, G09 Atlas continuity proof, G10 native Pi RPC, G11 Claude Code, G12 five-harness integration acceptance, G13 independent final audit. Every later stage still requires its own independent review stop and authorization. |
+| Milestone and version rules | This approval permits G01 work and records the expanded direction without claiming **M0** has passed. Existing milestone acceptance requirements and outstanding M0 obligations remain. Version policy stays in `0.0.1x`; no release, merge or publication is authorized by this record. Build the architecture in the five-harness order above, not the older `HARNESS-ROLLOUT` order; that document and the roadmap, timeline and hub plan are reconciled to this record. |
+| G01 only | G01 implements only the six bounded correction areas of issues #194–#199. It does not implement schema v10, the full persistent agent/execution domain (G02), contextual catalogs/resolver (G03), OGP/gateway proofs (G04), managed gateway/device enrollment (G05), agent-first redesign/complete harness stages (G06–G11), cross-harness transitions/Atlas proof (G09), or release publication (G13). |
+
+### D-155 Lifecycle semantics: stop, disconnect, detach, remove, forget, uninstall and uncertain outcome
+
+2027-01-02. Owner approval of ENG-02. A requested remote action must never implicitly destroy local
+credentials, history, bindings or recovery information.
+
+| Operation | Meaning and required boundary |
+| --- | --- |
+| Stop managed harness | Ask the managed process/instance to stop; keep local binding, credential, history and recovery information until an outcome is verified. A stop success does not imply local forget. |
+| Disconnect this phone | Stop using the connection locally without deleting remote configuration or local history. |
+| Detach external instance | Stop managing an externally owned instance while preserving local history and making clear the external process is unaffected. |
+| Remove configuration | Remove a binding/configuration only where supported and explicitly confirmed; no hidden credential/history destruction. |
+| Explicit local forget | A separate, deliberate confirmation that clearly states local deletions and remaining remote state; this is the only path that destroys the local sealed credential/history as specified. |
+| Uninstall | Only where genuinely supported; never show a non-functional control. |
+| Pending / uncertain outcome | Show pending, refused, offline, unavailable or unknown truthfully; retain management/recovery information until established; keep ambiguous operations unavailable. |
+| G01 scope | G01 may correct the existing private management gateway under bounded D-152/D-153 implementation scope. This does **not** authorize expanded gateway functionality, production remote exposure, new trust architecture or G05 infrastructure. |
+
+### D-156 Truthful model/agent selection and DSH default-mutation policy
+
+2027-01-02. Owner approval of ENG-04. Selection state must distinguish requested, pending, accepted,
+normalized, effective, observed, reported default and durable default persistence instead of treating
+HTTP/command acceptance as effective configuration.
+
+| Topic | Decision |
+| --- | --- |
+| States | Maintain distinct states for requested selection, pending operation, accepted selection, server-normalized selection, effective session configuration, observed turn configuration, current reported harness default, durable default persistence when independently verifiable, and partial/refused/unavailable/unknown outcomes. |
+| Default side effect | Before any operation that may modify a harness-wide default, disclose the affected scope and obtain additional explicit confirmation. This applies to an existing-session model change and to creating a new session with an explicit model. Prefer a session-only operation if one exists; if only a default-changing operation exists, explain that consequence and require consent before dispatch. Cancellation before submission causes no mutation. |
+| Evidence and readback | Never claim durable default persistence merely because session selection succeeded or a catalog returned a matching value. Use safe observable readback (for DSH, `models/catalog` default and session projections); never retrieve broad secret-bearing settings documents to determine selection state. |
+| Scope | Implement the bounded selection/readback behavior in G01-D3 (issue #196); full contextual catalogs, capability descriptors and cross-harness resolver remain G03; full DSH version parity remains G07. Preserve unrelated existing sessions and existing direct OpenCode/DSH/pi-web flows. |
+
+### D-157 G01 issue authority, branch and bounded gateway corrections
+
+2027-01-02. Owner approval of ENG-03 after G00-R2 PASS.
+
+| Authority | Scope |
+| --- | --- |
+| GitHub actions | Authorized to create the six G01 child issues (#194–#199), apply existing repository labels, update those newly created issues with progress/evidence/review references, create an isolated G01 branch/worktree, make coherent local commits referencing the issues, push the dedicated G01 review branch and open a non-merging draft pull request targeting the authorized integration branch. |
+| Prohibitions | Do not push to `main`, force-push, merge, publish releases, modify tags/published artifacts, or close/relabel existing deep-review or blocked issues. New G01 issues are not automatically closed; use non-closing `Refs #N`. Keep the accepted `team/hub-model` baseline intact. |
+| Holds | #189–#193 remain open with current `status/deep-review` holds. #193 remains blocked; #97, #98 and #112 remain blocked. An epic or blocked issue does not authorize implementation. ENG-05–ENG-12 remain for their future gates and are not G01 prerequisites. |
+| Bounded gateway scope | G01-D5 may correct false termination acknowledgement inside the existing private management gateway under D-152/D-153. No G05 instance registry, device enrollment, OGP, durable multi-instance supervision, new transport privilege or production remote access enters G01. |
+
 ## 3. Open items for the owner
 
 None of these blocks M0 planning. Each has a default that applies unless the owner says otherwise. Q-1, Q-2 and Q-6 are resolved by D-22, D-23 and D-25, Q-4 by D-106 and D-114, Q-7 by D-117; their numbers are not reused.

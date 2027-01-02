@@ -16,8 +16,10 @@ pub struct Info {
     pub parent: str = ""
     pub mode: str = ""
     pub label: str = ""
-    /// `provider/model`, with `#effort`.
+    /// Authoritative `next` `provider/model`, with `#effort`. Empty when only history exists.
     pub model: str = ""
+    /// Historical last-used model, kept separately from the effective next selection.
+    pub last_model: str = ""
     pub preset: str = ""
     /// The preset can still be changed.
     pub open: bool = false
@@ -199,9 +201,8 @@ pub fn facts(p: std.json.Cursor, mut out: Info) {
         out.label = text(s, "label")
     }
     if child(v, "modelSelection") is .Some(m) {
-        let used = child(m, "next")
-        if used is .None { used = child(m, "lastUsed") }
-        if used is .Some(chosen) { out.model = model_id(chosen) }
+        if child(m, "next") is .Some(chosen) { out.model = model_id(chosen) } else { out.model = "" }
+        if child(m, "lastUsed") is .Some(used) { out.last_model = model_id(used) } else { out.last_model = "" }
     }
     // A list of sessions has only some of these, and says nothing about the others.
     if child(v, "permissions") is .Some(p) { out.rights = text(p, "currentValue") }
@@ -261,6 +262,18 @@ pub fn goal(info: Info) -> Option<openhub.model.standing.Goal> {
     })
 }
 
+/// The normalized model of a `session/selectModel` answer, or empty when it gave none.
+pub fn selection_model(value: str) -> str {
+    let .Some(c) = child(std.json.Cursor.new(value), "selected") else { return "" }
+    return model_id(c)
+}
+
+/// The model that `models/catalog` reports as the current default, or empty when it does not say.
+pub fn default_model(value: str) -> str {
+    let .Some(c) = child(std.json.Cursor.new(value), "default") else { return "" }
+    return model_id(c)
+}
+
 /// `provider/model`, with `#effort` when there is one. A provider id has no slash.
 priv fn model_id(c: std.json.Cursor) -> str {
     let model = text(c, "model")
@@ -270,6 +283,12 @@ priv fn model_id(c: std.json.Cursor) -> str {
 }
 
 /// The fields of a selection made by `model_id`, without braces. Empty when the text is not one.
+/// The provider/model part without the effort suffix, for normalization checks.
+pub fn model_base(id: str) -> str {
+    let hash = std.text.rfind(id.clone(), "#") catch { NotFound {} => id.len() }
+    id[0..hash].clone()
+}
+
 pub fn model_fields(id: str) -> str {
     let slash = id.find("/") catch { NotFound {} => return "" }
     let provider = id[0..slash].clone()

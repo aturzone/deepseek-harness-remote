@@ -77,7 +77,7 @@ priv enum Use {
     Remains { session: str, forms: bool }
     /// The server did not know a request that was answered here. `end` is what it said.
     Again { call: u64, request: str, end: openhub.adapter.contract.End }
-    One { session: str }
+    One { session: str, operation: str = "" }
     Input { request: str }
     Newest { session: str }
     Inbox { session: str }
@@ -96,6 +96,9 @@ priv enum Use {
     Trees { call: u64, session: str, path: str }
     /// A call whose only result is whether it worked.
     Plain { call: u64 }
+    /// Model and agent changes wait for their own fresh effective readback (D-156).
+    SetModel { call: u64, session: str, model: str, operation: str = "" }
+    SetAgent { call: u64, session: str, agent: str, operation: str = "" }
     Switch { call: u64, session: str }
     Usage { call: u64, session: str }
     Models { call: u64 }
@@ -111,7 +114,7 @@ priv enum Use {
     /// The same, to be saved.
     Taken { call: u64, session: str, name: str }
     /// Whether a copied session is a question beside another one. The session itself does not say it.
-    Kin { info: openhub.adapter.opencode.read.Info }
+    Kin { info: openhub.adapter.opencode.read.Info, operation: str = "" }
     Branch { call: u64 }
     Base { call: u64 }
     Diff { call: u64 }
@@ -152,7 +155,8 @@ priv enum Step {
 /// The call that waits for the exchange, or 0.
 priv fn call_of(use: Use) -> u64 {
     match use {
-        .Verify(call) | .Plain(call) | .Models(call) | .Agents(call) | .Branch(call) | .Base(call) | .Diff(call) => call
+        .Verify(call) | .Plain(call) | .Models(call) | .Agents(call) | .Branch(call) | .Base(call) | .Diff(call)
+        | .SetModel { call, .. } | .SetAgent { call, .. } => call
         .Older { call, .. } | .Output { call, .. } | .Shells { call, .. } | .ShellText { call, .. } | .Prompt { call, .. } | .Reply { call, .. } | .Again { call, .. } | .Create { call, .. }
         | .Switch { call, .. } | .Usage { call, .. } | .Items { call, .. } | .Topic { call, .. } | .Then { call, .. } | .Trees { call, .. }
         | .Bytes { call, .. } | .Taken { call, .. } | .Usual { call } | .First { call, .. } | .Form { call, .. } => call
@@ -299,11 +303,21 @@ priv struct Sent {
     id: str
 }
 
+priv struct PendingChoice {
+    session: str
+    operation: str
+    kind: str
+    model: str
+    agent: str
+}
+
 pub struct State {
     priv source: str
     priv setup: openhub.adapter.contract.Setup
     priv sign: Option<Sign> = Option.None
     priv phase: Phase = Phase.Off
+    /// Increments for each live connection so stale responses can be ignored.
+    priv generation: u64 = 0
     /// The address in use.
     priv at: u64 = 0
     /// Addresses that failed since the last success.
@@ -353,6 +367,8 @@ pub struct State {
     /// The form that is on the screen.
     priv held_form: Option<openhub.adapter.opencode.forms.Held> = Option.None
     priv next_form: u64 = 1
+    /// Model or agent changes accepted by the server, waiting for effective readback.
+    priv selections: Vec<PendingChoice> = []
 }
 
 /// `setup` has no address while the source is being connected.
@@ -596,6 +612,20 @@ priv fn State.lost(mut s: State, use: Use, end: openhub.adapter.contract.End, mu
         }
         // The next connection asks again.
         .Form { form, step: .Poll, .. } => s.poll_later(form, out.now)
+        .SetModel { call, session, model, operation } => {
+            s.fail_selection(session.clone(), operation.clone(), phase_of(end.clone()), "lost", mut out)
+            s.finish(call, end.clone(), mut out)
+        }
+        .SetAgent { call, session, agent, operation } => {
+            s.fail_selection(session.clone(), operation.clone(), phase_of(end.clone()), "lost", mut out)
+            s.finish(call, end.clone(), mut out)
+        }
+        .One { session, operation } => {
+            if operation != "" { s.fail_selection(session.clone(), operation, phase_of(end.clone()), "lost", mut out) }
+        }
+        .Kin { info, operation } => {
+            if operation != "" { s.fail_selection(info.id.clone(), operation, phase_of(end.clone()), "lost", mut out) }
+        }
         // The batch ends for all of its parts.
         .Models(_) | .Agents(_) | .Items { .. } | .Branch(_) | .Base(_) | .Diff(_) | .First { .. } => ()
         other => s.finish(call_of(other), end.clone(), mut out)
@@ -629,7 +659,10 @@ priv fn State.broke(mut s: State, move use: Use, why: openhub.model.wire.Why, mu
         .Usual { call } => s.gather(call, .None, mut out)
         .Items { call, kind } => s.lacks(call, kind, failed(failure), mut out)
         .Branch(call) | .Base(call) | .Diff(call) | .First { call, .. } => s.compared(call, .Some(failed(failure)), mut out)
-        .Kin(info) => s.know(info, mut out)
+        .Kin { info, operation } => {
+            if operation != "" { s.fail_selection(info.id.clone(), operation, openhub.model.selection.Phase.Unknown, "lost", mut out) }
+            s.know(info, mut out)
+        }
         .Socket(terminal) => s.terminal_over(terminal, mut out)
         .Screen(terminal) => s.terminal_over(terminal, mut out)
         // The next one asks again.
@@ -808,18 +841,25 @@ priv fn State.answered(
             s.close(request, by, mut out)
             s.finish(call, openhub.adapter.contract.End.Unavailable, mut out)
         }
-        .One(session) => {
+        .One { session, operation } => {
             if !good {
+                if operation != "" { s.fail_selection(session.clone(), operation.clone(), phase_of(end.clone()), "readback", mut out) }
                 if status == 404 { s.gone(session, mut out) }
                 return
             }
             if openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
-                let .Some(info) = openhub.adapter.opencode.read.info(c) else { return }
+                let .Some(info) = openhub.adapter.opencode.read.info(c) else {
+                    if operation != "" { s.fail_selection(session.clone(), operation.clone(), openhub.model.selection.Phase.Unknown, "readback", mut out) }
+                    return
+                }
                 if info.fork != "" && info.parent == "" && s.besides.lookup(info.id) is .None {
-                    s.get(Use.Kin(info.clone()), "/api/experimental/session/${openhub.adapter.opencode.api.escape(info.id)}/side/metadata", mut out)
+                    s.get(Use.Kin { info: info.clone(), operation }, "/api/experimental/session/${openhub.adapter.opencode.api.escape(info.id)}/side/metadata", mut out)
                 } else {
+                    if operation != "" { s.settle_selection(info.clone(), operation.clone(), mut out) }
                     s.know(info, mut out)
                 }
+            } else if operation != "" {
+                s.fail_selection(session.clone(), operation.clone(), openhub.model.selection.Phase.Unknown, "readback", mut out)
             }
         }
         .Input(request) => {
@@ -927,6 +967,37 @@ priv fn State.answered(
             }
             s.finish(call, end, mut out)
         }
+        .SetModel { call, session, model, operation } => {
+            if good {
+                // A native event may already have resolved this operation; late HTTP acceptance is then only an end.
+                if s.has_selection(session.clone(), operation.clone()) {
+                    s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                        session: session.clone(), model: .Some(model.clone()), phase: openhub.model.selection.Phase.Accepted
+                        operation: operation.clone(), kind: "model", generation: .Some(s.generation), requested: model.clone(), accepted: model.clone()
+                    } }, mut out)
+                    s.get(Use.One { session: session.clone(), operation: operation.clone() }, openhub.adapter.opencode.api.session(session.clone(), ""), mut out)
+                }
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            } else {
+                s.fail_selection(session.clone(), operation.clone(), phase_of(end.clone()), "selection", mut out)
+                s.finish(call, end, mut out)
+            }
+        }
+        .SetAgent { call, session, agent, operation } => {
+            if good {
+                if s.has_selection(session.clone(), operation.clone()) {
+                    s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                        session: session.clone(), agent: .Some(agent.clone()), phase: openhub.model.selection.Phase.Accepted
+                        operation: operation.clone(), kind: "agent", generation: .Some(s.generation), requested: agent.clone(), accepted: agent.clone()
+                    } }, mut out)
+                    s.get(Use.One { session: session.clone(), operation: operation.clone() }, openhub.adapter.opencode.api.session(session.clone(), ""), mut out)
+                }
+                s.finish(call, openhub.adapter.contract.End.Done, mut out)
+            } else {
+                s.fail_selection(session.clone(), operation.clone(), phase_of(end.clone()), "selection", mut out)
+                s.finish(call, end, mut out)
+            }
+        }
         .Plain(call) => s.finish(call, if good { openhub.adapter.contract.End.Done } else { end }, mut out)
         .Switch { call, session } => {
             if good { s.read_items(call, session, mut out) } else { s.finish(call, end, mut out) }
@@ -1007,10 +1078,15 @@ priv fn State.answered(
             if good { s.act(call, next, mut out) } else { s.finish(call, end, mut out) }
         }
         .Bytes { call, .. } | .Taken { call, .. } => s.finish(call, end, mut out)
-        .Kin(info) => {
+        .Kin { info, operation } => {
             if good && openhub.adapter.opencode.read.child(std.json.Cursor.new(body), "data") is .Some(c) {
                 let main = openhub.adapter.opencode.read.text(c, "mainSessionID")
                 if main != "" { let _ = s.besides.insert(info.id.clone(), main) }
+            }
+            if operation != "" {
+                if good { s.settle_selection(info.clone(), operation.clone(), mut out) } else {
+                    s.fail_selection(info.id.clone(), operation.clone(), phase_of(end.clone()), "readback", mut out)
+                }
             }
             s.know(info, mut out)
         }
@@ -1157,7 +1233,7 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
         .OpenSession(session) => {
             // Archived, of a subagent, or older than the list. The transcript says whether it exists.
             if s.info_at(session) is .None && !s.asks_one(session) {
-                s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+                s.get(Use.One { session: session.clone() }, openhub.adapter.opencode.api.session(session, ""), mut out)
             }
             if s.talk_at(session) is .None { s.talks.push(Talk { session: session.clone() }) }
             let .Some(t) = s.talk_at(session) else { return }
@@ -1226,15 +1302,30 @@ priv fn State.act(mut s: State, call: u64, move command: openhub.adapter.contrac
             let id = s.sent_id(client_id) ?? client_id.clone()
             s.change(call, "DELETE", session, "/inbox/${openhub.adapter.opencode.api.escape(id)}", "", mut out)
         }
-        .SetModel { session, model } => {
-            let reference = openhub.adapter.opencode.read.model_ref(model)
+        .SetModel { session, model, allow_default, operation } => {
+            let _ = allow_default
+            let reference = openhub.adapter.opencode.read.model_ref(model.clone())
             if reference == "" {
+                let report = openhub.model.selection.Report {
+                    session: session.clone(), model: .Some(model.clone()), phase: openhub.model.selection.Phase.Unavailable
+                    operation: if operation == "" { "call:$call" } else { operation.clone() }, kind: "model".clone(), generation: .Some(s.generation)
+                    requested: model.clone()
+                }
+                s.tell(openhub.adapter.contract.Fact.Selection { report }, mut out)
                 s.finish(call, missing, mut out)
                 return
             }
-            s.change(call, "POST", session, "/model", "{\"model\":$reference}", mut out)
+            let op = if operation == "" { "call:$call" } else { operation }
+            let request = openhub.adapter.opencode.api.build(s.door(), "POST", openhub.adapter.opencode.api.session(session.clone(), "/model"), "{\"model\":$reference}")
+            s.selections.push(PendingChoice { session: session.clone(), operation: op.clone(), kind: "model".clone(), model: model.clone(), agent: "" })
+            s.start(Use.SetModel { call, session, model, operation: op }, move request, mut out)
         }
-        .SetAgent { session, agent } => s.change(call, "POST", session, "/agent", "{\"agent\":${openhub.adapter.opencode.api.quote(agent)}}", mut out)
+        .SetAgent { session, agent, operation } => {
+            let op = if operation == "" { "call:$call" } else { operation }
+            let request = openhub.adapter.opencode.api.build(s.door(), "POST", openhub.adapter.opencode.api.session(session.clone(), "/agent"), "{\"agent\":${openhub.adapter.opencode.api.quote(agent.clone())}}")
+            s.selections.push(PendingChoice { session: session.clone(), operation: op.clone(), kind: "agent".clone(), model: "", agent: agent.clone() })
+            s.start(Use.SetAgent { call, session, agent, operation: op }, move request, mut out)
+        }
         .RunCommand { session, name, text, mode, files } => {
             let .Some(with) = s.files_json(session, files, text) else {
                 s.finish(call, missing, mut out)
@@ -1591,8 +1682,8 @@ priv fn State.remember(mut s: State, client: str, id: str) {
 
 priv fn State.asks_one(s: State, session: str) -> bool {
     for each in s.open {
-        if each.use is .One(id) && id == session { return true }
-        if each.use is .Kin(info) && info.id == session { return true }
+        if each.use is .One { session: id, .. } && id == session { return true }
+        if each.use is .Kin { info, .. } && info.id == session { return true }
     }
     false
 }
@@ -2286,6 +2377,133 @@ priv fn State.close_form(mut s: State, form: str, mut out: Out) {
     s.start(Use.Quiet, move request, mut out)
 }
 
+priv fn phase_of(end: openhub.adapter.contract.End) -> openhub.model.selection.Phase {
+    if end is .Failed(.Refused { .. }) { return openhub.model.selection.Phase.Refused }
+    if end is .Unsupported || end is .Unavailable { return openhub.model.selection.Phase.Unavailable }
+    if end is .Failed(.Unreachable) { return openhub.model.selection.Phase.Unavailable }
+    openhub.model.selection.Phase.Unknown
+}
+
+priv fn State.drop_selection_op(mut s: State, session: str, operation: str) {
+    s.selections.retain { x => !(x.session == session && x.operation == operation) }
+}
+
+priv fn State.has_selection(s: State, session: str, operation: str) -> bool {
+    for each in s.selections { if each.session == session && each.operation == operation { return true } }
+    false
+}
+
+priv fn State.drop_selection_kind(mut s: State, session: str, kind: str) {
+    s.selections.retain { x => !(x.session == session && x.kind == kind) }
+}
+
+priv fn State.drop_selection(mut s: State, session: str, model: str, agent: str) {
+    if model == "" && agent == "" {
+        s.selections.retain { x => x.session != session }
+        return
+    }
+    if model != "" {
+        s.selections.retain { x => !(x.session == session && x.kind == "model") }
+        return
+    }
+    s.selections.retain { x => !(x.session == session && x.kind == "agent") }
+}
+
+priv fn State.settle_selection(mut s: State, info: openhub.adapter.opencode.read.Info, operation: str, mut out: Out) {
+    let at: Option<u64> = .None
+    for i in 0..s.selections.len() {
+        if s.selections[i].session == info.id && s.selections[i].operation == operation { at = .Some(i); break }
+    }
+    let .Some(where) = at else { return }
+    let choice = s.selections.remove(where) catch { NotFound {} => return }
+    if choice.kind == "model" {
+        let actual = info.model.clone()
+        s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+            session: info.id.clone()
+            model: if actual == "" { .None } else { .Some(actual.clone()) }
+            phase: if actual == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+            operation: choice.operation.clone(), kind: "model", generation: .Some(s.generation)
+            requested: choice.model.clone(), accepted: choice.model.clone(), effective: actual.clone(), observed: actual.clone()
+            note: if actual == "" { "readback".clone() } else { "" }
+        } }, mut out)
+    } else {
+        let actual = info.agent.clone()
+        s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+            session: info.id.clone()
+            agent: if actual == "" { .None } else { .Some(actual.clone()) }
+            phase: if actual == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+            operation: choice.operation.clone(), kind: "agent", generation: .Some(s.generation)
+            requested: choice.agent.clone(), accepted: choice.agent.clone(), effective: actual.clone(), observed: actual.clone()
+            note: if actual == "" { "readback".clone() } else { "" }
+        } }, mut out)
+    }
+}
+
+priv fn State.fail_selection(mut s: State, session: str, operation: str, phase: openhub.model.selection.Phase, note: str, mut out: Out) {
+    let keep: Vec<PendingChoice> = []
+    for each in s.selections {
+        if each.session != session || each.operation != operation { keep.push(each.clone()); continue }
+        if each.kind == "model" {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: each.session.clone(), model: .Some(each.model.clone()), phase, operation: each.operation.clone()
+                kind: "model", generation: .Some(s.generation), requested: each.model.clone(), note: note.clone()
+            } }, mut out)
+        } else {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: each.session.clone(), agent: .Some(each.agent.clone()), phase, operation: each.operation.clone()
+                kind: "agent", generation: .Some(s.generation), requested: each.agent.clone(), note: note.clone()
+            } }, mut out)
+        }
+    }
+    s.selections = keep
+}
+
+priv fn State.fail_selections(mut s: State, session: str, end: openhub.adapter.contract.End, mut out: Out) {
+    let keep: Vec<PendingChoice> = []
+    for each in s.selections {
+        if each.session != session { keep.push(each.clone()); continue }
+        if each.kind == "model" {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: each.session.clone(), model: .Some(each.model.clone()), phase: phase_of(end.clone())
+                operation: each.operation.clone(), kind: "model", generation: .Some(s.generation), requested: each.model.clone()
+            } }, mut out)
+        } else {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: each.session.clone(), agent: .Some(each.agent.clone()), phase: phase_of(end.clone())
+                operation: each.operation.clone(), kind: "agent", generation: .Some(s.generation), requested: each.agent.clone()
+            } }, mut out)
+        }
+    }
+    s.selections = keep
+}
+
+/// A native selection event resolves only its own kind and operation, never a concurrent model/agent change.
+priv fn State.resolve_event(mut s: State, session: str, kind: str, value: str, mut out: Out) {
+    let keep: Vec<PendingChoice> = []
+    for each in s.selections {
+        if each.session != session || each.kind != kind { keep.push(each.clone()); continue }
+        if kind == "model" {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: session.clone(), model: if value == "" { .None } else { .Some(value.clone()) }
+                phase: if value == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+                operation: each.operation.clone(), kind: "model", generation: .Some(s.generation)
+                requested: each.model.clone(), accepted: each.model.clone(), effective: value.clone(), observed: value.clone()
+                note: "native".clone()
+            } }, mut out)
+        } else {
+            s.tell(openhub.adapter.contract.Fact.Selection { report: openhub.model.selection.Report {
+                session: session.clone(), agent: if value == "" { .None } else { .Some(value.clone()) }
+                phase: if value == "" { openhub.model.selection.Phase.Unknown } else { openhub.model.selection.Phase.Effective }
+                operation: each.operation.clone(), kind: "agent", generation: .Some(s.generation)
+                requested: each.agent.clone(), accepted: each.agent.clone(), effective: value.clone(), observed: value.clone()
+                note: "native".clone()
+            } }, mut out)
+        }
+    }
+    s.selections = keep
+    // Keep any event facts only for their own kind; pending events are removed above by not appending.
+}
+
 priv fn State.change(mut s: State, call: u64, method: str, session: str, rest: str, body: str, mut out: Out) {
     let request = openhub.adapter.opencode.api.build(s.door(), method, openhub.adapter.opencode.api.session(session, rest), body)
     s.start(Use.Plain(call), move request, mut out)
@@ -2635,6 +2853,7 @@ priv fn State.one_less(mut s: State, mut out: Out) {
     s.infos = std.mem.take(mut s.fresh)
     s.asks.retain { a => a.seen }
     s.phase = Phase.Live
+    s.generation += 1
     s.retry_wait = 0
     s.tried = 0
     if s.at > 0 {
@@ -2645,13 +2864,13 @@ priv fn State.one_less(mut s: State, mut out: Out) {
     s.setup.last_contact = .Some(out.now)
     // A running session that the list left out, such as one of a subagent.
     for session in s.running.clone() {
-        if s.info_at(session) is .None { s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out) }
+        if s.info_at(session) is .None { s.get(Use.One { session: session.clone() }, openhub.adapter.opencode.api.session(session, ""), mut out) }
     }
     // An archived one, or one of a subagent, that is on the screen. Its folder is needed for everything else.
     for t in 0..s.talks.len() {
         let session = s.talks[t].session.clone()
         if s.info_at(session) is .None && !s.asks_one(session) {
-            s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+            s.get(Use.One { session: session.clone() }, openhub.adapter.opencode.api.session(session, ""), mut out)
         }
     }
     let index = s.snapshot()
@@ -2944,7 +3163,7 @@ priv fn State.index_event(mut s: State, kind: str, session: str, d: std.json.Cur
             s.running.retain { r => r != session }
         }
         if !asked && kind != "session.text.delta" && kind != "session.reasoning.delta" && kind != "session.tool.input.delta" {
-            s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+            s.get(Use.One { session: session.clone() }, openhub.adapter.opencode.api.session(session, ""), mut out)
         }
         return
     }
@@ -2957,7 +3176,7 @@ priv fn State.index_event(mut s: State, kind: str, session: str, d: std.json.Cur
         return
     }
     if kind == "session.moved" || kind == "session.unarchived" {
-        s.get(Use.One(session.clone()), openhub.adapter.opencode.api.session(session, ""), mut out)
+        s.get(Use.One { session: session.clone() }, openhub.adapter.opencode.api.session(session, ""), mut out)
         return
     }
     if kind == "session.usage.updated" {
@@ -2971,10 +3190,12 @@ priv fn State.index_event(mut s: State, kind: str, session: str, d: std.json.Cur
         s.infos[i].viewed = openhub.adapter.opencode.read.number(d, "idle")
     } else if kind == "session.model.selected" {
         if openhub.adapter.opencode.read.child(d, "model") is .Some(model) { s.infos[i].model = openhub.adapter.opencode.read.model_id(model) }
+        s.resolve_event(session.clone(), "model".clone(), s.infos[i].model.clone(), mut out)
         s.tell(openhub.adapter.contract.Fact.Chosen { session: session.clone(), model: .Some(s.infos[i].model.clone()), agent: .None }, mut out)
         return
     } else if kind == "session.agent.selected" {
         s.infos[i].agent = openhub.adapter.opencode.read.text(d, "agent")
+        s.resolve_event(session.clone(), "agent".clone(), s.infos[i].agent.clone(), mut out)
         s.tell(openhub.adapter.contract.Fact.Chosen { session: session.clone(), model: .None, agent: .Some(s.infos[i].agent.clone()) }, mut out)
         return
     } else if kind == "session.inbox.enqueued" {

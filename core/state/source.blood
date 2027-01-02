@@ -28,6 +28,19 @@ pub struct Entry {
     /// The harness kind; the adapter id when it was not set.
     pub kind: str = ""
     pub manage: openhub.model.hub.Manage = openhub.model.hub.Manage.Direct
+    /// Locally paused connection after explicit disconnect (D-155).
+    pub disconnected: bool = false
+    /// Detached from management while preserving local history and the external process.
+    pub detached: bool = false
+    /// Current live capabilities were confirmed by the adapter in this run (G01-F11).
+    pub capabilities_fresh: bool = true
+}
+
+/// A deliberate local suspension kept across restarts (G01-F09).
+@derive(Eq, std.Json)
+pub struct Suspension {
+    pub source: str
+    pub detached: bool = false
 }
 
 @derive(Eq)
@@ -35,6 +48,8 @@ pub struct State {
     pub entries: Vec<Entry> = []
     /// Hubs known on this phone. Bindings live in `entries` and carry their hub id.
     pub hubs: Vec<openhub.model.hub.Hub> = []
+    /// Locally paused bindings kept across app restarts (G01-F09).
+    pub suspensions: Vec<Suspension> = []
 }
 
 pub enum Msg {
@@ -42,6 +57,9 @@ pub enum Msg {
     Remove { source: str }
     /// An explicit, confirmed attach of an existing binding to another hub.
     Move { source: str, hub: str, hub_name: str }
+    /// Disconnect locally, optionally detaching an externally owned instance. Nothing is deleted.
+    Disconnect { source: str, detached: bool }
+    Reconnect { source: str }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
 }
 
@@ -54,7 +72,12 @@ pub fn State.find(s: State, id: str) -> Option<u64> {
 
 pub fn State.is_live(s: State, id: str) -> bool {
     let .Some(i) = s.find(id) else { return false }
-    s.entries[i].state == openhub.model.source.State.Live
+    s.entries[i].state == openhub.model.source.State.Live && !s.entries[i].disconnected && !s.entries[i].detached
+}
+
+pub fn State.is_paused(s: State, id: str) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.entries[i].disconnected || s.entries[i].detached
 }
 
 pub fn State.sample_active(s: State) -> bool {
@@ -73,7 +96,9 @@ pub fn State.entry(s: State, id: str) -> Option<Entry> {
 pub fn State.add(mut s: State, info: openhub.model.source.Source, capabilities: openhub.model.capability.Capabilities) -> bool {
     if s.find(info.id) is .Some(_) { return false }
     let hub = info.hub_id()
-    s.entries.push(Entry {
+    let paused: Option<Suspension> = .None
+    for each in s.suspensions { if each.source == info.id { paused = .Some(each.clone()) } }
+    let entry = Entry {
         id: info.id.clone()
         name: info.name.clone()
         adapter: info.adapter.clone()
@@ -82,7 +107,12 @@ pub fn State.add(mut s: State, info: openhub.model.source.Source, capabilities: 
         hub: hub.clone()
         kind: info.kind_id()
         manage: info.manage
-    })
+    }
+    if paused is .Some(suspended) {
+        entry.disconnected = !suspended.detached
+        entry.detached = suspended.detached
+    }
+    s.entries.push(entry)
     if s.hub(hub.clone()) is .None {
         let name = if info.hub_name != "" { info.hub_name.clone() } else { info.name.clone() }
         s.hubs.push(openhub.model.hub.Hub { id: hub, name, sample: info.sample })
@@ -182,6 +212,7 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
         .Add { info, capabilities } => s.add(info, capabilities)
         .Remove { source } => {
             let .Some(i) = s.find(source) else { return false }
+            s.suspensions.retain { x => x.source != source }
             let hub = s.entries[i].hub.clone()
             let _ = s.entries.remove(i) catch { NotFound {} => return false }
             if hub != "" {
@@ -207,10 +238,30 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
             }
             true
         }
+        .Disconnect { source, detached } => {
+            let .Some(i) = s.find(source) else { return false }
+            if s.entries[i].disconnected == !detached && s.entries[i].detached == detached { return false }
+            s.entries[i].disconnected = !detached
+            s.entries[i].detached = detached
+            if s.entries[i].state == openhub.model.source.State.Live { s.entries[i].state = openhub.model.source.State.Idle }
+            s.suspended(source.clone(), detached)
+            true
+        }
+        .Reconnect { source } => {
+            let .Some(i) = s.find(source) else { return false }
+            if !s.entries[i].disconnected && !s.entries[i].detached { return false }
+            s.entries[i].disconnected = false
+            s.entries[i].detached = false
+            s.entries[i].state = openhub.model.source.State.Connecting
+            s.entries[i].last_failure = Option.None
+            s.resumed(source)
+            true
+        }
         .Fact { source, fact } => {
             let .Some(i) = s.find(source) else { return false }
             match fact {
                 .SourceState { state } => {
+                    if s.entries[i].disconnected || s.entries[i].detached { return false }
                     if s.entries[i].state == state { return false }
                     if state is .Live { s.entries[i].last_contact = .Some(now) }
                     if state is .Stale { since } { s.entries[i].last_contact = .Some(since) }
@@ -219,17 +270,17 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
                     true
                 }
                 .Found { version, capabilities } => {
-                    let changed = s.entries[i].version != version || s.entries[i].capabilities != capabilities
-                    if changed {
-                        s.entries[i].version = version
-                        s.entries[i].capabilities = capabilities
-                    }
+                    let changed = s.entries[i].version != version || s.entries[i].capabilities != capabilities || !s.entries[i].capabilities_fresh
+                    s.entries[i].version = version
+                    s.entries[i].capabilities = capabilities
+                    s.entries[i].capabilities_fresh = true
                     changed
                 }
                 .CapabilityChanged { capabilities } => {
-                    if s.entries[i].capabilities == capabilities { return false }
+                    let changed = s.entries[i].capabilities != capabilities || !s.entries[i].capabilities_fresh
                     s.entries[i].capabilities = capabilities
-                    true
+                    s.entries[i].capabilities_fresh = true
+                    changed
                 }
                 .Failed { failure } => {
                     if s.entries[i].last_failure is .Some(old) && old == failure { return false }
@@ -240,4 +291,45 @@ pub fn on(mut s: State, move msg: Msg, now: i64) -> bool {
             }
         }
     }
+}
+
+pub fn State.suspended(mut s: State, source: str, detached: bool) {
+    for i in 0..s.suspensions.len() {
+        if s.suspensions[i].source == source {
+            s.suspensions[i].detached = detached
+            return
+        }
+    }
+    s.suspensions.push(Suspension { source: source.clone(), detached })
+}
+
+pub fn State.resumed(mut s: State, source: str) {
+    s.suspensions.retain { x => x.source != source }
+}
+
+pub fn State.is_suspended(s: State, source: str) -> bool {
+    for each in s.suspensions { if each.source == source { return true } }
+    false
+}
+
+
+pub fn encode_suspensions(list: Vec<Suspension>) -> str { std.json.encode(list) }
+
+pub fn decode_suspensions(value: str) -> Vec<Suspension> {
+    let list = std.json.decode<Vec<Suspension>>(value) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<Suspension> = []
+    for each in list { if each.source != "" && out.len() < 128 { out.push(each.clone()) } }
+    out
+}
+
+pub fn State.restore_suspensions(mut s: State, list: Vec<Suspension>) -> bool {
+    if s.suspensions == list { return false }
+    s.suspensions = list.clone()
+    for each in list {
+        if s.find(each.source.clone()) is .Some(i) {
+            s.entries[i].disconnected = !each.detached
+            s.entries[i].detached = each.detached
+        }
+    }
+    true
 }

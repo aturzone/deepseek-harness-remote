@@ -47,6 +47,10 @@ pub fn rig(addresses: Vec<str>, credential: str) -> Rig {
     Rig { adapter: openhub.adapter.dsh.open("s1", setup), now: START, call: 0, events: [], open: [], kept: [], wake: .None, started: 0, typed: [], random: [] }
 }
 
+pub fn rig_with(setup: openhub.adapter.contract.Setup) -> Rig {
+    Rig { adapter: openhub.adapter.dsh.open("s1", setup), now: START, call: 0, events: [], open: [], kept: [], wake: .None, started: 0, typed: [], random: [] }
+}
+
 /// A source that was signed in before.
 pub fn recorded() -> Rig { rig([HOME.clone()], COOKIE) }
 
@@ -284,7 +288,7 @@ pub fn Rig.perform(mut r: Rig, text: str) {
     else if verb == "send_now" { let _ = r.send(openhub.adapter.contract.Command.SendNow { session: one, client_id: two }) }
     else if verb == "fork" { let _ = r.send(openhub.adapter.contract.Command.Fork { client_id: two, session: one, before: if p.len() > 3 { .Some(p[3].clone()) } else { .None } }) }
     else if verb == "choices" { let _ = r.send(openhub.adapter.contract.Command.ReadChoices(one)) }
-    else if verb == "model" { let _ = r.send(openhub.adapter.contract.Command.SetModel { session: one, model: two }) }
+    else if verb == "model" { let _ = r.send(openhub.adapter.contract.Command.SetModel { session: one, model: two, allow_default: true }) }
     else if verb == "agent" { let _ = r.send(openhub.adapter.contract.Command.SetAgent { session: one, agent: two }) }
     else if verb == "command" { let _ = r.send(openhub.adapter.contract.Command.RunCommand { session: one, name: two, text: after(text, p, 3) }) }
     else if verb == "compact" { let _ = r.send(openhub.adapter.contract.Command.Compact(one)) }
@@ -437,6 +441,17 @@ priv fn live_with(version: str, rows: str) -> Rig {
 }
 
 priv fn live() -> Rig { live_with("0.4.1", "${row("a", "First", "")},${row("b", "Old", "")}") }
+
+/// Live adapter whose runner requests persistent recovery facts.
+pub fn tracked_live() -> Rig {
+    let setup = setup_tracked(COOKIE, [])
+    let r = rig_with(setup)
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    let _ = r.send(openhub.adapter.contract.Command.WatchRequests)
+    r.read_all("0.4.1", "${row("a", "First", "")},${row("b", "Old", "")}")
+    assert r.state() == openhub.model.source.State.Live
+    r
+}
 
 priv fn record(seq: u64, kind: str, data: str) -> str { "{\"event\":{\"type\":\"$kind\",\"seq\":$seq,\"time\":1799999990000,\"data\":$data}}" }
 priv fn asked(id: str, text: str) -> str { "{\"id\":\"$id\",\"source\":{\"kind\":\"user\"},\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}" }
@@ -1174,7 +1189,7 @@ test "a subagent is prompted, stopped and read in its own way" {
     assert r.at("POST /api/subagents/prompt").body.contains("\"childSessionId\":\"c\",\"delivery\":\"queue\"")
     let _ = r.send(openhub.adapter.contract.Command.Cancel("c"))
     assert r.asks("POST /api/subagents/interruptByUser")
-    let _ = r.send(openhub.adapter.contract.Command.SetModel { session: "c", model: "p/m#low" })
+    let _ = r.send(openhub.adapter.contract.Command.SetModel { session: "c", model: "p/m#low", allow_default: true })
     assert r.at("POST /api/subagents/selectModelByUser").body.contains("\"childSessionId\":\"c\",\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"low\"")
 }
 
@@ -1962,17 +1977,22 @@ test "a session starts with an agent, a model and fewer rights, and not without 
     r.ended(read, openhub.adapter.contract.End.Done)
     assert r.events[r.events.len() - 2].fact is .Choices { session, agents, usual, allowed, .. } && session == "" && agents.len() == 2 && agents[1].name == "Chat only"
         && usual == "One" && allowed == [openhub.model.session.Allowed.Usual, openhub.model.session.Allowed.Reading]
-    let call = r.send(openhub.adapter.contract.Command.Create { client_id: "k1", folder: "w1", title: "", model: "p/m", agent: "chat", allowed: .Reading })
+    let call = r.send(openhub.adapter.contract.Command.Create { client_id: "k1", folder: "w1", title: "", model: "p/m", agent: "chat", allowed: .Reading, allow_default: true })
     assert r.at("POST /api/session/create").body.contains("{\"workspaceId\":\"w1\",\"agentPreset\":\"chat\"}")
     r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n1\"}"))
     assert r.at("POST /api/permissionPresets/set").body.contains("{\"sessionId\":\"n1\",\"preset\":\"read-only\"}")
     r.answer("POST /api/permissionPresets/set", 200, good("{\"currentValue\":\"read-only\"}"))
     // Nobody can write in it before all of it holds.
     for event in r.events { assert !(event.fact is .Created { .. }) }
-    r.answer("POST /api/session/selectModel", 200, good("{}"))
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\"}}"))
+    // Acceptance is not effective configuration: the projection is read and checked before readiness.
+    assert r.at("POST /api/session/projections").body.contains("\"sessionId\":\"n1\"")
+    for event in r.events { assert !(event.fact is .Created { .. }) }
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\"}},\"permissions\":{\"currentValue\":\"read-only\"}}}"))
     r.ended(call, openhub.adapter.contract.End.Done)
     assert r.events[r.events.len() - 2].fact is .Created { session, .. } && session == "n1"
-    let bad_one = r.send(openhub.adapter.contract.Command.Create { client_id: "k2", folder: "w1", title: "", allowed: .Reading })
+    assert r.asks("POST /api/models/catalog")
+    let bad_one = r.send(openhub.adapter.contract.Command.Create { client_id: "k2", folder: "w1", title: "", allowed: .Reading, allow_default: true })
     r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n2\"}"))
     r.answer("POST /api/permissionPresets/set", 200, bad("x"))
     r.ended(bad_one, failure(openhub.model.failure.Failure.Refused("TEST-ONLY words")))
@@ -2452,4 +2472,435 @@ test "an address can be forgotten, but never the one that is used" {
     let call = r.fill("forget=$AWAY")
     r.ended(call, openhub.adapter.contract.End.Done)
     assert r.kept.len() == 1 && r.kept[0].addresses == [HOME] && !r.kept[0].credential.contains("TWO")
+}
+
+// --- G01-D1, D2 and D3: preserved intent, readiness and truthful selection
+
+test "a missing workspace keeps the exact creation intent through verification" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k9", folder: "/new/project", title: "Config", model: "p/m#high", agent: "chat"
+        allowed: openhub.model.session.Allowed.Reading, allow_default: true
+    })
+    assert r.at("POST /api/workspace/create").body.contains("{\"request\":{\"path\":\"/new/project\"}}")
+    r.answer("POST /api/workspace/create", 200, good("{\"workspace\":{\"workspaceId\":\"w9\"}}"))
+    let body = r.at("POST /api/session/create").body
+    assert body.contains("\"workspaceId\":\"w9\"") && body.contains("\"agentPreset\":\"chat\"")
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n9\"}"))
+    assert r.at("POST /api/permissionPresets/set").body.contains("\"sessionId\":\"n9\",\"preset\":\"read-only\"")
+    r.answer("POST /api/permissionPresets/set", 200, good("{\"currentValue\":\"read-only\"}"))
+    let selected = r.at("POST /api/session/selectModel").body
+    assert selected.contains("\"provider\":\"p\"") && selected.contains("\"model\":\"m\"") && selected.contains("\"reasoningEffort\":\"high\"")
+    let pending = false
+    for event in r.events {
+        if event.fact is .IndexDelta { sessions, .. } {
+            for s in sessions { if s.id == "n9" && s.readiness == "configuring" { pending = true } }
+        }
+        assert !(event.fact is .Created { .. })
+    }
+    assert pending
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"}}"))
+    assert r.at("POST /api/session/projections").body.contains("\"sessionId\":\"n9\"")
+    for event in r.events { assert !(event.fact is .Created { .. }) }
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"}},\"permissions\":{\"currentValue\":\"read-only\"}}}"))
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let created = false
+    let effective_model = false
+    let effective_agent = false
+    for event in r.events {
+        if event.fact is .Created { session, .. } && session == "n9" { created = true }
+        if event.fact is .Selection { report } && report.session == "n9" && report.phase == .Effective {
+            if report.model == .Some("p/m#high") { effective_model = true }
+            if report.agent == .Some("chat") { effective_agent = true }
+        }
+    }
+    assert created && effective_model && effective_agent
+    assert r.asks("POST /api/models/catalog")
+    r.answer("POST /api/models/catalog", 200, good("{\"default\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"},\"groups\":[]}"))
+    let defaulted = false
+    for event in r.events {
+        if event.fact is .ModelDefault { report } && report.model == "p/m#high" && report.persisted is .None { defaulted = true }
+    }
+    assert defaulted
+}
+
+test "an unverified or refused new session stays not ready and retries never create it twice" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k8", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n8\"}"))
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\"}}"))
+    // The effective projection names a different model: readiness fails closed.
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"other\"}}}}"))
+    r.ended(call, failure(openhub.model.failure.Failure.Protocol("settings")))
+    let partial = false
+    for event in r.events {
+        assert !(event.fact is .Created { .. })
+        if event.fact is .IndexDelta { sessions, .. } {
+            for s in sessions { if s.id == "n8" && s.readiness == "partial" { partial = true } }
+        }
+    }
+    assert partial
+    let before = r.started
+    let retry = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k8", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.ended(retry, failure(openhub.model.failure.Failure.Protocol("settings")))
+    assert r.started == before
+
+    let refused = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k7", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n7\"}"))
+    r.answer("POST /api/session/selectModel", 200, bad("session/model-unavailable"))
+    r.ended(refused, failure(openhub.model.failure.Failure.Refused("TEST-ONLY words")))
+    let refused_row = false
+    for event in r.events {
+        assert !(event.fact is .Created { .. })
+        if event.fact is .IndexDelta { sessions, .. } {
+            for s in sessions { if s.id == "n7" && s.readiness == "refused" { refused_row = true } }
+        }
+    }
+    assert refused_row
+}
+
+test "a lost acknowledgement stays unknown and a retry verifies instead of creating another session" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k6", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n6\"}"))
+    r.fail("POST /api/session/selectModel", openhub.model.wire.Why.Unreachable)
+    r.ended(call, failure(openhub.model.failure.Failure.Unreachable))
+    let unknown = false
+    for event in r.events {
+        assert !(event.fact is .Created { .. })
+        if event.fact is .IndexDelta { sessions, .. } {
+            for s in sessions { if s.id == "n6" && s.readiness == "unknown" { unknown = true } }
+        }
+    }
+    assert unknown
+    let retry = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k6", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    assert !r.asks("POST /api/session/create")
+    assert r.asks("POST /api/session/projections")
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\"}}}}"))
+    r.ended(retry, openhub.adapter.contract.End.Done)
+    let created = false
+    for event in r.events { if event.fact is .Created { session, .. } && session == "n6" { created = true } }
+    assert created
+
+    let lost = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k5", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.fail("POST /api/session/create", openhub.model.wire.Why.Unreachable)
+    r.ended(lost, failure(openhub.model.failure.Failure.Unreachable))
+    let again = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "k5", folder: "w1", title: "", model: "p/m", allow_default: true
+    })
+    r.ended(again, openhub.adapter.contract.End.Unavailable)
+    assert !r.asks("POST /api/session/create")
+}
+
+test "model and agent selection distinguish accepted, normalized, effective and refused readback" {
+    let r = live()
+    let model = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/m#high", allow_default: true })
+    assert r.at("POST /api/session/selectModel").body.contains("\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"")
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"}}"))
+    r.ended(model, openhub.adapter.contract.End.Done)
+    let accepted = false
+    let early_effective = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" {
+            if report.phase == .Accepted && report.model == .Some("p/m#high") { accepted = true }
+            if report.phase == .Effective { early_effective = true }
+        }
+    }
+    assert accepted && !early_effective
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"}}}}"))
+    let effective = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" && report.phase == .Effective && report.model == .Some("p/m#high") { effective = true }
+    }
+    assert effective
+    assert r.asks("POST /api/models/catalog")
+    r.answer("POST /api/models/catalog", 200, good("{\"default\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"},\"groups\":[]}"))
+    let defaulted = false
+    for event in r.events {
+        if event.fact is .ModelDefault { report } && report.model == "p/m#high" && report.persisted is .None { defaulted = true }
+    }
+    assert defaulted
+    for each in r.open { assert !each.what.contains("/settings") }
+
+    let agent = r.send(openhub.adapter.contract.Command.SetAgent { session: "a", agent: "chat" })
+    assert r.at("POST /api/agentPresets/select").body.contains("\"agentPreset\":\"chat\"")
+    r.answer("POST /api/agentPresets/select", 200, good("{\"agentPreset\":\"chat\"}"))
+    r.ended(agent, openhub.adapter.contract.End.Done)
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"high\"}}}}"))
+    let effective_agent = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" && report.phase == .Effective && report.agent == .Some("chat") { effective_agent = true }
+    }
+    assert effective_agent
+
+    let refused = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/n", allow_default: true })
+    r.answer("POST /api/session/selectModel", 200, bad("session/model-unavailable"))
+    r.ended(refused, failure(openhub.model.failure.Failure.Refused("TEST-ONLY words")))
+    let was_refused = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" && report.phase == .Refused { was_refused = true }
+    }
+    assert was_refused
+}
+
+test "a normalized model choice stays normalized until the effective readback arrives" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/m#high", allow_default: true })
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"low\"}}"))
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let normalized = false
+    let early = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" {
+            if report.phase == .Normalized && report.model == .Some("p/m#low") { normalized = true }
+            if report.phase == .Effective { early = true }
+        }
+    }
+    assert normalized && !early
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"low\"}}}}"))
+    let effective = false
+    for event in r.events {
+        if event.fact is .Selection { report } && report.session == "a" && report.phase == .Effective && report.model == .Some("p/m#low") { effective = true }
+    }
+    assert effective
+}
+
+test "a refused workspace stops before session creation and retry is safe" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "kw", folder: "/bad", title: "", model: "p/m", allow_default: true
+    })
+    r.answer("POST /api/workspace/create", 200, bad("workspace/invalid"))
+    r.ended(call, failure(openhub.model.failure.Failure.Refused("TEST-ONLY words")))
+    assert !r.asks("POST /api/session/create")
+    for event in r.events { assert !(event.fact is .Created { .. }) }
+    let again = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "kw", folder: "/bad", title: "", model: "p/m", allow_default: true
+    })
+    assert r.asks("POST /api/workspace/create")
+    r.answer("POST /api/workspace/create", 200, good("{\"workspace\":{\"workspaceId\":\"w1\"}}"))
+    assert r.at("POST /api/session/create").body.contains("\"workspaceId\":\"w1\"")
+    r.fail("POST /api/session/create", openhub.model.wire.Why.Unreachable)
+}
+
+// --- G01-R2: recovery, duplicate safety and agent-only readback
+
+priv fn setup_tracked(credential: str, recovery: Vec<openhub.model.recovery.Record>) -> openhub.adapter.contract.Setup {
+    openhub.adapter.contract.Setup {
+        name: "", addresses: [HOME.clone()], credential: credential.clone(), recovery: recovery.clone(), track_recovery: true
+    }
+}
+
+test "configured creation is never ready before the native session exists and duplicate ids cannot create twice" {
+    let r = tracked_live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "u1".clone(), folder: "/work", title: "New".clone(), model: "p/m".clone(), allow_default: true
+    })
+    // Before session acknowledgement, no duplicate native request may be issued.
+    let before = r.started
+    let dup = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "u1".clone(), folder: "/work", title: "New".clone(), model: "p/m".clone(), allow_default: true
+    })
+    r.ended(dup, openhub.adapter.contract.End.Unavailable)
+    assert r.started == before
+    // Same client id with different intent is a conflict.
+    let conflict = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "u1".clone(), folder: "/other", title: "Other".clone(), model: "p/m".clone(), allow_default: true
+    })
+    r.ended(conflict, failure(openhub.model.failure.Failure.Protocol("operation-conflict")))
+    let created = false
+    let persisted = false
+    for e in r.events {
+        if e.fact is .Created { .. } { created = true }
+        if e.fact is .Recovery { records } {
+            for rec in records { if rec.client == "u1" && rec.stage == "configuring" && !rec.done { persisted = true } }
+        }
+    }
+    assert !created && persisted
+    // Empty session id is refused and retained as unknown, never dropped into a duplicate.
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"\"}"))
+    r.ended(call, failure(openhub.model.failure.Failure.Protocol("session")))
+    assert !r.asks("POST /api/session/selectModel")
+    // A different UI client id cannot silently repeat that unresolved intent.
+    let other = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "u2".clone(), folder: "/work", title: "New".clone(), model: "p/m".clone(), allow_default: true
+    })
+    r.ended(other, failure(openhub.model.failure.Failure.Protocol("recovery-required")))
+}
+
+test "creation without explicit settings waits for native session and completed receipts are bounded" {
+    let r = tracked_live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "plain".clone(), folder: "/work", title: "", allow_default: true
+    })
+    // Even without settings, it is not ready before the native acknowledgement.
+    let dup = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "plain".clone(), folder: "/work", title: "", allow_default: true
+    })
+    r.ended(dup, openhub.adapter.contract.End.Unavailable)
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"plain1\"}"))
+    r.ended(call, openhub.adapter.contract.End.Done)
+    let created = false
+    for e in r.events { if e.fact is .Created { session, .. } && session == "plain1" { created = true } }
+    assert created
+    // Duplicate after success repeats Created without sending session/create again.
+    let started = r.started
+    let again = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "plain".clone(), folder: "/work", title: "", allow_default: true
+    })
+    r.ended(again, openhub.adapter.contract.End.Done)
+    assert r.started == started
+    for i in 0..20 {
+        let id = "done$i"
+        let c = r.send(openhub.adapter.contract.Command.Create { client_id: id.clone(), folder: "/work", title: "", allow_default: true })
+        r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"s$i\"}"))
+        r.ended(c, openhub.adapter.contract.End.Done)
+    }
+    let bounded = false
+    for e in r.events {
+        if e.fact is .Recovery { records } {
+            let n: u64 = 0
+            for rec in records { if rec.done { n += 1 } }
+            if n > 0 { assert n <= 16; bounded = true }
+        }
+    }
+    assert bounded
+}
+
+test "a restored configured session is not ready until projections verify it after reconnect" {
+    let rec = openhub.model.recovery.Record {
+        source: "s1", client: "r1", session: "n1", folder: "/work", model: "p/m", agent: "plan", allowed: .Reading
+        stage: "partial", intent: "restored"
+    }
+    let r = rig_with(setup_tracked(COOKIE, [rec]))
+    let _ = r.send(openhub.adapter.contract.Command.WatchIndex)
+    let _ = r.send(openhub.adapter.contract.Command.WatchRequests)
+    r.read_all("0.4.1", row("n1", "Restored", ""))
+    assert r.asks("POST /api/session/projections")
+    // Wrong permissions/model keep it partial and never emit Created.
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"plan\",\"permissions\":{\"currentValue\":\"full\"},\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\"}}}}"))
+    let partial = false
+    let created = false
+    for e in r.events {
+        if e.fact is .Created { .. } { created = true }
+        if e.fact is .IndexDelta { sessions, .. } { for s in sessions { if s.id == "n1" && s.readiness == "partial" { partial = true } } }
+    }
+    assert partial && !created
+    // Explicit recovery verifies the same session/client; it never issues another create.
+    let started = r.started
+    let recover = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "r1".clone(), folder: "/work", title: "", model: "p/m".clone(), agent: "plan".clone(), allowed: .Reading, allow_default: true, operation: "recover".clone()
+    })
+    assert !r.asks("POST /api/session/create") && r.started > started
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"plan\",\"permissions\":{\"currentValue\":\"read-only\"},\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\"}}}}"))
+    r.ended(recover, openhub.adapter.contract.End.Done)
+    let recovered = false
+    for e in r.events { if e.fact is .Created { session, .. } && session == "n1" { recovered = true } }
+    assert recovered
+}
+
+test "agent-only selection never reports model or default facts and missing readback stays unknown" {
+    let r = live()
+    let agent = r.send(openhub.adapter.contract.Command.SetAgent { session: "a", agent: "chat" })
+    r.answer("POST /api/agentPresets/select", 200, good("{\"agentPreset\":\"chat\"}"))
+    r.ended(agent, openhub.adapter.contract.End.Done)
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"chat\",\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"unrelated\"}}}}"))
+    let agent_effective = false
+    for e in r.events {
+        if e.fact is .ModelDefault { .. } { assert false }
+        if e.fact is .Selection { report } {
+            if report.model is .Some(_) { assert false }
+            if report.agent == .Some("chat".clone()) && report.phase == .Effective { agent_effective = true }
+        }
+    }
+    assert agent_effective && !r.asks("POST /api/models/catalog")
+    // Missing agent readback is unknown, not accepted as effective.
+    let missing = r.send(openhub.adapter.contract.Command.SetAgent { session: "a", agent: "plan" })
+    r.answer("POST /api/agentPresets/select", 200, good("{\"agentPreset\":\"plan\"}"))
+    r.ended(missing, openhub.adapter.contract.End.Done)
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"agentPreset\":\"\"}}"))
+    let unknown = false
+    for e in r.events {
+        if e.fact is .Selection { report } && report.agent == .None && report.phase == .Unknown { unknown = true }
+    }
+    assert unknown
+}
+
+test "projection readback uses next not lastUsed and detects provider substitution" {
+    let r = live()
+    let model = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/m#high", allow_default: true })
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\",\"reasoningEffort\":\"low\"}}"))
+    r.ended(model, openhub.adapter.contract.End.Done)
+    // Historical lastUsed matches but next is absent: not effective evidence.
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"lastUsed\":{\"provider\":\"p\",\"model\":\"m\"},\"next\":null}}}"))
+    let not_effective = false
+    let normalized = false
+    for e in r.events {
+        if e.fact is .Selection { report } {
+            if report.phase == .Normalized && report.model == .Some("p/m#low".clone()) { normalized = true }
+            if report.phase == .Effective { not_effective = true }
+        }
+    }
+    assert normalized && !not_effective
+    // Next differs from lastUsed: effective uses next.
+    let model2 = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/m", allow_default: true })
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\"}}"))
+    r.ended(model2, openhub.adapter.contract.End.Done)
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"lastUsed\":{\"provider\":\"p\",\"model\":\"old\"},\"next\":{\"provider\":\"p\",\"model\":\"new\"}}}}"))
+    let effective_new = false
+    for e in r.events { if e.fact is .Selection { report } && report.phase == .Effective && report.model == .Some("p/new".clone()) { effective_new = true } }
+    assert effective_new
+    // Provider/model substitution is not silently accepted.
+    let substituted = r.send(openhub.adapter.contract.Command.SetModel { session: "a", model: "p/m", allow_default: true })
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"other\",\"model\":\"x\"}}"))
+    r.ended(substituted, failure(openhub.model.failure.Failure.Protocol("selection")))
+    let unknown = false
+    for e in r.events { if e.fact is .Selection { report } && report.note == "substitution" && report.phase == .Unknown { unknown = true } }
+    assert unknown
+}
+
+test "a restricted creation with missing permission or substituted model is never ready" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "restricted", folder: "/work", title: "", model: "p/m", allowed: .Reading, allow_default: true
+    })
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n9\"}"))
+    r.answer("POST /api/permissionPresets/set", 200, good("{}"))
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"p\",\"model\":\"m\"}}"))
+    // Restricted rights are missing.
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"next\":{\"provider\":\"p\",\"model\":\"m\"}}}}"))
+    r.ended(call, failure(openhub.model.failure.Failure.Protocol("settings")))
+    let partial = false
+    for e in r.events { if e.fact is .IndexDelta { sessions, .. } { for s in sessions { if s.id == "n9" && s.readiness == "partial" { partial = true } } } }
+    assert partial
+}
+
+test "a substituted model during creation is never ready or created" {
+    let r = live()
+    let call = r.send(openhub.adapter.contract.Command.Create {
+        client_id: "sub", folder: "/work", title: "", model: "p/m", allow_default: true
+    })
+    r.answer("POST /api/session/create", 200, good("{\"sessionId\":\"n10\"}"))
+    r.answer("POST /api/session/selectModel", 200, good("{\"selected\":{\"provider\":\"other\",\"model\":\"x\"}}"))
+    r.answer("POST /api/session/projections", 200, good("{\"values\":{\"modelSelection\":{\"next\":{\"provider\":\"other\",\"model\":\"x\"}}}}"))
+    r.ended(call, failure(openhub.model.failure.Failure.Protocol("settings")))
+    let substituted = false
+    let created = false
+    for e in r.events {
+        if e.fact is .Created { session, .. } && session == "n10" { created = true }
+        if e.fact is .Selection { report } && report.note == "substitution" { substituted = true }
+    }
+    assert substituted && !created
 }

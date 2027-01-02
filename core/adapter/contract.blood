@@ -75,7 +75,13 @@ pub enum Command {
         model: str = ""
         agent: str = ""
         allowed: openhub.model.session.Allowed = openhub.model.session.Allowed.Usual
+        /// The user explicitly confirmed a possible harness-wide default side effect (D-156).
+        allow_default: bool = false
+        /// Recovery operation identity for an interrupted creation, when explicitly retried.
+        operation: str = ""
     }
+    /// Dismiss an unresolved creation intent without a native session (G01-F02/F03).
+    DismissRecovery { client: str }
     /// What a new session in the folder can run with. `Choices` answers, for the session with the empty name.
     ReadStart { folder: str }
     Rename { session: str, title: str }
@@ -86,8 +92,8 @@ pub enum Command {
     Unqueue { session: str, client_id: str }
     /// What a session can run with. `Choices` answers.
     ReadChoices { session: str }
-    SetModel { session: str, model: str }
-    SetAgent { session: str, agent: str }
+    SetModel { session: str, model: str, allow_default: bool = false, operation: str = "" }
+    SetAgent { session: str, agent: str, operation: str = "" }
     /// Everything around the agents. `Items` answers.
     ReadItems { session: str }
     SetItem { session: str, kind: openhub.model.item.Kind, id: str, on: bool }
@@ -189,8 +195,8 @@ pub enum Command {
     GatewayCatalog
     /// Add, start or ensure one harness on the hub.
     GatewayAdd { kind: str }
-    /// Stop and forget one harness on the hub. This never deletes the phone's binding by itself.
-    GatewayRemove { kind: str }
+    /// Stop one harness on the hub with a verified lifecycle outcome. This never deletes the phone's binding by itself.
+    GatewayRemove { kind: str, operation: str = "" }
 }
 
 /// Whether a source with these capabilities may get the command. The caller asks before it sends; an
@@ -212,7 +218,8 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
             .Answers { .. } | .Dismiss => has.questions
         }
         .Cancel { .. } => has.cancel
-        .Create { model, agent, allowed, .. } => has.create
+        .Create { model, agent, allowed, allow_default, .. } => has.create
+            && (!has.model_default_on_select || model == "" || allow_default)
             && (has.start_with || (model == "" && agent == "" && allowed == openhub.model.session.Allowed.Usual))
         .ReadStart { .. } => has.start_with
         .PassOn { .. } => has.pass_on
@@ -222,7 +229,7 @@ pub fn allows(has: openhub.model.capability.Capabilities, command: Command) -> b
         .Delete { .. } => has.delete
         .Unqueue { .. } => has.queue
         .ReadChoices { .. } => has.models || has.agents
-        .SetModel { .. } => has.models
+        .SetModel { allow_default, .. } => has.models && (!has.model_default_on_select || allow_default)
         .SetAgent { .. } => has.agents
         .ReadItems { .. } => has.items
         .SetItem { .. } => has.items
@@ -404,6 +411,15 @@ pub enum Fact {
     Standing { session: str, standing: openhub.model.standing.Standing }
     /// What the session runs with was changed, here or by another client. None: this one did not change.
     Chosen { session: str, model: Option<str>, agent: Option<str> }
+    /// Truthful selection progress/result (D-156): requested, pending, accepted, normalized, effective,
+    /// refused, unavailable or unknown. `Chosen` remains the effective-state compatibility fact.
+    Selection { report: openhub.model.selection.Report }
+    /// A harness-wide default reported by a safe catalog readback. `persisted` stays unknown unless proven.
+    ModelDefault { report: openhub.model.selection.DefaultReport }
+    /// The verified or uncertain lifecycle outcome of a managed operation (G01-D5).
+    Lifecycle { report: openhub.model.lifecycle.Report }
+    /// Bounded creation/recovery records owned by a source (G01-F02/F03).
+    Recovery { records: Vec<openhub.model.recovery.Record> }
     /// What was found for the same `filter`. With `more` they follow the ones before; otherwise they are the first.
     Sessions {
         filter: openhub.model.session.Filter
@@ -487,6 +503,10 @@ pub struct Setup {
     /// binding under the hub whose host is that suffix or one of its subdomains.
     pub pin: str = ""
     pub pin_host: str = ""
+    /// Bounded creation/recovery records restored before the adapter opens (G01-F02).
+    pub recovery: Vec<openhub.model.recovery.Record> = []
+    /// Whether this runner wants recovery metadata facts emitted for persistence (G01-F02).
+    pub track_recovery: bool = false
 }
 
 /// What an adapter asks the app to do for it.

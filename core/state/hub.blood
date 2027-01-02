@@ -14,6 +14,13 @@ pub enum Msg {
     RemoveSource { source: str }
     /// Moves one existing binding under another hub after explicit confirmation.
     MoveBinding { source: str, hub: str, hub_name: str }
+    /// Locally pause or resume a binding without destroying its credentials or history (D-155).
+    DisconnectSource { source: str, detached: bool }
+    ReconnectSource { source: str }
+    /// Explicitly retry verification/recovery of an incomplete session (G01-F02).
+    RecoverSession { source: str, session: str }
+    /// Forget a bounded unresolved creation record that has no native session to recover.
+    DismissRecovery { source: str, client: str }
     Fact { source: str, fact: openhub.adapter.contract.Fact }
     Settings { msg: openhub.state.settings.Msg }
     /// The group of sessions that the user looks at on the Hub.
@@ -56,7 +63,7 @@ pub enum Msg {
     ConnectEnded { source: str, end: openhub.adapter.contract.End }
     /// A command of `catalog.manages`, straight from a screen. An empty client id of Create is filled here.
     Act { source: str, command: openhub.adapter.contract.Command }
-    Acted { source: str, end: openhub.adapter.contract.End }
+    Acted { source: str, end: openhub.adapter.contract.End, operation: str = "" }
     DismissProblem
     /// The user allows the terminals and the shell of a source on this phone, or takes it back.
     AllowTerminal { source: str, on: bool }
@@ -102,6 +109,8 @@ pub struct State {
     pub personas: openhub.state.persona.State = openhub.state.persona.State {}
     pub handoff: openhub.state.handoff.State = openhub.state.handoff.State {}
     pub gateway: openhub.state.gateway.State = openhub.state.gateway.State {}
+    /// Bounded creation/readiness recovery records persisted in `meta` (G01-F02).
+    pub recoveries: Vec<openhub.model.recovery.Record> = []
     /// Minutes that the clock of the phone is ahead of UTC.
     pub zone: i64 = 0
     /// Increases once for each message that changed something visible.
@@ -143,6 +152,39 @@ pub fn State.restore_access(mut s: State, value: openhub.state.settings.Access) 
     true
 }
 
+/// Restores lifecycle recovery information from `meta` before the first frame.
+pub fn State.restore_gateway(mut s: State, operations: Vec<openhub.state.gateway.Operation>) -> bool {
+    if s.gateway.operations == operations { return false }
+    s.gateway.operations = operations.clone()
+    s.revision += 1
+    true
+}
+
+/// Restores bounded creation recovery records before the first frame.
+pub fn State.restore_recovery(mut s: State, records: Vec<openhub.model.recovery.Record>) -> bool {
+    let next = openhub.model.recovery.bounded(records)
+    if s.recoveries == next { return false }
+    s.recoveries = next
+    s.revision += 1
+    true
+}
+
+/// One authoritative readiness policy for every route that can start work (G01-F01).
+pub fn State.work_ready(s: State, source: str, session: str) -> bool {
+    match s.session_of(source, session) {
+        .Some(known) => known.ready(),
+        .None => false,
+    }
+}
+
+/// The session that a work-initiating command addresses, if it starts agent work.
+pub fn Command.work_session(command: openhub.adapter.contract.Command) -> Option<str> {
+    match command {
+        .Prompt { session, .. } | .RunCommand { session, .. } | .Compact(session) | .Retry(session) | .RunItem { session, .. } => .Some(session.clone())
+        _ => .None,
+    }
+}
+
 /// The same for the looks of the sessions.
 pub fn State.restore_personas(mut s: State, value: openhub.state.persona.State) -> bool {
     if s.personas == value { return false }
@@ -154,6 +196,13 @@ pub fn State.restore_personas(mut s: State, value: openhub.state.persona.State) 
 /// Whether the command may leave this phone, as far as its user is concerned.
 pub fn State.may(s: State, source: str, command: openhub.adapter.contract.Command) -> bool {
     if openhub.state.catalog.needs_access(command) && !s.access.allows(source) { return false }
+    // D-156: a harness-wide default side effect needs the user's additional explicit confirmation,
+    // based on capabilities confirmed live in this run rather than a stale saved record (G01-F11).
+    let fresh = match s.sources.entry(source.clone()) { .Some(entry) => entry.capabilities_fresh, .None => false }
+    let caps = s.capabilities(source.clone())
+    if !fresh && (command is .SetModel { .. } || command is .Create { model, .. } && model != "") { return false }
+    if caps.model_default_on_select && command is .SetModel { allow_default, .. } && !allow_default { return false }
+    if caps.model_default_on_select && command is .Create { model, allow_default, .. } && model != "" && !allow_default { return false }
     // More rights need a second press, also when they are typed (D-53).
     if command is .RunCommand { name, text, sure, .. } && !sure && s.gives_rights(source, name, text) { return false }
     if command is .RunItem { kind, id, .. } && !s.may_start(source, kind, id) { return false }
@@ -227,11 +276,17 @@ pub fn State.handing(s: State, also: str = "") -> openhub.state.handoff.Around {
     let wanted = h.picked.clone()
     if also != "" { wanted.push(also.clone()) }
     let source = h.source.clone()
+    let target_ready = match h.target {
+        .Some(.Session { source: target_source, session }) => s.work_ready(target_source, session)
+        .Some(.New { source: target_source, .. }) => true
+        .None => false
+    }
     openhub.state.handoff.Around {
         session: if s.session_of(source, h.session) is .Some(own) { own.title.clone() } else { "" }
         source: if s.sources.entry(source) is .Some(entry) { entry.name.clone() } else { "" }
         pieces: openhub.state.handoff.pieces(s.sessions, s.workspace, source, h.session, h.phrases, wanted)
         reach: if h.target is .Some(target) { s.reach(target, source, h.session) } else { .Never }
+        ready: target_ready
         open: !s.approvals.covered
     }
 }
@@ -244,7 +299,11 @@ pub fn State.shelf(s: State, most: u64) -> openhub.state.handoff.Shelf {
 
 /// Whether `target` can be given a text of the session now.
 pub fn State.reach(s: State, target: openhub.state.handoff.Target, source: str, session: str) -> openhub.state.handoff.Reach {
-    openhub.state.handoff.reach(s.sources, s.sessions, target, (source.clone(), session.clone()), s.handoff.made)
+    let ready = match target.clone() {
+        .Session { source: target_source, session: target_session } => s.work_ready(target_source, target_session)
+        .New { .. } => false
+    }
+    openhub.state.handoff.reach(s.sources, s.sessions, target, (source.clone(), session.clone()), s.handoff.made, ready)
 }
 
 /// Whether some session or source could take a text of the session now.
@@ -312,6 +371,62 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             let i = s.gateway.forget(source.clone())
             changed = a || b || c || d || e || f || g || h || i
         }
+        .DisconnectSource { source, detached } => {
+            if openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Disconnect { source: source.clone(), detached }, now) {
+                changed = true
+                // In-flight catalog work ends honestly instead of leaving the source busy forever.
+                if openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Lost { source: source.clone() }) { changed = true }
+                if s.hand(openhub.state.handoff.Msg.Lost { source: source.clone() }, mut asks, mut links, now, steady) { changed = true }
+                for i in 0..s.gateway.operations.len() {
+                    if s.gateway.operations[i].source == source && !openhub.model.lifecycle.Phase.final(s.gateway.operations[i].phase) {
+                        s.gateway.operations[i].phase = .Unknown
+                        s.gateway.operations[i].detail = "local-disconnect".clone()
+                    }
+                }
+            }
+        }
+        .ReconnectSource { source } => {
+            if openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Reconnect { source: source.clone() }, now) {
+                changed = true
+                asks.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.WatchIndex })
+                let watch_requests = openhub.adapter.contract.Command.WatchRequests
+                if openhub.adapter.contract.allows(s.capabilities(source.clone()), watch_requests.clone()) {
+                    asks.push(openhub.state.source.Ask { source, command: watch_requests })
+                }
+            }
+        }
+        .RecoverSession { source, session } => {
+            // Reuse the intact creation identity and intent; never invent a new client id.
+            let found = false
+            for each in s.recoveries {
+                if each.source != source || each.done || each.session != session { continue }
+                found = true
+                let command = openhub.adapter.contract.Command.Create {
+                    client_id: each.client.clone(), folder: each.folder.clone(), title: each.title.clone()
+                    model: each.model.clone(), agent: each.agent.clone(), allowed: each.allowed, allow_default: each.model != ""
+                    operation: "recover".clone()
+                }
+                if s.sources.is_live(source.clone()) && openhub.adapter.contract.allows(s.capabilities(source.clone()), command.clone()) && s.may(source.clone(), command.clone()) {
+                    let _ = openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Sending {
+                        source: source.clone(), reads: false, after: openhub.state.catalog.After.Nothing
+                    })
+                    asks.push(openhub.state.source.Ask { source: source.clone(), command })
+                    changed = true
+                }
+                break
+            }
+            let _ = found
+        }
+        .DismissRecovery { source, client } => {
+            let before = s.recoveries.len()
+            s.recoveries.retain { r => !(r.source == source && r.client == client && !r.done) }
+            if s.recoveries.len() != before {
+                changed = true
+                if s.sources.is_live(source.clone()) {
+                    asks.push(openhub.state.source.Ask { source: source.clone(), command: openhub.adapter.contract.Command.DismissRecovery { client } })
+                }
+            }
+        }
         .MoveBinding { source, hub, hub_name } => {
             let moved = openhub.state.source.on(mut s.sources, openhub.state.source.Msg.Move { source: source.clone(), hub: hub.clone(), hub_name }, now)
             let rows = false
@@ -324,6 +439,10 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             if moved || rows { changed = true }
         }
         .Fact { source, fact } => {
+            if fact is .Recovery { records } {
+                s.recoveries = openhub.model.recovery.bounded(records)
+                changed = true
+            }
             // The session that was started for a handover opens no screen, and is no news for the others.
             if fact is .Created { client_id, session } && s.handoff.owns(client_id) {
                 let made = openhub.state.handoff.Msg.Created { source: source.clone(), client: client_id.clone(), session: session.clone() }
@@ -514,7 +633,8 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             }
         }
         .Send { source, session } => {
-            if s.sources.is_live(source.clone()) {
+            let ready = s.work_ready(source.clone(), session.clone())
+            if ready && s.sources.is_live(source.clone()) {
                 let running = s.sessions.running(source.clone(), session.clone())
                 let capabilities = s.capabilities(source.clone())
                 if openhub.state.compose.on(mut s.compose, openhub.state.compose.Msg.Submit {
@@ -586,17 +706,32 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
             if openhub.state.editor.on(mut s.editor, move msg, mut asks, able, steady) { changed = true }
         }
         .Act { source, command } => {
+            // One authoritative policy protects every route that can start agent work.
+            let work = openhub.state.hub.Command.work_session(command.clone())
+            if work is .Some(session) && !s.work_ready(source.clone(), session) { return [] }
             // It has left the screen, whether or not its source can be told.
             if command is .LeaveTerminal(terminal) {
                 if openhub.state.workspace.on(mut s.workspace, openhub.state.workspace.Msg.Leave {
                     source: source.clone(), terminal: terminal.clone()
                 }) { changed = true }
             }
+            // Confirmation of an offline removal is visible and truthful instead of silently dropped.
+            if command is .GatewayRemove { kind: offline_kind, .. } && !s.sources.is_live(source.clone()) {
+                let kind = offline_kind.clone()
+                let op = "offline:${now}:${s.compose.next_client_id()}"
+                let hub = s.sources.hub_of(source.clone())
+                if openhub.state.gateway.on(mut s.gateway, openhub.state.gateway.Msg.Start { source: source.clone(), hub: hub.clone(), kind: kind.clone(), operation: op.clone() }) {
+                    let _ = openhub.state.gateway.on(mut s.gateway, openhub.state.gateway.Msg.Report { source: source.clone(), report: openhub.model.lifecycle.Report {
+                        operation: op, kind: kind.clone(), phase: .Offline, detail: "gateway-offline".clone(), hub
+                    } })
+                    changed = true
+                }
+            }
             if openhub.state.catalog.manages(command) && s.sources.is_live(source.clone()) {
                 let sending = match command {
-                    .Create { client_id, folder, title, model, agent, allowed } => openhub.adapter.contract.Command.Create {
+                    .Create { client_id, folder, title, model, agent, allowed, allow_default, operation } => openhub.adapter.contract.Command.Create {
                         client_id: if client_id == "" { s.compose.next_client_id() } else { client_id }
-                        folder, title, model, agent, allowed
+                        folder, title, model, agent, allowed, allow_default, operation
                     }
                     .Fork { client_id, session, before } => openhub.adapter.contract.Command.Fork {
                         client_id: if client_id == "" { s.compose.next_client_id() } else { client_id }
@@ -606,9 +741,51 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                         client_id: if client_id == "" { s.compose.next_client_id() } else { client_id }
                         session, text
                     }
+                    .GatewayRemove { kind, operation } => {
+                        let id = operation.clone()
+                        if id == "" {
+                            let fresh = "g:${now}:${s.compose.next_client_id()}"
+                            if s.gateway.operation(source.clone(), fresh.clone()) is .None {
+                                id = fresh
+                            } else {
+                                let stamp = s.compose.next_client_id()
+                                id = "g:${now}:$stamp:retry"
+                            }
+                        }
+                        openhub.adapter.contract.Command.GatewayRemove { kind, operation: id }
+                    }
+                    .SetModel { session, model, allow_default, operation } => {
+                        let id = if operation != "" { operation } else { "m:${now}:${s.compose.next_client_id()}" }
+                        openhub.adapter.contract.Command.SetModel { session, model, allow_default, operation: id }
+                    }
+                    .SetAgent { session, agent, operation } => {
+                        let id = if operation != "" { operation } else { "a:${now}:${s.compose.next_client_id()}" }
+                        openhub.adapter.contract.Command.SetAgent { session, agent, operation: id }
+                    }
                     other => other
                 }
-                if openhub.adapter.contract.allows(s.capabilities(source.clone()), sending) && s.may(source, sending) {
+                if openhub.adapter.contract.allows(s.capabilities(source.clone()), sending.clone()) && s.may(source.clone(), sending.clone()) {
+                    match sending.clone() {
+                        .GatewayRemove { kind, operation } => {
+                            if openhub.state.gateway.on(mut s.gateway, openhub.state.gateway.Msg.Start {
+                                source: source.clone(), hub: s.sources.hub_of(source.clone()), kind, operation
+                            }) { changed = true }
+                        }
+                        .SetModel { session, model, operation, .. } => {
+                            let scope = if s.capabilities(source.clone()).model_default_on_select { "harness_default".clone() } else { "" }
+                            if openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Request {
+                                source: source.clone(), session, model: .Some(model), agent: Option.None, default_scope: scope,
+                                operation, kind: "model".clone()
+                            }) { changed = true }
+                        }
+                        .SetAgent { session, agent, operation } => {
+                            if openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Request {
+                                source: source.clone(), session, model: Option.None, agent: .Some(agent), default_scope: "",
+                                operation, kind: "agent".clone()
+                            }) { changed = true }
+                        }
+                        _ => ()
+                    }
                     let sent = openhub.state.catalog.Msg.Sending {
                         source: source.clone(), reads: openhub.state.catalog.reads(sending), after: after(s, source, sending)
                     }
@@ -633,8 +810,8 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
                 }
             }
         }
-        .Acted { source, end } => {
-            let ended = openhub.state.catalog.Msg.Ended { source: source.clone(), end }
+        .Acted { source, end, operation } => {
+            let ended = openhub.state.catalog.Msg.Ended { source: source.clone(), end, operation }
             if openhub.state.catalog.on(mut s.catalog, ended) { changed = true }
             let before = s.catalog.choices.clone()
             for each in openhub.state.catalog.settle(mut s.catalog, source) {
@@ -687,6 +864,13 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
     }
 
     if changed && s.handoff.watches() { let _ = s.handoff.refresh(s.handing(), steady) }
+    if changed && s.handoff.stage == openhub.state.handoff.Stage.Waiting {
+        if s.handoff.target is .Some(.Session { source: target_source, session: target_session }) {
+            if s.work_ready(target_source, target_session) {
+                let _ = s.hand(openhub.state.handoff.Msg.Resume, mut asks, mut links, now, steady)
+            }
+        }
+    }
 
     let out: Vec<Command> = []
     for ask in asks {
@@ -705,6 +889,22 @@ pub fn on(mut s: State, move msg: Msg, now: i64, steady: i64) -> Vec<Command> {
     out
 }
 
+/// Applies authoritative effective model/agent readback to the session index in one place.
+priv fn apply_session_choice(
+    mut s: State, source: str, session: str, model: Option<str>, agent: Option<str>,
+    mut asks: Vec<openhub.state.source.Ask>, now: i64,
+) -> bool {
+    let .Some(current) = s.session_of(source.clone(), session.clone()) else { return false }
+    let before = current.clone()
+    if model is .Some(value) && current.model != value { current.model = value.clone() }
+    if agent is .Some(value) && current.agent != value { current.agent = value.clone() }
+    if current == before { return false }
+    let sessions: Vec<openhub.model.session.Session> = [current.clone()]
+    openhub.state.session.on(mut s.sessions, openhub.state.session.Msg.IndexDelta {
+        source: source.clone(), projects: [], sessions, removed: []
+    }, mut asks, now)
+}
+
 priv fn State.hand(
     mut s: State, move msg: openhub.state.handoff.Msg, mut asks: Vec<openhub.state.source.Ask>,
     mut links: Vec<openhub.state.handoff.Change>, now: i64, steady: i64,
@@ -716,8 +916,8 @@ priv fn State.hand(
 /// What a command changes here once it was carried out.
 priv fn after(s: State, source: str, command: openhub.adapter.contract.Command) -> openhub.state.catalog.After {
     match command {
-        .SetModel { session, model } => openhub.state.catalog.After.Model { session: session.clone(), model: model.clone() }
-        .SetAgent { session, agent } => openhub.state.catalog.After.Agent { session: session.clone(), agent: agent.clone() }
+        // Acceptance alone is not effective configuration (D-156); the native readback is authoritative.
+        .SetModel { .. } | .SetAgent { .. } => openhub.state.catalog.After.Nothing
         .Unqueue { session, client_id } => {
             if s.sessions.transcript(source, session) is .Some(talk) {
                 for each in talk.queue {
@@ -936,6 +1136,25 @@ fn apply_fact(
                 fact: openhub.adapter.contract.Fact.Failed { failure }
             }, mut asks, now)
             a || b
+        }
+        .Chosen { session, model, agent } => {
+            let a = openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Fact {
+                source: source.clone(), fact: .Chosen { session: session.clone(), model: model.clone(), agent: agent.clone() }
+            })
+            let b = apply_session_choice(mut s, source.clone(), session, model, agent, mut asks, now)
+            a || b
+        }
+        .Selection { report } => {
+            let a = openhub.state.catalog.on(mut s.catalog, openhub.state.catalog.Msg.Fact {
+                source: source.clone(), fact: .Selection { report: report.clone() }
+            })
+            let b = if report.phase == .Effective {
+                apply_session_choice(mut s, source.clone(), report.session.clone(), report.model, report.agent, mut asks, now)
+            } else { false }
+            a || b
+        }
+        .Lifecycle { report } => {
+            openhub.state.gateway.on(mut s.gateway, openhub.state.gateway.Msg.Report { source: source.clone(), report })
         }
         // Everything that was asked for by a screen.
         other => {

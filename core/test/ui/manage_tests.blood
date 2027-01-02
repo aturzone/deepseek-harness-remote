@@ -560,16 +560,35 @@ test "a message that was taken back is in the composer once the source agreed" {
     }
 }
 
-test "the chosen model changes when the source took it, and reading does not hide a failure" {
+test "the chosen model changes only with effective readback, and reading does not hide a failure" {
     let h = hub(all_caps())
-    let _ = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    let acts = fire(mut h, .Act { source: "s1", command: .SetModel { session: "x", model: "one/fast" } })
+    let model_op = match acts[0].clone() { .SetModel { operation, .. } => operation, _ => "" }
     assert h.catalog.choices[0].model == .Some("one/deep#high")
+    assert h.catalog.selection_of("s1", "x") is .Some(open) && open.phase == .Requested
     let _ = fire(mut h, .Acted { source: "s1", end: .Done })
+    // HTTP/command acceptance is not effective configuration.
+    assert h.catalog.choices[0].model == .Some("one/deep#high")
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/fast"), phase: .Accepted, operation: model_op.clone(), kind: "model"
+    } } })
+    assert h.catalog.choices[0].model == .Some("one/deep#high")
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/fast"), phase: .Normalized, operation: model_op.clone(), kind: "model"
+    } } })
+    assert h.catalog.choices[0].model == .Some("one/deep#high")
+    assert h.catalog.selection_of_kind("s1", "x", "model") is .Some(open) && open.phase == .Normalized
+    let _ = fire(mut h, .Fact { source: "s1", fact: .Selection { report: openhub.model.selection.Report {
+        session: "x", model: .Some("one/fast"), phase: .Effective, operation: model_op.clone(), kind: "model"
+    } } })
     assert h.catalog.choices[0].model == .Some("one/fast")
+    assert h.sessions.find_session("s1", "x") is .Some(_) && h.sessions.sessions[0].session.model == "one/fast"
 
-    let _ = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
-    let _ = fire(mut h, .Acted { source: "s1", end: .Unsupported })
+    let agent_acts = fire(mut h, .Act { source: "s1", command: .SetAgent { session: "x", agent: "plan" } })
+    let agent_op = match agent_acts[0].clone() { .SetAgent { operation, .. } => operation, _ => "" }
+    let _ = fire(mut h, .Acted { source: "s1", end: .Unsupported, operation: agent_op.clone() })
     assert h.catalog.choices[0].agent == .Some("build") && h.catalog.problem is .Some(_)
+    assert h.catalog.selection_of_kind("s1", "x", "agent") is .Some(open) && open.phase == .Unavailable
     let _ = fire(mut h, .Act { source: "s1", command: .ReadUsage("x") })
     assert !h.catalog.busy("s1") && h.catalog.sending("s1")
     let _ = fire(mut h, .Acted { source: "s1", end: .Done })
@@ -736,3 +755,55 @@ test "a session can be kept at the top where the source has such a place" {
     assert sent(shown(.Details, v.clone()), main().child("away").child("island").child("pin")) is .Some(.Pin { on: true })
     v.hub.sessions.sessions[0].session.pinned = true
     assert sent(shown(.Details, move v), main().child("away").child("island").child("pin")) is .Some(.Pin { on: false })}
+
+test "source actions separate disconnect, detach, reconnect and explicit local forget" {
+    let h = hub(all_caps())
+    let away = main().child("away").child("island")
+    let w = shown(.Source, view(h))
+    assert sent(w, away.child("disconnect")) is .Some(.Ask { what: .Disconnect })
+    assert sent(w, away.child("detach")) is .Some(.Ask { what: .Detach })
+    assert sent(w, away.child("remove")) is .Some(.Ask { what: .Remove })
+
+    let confirm_disconnect = view(hub(all_caps()))
+    confirm_disconnect.asked = .Disconnect
+    assert sent(shown(.Source, confirm_disconnect), main().child("away").child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Disconnect })
+    let confirm_detach = view(hub(all_caps()))
+    confirm_detach.asked = .Detach
+    assert sent(shown(.Source, confirm_detach), main().child("away").child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Detach })
+    let confirm_remove = view(hub(all_caps()))
+    confirm_remove.asked = .Remove
+    assert sent(shown(.Source, confirm_remove), main().child("away").child("confirm").child("answers").child("second")) is .Some(.Confirm { what: .Remove })
+
+    let paused = view(hub(all_caps()))
+    paused.hub.sources.entries[0].disconnected = true
+    let w2 = shown(.Source, paused)
+    assert sent(w2, away.child("reconnect")) is .Some(.ReconnectSource)
+    assert sent(w2, away.child("remove")) is .Some(.Ask { what: .Remove })
+}
+
+test "details and models show truthful selection and readiness state" {
+    let h = hub(all_caps())
+    h.sessions.sessions[0].session.readiness = "configuring".clone()
+    h.catalog.selections.push(openhub.state.catalog.SelectionState {
+        source: "s1", session: "x", model: .Some("one/fast".clone()), phase: .Accepted, default_scope: "harness_default".clone()
+    })
+    h.catalog.defaults.push(openhub.state.catalog.DefaultState { source: "s1", model: "one/fast".clone() })
+    let details = shown(.Details, view(h.clone()))
+    let setup = main().child("setup").child("island")
+    assert has(details, setup.child("readiness")) && has(details, setup.child("selection"))
+    assert has(details, setup.child("default")) && has(details, setup.child("default_saved"))
+    assert has(shown(.Models, view(h)), main().child("selection")) && has(shown(.Models, view(h)), main().child("default"))
+}
+
+test "a model choice that may change the harness default asks again before it is sent" {
+    let h = hub(all_caps())
+    h.sources.entries[0].capabilities.model_default_on_select = true
+    let v = view(h)
+    v.session = "x"
+    v.model_confirm = "one/fast".clone()
+    let w = shown(.Models, v)
+    let confirm = main().child("default_confirm")
+    assert has(w, confirm)
+    assert sent(w, confirm.child("answers").child("first")) is .Some(.CancelSetModel)
+    assert sent(w, confirm.child("answers").child("second")) is .Some(.ConfirmSetModel { id }) && id == "one/fast"
+}

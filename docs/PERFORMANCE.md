@@ -151,3 +151,10 @@ Markers carry a name and a time. They never carry a title, address or text.
 | Over target | Blocks milestone acceptance |
 
 Host benchmarks in `tools/check` catch large regressions in decoding, reducers and layout. They do not replace a phone measurement.
+
+
+## Release size optimization (G01-R2)
+
+`tools/build release` and `tools/build sample` compile the pinned Blood release with `--opt s`
+(size optimization). Debug and test builds keep their existing flags. This brings both APKs under
+the P-9 6,000,000-byte target without changing the budget, compiler pin or vendored sources.

@@ -331,3 +331,85 @@ test "an OpenTunnel pairing code carries its certificate pin and tunnel hostname
     }
     assert kept
 }
+
+test "gateway removal verifies status and operation identity and never trusts an old acknowledgement" {
+    let setup = openhub.adapter.contract.Setup {
+        name: "Studio", addresses: [URL], credential: token(), hub: "h:gw:test01", hub_name: "Studio"
+    }
+    let st = openhub.adapter.gateway.open("g1", setup)
+    let remove = openhub.adapter.contract.Command.GatewayRemove { kind: "one".clone(), operation: "op1".clone() }
+    let call = openhub.adapter.contract.Adapter.run(mut st, 1, remove.clone(), 100)
+    let id = match call.needs[0] {
+        .Start { id, request } => {
+            assert request.method == "POST" && request.url == "$URL/v1/harnesses/remove"
+            let body = std.text.from_utf8_slice(request.body) catch { _ => "" }
+            assert body.contains("\"operation\":\"op1\"") && body.contains("\"kind\":\"one\"")
+            id
+        }
+        _ => { assert false; 0u64 }
+    }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id, head(200), 101)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id, chunk("{\"ok\":true}"), 102)
+    let old = openhub.adapter.contract.Adapter.receive(mut st, id, openhub.model.wire.Event.Done, 103)
+    assert ended(old.events.clone(), 1) == .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Protocol("gateway")))
+    let old_phase = false
+    for e in old.events {
+        if e.fact is .Lifecycle { report } && report.operation == "op1" && report.phase == .Unknown { old_phase = true }
+    }
+    assert old_phase
+
+    let call2 = openhub.adapter.contract.Adapter.run(mut st, 2, remove.clone(), 110)
+    let id2 = match call2.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id2, head(200), 111)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id2, chunk("{\"ok\":true,\"status\":\"stopped\",\"operation\":\"wrong\"}"), 112)
+    let mismatch = openhub.adapter.contract.Adapter.receive(mut st, id2, openhub.model.wire.Event.Done, 113)
+    assert ended(mismatch.events.clone(), 2) != .Some(openhub.adapter.contract.End.Done)
+    let mismatched = false
+    for e in mismatch.events {
+        if e.fact is .Lifecycle { report } && report.operation == "op1" && report.phase == .Unknown { mismatched = true }
+    }
+    assert mismatched
+
+    let call3 = openhub.adapter.contract.Adapter.run(mut st, 3, remove.clone(), 120)
+    let id3 = match call3.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id3, head(200), 121)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id3, chunk("{\"ok\":true,\"status\":\"stopped\",\"kind\":\"one\",\"operation\":\"op1\"}"), 122)
+    let stopped = openhub.adapter.contract.Adapter.receive(mut st, id3, openhub.model.wire.Event.Done, 123)
+    assert ended(stopped.events.clone(), 3) == .Some(openhub.adapter.contract.End.Done)
+    let stopped_fact = false
+    for e in stopped.events {
+        if e.fact is .Lifecycle { report } && report.operation == "op1" && report.phase == .Stopped { stopped_fact = true }
+    }
+    assert stopped_fact
+    // Verified stop asks for a fresh catalog instead of trusting stale offers.
+    let refresh = false
+    for need in stopped.needs {
+        if need is .Start { request, .. } && request.url == "$URL/v1/harnesses" { refresh = true }
+    }
+    assert refresh
+
+    let call4 = openhub.adapter.contract.Adapter.run(mut st, 4, remove.clone(), 130)
+    let id4 = match call4.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id4, head(200), 131)
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id4, chunk("{\"ok\":false,\"status\":\"refused\",\"kind\":\"one\",\"operation\":\"op1\",\"detail\":\"identity mismatch\"}"), 132)
+    let refused = openhub.adapter.contract.Adapter.receive(mut st, id4, openhub.model.wire.Event.Done, 133)
+    assert ended(refused.events.clone(), 4) == .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Refused { words: "identity mismatch".clone() }))
+}
+
+test "a gateway removal whose connection drops after dispatch is unknown, never stopped" {
+    let st = openhub.adapter.gateway.open("g1", openhub.adapter.contract.Setup {
+        name: "Studio", addresses: [URL], credential: token(), hub: "h:gw:test01", hub_name: "Studio"
+    })
+    let call = openhub.adapter.contract.Adapter.run(mut st, 1, openhub.adapter.contract.Command.GatewayRemove {
+        kind: "one".clone(), operation: "op9".clone()
+    }, 100)
+    let id = match call.needs[0] { .Start { id, .. } => id, _ => 0 }
+    let _ = openhub.adapter.contract.Adapter.receive(mut st, id, head(200), 101)
+    let lost = openhub.adapter.contract.Adapter.receive(mut st, id, openhub.model.wire.Event.Failed { why: openhub.model.wire.Why.Unreachable }, 102)
+    assert ended(lost.events.clone(), 1) == .Some(openhub.adapter.contract.End.Failed(openhub.model.failure.Failure.Unreachable))
+    let unknown = false
+    for e in lost.events {
+        if e.fact is .Lifecycle { report } && report.operation == "op9" && report.phase == .Unknown { unknown = true }
+    }
+    assert unknown
+}
