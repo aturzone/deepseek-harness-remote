@@ -153,3 +153,93 @@ test "an owned process that already exited is reported stopped and its metadata 
         cleanup(home, 0)
     }
 }
+
+test "malformed and legacy ownership metadata are refused and stay intact" {
+    provide { std.sys.Host } {
+        let home = home("malformed")
+        let script = "import time\ntime.sleep(30)\n"
+        let (pid, start) = spawn(home.clone(), "one", script.clone())
+        assert pid > 0 && start > 0
+        let providers: Vec<openhub.gateway.providers.Provider> = [provider("one", "/usr/bin/python3", script)]
+        std.sys.write_text("${home}/harness/one/pid", "not-a-pid\n") catch { _ => () }
+        let h = hub(home.clone(), [])
+        let bad = openhub.gateway.harness.Hub.remove(mut h, providers.clone(), "one")
+        assert bad.status != "stopped" && stat_start(pid) > 0
+        assert (std.sys.Fs.read_text("${home}/harness/one/pid") catch { _ => "" }).contains("not-a-pid")
+        // Legacy file without a start identity cannot authorize signalling.
+        std.sys.write_text("${home}/harness/one/pid", "${pid}\n") catch { _ => () }
+        let h2 = hub(home.clone(), [])
+        let legacy = openhub.gateway.harness.Hub.remove(mut h2, providers, "one")
+        assert legacy.status == "refused" && legacy.detail.contains("ownership") && stat_start(pid) > 0
+        // The process observation classifier never maps unreadable or damaged evidence to exit.
+        assert openhub.gateway.harness.classify_stat("") == "unavailable"
+        assert openhub.gateway.harness.classify_stat("1 (x) S") == "unavailable"
+        assert openhub.gateway.harness.classify_stat("1 (x) S 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 bad") == "unavailable"
+        cleanup(home, pid)
+    }
+}
+
+test "metadata write failure leaves no unowned replacement process" {
+    provide { std.sys.Host } {
+        let home = home("writefail")
+        std.sys.Fs.make_dir_all("${home}/harness/one/pid") catch { _ => () }
+        let marker = "${home}/spawned.pid"
+        let script = "import os,time\nopen(\"${marker}\",\"w\").write(str(os.getpid()))\ntime.sleep(30)\n"
+        let providers: Vec<openhub.gateway.providers.Provider> = [provider("one", "/usr/bin/python3", script)]
+        let h = hub(home.clone(), [])
+        let added = openhub.gateway.harness.Hub.add(mut h, providers, "one", "127.0.0.1")
+        assert !added.ok && added.error.contains("ownership")
+        std.time.sleep(std.time.millis(150))
+        let raw = std.sys.Fs.read_text(marker) catch { _ => "" }
+        if raw != "" {
+            let spawned = (std.text.parse_u64(raw.trim()) catch { _ => 0u64 }).to_u32()
+            assert spawned > 0 && stat_start(spawned) == 0
+        }
+        cleanup(home, 0)
+    }
+}
+
+test "a refusing previous process blocks replacement and delayed termination is verified" {
+    provide { std.sys.Host } {
+        let dir = home("replace")
+        let ignore = "import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n"
+        let (old, old_start) = spawn(dir.clone(), "one", ignore.clone())
+        assert old > 0 && old_start > 0
+        let marker = "${dir}/new.pid"
+        let replacement = "import os,time\nopen(\"${marker}\",\"w\").write(str(os.getpid()))\ntime.sleep(30)\n"
+        let providers: Vec<openhub.gateway.providers.Provider> = [provider("one", "/usr/bin/python3", replacement)]
+        let h = hub(dir.clone(), [])
+        let refused = openhub.gateway.harness.Hub.add(mut h, providers, "one", "127.0.0.1")
+        assert !refused.ok && refused.error.contains("cannot be verified stopped")
+        assert stat_start(old) > 0
+        assert (std.sys.Fs.read_text(marker) catch { _ => "" }) == ""
+        cleanup(dir, old)
+
+        let delayed_home = home("delayed")
+        let delayed = "import signal,time\ndef stop(s,f):\n time.sleep(0.15)\n raise SystemExit(0)\nsignal.signal(signal.SIGTERM, stop)\ntime.sleep(30)\n"
+        let (pid, start) = spawn(delayed_home.clone(), "two", delayed.clone())
+        assert pid > 0 && start > 0
+        let runs: Vec<openhub.gateway.harness.Run> = [run_of("two", pid, start)]
+        let h2 = hub(delayed_home.clone(), runs)
+        let prov: Vec<openhub.gateway.providers.Provider> = [provider("two", "/usr/bin/python3", delayed)]
+        let stopped = openhub.gateway.harness.Hub.remove(mut h2, prov, "two")
+        assert stopped.status == "stopped" && stat_start(pid) == 0
+        cleanup(delayed_home, 0)
+    }
+}
+
+test "a new gateway process verifies and stops a harness left by its predecessor" {
+    provide { std.sys.Host } {
+        let home = home("restart")
+        let script = "import time\ntime.sleep(30)\n"
+        let (pid, start) = spawn(home.clone(), "one", script.clone())
+        assert pid > 0 && start > 0
+        let providers: Vec<openhub.gateway.providers.Provider> = [provider("one", "/usr/bin/python3", script)]
+        // Empty in-memory runs models a gateway restarted while the harness still runs.
+        let restarted = hub(home.clone(), [])
+        let result = openhub.gateway.harness.Hub.remove(mut restarted, providers, "one")
+        assert result.status == "stopped" && result.pid == pid && stat_start(pid) == 0
+        assert (std.sys.Fs.read_text("${home}/harness/one/pid") catch { _ => "" }) == "0\n"
+        cleanup(home, 0)
+    }
+}

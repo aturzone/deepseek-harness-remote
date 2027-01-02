@@ -194,6 +194,13 @@ priv fn State.carry_out(mut s: State, call: u64, move command: openhub.adapter.c
             let _ = s.start(Use.Add { call, kind }, move request, mut out)
         }
         .GatewayRemove { kind, operation } => {
+            if operation == "" || kind == "" {
+                s.tell(openhub.adapter.contract.Fact.Lifecycle { report: openhub.model.lifecycle.Report {
+                    operation, kind, phase: .Unknown, detail: "operation-missing".clone(), hub: s.hub.clone()
+                } }, mut out)
+                s.finish(call, failed(openhub.model.failure.Failure.Protocol("operation")), mut out)
+                return
+            }
             let body = openhub.adapter.gateway.api.remove_body(kind.clone(), operation.clone())
             let request = openhub.adapter.gateway.api.post(s.door(), "/v1/harnesses/remove", body)
             let _ = s.start(Use.Remove { call, kind, operation }, move request, mut out)
@@ -404,9 +411,9 @@ priv fn State.fail(mut s: State, gone: Open, failure: openhub.model.failure.Fail
         .Hub { .. } => s.finish(call, failed(failure), mut out),
         .Catalog { .. } | .Add { .. } => s.finish(call, failed(failure), mut out),
         .Remove { kind, operation, .. } => {
-            let phase = if failure is .Unreachable { openhub.model.lifecycle.Phase.Offline } else { openhub.model.lifecycle.Phase.Unknown }
+            // A request that was dispatched and then lost has an uncertain outcome, not proven unavailability.
             s.tell(openhub.adapter.contract.Fact.Lifecycle { report: openhub.model.lifecycle.Report {
-                operation: operation.clone(), kind: kind.clone(), phase
+                operation: operation.clone(), kind: kind.clone(), phase: .Unknown, detail: "response-lost".clone(), hub: s.hub.clone()
             } }, mut out)
             s.finish(call, failed(failure), mut out)
         }
@@ -507,24 +514,32 @@ priv fn State.removed(mut s: State, call: u64, kind: str, operation: str, status
     let c = std.json.Cursor.new(body)
     let reported = if json { openhub.adapter.gateway.api.text(c, "status") } else { "" }
     let echoed = if json { openhub.adapter.gateway.api.text(c, "operation") } else { "" }
+    let echoed_kind = if json { openhub.adapter.gateway.api.text(c, "kind") } else { "" }
     let ok = if json { openhub.adapter.gateway.api.flag(c, "ok") } else { false }
     let detail = if json { openhub.adapter.gateway.api.text(c, "detail") } else { "" }
     if detail == "" && json { detail = openhub.adapter.gateway.api.text(c, "error") }
-    let phase = if status == 200 && json && reported != "" && (operation == "" || echoed == operation) {
+    let known_status = reported == "stopped" || reported == "accepted" || reported == "pending" || reported == "failed" || reported == "refused" || reported == "offline" || reported == "unavailable" || reported == "unknown"
+    let exact = operation != "" && echoed == operation && echoed_kind == kind && known_status
+    let phase = if status == 200 && json && exact {
         let chosen = remove_phase(reported)
-        if chosen == .Stopped && !ok { openhub.model.lifecycle.Phase.Unknown } else { chosen }
-    } else if json && reported != "" && operation != "" && echoed != operation {
+        if chosen == .Stopped && (!ok || echoed_kind != kind) { openhub.model.lifecycle.Phase.Unknown } else if chosen != .Stopped && ok { openhub.model.lifecycle.Phase.Unknown } else { chosen }
+    } else if status == 200 && json && reported != "" && operation != "" && echoed != operation {
         openhub.model.lifecycle.Phase.Unknown
+    } else if status == 404 || status == 405 {
+        openhub.model.lifecycle.Phase.Unavailable
     } else if status >= 400 && status < 500 {
         openhub.model.lifecycle.Phase.Refused
     } else if status == 0 || status >= 500 {
-        openhub.model.lifecycle.Phase.Offline
+        openhub.model.lifecycle.Phase.Unknown
     } else {
         openhub.model.lifecycle.Phase.Unknown
     }
-    if json && reported != "" && operation != "" && echoed != operation { detail = "operation mismatch".clone() }
-    if detail == "" && phase == .Unknown { detail = "gateway response did not confirm completion".clone() }
-    let report = openhub.model.lifecycle.Report { operation: operation.clone(), kind: kind.clone(), phase, detail: detail.clone() }
+    if json && reported != "" && exact && phase == .Unknown && status == 200 { detail = "gateway-response-invalid".clone() }
+    if json && reported != "" && operation != "" && echoed != operation { detail = "operation-mismatch".clone() }
+    if json && echoed_kind != "" && echoed_kind != kind { detail = "kind-mismatch".clone() }
+    if operation == "" { detail = "operation-missing".clone() }
+    if detail == "" && phase == .Unknown { detail = "gateway-response-incomplete".clone() }
+    let report = openhub.model.lifecycle.Report { operation: operation.clone(), kind: kind.clone(), phase, detail: detail.clone(), hub: s.hub.clone() }
     s.tell(openhub.adapter.contract.Fact.Lifecycle { report }, mut out)
     if phase == .Stopped {
         let request = openhub.adapter.gateway.api.get(s.door(), "/v1/harnesses")
