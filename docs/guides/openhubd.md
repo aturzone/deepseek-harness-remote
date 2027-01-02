@@ -208,3 +208,13 @@ never written into a screen, snapshot, log or fixture.
   signalled. It cannot recover a lost harness credential; adding that kind again restarts it.
 - Old gateway replies without `status` are treated as unverified/unknown, never as stopped.
 - Hub-level agent aliases/defaults and the sealed OGP transport remain open under #192/#193.
+
+
+## Verified lifecycle outcomes (G01-R2)
+
+`POST /v1/harnesses/remove` echoes the exact `operation` and `kind` and reports a verified
+status. A stop is `stopped` only after the gateway has observed the owned process gone using its
+`/proc/<pid>/stat` start identity; missing/unreadable/malformed observations are unknown and retain
+recovery metadata. Replacement (`add`) refuses to start while an earlier process has an unresolved
+termination outcome, and metadata-write failure does not leave an unowned child. Existing persisted
+operations are restored as honest `unknown` recovery evidence rather than repeated automatically.

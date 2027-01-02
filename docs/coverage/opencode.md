@@ -68,7 +68,7 @@ Inventory for D-24. Read from `packages/protocol/openapi.json` of the fork at `f
 
 | Row | Server | Adapter | Screen | Outcome |
 | --- | --- | --- | --- | --- |
-| C-40 | `/api/model`, `/session/{id}/model` | Live: list and choose. Probed: the usual model. G01: command acceptance is shown as accepted and only a session readback or native `session.model.selected` event makes the effective model; refusal never claims effective | Yes. With its variants; the usual one has its name | phone |
+| C-40 | `/api/model`, `/session/{id}/model` | Live: list and choose. Probed: the usual model. G01: command acceptance is shown as accepted and only a session readback or native `session.model.selected` event makes the effective model; refusal never claims effective. G01-R2: fresh readback is tied to its exact selection operation, stale/fork/malformed/lost responses resolve honestly, and native model/agent events settle only their own kind without dropping an overlapping selection. | Yes. With its variants; the usual one has its name | phone |
 | C-41 | `/api/provider`, `/api/credential` | Never read, because the answers hold keys. Accounts come from C-17 | Yes, through C-17 | phone |
 | C-42 | `/api/experimental/usage/limits`, `/session/stats` | Recorded: no limits. Probed: the figures of 30 days and of all time | Yes. Times in the zone of the phone | phone |
 | C-43 | `/compact`, `/context/usage`, `/context/raw` | Live: compact, how full. Probed: what fills it | Yes | phone |
